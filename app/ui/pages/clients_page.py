@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -37,6 +37,7 @@ class ClientsPage(PageScaffold):
 
     allowlist_requested = pyqtSignal()
     clients_updated = pyqtSignal(list)
+    clients_mutated = pyqtSignal()
     status_message = pyqtSignal(str, str)
 
     def __init__(
@@ -46,12 +47,16 @@ class ClientsPage(PageScaffold):
         store_path_fn: Callable[[], Path] | None = None,
         default_profile_fn: Callable[[], str] | None = None,
         desktop_policy_path: Path | None = None,
+        admin_client_provider: Callable[[], Any] | None = None,
+        security_audit_path: Path | None = None,
     ) -> None:
         super().__init__(scroll=False, parent=parent)
         self._public_url = ""
         self._store_path_fn = store_path_fn or default_store_path
         self._default_profile_fn = default_profile_fn
         self._desktop_store = DesktopPolicyStore(desktop_policy_path) if desktop_policy_path is not None else None
+        self._admin_client_provider = admin_client_provider
+        self._security_audit_path = security_audit_path
         self._store: OAuthStore | None = None
         self._execution: ExecutionApprovals | None = None
         self._entries: list[dict] = []
@@ -198,9 +203,9 @@ class ClientsPage(PageScaffold):
 
         issuer, resource_url = canonical_oauth_urls(self._public_url)
         try:
-            self._store = OAuthStore(self._store_path_fn(), issuer, resource_url)
+            self._store = OAuthStore(self._store_path_fn(), issuer, resource_url, read_only=True)
             def_prof = self._default_profile_fn() if self._default_profile_fn is not None else None
-            self._execution = ExecutionApprovals(self._store, default_profile=def_prof)
+            self._execution = ExecutionApprovals(self._store, default_profile=def_prof, read_only=True)
             clients = self._store.list_clients()
         except Exception:
             self.table.setRowCount(0)
@@ -289,6 +294,44 @@ class ClientsPage(PageScaffold):
         self.table.filter_rows(self.search_edit.text())
         self.clients_updated.emit(self.client_summaries())
 
+    def _open_writable_stores(self) -> tuple[OAuthStore, ExecutionApprovals] | None:
+        if not self._public_url:
+            return None
+        issuer, resource_url = canonical_oauth_urls(self._public_url)
+        if not issuer:
+            return None
+        def_prof = self._default_profile_fn() if self._default_profile_fn is not None else None
+        store = OAuthStore(self._store_path_fn(), issuer, resource_url, read_only=False)
+        approvals = ExecutionApprovals(store, default_profile=def_prof, read_only=False)
+        return store, approvals
+
+    def _record_security_audit(
+        self,
+        *,
+        category: str,
+        event: str,
+        outcome: str,
+        client_id: str,
+        reason: str,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        if self._security_audit_path is None:
+            return
+        try:
+            from backend.security_audit import SecurityAuditStore
+
+            SecurityAuditStore(self._security_audit_path).record_event(
+                category=category,
+                event=event,
+                outcome=outcome,
+                client_id=client_id,
+                actor="owner",
+                reason=reason,
+                details=details,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
     def _change_client_profile(self, client_id: str, combo: TableCellCombo) -> None:
         if self._execution is None:
             return
@@ -310,7 +353,25 @@ class ClientsPage(PageScaffold):
                     combo.setCurrentIndex(combo.findData(previous))
                     combo.blockSignals(False)
                     return
-            self._execution.set_client_profile(client_id, selected)
+            adm = self._admin_client_provider() if self._admin_client_provider is not None else None
+            if adm is not None:
+                try:
+                    adm.security_set_client_profile(client_id, profile=str(selected))
+                except Exception:  # noqa: BLE001
+                    adm = None
+            if adm is None:
+                opened = self._open_writable_stores()
+                if opened is None:
+                    return
+                opened[1].set_client_profile(client_id, str(selected))
+                self._record_security_audit(
+                    category="policy",
+                    event="client_policy_updated",
+                    outcome="ok",
+                    client_id=client_id,
+                    reason=f"Client profile {previous} -> {selected}",
+                    details={"previous_profile": previous, "profile": str(selected)},
+                )
             try:
                 from app.core.logging_manager import get_logging_manager
 
@@ -321,7 +382,8 @@ class ClientsPage(PageScaffold):
                 )
             except Exception:  # noqa: BLE001
                 pass
-            self.clients_updated.emit(self.client_summaries())
+            self.reload()
+            self.clients_mutated.emit()
             self.status_message.emit(
                 tr("clients.role_saved", role=tr(f"clients.role.{selected}")),
                 "ok",
@@ -374,34 +436,67 @@ class ClientsPage(PageScaffold):
         cname = str(entry.get("client_name") or cid)
         if not cid:
             return
+        opened = self._open_writable_stores()
+        if opened is None:
+            return
         dlg = ClientPermissionsDialog(
-            self._execution,
+            opened[1],
             cid,
             cname,
             desktop_store=self._desktop_store,
             parent=self,
         )
         if dlg.exec():
+            self._record_security_audit(
+                category="policy",
+                event="client_policy_updated",
+                outcome="ok",
+                client_id=cid,
+                reason="Individual permissions updated",
+            )
             self.reload()
+            self.clients_mutated.emit()
             self.status_message.emit(tr("clients.toast.perms_saved", name=cname), "ok")
 
     def _reset_custom_profile(self, client_id: str) -> None:
         if self._execution is None:
             return
-        self._execution.clear_client_profile(client_id)
-        self._execution.clear_client_allowlist(client_id)
-        self._execution.clear_client_tool_policy(client_id)
-        if self._desktop_store is not None:
+        adm = self._admin_client_provider() if self._admin_client_provider is not None else None
+        done_live = False
+        if adm is not None:
             try:
-                self._desktop_store.set_client_override(client_id, "inherit")
+                adm.security_reset_client_overrides(client_id)
+                done_live = True
             except Exception:  # noqa: BLE001
-                pass
+                done_live = False
+        if not done_live:
+            opened = self._open_writable_stores()
+            if opened is None:
+                return
+            approvals = opened[1]
+            approvals.clear_client_profile(client_id)
+            approvals.clear_client_allowlist(client_id)
+            approvals.clear_client_tool_policy(client_id)
+            approvals.revoke_client_temporary_grants(client_id)
+            if self._desktop_store is not None:
+                try:
+                    self._desktop_store.set_client_override(client_id, "inherit")
+                except Exception:  # noqa: BLE001
+                    pass
+            self._record_security_audit(
+                category="policy",
+                event="client_overrides_reset",
+                outcome="ok",
+                client_id=client_id,
+                reason="Explicit client overrides reset",
+            )
         label = client_id
         for entry in self._entries:
             if str(entry.get("client_id") or "") == client_id:
                 label = str(entry.get("client_name") or client_id)
                 break
         self.reload()
+        self.clients_mutated.emit()
         self.status_message.emit(tr("clients.toast.reset_custom", name=label), "info")
 
     def revoke_client(self, client_id: str, display_name: str = "") -> bool:
@@ -419,12 +514,31 @@ class ClientsPage(PageScaffold):
             != SilentMessageBox.StandardButton.Yes
         ):
             return False
-        self._store.revoke_client(client_id)
-        if self._desktop_store is not None:
+        adm = self._admin_client_provider() if self._admin_client_provider is not None else None
+        done_live = False
+        if adm is not None:
             try:
-                self._desktop_store.set_client_override(client_id, "inherit")
+                adm.security_revoke_client(client_id, reason="Revoked by owner from AI Clients")
+                done_live = True
             except Exception:  # noqa: BLE001
-                pass
+                done_live = False
+        if not done_live:
+            opened = self._open_writable_stores()
+            if opened is None:
+                return False
+            opened[0].revoke_client(client_id)
+            if self._desktop_store is not None:
+                try:
+                    self._desktop_store.set_client_override(client_id, "inherit")
+                except Exception:  # noqa: BLE001
+                    pass
+            self._record_security_audit(
+                category="revoke",
+                event="client_revoked",
+                outcome="warn",
+                client_id=client_id,
+                reason="Revoked by owner",
+            )
         try:
             from app.core.logging_manager import get_logging_manager
 
@@ -436,6 +550,7 @@ class ClientsPage(PageScaffold):
         except Exception:  # noqa: BLE001
             pass
         self.reload()
+        self.clients_mutated.emit()
         return True
 
     def revoke_selected(self) -> None:

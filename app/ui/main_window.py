@@ -171,6 +171,8 @@ class MainWindow(QMainWindow):
             store_path_fn=self._oauth_store_path,
             default_profile_fn=self._configured_default_profile,
             desktop_policy_path=manager.desktop_policy_path(),
+            admin_client_provider=manager.admin_client,
+            security_audit_path=manager.security_audit_path(),
         )
         self.gateway_page = GatewayPage(config_path=manager.gateway_config_path())
         self.tasks_page = TasksPage(
@@ -199,7 +201,20 @@ class MainWindow(QMainWindow):
             config_path=manager.devices_config_path(),
             redactor=manager._redactor,
         )
-        self.security_page = SecurityPage(desktop_policy_path=manager.desktop_policy_path())
+        self.security_page = SecurityPage(
+            desktop_policy_path=manager.desktop_policy_path(),
+            oauth_store_path=self._oauth_store_path(),
+            oauth_url_provider=self._effective_oauth_url,
+            default_profile_provider=self._configured_default_profile,
+            workspaces_path=manager.workspaces_config_path(),
+            servers_path=manager.managed_servers_path(),
+            devices_path=manager.devices_config_path(),
+            extensions_dir=manager.extensions_dir(),
+            gateway_path=manager.gateway_config_path(),
+            security_audit_path=manager.security_audit_path(),
+            admin_client_provider=manager.admin_client,
+            active_provider_fn=lambda: manager.active_provider,
+        )
         self.logs_page = LogsPage()
         self.settings_page = SettingsPage(settings, manager.cloudflared_path(), tray_available)
         self.automation_page = AutomationPage(
@@ -360,6 +375,9 @@ class MainWindow(QMainWindow):
         s.allowlist_requested.connect(self._open_allowlist)
         s.clients_requested.connect(lambda: self.show_page("clients"))
         s.desktop_policy_changed.connect(self._on_desktop_policy_changed)
+        s.emergency_action_requested.connect(self._on_security_emergency_action)
+        s.security_mutated.connect(self._on_security_center_mutated)
+        self.clients_page.clients_mutated.connect(lambda: self.security_page.refresh_snapshot_async())
 
         self.logs_page.viewer.copy_requested.connect(self._copy)
 
@@ -434,6 +452,8 @@ class MainWindow(QMainWindow):
             self.extensions_page.refresh_all()
         elif page_id == "devices":
             self.devices_page.refresh_all()
+        elif page_id == "security":
+            self.security_page.refresh_snapshot_async()
         elif page_id == "automation":
             self.automation_page.reload()
 
@@ -953,7 +973,7 @@ class MainWindow(QMainWindow):
             return self.manager.oauth_resource_url
         return OAuthStore.latest_persistent_resource_url(self._oauth_store_path())
 
-    def _execution_store(self) -> ExecutionApprovals | None:
+    def _execution_store(self, *, read_only: bool = False) -> ExecutionApprovals | None:
         url = self._effective_oauth_url()
         if not url:
             return None
@@ -967,8 +987,9 @@ class MainWindow(QMainWindow):
             else "safe"
         )
         return ExecutionApprovals(
-            OAuthStore(self._oauth_store_path(), issuer, resource_url),
+            OAuthStore(self._oauth_store_path(), issuer, resource_url, read_only=read_only),
             default_profile=default_prof,
+            read_only=read_only,
         )
 
     def _configured_default_profile(self) -> str:
@@ -977,7 +998,7 @@ class MainWindow(QMainWindow):
 
     def _refresh_access_profile(self) -> None:
         try:
-            execution = self._execution_store()
+            execution = self._execution_store(read_only=True)
             mode = execution.profile() if execution else self._configured_default_profile()
             self._access_profile.setEnabled(True)
             index = self._access_profile.findData(mode)
@@ -1027,7 +1048,15 @@ class MainWindow(QMainWindow):
                 f"Default OAuth access profile updated: {current_mode} -> {mode}",
                 event_code="oauth_default_profile_changed",
             )
+            self._record_global_security_audit(
+                "policy",
+                "global_profile_changed",
+                "ok",
+                f"Global profile {current_mode} -> {mode}",
+                {"previous_profile": current_mode, "profile": mode},
+            )
             self._refresh_access_profile()
+            self.security_page.refresh_snapshot_async()
         except (ValueError, OSError, RuntimeError) as exc:
             SilentMessageBox.warning(
                 self, "Режим доступа", f"Не удалось сохранить режим: {type(exc).__name__}"
@@ -1042,16 +1071,60 @@ class MainWindow(QMainWindow):
                     self._oauth_store_path(),
                     default_profile=self._configured_default_profile(),
                 )
-            if ExecutionPolicyDialog(execution, self).exec() and execution.store.issuer != "__default__":
-                pol = execution.policy()
-                ExecutionApprovals.sync_default_allowlist(
-                    self._oauth_store_path(),
-                    windows="\n".join(pol["windows"]),
-                    hosts="\n".join(pol["hosts"]),
-                    ssh_commands="\n".join(pol["ssh_commands"]),
+            if ExecutionPolicyDialog(execution, self).exec():
+                if execution.store.issuer != "__default__":
+                    pol = execution.policy()
+                    ExecutionApprovals.sync_default_allowlist(
+                        self._oauth_store_path(),
+                        windows="\n".join(pol["windows"]),
+                        hosts="\n".join(pol["hosts"]),
+                        ssh_commands="\n".join(pol["ssh_commands"]),
+                    )
+                self._record_global_security_audit(
+                    "policy",
+                    "global_allowlist_updated",
+                    "ok",
+                    "Global Windows/SSH allowlist updated",
                 )
+                self.security_page.refresh_snapshot_async()
         except (ValueError, OSError, RuntimeError) as exc:
             SilentMessageBox.warning(self, "Белый список", f"Не удалось открыть: {type(exc).__name__}")
+
+    def _record_global_security_audit(
+        self,
+        category: str,
+        event: str,
+        outcome: str,
+        reason: str,
+        details: dict[str, object] | None = None,
+    ) -> None:
+        try:
+            from backend.security_audit import SecurityAuditStore
+
+            SecurityAuditStore(self.manager.security_audit_path(), redactor=self.manager._redactor).record_event(
+                category=category,
+                event=event,
+                outcome=outcome,
+                actor="owner",
+                reason=reason,
+                details=details,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_security_emergency_action(self, active: bool, reason: str) -> None:
+        if active:
+            self._on_emergency_stop()
+            self.security_page.refresh_snapshot_sync()
+        else:
+            self.manager.clear_emergency_stop()
+            self.security_page.reload_desktop_policy()
+            self._refresh_desktop_indicator()
+            self.security_page.refresh_snapshot_sync()
+
+    def _on_security_center_mutated(self) -> None:
+        self.clients_page.set_public_url(self._effective_oauth_url())
+        self._refresh_desktop_indicator()
 
     def _on_emergency_stop(self) -> None:
         report = self.manager.emergency_stop()
@@ -1345,6 +1418,7 @@ class MainWindow(QMainWindow):
             self.workspaces_page.shutdown()
             self.extensions_page.shutdown()
             self.devices_page.shutdown()
+            self.security_page.shutdown()
             self.automation_page.shutdown()
             event.accept()
             return

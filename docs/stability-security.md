@@ -79,3 +79,36 @@
    в отчёте `unstoppable_processes`.
 3. **Подпись Authenticode:** публичного сертификата издателя пока нет;
    автоустановка обновлений остаётся отключённой до подписания доверенным сертификатом.
+
+## Центр безопасности (N06: `backend/security_center.py`, `backend/security_audit.py`)
+
+- **Единый источник фактических прав (`SecurityCenterService` + `backend/tool_permissions.py`):**
+  расчёт эффективных прав для каждого AI-клиента, доступных MCP-инструментов,
+  индивидуальных/временных разрешений и политики **Computer Use** (`DesktopSettings` +
+  `desktop_mode` в `ExecutionApprovals`) выполняется единым кодом с runtime-проверками
+  `tools/list` и `authorize_call` — без параллельного хранилища прав.
+  Условный доступ (`conditional`, например в режиме `safe` с узкими разрешениями)
+  отображается явно и не маскируется под безусловный доступ.
+- **Read-only обновление UI и optimistic concurrency (`policy_revision`):**
+  фоновый опрос вкладки «Безопасность» (`SecuritySnapshotWorker`) и загрузка
+  `ClientsPage`/`SecurityPage` используют строго `read_only=True` конструкторы
+  (`OAuthStore`, `ExecutionApprovals`, `WorkspaceStore`, `ServerStore`, `RemoteDeviceStore`)
+  и не выполняют запись на диск и не модифицируют права. Любая мутация через
+  owner-only Local Admin API (`/api/v1/security/snapshot`, `clients/{id}/policy`,
+  `clients/{id}/grants`, `clients/{id}/revoke`, `desktop-policy`, `emergency`)
+  проверяет `expected_revision == policy_revision` (иначе `HTTP 409 Conflict`).
+- **Live revoke и аварийная остановка:**
+  отзыв доступа клиента (`revoke_client`) или изменение политики немедленно вступает
+  в силу в runtime (`RuntimeOAuthProvider.revoke_client`, пересинхронизация
+  `ExecutionApprovals`, отмена активных задач клиента, закрытие upstream gateway handles),
+  блокируя последующие вызовы; управление аварийной остановкой (`emergency`) использует
+  существующий механизм остановки/возобновления без отдельной кнопки остановки Computer Use
+  (выключение права Computer Use блокирует следующие вызовы `desktop.*`).
+- **Ограниченный журнал событий безопасности (`SecurityAuditStore`):**
+  пишет санитизированные (`SecretRedactor`) события в ротируемый JSONL-файл
+  `security_events.jsonl` с bounded-ограничением и контролем целостности повреждённых строк;
+  время последней активности клиента (`last_seen`) фиксируется только по подтверждённым
+  событиям авторизации и реального вызова инструментов.
+- **Неизменность инвариантов N02–N05:** `PRODUCTION_TRUST_ROOTS = ()` и
+  `PRODUCTION_PUBLISHER_THUMBPRINTS = ()` остаются пустыми; непубликуемые admin-маршруты
+  доступны только на loopback с owner-токеном.

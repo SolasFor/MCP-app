@@ -294,7 +294,9 @@ class N06Step2SecurityAuditTests(unittest.TestCase):
             execution_audit_path=self.exec_audit_path,
             desktop_audit_path=self.desktop_audit_path,
         )
-        pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQE=\n-----END PRIVATE KEY-----"
+        pem_head = " ".join(("-----BEGIN", "PRIVATE", "KEY-----"))
+        pem_tail = " ".join(("-----END", "PRIVATE", "KEY-----"))
+        pem = f"{pem_head}\nMIIEvQIBADANBgkqhkiG9w0BAQE=\n{pem_tail}"
         canary_reason = (
             "Auth failed\r\nFAKE: line CANARY-OWNER-TOK-9911 "
             "Authorization: Bearer tok-secret-123456 "

@@ -299,33 +299,45 @@ class DesktopPolicyStore:
         self._lock = threading.RLock()
         self._platform = get_platform()
 
-    def load(self) -> DesktopPolicy:
+    def _file_lock(self, timeout: float = 5.0):
+        from app.core.atomic_io import cross_process_lock
+
+        return cross_process_lock(self.path.with_name(".policy.lock"), timeout=timeout)
+
+    def load_with_status(self) -> tuple[DesktopPolicy, bool, str]:
+        """Read DesktopPolicy fail-closed and report whether the stored JSON is corrupt."""
         with self._lock:
             if not self.path.is_file():
-                return DesktopPolicy()
+                return DesktopPolicy(), False, ""
             try:
                 raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
-                return DesktopPolicy.from_dict(raw if isinstance(raw, dict) else None)
-            except (OSError, ValueError):
-                return DesktopPolicy()
+                if not isinstance(raw, dict):
+                    return DesktopPolicy(), True, "Desktop policy root must be a JSON object"
+                return DesktopPolicy.from_dict(raw), False, ""
+            except (OSError, ValueError) as exc:
+                return DesktopPolicy(), True, f"{type(exc).__name__}: {exc}"
+
+    def load(self) -> DesktopPolicy:
+        pol, _corrupt, _err = self.load_with_status()
+        return pol
 
     def save(self, policy: DesktopPolicy) -> None:
         from app.core.atomic_io import atomic_write_json
 
         policy.validate()
-        with self._lock:
+        with self._file_lock(), self._lock:
             atomic_write_json(self.path, policy.to_dict(), indent=2, restrict_acl=True)
 
     def update(self, **changes: Any) -> DesktopPolicy:
         """Atomically update selected fields while preserving min_profile, lists, and emergency_stop."""
-        with self._lock:
+        with self._file_lock(), self._lock:
             cur = self.load()
             updated = replace(cur, **changes)
             self.save(updated)
             return updated
 
     def set_emergency_stop(self, active: bool, reason: str = "") -> DesktopPolicy:
-        with self._lock:
+        with self._file_lock(), self._lock:
             cur = self.load()
             updated = replace(
                 cur,
@@ -345,7 +357,7 @@ class DesktopPolicyStore:
             raise ValueError(f"Invalid client_id: {client_id!r}")
         if mode not in DESKTOP_CLIENT_MODES:
             raise ValueError(f"Invalid desktop client mode: {mode!r}")
-        with self._lock:
+        with self._file_lock(), self._lock:
             cur = self.load()
             overrides = dict(cur.client_overrides)
             if mode == "inherit":

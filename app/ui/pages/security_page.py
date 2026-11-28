@@ -1,29 +1,59 @@
-"""Security & Boundaries page: flat hairline sections for access profiles, Computer Use, DPAPI."""
+"""Security Center page: unified overview, client rights/tools, Computer Use, and security events."""
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QFormLayout,
+    QFrame,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
+from app.core.admin_client import AdminApiError
 from app.core.logging_manager import get_logging_manager
 from app.paths import user_data_dir
 from app.ui.components.cards import Badge, Divider, FlowLayout, Section
+from app.ui.components.context_menu import MenuActionSpec
+from app.ui.components.management_layout import (
+    ManagementPanel,
+    ManagementTabs,
+    compact_management_button,
+    management_split,
+    management_toolbar,
+)
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.silent_dialog import SilentMessageBox
+from app.ui.components.table import DataTable
 from app.ui.components.toggle_switch import ToggleSwitch
 from app.ui.i18n import tr
+from app.ui.oauth_execution_dialogs import ClientPermissionsDialog, TemporaryGrantDialog
 from app.ui.pages.base import PageScaffold
+from app.ui.security_center_widgets import (
+    SecuritySnapshotWorker,
+    fetch_security_state,
+    format_client_activity,
+    format_resource_summary,
+    format_timestamp,
+    format_tool_reasons,
+    format_warning,
+)
 from backend.desktop.models import DesktopPolicy, DesktopPolicyStore, record_desktop_policy_audit
+from backend.oauth_execution import ExecutionApprovals
+from backend.oauth_store import OAuthStore, canonical_oauth_urls
+from backend.security_audit import SECURITY_AUDIT_FILENAME, SecurityAuditStore
 
 
 def _button(text: str = "", obj_name: str | None = None) -> QPushButton:
@@ -34,30 +64,138 @@ def _button(text: str = "", obj_name: str | None = None) -> QPushButton:
 
 
 class SecurityPage(PageScaffold):
-    """Central view of access profiles, DPAPI secret storage, and auto-saved Computer Use toggles."""
+    """Compact owner Security Center backed by OAuthStore, ExecutionApprovals, ToolRegistry, and Admin API."""
 
     access_profile_changed = pyqtSignal(int)
     allowlist_requested = pyqtSignal()
     clients_requested = pyqtSignal()
     desktop_policy_changed = pyqtSignal()
+    emergency_action_requested = pyqtSignal(bool, str)
+    security_mutated = pyqtSignal()
 
     def __init__(
         self,
         *,
         desktop_policy_path: Path | None = None,
+        oauth_store_path: Path | None = None,
+        oauth_url_provider: Callable[[], str] | None = None,
+        default_profile_provider: Callable[[], str] | None = None,
+        workspaces_path: Path | None = None,
+        servers_path: Path | None = None,
+        devices_path: Path | None = None,
+        extensions_dir: Path | None = None,
+        gateway_path: Path | None = None,
+        security_audit_path: Path | None = None,
+        execution_audit_path: Path | None = None,
+        admin_client_provider: Callable[[], Any] | None = None,
+        active_provider_fn: Callable[[], str] | None = None,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(scroll=True, parent=parent)
+        super().__init__(scroll=False, parent=parent)
         self._backend_name = (
             "Windows DPAPI + Credential Manager" if sys.platform == "win32" else "POSIX 0600 Fernet"
         )
         self._active_mode = "allowlist"
         self._loading_desktop = False
-        self._desktop_store = DesktopPolicyStore(
-            desktop_policy_path or (user_data_dir() / "desktop" / "policy.json")
-        )
+        base_dir = desktop_policy_path.parent.parent if desktop_policy_path else user_data_dir()
+        self._desktop_store = DesktopPolicyStore(desktop_policy_path or (base_dir / "desktop" / "policy.json"))
+        self._oauth_store_path = Path(oauth_store_path) if oauth_store_path else (base_dir / "oauth" / "connections.sqlite3")
+        self._oauth_url_provider = oauth_url_provider
+        self._default_profile_provider = default_profile_provider
+        self._workspaces_path = Path(workspaces_path) if workspaces_path else None
+        self._servers_path = Path(servers_path) if servers_path else None
+        self._devices_path = Path(devices_path) if devices_path else None
+        self._extensions_dir = Path(extensions_dir) if extensions_dir else None
+        self._gateway_path = Path(gateway_path) if gateway_path else None
+        self._security_audit_path = Path(security_audit_path) if security_audit_path else (base_dir / "logs" / SECURITY_AUDIT_FILENAME)
+        self._execution_audit_path = Path(execution_audit_path) if execution_audit_path else (base_dir / "logs" / "mcp_execution_audit.jsonl")
+        self._admin_client_provider = admin_client_provider
+        self._active_provider_fn = active_provider_fn
 
-        # --- Section 1: Execution Access Policy
+        self._snapshot: dict[str, Any] = {}
+        self._events_loaded: list[dict[str, Any]] = []
+        self._events_has_more = False
+        self._events_offset = 0
+        self._events_page_size = 50
+        self._events_meta: dict[str, Any] = {}
+        self._selected_client_id = ""
+        self._worker_seq = 0
+        self._worker: SecuritySnapshotWorker | None = None
+        self._mode_state = "offline"
+
+        self._build_header_bar()
+        self.tabs = ManagementTabs(self)
+        self._build_overview_tab()
+        self._build_clients_tab()
+        self._build_desktop_tab()
+        self._build_events_tab()
+        self.content.addWidget(self.tabs, 1)
+
+        self.reload_desktop_policy()
+        self.retranslate()
+
+    def _build_header_bar(self) -> None:
+        bar = FlowLayout(spacing=8)
+        self.posture_badge = Badge("", variant="neutral")
+        self.refresh_btn = _button("", "Ghost")
+        compact_management_button(self.refresh_btn)
+        self.refresh_btn.clicked.connect(self.refresh_snapshot_sync)
+
+        self.stop_access_btn = _button("", "Danger")
+        compact_management_button(self.stop_access_btn)
+        self.stop_access_btn.clicked.connect(lambda: self.emergency_action_requested.emit(True, ""))
+
+        self.resume_access_btn = _button("", "Secondary")
+        compact_management_button(self.resume_access_btn)
+        self.resume_access_btn.clicked.connect(lambda: self.emergency_action_requested.emit(False, ""))
+        self.resume_access_btn.hide()
+
+        bar.addWidget(self.posture_badge)
+        bar.addWidget(self.refresh_btn)
+        bar.addWidget(self.stop_access_btn)
+        bar.addWidget(self.resume_access_btn)
+        self.content.addLayout(bar)
+
+    def _make_kpi_card(self) -> tuple[ManagementPanel, QLabel, QLabel]:
+        card = ManagementPanel()
+        val = QLabel("0")
+        val.setObjectName("PageTitle")
+        lbl = QLabel()
+        lbl.setObjectName("Hint")
+        lbl.setWordWrap(True)
+        card.body.addWidget(val)
+        card.body.addWidget(lbl)
+        return card, val, lbl
+
+    def _build_overview_tab(self) -> None:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        host = QWidget()
+        lay = QVBoxLayout(host)
+        lay.setContentsMargins(2, 6, 6, 6)
+        lay.setSpacing(10)
+
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(8)
+        self._kpi_clients_card, self.kpi_clients_val, self.kpi_clients_lbl = self._make_kpi_card()
+        self._kpi_full_card, self.kpi_full_val, self.kpi_full_lbl = self._make_kpi_card()
+        self._kpi_grants_card, self.kpi_grants_val, self.kpi_grants_lbl = self._make_kpi_card()
+        self._kpi_denials_card, self.kpi_denials_val, self.kpi_denials_lbl = self._make_kpi_card()
+        for card in (self._kpi_clients_card, self._kpi_full_card, self._kpi_grants_card, self._kpi_denials_card):
+            kpi_row.addWidget(card, 1)
+        lay.addLayout(kpi_row)
+
+        self.warnings_section = Section(spacing=6)
+        self.warnings_header = self.warnings_section.header
+        self.warnings_container = QVBoxLayout()
+        self.warnings_container.setContentsMargins(0, 0, 0, 0)
+        self.warnings_container.setSpacing(4)
+        self.warnings_section.body.addLayout(self.warnings_container)
+        lay.addWidget(self.warnings_section)
+        lay.addWidget(Divider())
+
+        # Execution Access Policy (existing controls preserved verbatim)
         self.policy_section = Section(spacing=8)
         self.policy_header = self.policy_section.header
         self.mode_badge = Badge("safe", variant="ok")
@@ -80,6 +218,11 @@ class SecurityPage(PageScaffold):
         self.access_profile_hint.setWordWrap(True)
         self.policy_section.body.addWidget(self.access_profile_hint)
 
+        self.allowlist_rules_lbl = QLabel()
+        self.allowlist_rules_lbl.setObjectName("Hint")
+        self.allowlist_rules_lbl.setWordWrap(True)
+        self.policy_section.body.addWidget(self.allowlist_rules_lbl)
+
         p_row = FlowLayout(spacing=8)
         self.allowlist_btn = _button("")
         self.allowlist_btn.clicked.connect(self.allowlist_requested.emit)
@@ -88,11 +231,111 @@ class SecurityPage(PageScaffold):
         p_row.addWidget(self.allowlist_btn)
         p_row.addWidget(self.clients_btn)
         self.policy_section.body.addLayout(p_row)
-        self.content.addWidget(self.policy_section)
+        lay.addWidget(self.policy_section)
+        lay.addWidget(Divider())
 
-        self.content.addWidget(Divider())
+        self.secret_section = Section(spacing=6)
+        self.secret_header = self.secret_section.header
+        self.secret_desc = QLabel()
+        self.secret_desc.setObjectName("Hint")
+        self.secret_desc.setWordWrap(True)
+        self.secret_section.body.addWidget(self.secret_desc)
+        lay.addWidget(self.secret_section)
+        lay.addStretch(1)
 
-        # --- Section 2: Computer Use Opt-In (master toggle + indented dependent toggles)
+        scroll.setWidget(host)
+        self.tabs.add_section(scroll, "security.tab.overview")
+
+    def _build_clients_tab(self) -> None:
+        container = QWidget()
+        lay = QVBoxLayout(container)
+        lay.setContentsMargins(0, 6, 0, 0)
+        lay.setSpacing(8)
+
+        self.clients_search_edit = QLineEdit()
+        self.clients_search_edit.setObjectName("UiInput")
+        self.clients_search_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.clients_search_edit.textChanged.connect(lambda q: self.clients_table.filter_rows(q))
+
+        self.grant_temp_btn = _button("", "Accent")
+        self.client_perms_btn = _button("")
+        self.client_reset_btn = _button("")
+        self.client_open_clients_btn = _button("")
+        self.client_revoke_btn = _button("", "Danger")
+        self.grant_temp_btn.clicked.connect(self._issue_temp_grant_dialog)
+        self.client_perms_btn.clicked.connect(self._edit_selected_client_permissions)
+        self.client_reset_btn.clicked.connect(self._reset_selected_client_overrides)
+        self.client_open_clients_btn.clicked.connect(self.clients_requested.emit)
+        self.client_revoke_btn.clicked.connect(self._revoke_selected_client)
+
+        toolbar = management_toolbar(
+            self.clients_search_edit,
+            [
+                self.grant_temp_btn,
+                self.client_perms_btn,
+                self.client_reset_btn,
+                self.client_open_clients_btn,
+                self.client_revoke_btn,
+            ],
+            compact=True,
+        )
+        lay.addWidget(toolbar)
+
+        self.clients_table = DataTable(["", "", "", "", ""])
+        self.clients_table.itemSelectionChanged.connect(self._on_client_selected)
+        self.clients_table.set_row_menu_provider(self._client_row_menu)
+
+        inspector = ManagementPanel()
+        self.client_meta_lbl = QLabel()
+        self.client_meta_lbl.setWordWrap(True)
+        self.client_activity_lbl = QLabel()
+        self.client_activity_lbl.setObjectName("Hint")
+        self.client_activity_lbl.setWordWrap(True)
+        self.client_resources_lbl = QLabel()
+        self.client_resources_lbl.setObjectName("Hint")
+        self.client_resources_lbl.setWordWrap(True)
+        inspector.body.addWidget(self.client_meta_lbl)
+        inspector.body.addWidget(self.client_activity_lbl)
+        inspector.body.addWidget(self.client_resources_lbl)
+
+        self.grants_layout = QVBoxLayout()
+        self.grants_layout.setContentsMargins(0, 0, 0, 0)
+        self.grants_layout.setSpacing(4)
+        inspector.body.addLayout(self.grants_layout)
+
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(6)
+        self.tools_search_edit = QLineEdit()
+        self.tools_search_edit.setObjectName("UiInput")
+        self.tools_search_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.tools_search_edit.textChanged.connect(self._filter_tools_table)
+
+        self.tools_category_combo = SafeComboBox()
+        self.tools_category_combo.currentIndexChanged.connect(self._filter_tools_table)
+        self.tools_status_combo = SafeComboBox()
+        for key in ("all", "allowed", "conditional", "denied"):
+            self.tools_status_combo.addItem("", key)
+        self.tools_status_combo.currentIndexChanged.connect(self._filter_tools_table)
+        filter_row.addWidget(self.tools_search_edit, 1)
+        filter_row.addWidget(self.tools_category_combo)
+        filter_row.addWidget(self.tools_status_combo)
+        inspector.body.addLayout(filter_row)
+
+        self.tools_table = DataTable(["", "", "", ""])
+        inspector.body.addWidget(self.tools_table, 1)
+
+        lay.addWidget(management_split(self.clients_table, inspector), 1)
+        self.tabs.add_section(container, "security.tab.clients")
+
+    def _build_desktop_tab(self) -> None:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        host = QWidget()
+        lay = QVBoxLayout(host)
+        lay.setContentsMargins(2, 6, 6, 6)
+        lay.setSpacing(10)
+
         self.desktop_section = Section(spacing=8)
         self.desktop_header = self.desktop_section.header
         self.desktop_badge = Badge("", variant="neutral")
@@ -102,7 +345,6 @@ class SecurityPage(PageScaffold):
         self.desktop_screen_sw = ToggleSwitch()
         self.desktop_control_sw = ToggleSwitch()
         self.desktop_secrets_sw = ToggleSwitch()
-        # Backwards-compatible aliases
         self.desktop_enabled_chk = self.desktop_enabled_sw
         self.desktop_screen_chk = self.desktop_screen_sw
         self.desktop_control_chk = self.desktop_control_sw
@@ -114,11 +356,7 @@ class SecurityPage(PageScaffold):
         dep_box = QVBoxLayout()
         dep_box.setContentsMargins(20, 2, 0, 2)
         dep_box.setSpacing(6)
-        for sw in (
-            self.desktop_screen_sw,
-            self.desktop_control_sw,
-            self.desktop_secrets_sw,
-        ):
+        for sw in (self.desktop_screen_sw, self.desktop_control_sw, self.desktop_secrets_sw):
             sw.toggled.connect(self._on_desktop_control_changed)
             dep_box.addWidget(sw)
         self.desktop_section.body.addLayout(dep_box)
@@ -153,25 +391,68 @@ class SecurityPage(PageScaffold):
         self.desktop_refresh_hint.setObjectName("Hint")
         self.desktop_refresh_hint.setWordWrap(True)
         self.desktop_section.body.addWidget(self.desktop_refresh_hint)
-        self.content.addWidget(self.desktop_section)
+        lay.addWidget(self.desktop_section)
+        lay.addWidget(Divider())
 
-        self.content.addWidget(Divider())
+        self.desktop_clients_lbl = QLabel()
+        self.desktop_clients_lbl.setObjectName("FieldLabel")
+        lay.addWidget(self.desktop_clients_lbl)
+        self.desktop_clients_table = DataTable(["", "", ""])
+        self.desktop_clients_table.setMinimumHeight(140)
+        lay.addWidget(self.desktop_clients_table)
+        lay.addStretch(1)
 
-        # --- Section 3: Secret Storage & Honest Sandbox Notice
-        self.secret_section = Section(spacing=6)
-        self.secret_header = self.secret_section.header
-        self.secret_desc = QLabel()
-        self.secret_desc.setObjectName("Hint")
-        self.secret_desc.setWordWrap(True)
-        self.secret_section.body.addWidget(self.secret_desc)
-        self.content.addWidget(self.secret_section)
+        scroll.setWidget(host)
+        self.tabs.add_section(scroll, "security.tab.desktop")
 
-        self.content.addStretch(1)
-        self.reload_desktop_policy()
-        self.retranslate()
+    def _build_events_tab(self) -> None:
+        container = QWidget()
+        lay = QVBoxLayout(container)
+        lay.setContentsMargins(0, 6, 0, 0)
+        lay.setSpacing(8)
+
+        self.events_search_edit = QLineEdit()
+        self.events_search_edit.setObjectName("UiInput")
+        self.events_search_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.events_search_edit.editingFinished.connect(lambda: self.refresh_snapshot_sync())
+
+        self.events_category_combo = SafeComboBox()
+        for val in ("", "auth", "access", "policy", "revoke", "emergency", "desktop", "execution"):
+            self.events_category_combo.addItem(val or tr("security.events.filter.all_cats"), val)
+        self.events_category_combo.currentIndexChanged.connect(lambda _i: self._reload_events_reset())
+
+        self.events_outcome_combo = SafeComboBox()
+        for val in ("", "ok", "denied", "warn", "error"):
+            self.events_outcome_combo.addItem(val or tr("security.events.filter.all_outcomes"), val)
+        self.events_outcome_combo.currentIndexChanged.connect(lambda _i: self._reload_events_reset())
+
+        self.events_load_more_btn = _button("", "Ghost")
+        self.events_load_more_btn.clicked.connect(self._load_more_events)
+        self.events_load_more_btn.setEnabled(False)
+
+        toolbar = management_toolbar(
+            self.events_search_edit,
+            [self.events_load_more_btn],
+            filters=[self.events_category_combo, self.events_outcome_combo],
+            compact=True,
+        )
+        lay.addWidget(toolbar)
+
+        self.malformed_banner = QLabel()
+        self.malformed_banner.setObjectName("Hint")
+        self.malformed_banner.setWordWrap(True)
+        self.malformed_banner.hide()
+        lay.addWidget(self.malformed_banner)
+
+        self.events_table = DataTable(["", "", "", "", "", ""])
+        lay.addWidget(self.events_table, 1)
+        self.tabs.add_section(container, "security.tab.events")
+
+    def mode_badge_state(self) -> str:
+        return self._mode_state
 
     def reload_desktop_policy(self) -> DesktopPolicy:
-        pol = self._desktop_store.load()
+        pol, _corrupt, _err = self._desktop_store.load_with_status()
         self._loading_desktop = True
         widgets = (
             self.desktop_enabled_sw,
@@ -199,7 +480,6 @@ class SecurityPage(PageScaffold):
         return pol
 
     def _sync_desktop_toggle_states(self) -> None:
-        """Disable dependent Computer Use switches visually without erasing saved values."""
         master_on = self.desktop_enabled_sw.isChecked()
         control_on = master_on and self.desktop_control_sw.isChecked()
         self.desktop_screen_sw.setEnabled(master_on)
@@ -225,9 +505,8 @@ class SecurityPage(PageScaffold):
             self.desktop_badge.set_variant("neutral")
 
     def _on_desktop_control_changed(self, *_args: object) -> None:
-        if self._loading_desktop:
-            return
-        self.save_desktop_policy()
+        if not self._loading_desktop:
+            self.save_desktop_policy()
 
     def save_desktop_policy(self) -> None:
         clients = tuple(dict.fromkeys(c.strip() for c in self.desktop_clients_edit.text().split(",") if c.strip()))
@@ -262,6 +541,7 @@ class SecurityPage(PageScaffold):
         self._sync_desktop_toggle_states()
         self._refresh_desktop_badge(pol)
         self.desktop_policy_changed.emit()
+        self.security_mutated.emit()
 
     def clear_emergency_stop(self) -> None:
         prev = self._desktop_store.load()
@@ -280,6 +560,7 @@ class SecurityPage(PageScaffold):
         self.reload_desktop_policy()
         self._refresh_desktop_badge(pol)
         self.desktop_policy_changed.emit()
+        self.security_mutated.emit()
 
     def set_access_mode(self, mode: str) -> None:
         self._active_mode = mode if mode in ("safe", "allowlist", "full") else "safe"
@@ -288,8 +569,530 @@ class SecurityPage(PageScaffold):
         self.mode_badge.set_variant(variant)
         self.access_profile_hint.setText(tr(f"home.access.hint.{self._active_mode}"))
 
-    def retranslate(self) -> None:
-        self.set_header(tr("security.title"), tr("security.lead"))
+    def _current_event_filters(self, *, offset: int = 0) -> dict[str, Any]:
+        return {
+            "category": str(self.events_category_combo.currentData() or ""),
+            "outcome": str(self.events_outcome_combo.currentData() or ""),
+            "query": self.events_search_edit.text().strip(),
+            "offset": offset,
+            "limit": self._events_page_size,
+        }
+
+    def _fetch_state(self, *, offset: int = 0) -> tuple[dict[str, Any], dict[str, Any]]:
+        return fetch_security_state(
+            admin_client_provider=self._admin_client_provider,
+            desktop_policy_path=self._desktop_store.path,
+            oauth_store_path=self._oauth_store_path,
+            oauth_url_provider=self._oauth_url_provider,
+            default_profile_provider=self._default_profile_provider,
+            active_provider_fn=self._active_provider_fn,
+            workspaces_path=self._workspaces_path,
+            servers_path=self._servers_path,
+            devices_path=self._devices_path,
+            extensions_dir=self._extensions_dir,
+            gateway_path=self._gateway_path,
+            security_audit_path=self._security_audit_path,
+            execution_audit_path=self._execution_audit_path,
+            event_filters=self._current_event_filters(offset=offset),
+        )
+
+    def refresh_snapshot_sync(self) -> None:
+        self._events_offset = 0
+        self._events_loaded = []
+        snap, evs = self._fetch_state(offset=0)
+        self._apply_snapshot_and_events(snap, evs, append_events=False)
+
+    def refresh_snapshot_async(self) -> None:
+        self.shutdown()
+        self._events_offset = 0
+        self._events_loaded = []
+        self._worker_seq += 1
+        seq = self._worker_seq
+        worker = SecuritySnapshotWorker(
+            seq=seq,
+            snapshot_loader=lambda: self._fetch_state(offset=0)[0],
+            events_loader=lambda: self._fetch_state(offset=0)[1],
+            parent=self,
+        )
+        worker.loaded.connect(self._on_worker_loaded)
+        self._worker = worker
+        worker.start()
+
+    def _on_worker_loaded(self, seq: int, snap: dict[str, Any], evs: dict[str, Any]) -> None:
+        if seq == self._worker_seq:
+            self._apply_snapshot_and_events(snap, evs, append_events=False)
+
+    def _reload_events_reset(self) -> None:
+        self._events_offset = 0
+        self._events_loaded = []
+        _snap, evs = self._fetch_state(offset=0)
+        self._render_events(evs, append=False)
+
+    def _load_more_events(self) -> None:
+        next_off = len(self._events_loaded)
+        _snap, evs = self._fetch_state(offset=next_off)
+        self._render_events(evs, append=True)
+
+    def shutdown(self) -> None:
+        self._worker_seq += 1
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.wait(1500)
+        self._worker = None
+
+    def _apply_snapshot_and_events(
+        self, snap: dict[str, Any], evs: dict[str, Any], *, append_events: bool
+    ) -> None:
+        self._snapshot = snap
+        self.reload_desktop_policy()
+        ov = snap.get("overview") or {}
+        mode = str(ov.get("mode") or "offline_readonly")
+        if mode == "corrupt":
+            self._mode_state = "corrupt"
+            self.posture_badge.setText(tr("security.mode.corrupt"))
+            self.posture_badge.set_variant("err")
+        elif mode == "live":
+            self._mode_state = "live"
+            self.posture_badge.setText(tr("security.mode.live"))
+            self.posture_badge.set_variant("ok")
+        else:
+            self._mode_state = "offline"
+            self.posture_badge.setText(tr("security.mode.offline"))
+            self.posture_badge.set_variant("neutral")
+
+        emg_active = bool((ov.get("emergency_stop") or {}).get("active"))
+        self.resume_access_btn.setVisible(emg_active)
+
+        counts = ov.get("counts") or {}
+        self.kpi_clients_val.setText(f"{counts.get('clients_approved', 0)}/{counts.get('clients_total', 0)}")
+        self.kpi_full_val.setText(str(counts.get("full_access_clients", 0)))
+        self.kpi_grants_val.setText(str(counts.get("active_temp_grants", 0)))
+        self.kpi_denials_val.setText(str(counts.get("recent_denials", 0)))
+        al = ov.get("global_allowlist_counts") or {}
+        self.allowlist_rules_lbl.setText(
+            tr(
+                "security.overview.allowlist_rules",
+                windows=al.get("windows", 0),
+                hosts=al.get("hosts", 0),
+                ssh=al.get("ssh_commands", 0),
+            )
+        )
+        self._render_warnings(snap.get("warnings") or [])
+        self._render_clients(snap.get("clients") or [])
+        self._render_desktop_clients(snap.get("clients") or [])
+        self._render_events(evs, append=append_events)
+
+    def _render_warnings(self, warnings: list[dict[str, Any]]) -> None:
+        while self.warnings_container.count():
+            item = self.warnings_container.takeAt(0)
+            if item is not None and item.widget() is not None:
+                item.widget().deleteLater()
+        if not warnings:
+            ok_lbl = QLabel(tr("security.overview.warnings_empty"))
+            ok_lbl.setObjectName("Hint")
+            self.warnings_container.addWidget(ok_lbl)
+            return
+        for warn in warnings[:10]:
+            variant, text = format_warning(warn)
+            row = QWidget()
+            rlay = QHBoxLayout(row)
+            rlay.setContentsMargins(0, 0, 0, 0)
+            rlay.setSpacing(6)
+            badge = Badge(str(warn.get("severity") or "info").upper(), variant=variant)
+            lbl = QLabel(text)
+            lbl.setWordWrap(True)
+            rlay.addWidget(badge)
+            rlay.addWidget(lbl, 1)
+            self.warnings_container.addWidget(row)
+
+    def _set_client_row(self, row_i: int, cli: dict[str, Any]) -> None:
+        cid = str(cli.get("client_id") or "")
+        cname = str(cli.get("client_name") or cid)
+        item0 = QTableWidgetItem(cname)
+        item0.setData(Qt.ItemDataRole.UserRole, cid)
+        item0.setToolTip(f"{cname}\n{cid}")
+        eff = str(cli.get("effective_profile") or "safe")
+        src = str(cli.get("profile_source") or "inherited_default")
+        prof_txt = f"{tr(f'clients.role.{eff}')} ({tr(f'security.source.{src}')})"
+        dt_eff = str((cli.get("computer_use") or {}).get("effective") or "off")
+        act_txt = format_client_activity(cli.get("activity") or {}, approved=bool(cli.get("approved")))
+        self.clients_table.setItem(row_i, 0, item0)
+        self.clients_table.setItem(row_i, 1, QTableWidgetItem(prof_txt))
+        self.clients_table.setItem(row_i, 2, QTableWidgetItem(dt_eff))
+        self.clients_table.setItem(row_i, 3, QTableWidgetItem(act_txt))
+        self.clients_table.set_row_actions_cell(row_i, 4, tooltip=tr("common.actions"))
+
+    def _render_clients(self, clients: list[dict[str, Any]]) -> None:
+        self.clients_table.clear_cell_widgets()
+        self.clients_table.setRowCount(len(clients))
+        for row_i, cli in enumerate(clients):
+            self._set_client_row(row_i, cli)
+        self.clients_table.filter_rows(self.clients_search_edit.text())
+        if not clients:
+            self._populate_client_inspector(None)
+            return
+        idx_map = {cli.get("client_id"): idx for idx, cli in enumerate(clients)}
+        selected_row = idx_map.get(self._selected_client_id, 0)
+        self.clients_table.selectRow(selected_row)
+        self._populate_client_inspector(clients[selected_row])
+
+    def _selected_client(self) -> dict[str, Any] | None:
+        row = self.clients_table.currentRow()
+        clients = self._snapshot.get("clients") or []
+        if 0 <= row < len(clients):
+            return clients[row]
+        return None
+
+    def _on_client_selected(self) -> None:
+        cli = self._selected_client()
+        self._selected_client_id = str(cli.get("client_id") or "") if cli else ""
+        self._populate_client_inspector(cli)
+
+    def _client_row_menu(self, row: int) -> list[MenuActionSpec]:
+        clients = self._snapshot.get("clients") or []
+        if not (0 <= row < len(clients)):
+            return []
+        cli = clients[row]
+        self.clients_table.selectRow(row)
+        approved = bool(cli.get("approved"))
+        return [
+            MenuActionSpec("temp_grant", tr("security.clients.btn.grant_temp"), callback=self._issue_temp_grant_dialog, enabled=approved),
+            MenuActionSpec("perms", tr("security.clients.btn.perms"), callback=self._edit_selected_client_permissions, enabled=approved),
+            MenuActionSpec("reset", tr("security.clients.btn.reset"), callback=self._reset_selected_client_overrides, enabled=approved),
+            MenuActionSpec("revoke", tr("security.clients.btn.revoke"), callback=self._revoke_selected_client, danger=True, separator_before=True),
+        ]
+
+    def _populate_client_inspector(self, cli: dict[str, Any] | None) -> None:
+        while self.grants_layout.count():
+            it = self.grants_layout.takeAt(0)
+            if it is not None and it.widget() is not None:
+                it.widget().deleteLater()
+        enabled = cli is not None
+        approved = bool(cli and cli.get("approved"))
+        self.grant_temp_btn.setEnabled(approved)
+        self.client_perms_btn.setEnabled(approved)
+        self.client_reset_btn.setEnabled(approved)
+        self.client_revoke_btn.setEnabled(enabled)
+        if cli is None:
+            self.client_meta_lbl.setText(tr("security.clients.select_hint"))
+            self.client_activity_lbl.setText("")
+            self.client_resources_lbl.setText("")
+            self.tools_table.setRowCount(0)
+            return
+
+        src = tr(f"security.source.{cli.get('profile_source', 'inherited_default')}")
+        toks = cli.get("tokens") or {}
+        exp = format_timestamp(toks.get("access_expires_at"))
+        explicit = cli.get("explicit_profile") or tr("security.source.inherited_default")
+        self.client_meta_lbl.setText(
+            tr(
+                "security.clients.meta.line",
+                source=src,
+                tokens=toks.get("active_access_count", 0),
+                expires=exp,
+                explicit=explicit,
+            )
+        )
+        act = cli.get("activity") or {}
+        self.client_activity_lbl.setText(
+            tr(
+                "security.clients.meta.activity",
+                token_at=format_timestamp(act.get("last_token_issued_at")),
+                req_at=format_timestamp(act.get("last_authenticated_request_at")),
+            )
+        )
+        self.client_resources_lbl.setText(
+            tr("security.clients.meta.resources", summary=format_resource_summary(cli.get("resource_access") or {}))
+        )
+        self._render_client_temp_grants(cli.get("temporary_grants") or [])
+        self._render_tools_table(cli.get("tools") or [])
+
+    def _render_client_temp_grants(self, grants: list[dict[str, Any]]) -> None:
+        if not grants:
+            lbl = QLabel(tr("security.clients.grants_empty"))
+            lbl.setObjectName("Hint")
+            self.grants_layout.addWidget(lbl)
+            return
+        for grant in grants[:5]:
+            gid = str(grant.get("grant_id") or "")
+            prof = str(grant.get("profile") or "allowlist")
+            exp = format_timestamp(grant.get("expires_at"))
+            row = QWidget()
+            rlay = QHBoxLayout(row)
+            rlay.setContentsMargins(0, 0, 0, 0)
+            rlay.setSpacing(6)
+            desc = QLabel(f"{tr(f'clients.role.{prof}')} · {exp} · {grant.get('reason') or gid}")
+            desc.setWordWrap(True)
+            btn = _button(tr("security.clients.btn.revoke_grant"), "Secondary")
+            compact_management_button(btn)
+            btn.clicked.connect(lambda _c=False, grant_id=gid: self._revoke_temp_grant(grant_id))
+            rlay.addWidget(desc, 1)
+            rlay.addWidget(btn)
+            self.grants_layout.addWidget(row)
+
+    def _render_tools_table(self, tools: list[dict[str, Any]]) -> None:
+        cur_cat = str(self.tools_category_combo.currentData() or "")
+        cats = sorted({str(t.get("category") or "") for t in tools if t.get("category")})
+        self.tools_category_combo.blockSignals(True)
+        self.tools_category_combo.clear()
+        self.tools_category_combo.addItem(tr("security.events.filter.all_cats"), "")
+        for cat in cats:
+            self.tools_category_combo.addItem(cat, cat)
+        idx = self.tools_category_combo.findData(cur_cat)
+        self.tools_category_combo.setCurrentIndex(max(idx, 0))
+        self.tools_category_combo.blockSignals(False)
+
+        self.tools_table.setRowCount(len(tools))
+        for r, tool in enumerate(tools):
+            status = str(tool.get("status") or "denied")
+            cat = str(tool.get("category") or "")
+            name_item = QTableWidgetItem(str(tool.get("name") or ""))
+            name_item.setData(Qt.ItemDataRole.UserRole, (cat, status))
+            self.tools_table.setItem(r, 0, name_item)
+            self.tools_table.setItem(r, 1, QTableWidgetItem(cat))
+            self.tools_table.setItem(r, 2, QTableWidgetItem(tr(f"security.clients.tools_status.{status}")))
+            self.tools_table.setItem(r, 3, QTableWidgetItem(format_tool_reasons(tool.get("reasons") or ())))
+        self._filter_tools_table()
+
+    def _filter_tools_table(self, *_args: object) -> None:
+        needle = self.tools_search_edit.text().strip().lower()
+        cat_f = str(self.tools_category_combo.currentData() or "")
+        st_f = str(self.tools_status_combo.currentData() or "all")
+        for r in range(self.tools_table.rowCount()):
+            it0 = self.tools_table.item(r, 0)
+            cat, st = it0.data(Qt.ItemDataRole.UserRole) if it0 is not None else ("", "")
+            ok_cat = not cat_f or cat == cat_f
+            ok_st = st_f in ("", "all") or st == st_f
+            ok_txt = True
+            if needle:
+                row_txt = " ".join(
+                    self.tools_table.item(r, c).text().lower()
+                    for c in range(self.tools_table.columnCount())
+                    if self.tools_table.item(r, c) is not None
+                )
+                ok_txt = needle in row_txt
+            self.tools_table.setRowHidden(r, not (ok_cat and ok_st and ok_txt))
+
+    def _render_desktop_clients(self, clients: list[dict[str, Any]]) -> None:
+        self.desktop_clients_table.setRowCount(len(clients))
+        for r, cli in enumerate(clients):
+            cu = cli.get("computer_use") or {}
+            cname = str(cli.get("client_name") or cli.get("client_id") or "")
+            self.desktop_clients_table.setItem(r, 0, QTableWidgetItem(cname))
+            self.desktop_clients_table.setItem(r, 1, QTableWidgetItem(str(cu.get("effective") or "off")))
+            ov = str(cu.get("override") or "inherit")
+            self.desktop_clients_table.setItem(r, 2, QTableWidgetItem(tr(f"clients.perms.desktop.{ov}")))
+
+    def _render_events(self, evs: dict[str, Any], *, append: bool) -> None:
+        rows = list(evs.get("events") or ())
+        self._events_loaded = (self._events_loaded + rows) if append else rows
+        self._events_has_more = bool(evs.get("has_more"))
+        self._events_meta = evs
+        self.events_load_more_btn.setEnabled(self._events_has_more)
+
+        malformed = int(evs.get("malformed_count") or 0)
+        errors = [str(e) for e in (evs.get("read_errors") or ()) if str(e).strip()]
+        if malformed > 0 or errors:
+            self.malformed_banner.setText(
+                tr("security.events.malformed_banner", malformed=malformed, errors=", ".join(errors) or "—")
+            )
+            self.malformed_banner.show()
+        else:
+            self.malformed_banner.hide()
+
+        self.events_table.setRowCount(len(self._events_loaded))
+        for r, ev in enumerate(self._events_loaded):
+            self.events_table.setItem(r, 0, QTableWidgetItem(format_timestamp(ev.get("at"))))
+            self.events_table.setItem(r, 1, QTableWidgetItem(str(ev.get("category") or "")))
+            self.events_table.setItem(r, 2, QTableWidgetItem(str(ev.get("event") or "")))
+            self.events_table.setItem(r, 3, QTableWidgetItem(str(ev.get("outcome") or "")))
+            self.events_table.setItem(r, 4, QTableWidgetItem(str(ev.get("client_id") or "—")))
+            self.events_table.setItem(r, 5, QTableWidgetItem(str(ev.get("reason") or "—")))
+
+    def _open_local_oauth_writable(self) -> tuple[OAuthStore, ExecutionApprovals]:
+        url = self._oauth_url_provider() if self._oauth_url_provider else ""
+        if not url:
+            url = OAuthStore.latest_persistent_resource_url(self._oauth_store_path)
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            raise ValueError("OAuth URL unavailable")
+        issuer, res_url = canonical_oauth_urls(url)
+        store = OAuthStore(self._oauth_store_path, issuer, res_url, read_only=False)
+        def_prof = self._default_profile_provider() if self._default_profile_provider else "allowlist"
+        return store, ExecutionApprovals(store, default_profile=def_prof, read_only=False)
+
+    def _local_audit(self) -> SecurityAuditStore:
+        return SecurityAuditStore(self._security_audit_path)
+
+    def _handle_conflict(self, exc: AdminApiError) -> bool:
+        if exc.status_code == 409:
+            self.refresh_snapshot_sync()
+            SilentMessageBox.warning(self, tr("security.title"), tr("security.conflict_error"))
+            return True
+        return False
+
+    def _call_admin_mutation(self, fn: Callable[[Any, str], Any]) -> bool:
+        rev = str(self._snapshot.get("policy_revision") or "")
+        adm = self._admin_client_provider() if self._admin_client_provider else None
+        if adm is None:
+            return False
+        try:
+            fn(adm, rev)
+            self.refresh_snapshot_sync()
+            self.security_mutated.emit()
+            return True
+        except AdminApiError as exc:
+            if self._handle_conflict(exc):
+                return True
+            return False
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _issue_temp_grant_dialog(self) -> None:
+        cli = self._selected_client()
+        if cli is None:
+            return
+        cid = str(cli.get("client_id") or "")
+        cname = str(cli.get("client_name") or cid)
+        dlg = TemporaryGrantDialog(cid, cname, parent=self)
+        if not dlg.exec():
+            return
+        data = dlg.payload()
+        if self._call_admin_mutation(lambda adm, rev: adm.security_issue_temp_grant(cid, expected_revision=rev, **data)):
+            return
+        _st, app = self._open_local_oauth_writable()
+        gid = app.grant_temporary_access(
+            cid,
+            profile=data["profile"],
+            windows_commands=tuple(data["windows_commands"]),
+            ssh_hosts=tuple(data["ssh_hosts"]),
+            ttl_seconds=int(data["duration_minutes"]) * 60,
+            reason=data["reason"],
+        )
+        self._local_audit().record_event(
+            category="access",
+            event="temp_grant_issued",
+            outcome="warn",
+            client_id=cid,
+            actor="owner",
+            reason=data["reason"] or "Temporary grant issued",
+            details={"grant_id": gid, "profile": data["profile"]},
+        )
+        self.refresh_snapshot_sync()
+        self.security_mutated.emit()
+
+    def _revoke_temp_grant(self, grant_id: str) -> None:
+        if self._call_admin_mutation(lambda adm, rev: adm.security_revoke_temp_grant(grant_id, expected_revision=rev)):
+            return
+        _st, app = self._open_local_oauth_writable()
+        app.revoke_temporary_grant(grant_id)
+        self._local_audit().record_event(
+            category="access",
+            event="temp_grant_revoked",
+            outcome="ok",
+            actor="owner",
+            reason=f"Temporary grant {grant_id} revoked",
+            details={"grant_id": grant_id},
+        )
+        self.refresh_snapshot_sync()
+        self.security_mutated.emit()
+
+    def _edit_selected_client_permissions(self) -> None:
+        cli = self._selected_client()
+        if cli is None:
+            return
+        cid = str(cli.get("client_id") or "")
+        cname = str(cli.get("client_name") or cid)
+        _st, app = self._open_local_oauth_writable()
+        dlg = ClientPermissionsDialog(app, cid, cname, desktop_store=self._desktop_store, parent=self)
+        if dlg.exec():
+            self._local_audit().record_event(
+                category="policy",
+                event="client_policy_updated",
+                outcome="ok",
+                client_id=cid,
+                actor="owner",
+                reason="Client permissions updated from Security Center",
+            )
+            self.refresh_snapshot_sync()
+            self.security_mutated.emit()
+
+    def _reset_selected_client_overrides(self) -> None:
+        cli = self._selected_client()
+        if cli is None:
+            return
+        cid = str(cli.get("client_id") or "")
+        cname = str(cli.get("client_name") or cid)
+        ans = SilentMessageBox.question(
+            self,
+            tr("security.clients.btn.reset"),
+            tr("security.clients.reset_confirm", name=cname),
+            SilentMessageBox.StandardButton.Yes | SilentMessageBox.StandardButton.No,
+            SilentMessageBox.StandardButton.No,
+        )
+        if ans != SilentMessageBox.StandardButton.Yes:
+            return
+        if self._call_admin_mutation(lambda adm, rev: adm.security_reset_client_overrides(cid, expected_revision=rev)):
+            return
+        _st, app = self._open_local_oauth_writable()
+        app.clear_client_profile(cid)
+        app.clear_client_allowlist(cid)
+        app.clear_client_tool_policy(cid)
+        app.revoke_client_temporary_grants(cid)
+        self._desktop_store.set_client_override(cid, "inherit")
+        self._local_audit().record_event(
+            category="policy",
+            event="client_overrides_reset",
+            outcome="ok",
+            client_id=cid,
+            actor="owner",
+            reason="Explicit client overrides reset",
+        )
+        self.refresh_snapshot_sync()
+        self.security_mutated.emit()
+
+    def _revoke_selected_client(self) -> None:
+        cli = self._selected_client()
+        if cli is None:
+            return
+        cid = str(cli.get("client_id") or "")
+        cname = str(cli.get("client_name") or cid)
+        ans = SilentMessageBox.question(
+            self,
+            tr("security.clients.btn.revoke"),
+            tr("security.clients.revoke_confirm", name=cname),
+            SilentMessageBox.StandardButton.Yes | SilentMessageBox.StandardButton.No,
+            SilentMessageBox.StandardButton.No,
+        )
+        if ans != SilentMessageBox.StandardButton.Yes:
+            return
+        if self._call_admin_mutation(
+            lambda adm, rev: adm.security_revoke_client(cid, reason="Revoked from Security Center", expected_revision=rev)
+        ):
+            return
+        store, app = self._open_local_oauth_writable()
+        app.revoke_client_temporary_grants(cid)
+        store.revoke_client(cid)
+        try:
+            self._desktop_store.set_client_override(cid, "inherit")
+        except ValueError:
+            pass
+        self._local_audit().record_event(
+            category="revoke",
+            event="client_revoked",
+            outcome="warn",
+            client_id=cid,
+            actor="owner",
+            reason="Revoked from Security Center",
+        )
+        self.refresh_snapshot_sync()
+        self.security_mutated.emit()
+
+    def _retranslate_overview(self) -> None:
+        self.kpi_clients_lbl.setText(tr("security.kpi.clients"))
+        self.kpi_full_lbl.setText(tr("security.kpi.full_access"))
+        self.kpi_grants_lbl.setText(tr("security.kpi.temp_grants"))
+        self.kpi_denials_lbl.setText(tr("security.kpi.denials"))
+        self.warnings_header.set_texts(tr("security.overview.warnings_title"), "")
         self.policy_header.set_texts(tr("security.policy.title"), tr("home.access.desc"))
         self.access_label.setText(tr("home.access.label"))
         self.access_profile.blockSignals(True)
@@ -299,6 +1102,53 @@ class SecurityPage(PageScaffold):
         self.set_access_mode(self._active_mode)
         self.allowlist_btn.setText(tr("home.access.allowlist_btn"))
         self.clients_btn.setText(tr("home.access.clients_btn"))
+        self.secret_header.set_texts(tr("security.secrets.title"), "")
+        self.secret_desc.setText(tr("security.secrets.desc", backend=self._backend_name))
+
+    def _retranslate_clients_and_events(self) -> None:
+        self.clients_search_edit.setPlaceholderText(tr("security.clients.search"))
+        self.grant_temp_btn.setText(tr("security.clients.btn.grant_temp"))
+        self.client_perms_btn.setText(tr("security.clients.btn.perms"))
+        self.client_reset_btn.setText(tr("security.clients.btn.reset"))
+        self.client_open_clients_btn.setText(tr("security.clients.btn.open_clients"))
+        self.client_revoke_btn.setText(tr("security.clients.btn.revoke"))
+        self.clients_table.setHorizontalHeaderLabels([
+            tr("security.clients.col.name"),
+            tr("security.clients.col.profile"),
+            tr("security.clients.col.desktop"),
+            tr("security.clients.col.activity"),
+            "",
+        ])
+        self.tools_search_edit.setPlaceholderText(tr("security.clients.tools_search"))
+        for idx, key in enumerate(("all", "allowed", "conditional", "denied")):
+            self.tools_status_combo.setItemText(idx, tr(f"security.clients.tools_status.{key}"))
+        self.tools_table.setHorizontalHeaderLabels([
+            tr("security.clients.tools.col.name"),
+            tr("security.clients.tools.col.category"),
+            tr("security.clients.tools.col.status"),
+            tr("security.clients.tools.col.reason"),
+        ])
+        self.events_search_edit.setPlaceholderText(tr("security.events.search"))
+        self.events_category_combo.setItemText(0, tr("security.events.filter.all_cats"))
+        self.events_outcome_combo.setItemText(0, tr("security.events.filter.all_outcomes"))
+        self.events_load_more_btn.setText(tr("security.events.load_more"))
+        self.events_table.setHorizontalHeaderLabels([
+            tr("security.events.col.time"),
+            tr("security.events.col.category"),
+            tr("security.events.col.event"),
+            tr("security.events.col.outcome"),
+            tr("security.events.col.client"),
+            tr("security.events.col.reason"),
+        ])
+
+    def retranslate(self) -> None:
+        self.set_header(tr("security.title"), tr("security.lead"))
+        self.refresh_btn.setText(tr("security.btn.refresh"))
+        self.stop_access_btn.setText(tr("security.btn.emergency_stop"))
+        self.resume_access_btn.setText(tr("security.btn.emergency_resume"))
+        self.tabs.retranslate()
+        self._retranslate_overview()
+        self._retranslate_clients_and_events()
 
         self.desktop_header.set_texts(tr("security.desktop.title"), tr("security.desktop.desc"))
         self.desktop_enabled_sw.setText(tr("security.desktop.enabled"))
@@ -311,9 +1161,17 @@ class SecurityPage(PageScaffold):
             self._desktop_apps_lbl.setText(tr("security.desktop.apps"))
         self.desktop_clear_stop_btn.setText(tr("security.desktop.clear_stop"))
         self.desktop_refresh_hint.setText(tr("security.desktop.autosave_hint"))
-
-        self.secret_header.set_texts(tr("security.secrets.title"), "")
-        self.secret_desc.setText(tr("security.secrets.desc", backend=self._backend_name))
+        self.desktop_clients_lbl.setText(tr("security.desktop.per_client_title"))
+        self.desktop_clients_table.setHorizontalHeaderLabels([
+            tr("security.desktop.col.client"),
+            tr("security.desktop.col.effective"),
+            tr("security.desktop.col.override"),
+        ])
+        if self._snapshot:
+            self._apply_snapshot_and_events(self._snapshot, self._events_meta, append_events=False)
+        else:
+            self.client_meta_lbl.setText(tr("security.clients.select_hint"))
+            self.posture_badge.setText(tr("security.mode.offline"))
 
     def apply_theme(self) -> None:
         for sw in (
@@ -324,4 +1182,4 @@ class SecurityPage(PageScaffold):
         ):
             sw.apply_theme()
         self.set_access_mode(self._active_mode)
-        self._refresh_desktop_badge(self._desktop_store.load())
+        self._refresh_desktop_badge(self._desktop_store.load_with_status()[0])

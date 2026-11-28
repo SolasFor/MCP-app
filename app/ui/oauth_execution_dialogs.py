@@ -5,10 +5,13 @@ Windows user's encrypted OAuth database and not exposed through Cloudflare.
 """
 from __future__ import annotations
 
+from typing import Any
+
 from PyQt6.QtWidgets import (
     QCheckBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
@@ -16,10 +19,12 @@ from PyQt6.QtWidgets import (
 )
 
 from app.ui.components.safe_combo import SafeComboBox
+from app.ui.components.safe_spin import SafeSpinBox
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
 from app.ui.i18n import tr
 from backend.desktop.models import DesktopPolicyStore
 from backend.oauth_execution import DEFAULT_WINDOWS_ALLOWLIST, ExecutionApprovals
+from backend.oauth_store import OAuthStore
 
 
 class ExecutionPolicyDialog(SilentDialog):
@@ -262,25 +267,36 @@ class ClientPermissionsDialog(SilentDialog):
                 return
 
         try:
+            target = self.approvals
+            if getattr(target, "_read_only", False):
+                st = target.store
+                writable_store = OAuthStore(st.path, st.issuer, st.resource_url, read_only=False)
+                target = ExecutionApprovals(
+                    writable_store,
+                    default_profile=getattr(target, "_default_profile_hint", None),
+                    read_only=False,
+                )
             if selected_scen == "inherit":
-                self.approvals.clear_client_profile(self.client_id)
+                target.clear_client_profile(self.client_id)
             else:
-                self.approvals.set_client_profile(self.client_id, selected_scen)
+                target.set_client_profile(self.client_id, selected_scen)
 
             if self.use_custom_allowlist.isChecked():
-                self.approvals.set_client_allowlist(
+                target.set_client_allowlist(
                     self.client_id,
                     windows=self.windows_edit.toPlainText(),
                     hosts=self.hosts_edit.toPlainText(),
                     ssh_commands=self.ssh_edit.toPlainText(),
                 )
             else:
-                self.approvals.clear_client_allowlist(self.client_id)
+                target.clear_client_allowlist(self.client_id)
 
             raw_denied = self.denied_tools_edit.toPlainText().strip()
-            self.approvals.set_client_tool_policy(
+            existing_only = target.client_tool_policy(self.client_id).get("allowed_tools_only", ())
+            target.set_client_tool_policy(
                 self.client_id,
                 denied_tools=[raw_denied] if raw_denied else [],
+                allowed_tools_only=list(existing_only),
             )
 
             if self.desktop_store is not None:
@@ -290,5 +306,88 @@ class ClientPermissionsDialog(SilentDialog):
             SilentMessageBox.warning(self, tr("clients.title"), str(exc))
             return
         self.accept()
+
+
+class TemporaryGrantDialog(SilentDialog):
+    """Owner modal for issuing a time-bounded OAuth temporary grant."""
+
+    def __init__(self, client_id: str, client_name: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.client_id = client_id
+        self.setWindowTitle(tr("security.grant.title", name=client_name or client_id))
+        self.setMinimumSize(460, 380)
+        self.resize(500, 420)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(8)
+
+        lead = QLabel(tr("security.grant.lead"))
+        lead.setObjectName("Hint")
+        lead.setWordWrap(True)
+        root.addWidget(lead)
+
+        dur_lbl = QLabel(tr("security.grant.duration"))
+        dur_lbl.setObjectName("FieldLabel")
+        root.addWidget(dur_lbl)
+        self.duration_spin = SafeSpinBox()
+        self.duration_spin.setRange(1, 1440)
+        self.duration_spin.setValue(15)
+        root.addWidget(self.duration_spin)
+
+        prof_lbl = QLabel(tr("security.grant.profile"))
+        prof_lbl.setObjectName("FieldLabel")
+        root.addWidget(prof_lbl)
+        self.profile_combo = SafeComboBox()
+        self.profile_combo.addItem(tr("clients.role.allowlist"), "allowlist")
+        self.profile_combo.addItem(tr("clients.role.full"), "full")
+        root.addWidget(self.profile_combo)
+
+        win_lbl = QLabel(tr("security.grant.windows"))
+        win_lbl.setObjectName("FieldLabel")
+        root.addWidget(win_lbl)
+        self.windows_edit = QPlainTextEdit()
+        self.windows_edit.setObjectName("ConsoleLog")
+        self.windows_edit.setMaximumHeight(68)
+        root.addWidget(self.windows_edit)
+
+        host_lbl = QLabel(tr("security.grant.hosts"))
+        host_lbl.setObjectName("FieldLabel")
+        root.addWidget(host_lbl)
+        self.hosts_edit = QPlainTextEdit()
+        self.hosts_edit.setObjectName("ConsoleLog")
+        self.hosts_edit.setMaximumHeight(68)
+        root.addWidget(self.hosts_edit)
+
+        rsn_lbl = QLabel(tr("security.grant.reason"))
+        rsn_lbl.setObjectName("FieldLabel")
+        root.addWidget(rsn_lbl)
+        self.reason_edit = QLineEdit()
+        self.reason_edit.setObjectName("UiInput")
+        root.addWidget(self.reason_edit)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(6)
+        footer.addStretch(1)
+        cancel_btn = QPushButton(tr("common.cancel"))
+        cancel_btn.setObjectName("Ghost")
+        cancel_btn.clicked.connect(self.reject)
+        issue_btn = QPushButton(tr("security.grant.issue"))
+        issue_btn.setObjectName("Accent")
+        issue_btn.setDefault(True)
+        issue_btn.clicked.connect(self.accept)
+        footer.addWidget(cancel_btn)
+        footer.addWidget(issue_btn)
+        root.addLayout(footer)
+
+    def payload(self) -> dict[str, Any]:
+        win = [ln.strip() for ln in self.windows_edit.toPlainText().splitlines() if ln.strip()]
+        hosts = [ln.strip() for ln in self.hosts_edit.toPlainText().splitlines() if ln.strip()]
+        return {
+            "duration_minutes": int(self.duration_spin.value()),
+            "profile": str(self.profile_combo.currentData() or "allowlist"),
+            "windows_commands": win,
+            "ssh_hosts": hosts,
+            "reason": self.reason_edit.text().strip(),
+        }
 
 

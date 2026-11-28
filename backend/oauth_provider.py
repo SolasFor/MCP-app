@@ -14,6 +14,7 @@ import secrets
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from app.core.logging_manager import get_logging_manager
@@ -688,6 +689,7 @@ class LocalConsentOAuthProvider(
         transport_secret: str | None = None,
         language: str | None = None,
         bind_owner: bool = True,
+        security_audit: Any = None,
     ) -> None:
         if not owner_secret:
             raise ValueError("owner_secret must not be empty")
@@ -703,6 +705,7 @@ class LocalConsentOAuthProvider(
         self._transport_secret = transport_secret if transport_secret is not None else owner_secret
         self._configured_language = (language or "").strip().lower()
         self._default_profile = default_profile
+        self._security_audit = security_audit
         self.clients: dict[str, OAuthClientInformationFull] = {}
         self.pending: dict[str, PendingConsent] = {}
         self.codes: dict[str, AuthorizationCode] = {}
@@ -726,6 +729,51 @@ class LocalConsentOAuthProvider(
             lm.log("oauth", level, message, event_code=event_code, request_id=req_id)
         except Exception:  # noqa: BLE001
             pass
+
+    def _audit_event(
+        self,
+        *,
+        event: str,
+        outcome: str,
+        client_id: str = "",
+        actor: str = "client",
+        reason: str = "",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        if self._security_audit is None:
+            return
+        try:
+            self._security_audit.record_event(
+                category="auth",
+                event=event,
+                outcome=outcome,
+                client_id=client_id,
+                actor=actor,
+                reason=reason,
+                details=details,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def revoke_client_memory(self, client_id: str) -> None:
+        """Immediately purge in-memory pending consents, auth codes, and tokens for ``client_id``."""
+        if not client_id:
+            return
+        self.clients.pop(client_id, None)
+        for key, pend in list(self.pending.items()):
+            if pend.client.client_id == client_id:
+                self.pending.pop(key, None)
+        for key, code in list(self.codes.items()):
+            if code.client_id == client_id:
+                self.codes.pop(key, None)
+        for key, tok in list(self.access.items()):
+            if tok.client_id == client_id:
+                self.access.pop(key, None)
+                self._families.pop(key, None)
+        for key, tok in list(self.refresh.items()):
+            if tok.client_id == client_id:
+                self.refresh.pop(key, None)
+                self._families.pop(key, None)
 
     def _cleanup(self) -> None:
         now = time.time()
@@ -760,6 +808,13 @@ class LocalConsentOAuthProvider(
             "oauth_client_registered",
             f"Registered OAuth client_id={client_info.client_id} name={client_info.client_name or '-'}",
         )
+        self._audit_event(
+            event="oauth_client_registered",
+            outcome="ok",
+            client_id=client_info.client_id,
+            actor="client",
+            reason="DCR registration",
+        )
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         self._cleanup()
@@ -776,9 +831,23 @@ class LocalConsentOAuthProvider(
                     "oauth_resource_mismatch",
                     f"Authorize rejected: resource mismatch client_id={cid} requested={canon_res or raw_res} expected={self.resource_url}",
                 )
+                self._audit_event(
+                    event="oauth_resource_mismatch",
+                    outcome="denied",
+                    client_id=cid,
+                    actor="client",
+                    reason="OAuth resource URL mismatch",
+                )
                 raise AuthorizeError("invalid_target", "The requested resource is not this MCP server")
         if params.scopes and set(params.scopes) != {READ_SCOPE}:
             self._log_oauth("WARNING", "oauth_invalid_scope", f"Authorize rejected: invalid scope client_id={cid}")
+            self._audit_event(
+                event="oauth_invalid_scope",
+                outcome="denied",
+                client_id=cid,
+                actor="client",
+                reason="Invalid requested scope",
+            )
             raise AuthorizeError("invalid_scope", "Only the read-only MCP scope is available")
         if len(self.pending) >= MAX_PENDING:
             self._log_oauth("WARNING", "oauth_pending_limit", "Authorize rejected: too many pending authorization requests")
@@ -958,6 +1027,12 @@ class LocalConsentOAuthProvider(
                 "oauth_origin_rejected",
                 f"Consent POST rejected: origin mismatch got={canon_req_origin or origin_hdr!r} expected={self._canonical_issuer_origin!r}",
             )
+            self._audit_event(
+                event="oauth_origin_rejected",
+                outcome="denied",
+                actor="browser",
+                reason="Origin mismatch on consent form",
+            )
             err_html = _render_error_html(
                 oauth_t(lang, "err_origin_title"),
                 oauth_t(lang, "err_origin_heading"),
@@ -1034,6 +1109,13 @@ class LocalConsentOAuthProvider(
             valid_cookie = (not cookie_csrf) or hmac.compare_digest(cookie_csrf, pending.csrf_token)
             if not (valid_form and valid_cookie):
                 self._log_oauth("WARNING", "oauth_csrf_rejected", "Consent POST rejected: CSRF mismatch", req_id=req_prefix)
+                self._audit_event(
+                    event="oauth_csrf_rejected",
+                    outcome="denied",
+                    client_id=pending.client.client_id or "",
+                    actor="browser",
+                    reason="CSRF mismatch on consent form",
+                )
                 return HTMLResponse(
                     _render_error_html(
                         oauth_t(lang, "err_csrf_title"),
@@ -1050,6 +1132,13 @@ class LocalConsentOAuthProvider(
         if decision == "deny":
             del self.pending[digest]
             self._log_oauth("INFO", "oauth_consent_denied", f"Owner denied client_id={pending.client.client_id}", req_id=req_prefix)
+            self._audit_event(
+                event="oauth_consent_denied",
+                outcome="denied",
+                client_id=pending.client.client_id or "",
+                actor="owner",
+                reason="Owner denied OAuth consent",
+            )
             return RedirectResponse(
                 construct_redirect_uri(target, error="access_denied", state=state),
                 status_code=303,
@@ -1091,6 +1180,13 @@ class LocalConsentOAuthProvider(
                 f"Incorrect owner token entered for client_id={pending.client.client_id} remaining_attempts={remaining}",
                 req_id=req_prefix,
             )
+            self._audit_event(
+                event="oauth_bad_owner_token",
+                outcome="denied",
+                client_id=pending.client.client_id or "",
+                actor="browser",
+                reason="Incorrect owner token on consent form",
+            )
             if pending.attempts >= 5:
                 del self.pending[digest]
                 return HTMLResponse(
@@ -1119,6 +1215,13 @@ class LocalConsentOAuthProvider(
             "oauth_consent_approved",
             f"OAuth consent approved client_id={pending.client.client_id} redirect_origin={_form_action_source_for_redirect(target)}",
             req_id=req_prefix,
+        )
+        self._audit_event(
+            event="oauth_consent_approved",
+            outcome="ok",
+            client_id=pending.client.client_id or "",
+            actor="owner",
+            reason="Owner approved OAuth consent",
         )
         return RedirectResponse(
             construct_redirect_uri(target, code=code, state=state, iss=self.issuer),
@@ -1173,6 +1276,14 @@ class LocalConsentOAuthProvider(
             self._log_oauth("WARNING", "oauth_code_exchange_revoked", f"Code exchange rejected for revoked client_id={client.client_id}")
             raise TokenError("invalid_grant", "Client registration revoked")
         self._log_oauth("INFO", "oauth_token_issued", f"Issued OAuth token via auth code client_id={client.client_id}")
+        self._audit_event(
+            event="oauth_token_issued",
+            outcome="ok",
+            client_id=client.client_id,
+            actor="client",
+            reason="Authorization code exchanged for OAuth token",
+            details={"scopes": list(original.scopes)},
+        )
         return self._issue_tokens(client.client_id, original.scopes, secrets.token_urlsafe(16))
 
     async def load_access_token(self, token: str) -> AccessToken | None:
@@ -1218,6 +1329,14 @@ class LocalConsentOAuthProvider(
         if self.store and not self.store.get_client(client.client_id):
             raise TokenError("invalid_grant", "Client registration revoked")
         self._log_oauth("INFO", "oauth_token_refreshed", f"Refreshed OAuth token client_id={client.client_id}")
+        self._audit_event(
+            event="oauth_token_refreshed",
+            outcome="ok",
+            client_id=client.client_id,
+            actor="client",
+            reason="Refresh token rotated",
+            details={"scopes": list(scopes)},
+        )
         return self._issue_tokens(client.client_id, scopes, family)
 
     def _remove_family(self, family: str) -> None:
@@ -1234,3 +1353,10 @@ class LocalConsentOAuthProvider(
         if family:
             self._remove_family(family)
             self._log_oauth("INFO", "oauth_token_revoked", f"Revoked OAuth token family={family[:8]}")
+            self._audit_event(
+                event="oauth_token_revoked",
+                outcome="ok",
+                client_id=getattr(token, "client_id", "") or "",
+                actor="client",
+                reason="OAuth token revoked",
+            )

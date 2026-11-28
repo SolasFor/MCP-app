@@ -469,6 +469,13 @@ class ServiceManager(QObject):
         if new_transport != token:
             self._logging.register_secret(new_transport)
         self._bind_oauth_owner_token(token)
+        self._record_security_audit(
+            category="auth",
+            event="owner_token_rotated",
+            outcome="ok",
+            actor="owner",
+            reason="Owner token rotated",
+        )
         self._logging.info(
             "oauth",
             f"Owner token updated ({token_store.mask(token)}); OAuth tokens invalidated",
@@ -854,6 +861,7 @@ class ServiceManager(QObject):
             "MCP_TASKS_ARTIFACTS_DIR": str(self.tasks_artifacts_dir()),
             "MCP_SPOOL_DIR": str(self.tasks_spool_dir()),
             "MCP_LOGS_DIR": str(self._logging.base_dir),
+            "MCP_SECURITY_AUDIT_PATH": str(self.security_audit_path()),
             "MCP_LOG_LEVEL": s.logging_level,
             "MCP_TRANSPORT_PROVIDER": self.active_provider,
             # Quick Tunnels не поддерживают SSE: отвечаем обычным JSON.
@@ -1529,39 +1537,92 @@ class ServiceManager(QObject):
             else:
                 self._start_tunnel()
 
-    def _set_oauth_emergency_stop(self, active: bool, reason: str = "") -> bool:
-        url = self.oauth_resource_url
-        if not url:
-            return False
-        parts = urlsplit(url)
-        if parts.scheme not in ("http", "https") or not parts.netloc:
-            return False
-        issuer = f"{parts.scheme}://{parts.netloc}"
-        try:
-            from backend.oauth_store import OAuthStore, default_store_path
+    def security_audit_path(self) -> Path:
+        from backend.security_audit import SECURITY_AUDIT_FILENAME
 
-            store = OAuthStore(default_store_path(), issuer, url)
-            store.set_emergency_stop(active, reason=reason)
-            return True
+        return self._logging.base_dir / SECURITY_AUDIT_FILENAME
+
+    def _record_security_audit(
+        self,
+        *,
+        category: str,
+        event: str,
+        outcome: str,
+        actor: str = "owner",
+        client_id: str = "",
+        reason: str = "",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        try:
+            from backend.security_audit import SecurityAuditStore
+
+            SecurityAuditStore(self.security_audit_path(), redactor=self._redactor).record_event(
+                category=category,
+                event=event,
+                outcome=outcome,
+                client_id=client_id,
+                actor=actor,
+                reason=reason,
+                details=details,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _set_oauth_emergency_stop(self, active: bool, reason: str = "") -> bool:
+        try:
+            from backend.oauth_store import OAuthStore, canonical_oauth_urls
+
+            url = self.active_server_oauth_url or OAuthStore.latest_persistent_resource_url(self.oauth_store_path)
+            if url:
+                issuer, canonical_res = canonical_oauth_urls(url)
+                if issuer:
+                    OAuthStore(self.oauth_store_path, issuer, canonical_res).set_emergency_stop(
+                        active, reason=reason
+                    )
+                    return True
+            if self.oauth_store_path.is_file():
+                issuers = OAuthStore(self.oauth_store_path, "", "", read_only=True).list_issuers()
+                for iss in issuers:
+                    OAuthStore(self.oauth_store_path, iss, iss).set_emergency_stop(active, reason=reason)
+                return bool(issuers)
+            return False
         except Exception:  # noqa: BLE001
             return False
 
     def emergency_stop(self, reason: str = "Аварийная остановка владельцем") -> dict:
         """Немедленно заблокировать новые вызовы и остановить контролируемые процессы."""
-        oauth_flagged = self._set_oauth_emergency_stop(True, reason=reason)
+        clean_reason = self.redact_text(reason or "Аварийная остановка владельцем")
+        adm = self.admin_client()
+        oauth_flagged = False
+        if adm is not None:
+            try:
+                adm.security_set_emergency_stop(True, reason=clean_reason, timeout=2.0)
+                oauth_flagged = True
+            except Exception:  # noqa: BLE001
+                oauth_flagged = False
+        if not oauth_flagged:
+            oauth_flagged = self._set_oauth_emergency_stop(True, reason=clean_reason)
         try:
             from backend.desktop.models import DesktopPolicyStore
 
-            DesktopPolicyStore(self.desktop_policy_path()).set_emergency_stop(True, reason=reason)
+            DesktopPolicyStore(self.desktop_policy_path()).set_emergency_stop(True, reason=clean_reason)
         except Exception:  # noqa: BLE001
             pass
+        self._record_security_audit(
+            category="emergency",
+            event="emergency_stop_triggered",
+            outcome="warn",
+            actor="owner",
+            reason=clean_reason,
+            details={"active": True, "stopped_services": ["tunnel", "server"]},
+        )
         self._restart_all_pending = False
-        self._log(f"🛑 АВАРИЙНАЯ ОСТАНОВКА: {reason}")
+        self._log(f"🛑 АВАРИЙНАЯ ОСТАНОВКА: {clean_reason}")
         self.stop_all()
         return {
             "stopped_services": ["tunnel", "server"],
             "oauth_emergency_flag_set": oauth_flagged,
-            "reason": reason,
+            "reason": clean_reason,
             "warning": (
                 "Новые вызовы OAuth-инструментов заблокированы, а контролируемые сервисы "
                 "остановлены. Независимые GUI-программы или внешние процессы, запущенные "
@@ -1570,7 +1631,28 @@ class ServiceManager(QObject):
         }
 
     def clear_emergency_stop(self) -> None:
-        self._set_oauth_emergency_stop(False)
+        adm = self.admin_client()
+        if adm is not None:
+            try:
+                adm.security_set_emergency_stop(False, reason="Cleared by owner", timeout=2.0)
+            except Exception:  # noqa: BLE001
+                self._set_oauth_emergency_stop(False)
+        else:
+            self._set_oauth_emergency_stop(False)
+        try:
+            from backend.desktop.models import DesktopPolicyStore
+
+            DesktopPolicyStore(self.desktop_policy_path()).set_emergency_stop(False)
+        except Exception:  # noqa: BLE001
+            pass
+        self._record_security_audit(
+            category="emergency",
+            event="emergency_stop_cleared",
+            outcome="ok",
+            actor="owner",
+            reason="Emergency stop cleared by owner",
+            details={"active": False},
+        )
 
     def redact_text(self, text: str) -> str:
         wizard = self.wizard_domain()

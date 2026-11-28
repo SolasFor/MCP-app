@@ -48,4 +48,6 @@ files = [
     "backend/process_runner.py",
     "backend/output_stream.py",
     "backend/tool_registry.py",
+    "backend/security_audit.py",
+    "backend/security_center.py",
 ]

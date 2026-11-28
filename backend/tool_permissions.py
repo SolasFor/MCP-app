@@ -110,7 +110,37 @@ def make_tool_middleware(
     metrics_registry: Any = None,
     desktop_policy_store: Any = None,
     session_tracker: Any = None,
+    security_audit: Any = None,
 ):
+    def _audit_auth_activity(principal: Any, tool_name: str = "") -> None:
+        if security_audit is None or principal is None:
+            return
+        cid = getattr(principal, "client_id", None)
+        if not isinstance(cid, str) or not cid or cid == "mcp-app-user":
+            return
+        try:
+            security_audit.record_authenticated_activity(cid, tool_name=tool_name)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _audit_denied(principal: Any, tool_name: str, reason: str) -> None:
+        if security_audit is None:
+            return
+        cid = getattr(principal, "client_id", None)
+        clean_cid = cid if isinstance(cid, str) else ""
+        try:
+            security_audit.record_event(
+                category="access",
+                event="tool_call_denied",
+                outcome="denied",
+                client_id=clean_cid,
+                actor="client",
+                reason=reason,
+                details={"tool_name": tool_name},
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
     async def restrict_tools(ctx, call_next):
         if ctx.method not in ("tools/list", "tools/call"):
             return await call_next(ctx)
@@ -118,6 +148,8 @@ def make_tool_middleware(
         allowed = allowed_tools(
             store, principal, execution, registry, desktop_policy_store=desktop_policy_store
         )
+        if ctx.method == "tools/list":
+            _audit_auth_activity(principal)
         if session_tracker is not None and getattr(ctx, "session", None) is not None:
             gw_names: frozenset[str] = frozenset()
             if gateway_router is not None:
@@ -131,9 +163,11 @@ def make_tool_middleware(
         if ctx.method == "tools/call":
             params = ctx.params
             name = params.get("name") if isinstance(params, dict) else getattr(params, "name", None)
+            _audit_auth_activity(principal, str(name or ""))
             t0 = time.monotonic()
             try:
                 if isinstance(name, str) and name in registry.registered_names() and name not in allowed:
+                    _audit_denied(principal, name, "Tool blocked by client policy or Computer Use opt-in")
                     raise MCPError(
                         code=FORBIDDEN_TOOL,
                         message=(
@@ -155,6 +189,7 @@ def make_tool_middleware(
                                 name, arguments, principal, execution
                             )
                         except PermissionError as exc:
+                            _audit_denied(principal, name, str(exc))
                             raise MCPError(code=FORBIDDEN_TOOL, message=str(exc)) from exc
                         except Exception as exc:
                             raise MCPError(code=-32603, message=f"Gateway tool call failed: {exc}") from exc

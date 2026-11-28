@@ -12,9 +12,10 @@ from __future__ import annotations
 
 import re
 import secrets
+import sqlite3
 import time
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 if __package__:
     from .oauth_store import OAuthStore
@@ -88,8 +89,20 @@ def windows_whitelisted(command: str, entries: tuple[str, ...]) -> bool:
 class ExecutionApprovals:
     """Encrypted SQLite execution policy, per-client allowlists, and temporary grants."""
 
-    def __init__(self, store: OAuthStore, *, default_profile: str | None = None) -> None:
+    def __init__(
+        self,
+        store: OAuthStore,
+        *,
+        default_profile: str | None = None,
+        read_only: bool = False,
+    ) -> None:
         self.store = store
+        self._read_only = bool(read_only or getattr(store, "_read_only", False))
+        self._default_profile_hint = (
+            default_profile if (default_profile is None or default_profile in PROFILES) else PROFILE_SAFE
+        )
+        if self._read_only:
+            return
         with store._db() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS exec_policy(
@@ -134,6 +147,26 @@ class ExecutionApprovals:
             )
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='exec_requests'").fetchone():
                 db.execute("DELETE FROM exec_requests WHERE issuer=?", (store.issuer,))
+
+    def _assert_writable(self) -> None:
+        if self._read_only:
+            raise RuntimeError("ExecutionApprovals is opened in read-only mode")
+
+    def _ro_unavailable(self) -> bool:
+        return self._read_only and (
+            getattr(self.store, "_db_missing", False)
+            or bool(getattr(self.store, "_storage_error", ""))
+            or getattr(self.store, "_cipher", None) is None
+        )
+
+    @staticmethod
+    def _has_table(db: Any, table_name: str) -> bool:
+        return bool(
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (table_name,),
+            ).fetchone()
+        )
 
     def _load_template_from_db(self, db) -> dict | None:
         if self.store.issuer == DEFAULT_POLICY_ISSUER:
@@ -206,44 +239,56 @@ class ExecutionApprovals:
         tmpl = cls.default_template(store_path)
         tmpl.set_policy(windows=windows, hosts=hosts, ssh_commands=ssh_commands)
 
-    def policy(self) -> dict:
-        with self.store._db() as db:
-            row = db.execute(
-                "SELECT encrypted FROM exec_policy WHERE issuer=?", (self.store.issuer,)
-            ).fetchone()
-        if not row:
-            return {
-                "profile": PROFILE_SAFE,
-                "windows": (),
-                "hosts": (),
-                "ssh_commands": (),
-            }
+    def _default_hint_policy(self) -> dict[str, Any]:
+        prof = self._default_profile_hint if self._default_profile_hint in PROFILES else PROFILE_SAFE
+        wins = DEFAULT_WINDOWS_ALLOWLIST if prof != PROFILE_SAFE else ()
+        return {"profile": prof, "windows": wins, "hosts": (), "ssh_commands": ()}
+
+    def policy_with_status(self) -> tuple[dict[str, Any], bool]:
+        """Return ``(effective_global_policy, is_corrupt)`` without writing to SQLite."""
+        safe_fallback: dict[str, Any] = {"profile": PROFILE_SAFE, "windows": (), "hosts": (), "ssh_commands": ()}
+        if self._ro_unavailable():
+            return (safe_fallback, True) if getattr(self.store, "_storage_error", "") else (self._default_hint_policy(), False)
+        row, tmpl, err = self._fetch_policy_row()
+        if err:
+            return safe_fallback, True
+        if row is None:
+            if tmpl is not None:
+                prof = self._default_profile_hint if self._default_profile_hint in PROFILES else tmpl["profile"]
+                return {**tmpl, "profile": prof}, False
+            return self._default_hint_policy(), False
+        return self._decode_policy_row(row[0], safe_fallback)
+
+    def _fetch_policy_row(self) -> tuple[Any, dict[str, Any] | None, bool]:
         try:
-            payload = self.store._decrypt(row[0])
+            with self.store._db() as db:
+                if not self._has_table(db, "exec_policy"):
+                    return None, None, False
+                row = db.execute("SELECT encrypted FROM exec_policy WHERE issuer=?", (self.store.issuer,)).fetchone()
+                if not row and self.store.issuer != DEFAULT_POLICY_ISSUER:
+                    return None, self._load_template_from_db(db), False
+                return row, None, False
+        except sqlite3.Error:
+            return None, None, True
+
+    def _decode_policy_row(self, encrypted: bytes, fallback: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        try:
+            payload = self.store._decrypt(encrypted)
         except Exception:  # noqa: BLE001
-            # Fail closed on corrupted/tampered policy payload.
-            return {
-                "profile": PROFILE_SAFE,
-                "windows": (),
-                "hosts": (),
-                "ssh_commands": (),
-            }
+            return fallback, True
         if not isinstance(payload, dict):
-            return {
-                "profile": PROFILE_SAFE,
-                "windows": (),
-                "hosts": (),
-                "ssh_commands": (),
-            }
+            return fallback, True
         profile = payload.get("profile", PROFILE_SAFE)
-        if profile not in PROFILES:
-            profile = PROFILE_SAFE
         return {
-            "profile": profile,
+            "profile": profile if profile in PROFILES else PROFILE_SAFE,
             "windows": tuple(payload.get("windows", DEFAULT_WINDOWS_ALLOWLIST)),
             "hosts": tuple(payload.get("hosts", ())),
             "ssh_commands": tuple(payload.get("ssh_commands", ())),
-        }
+        }, False
+
+    def policy(self) -> dict:
+        pol, _corrupt = self.policy_with_status()
+        return pol
 
     def profile(self) -> str:
         return self.policy()["profile"]
@@ -251,32 +296,72 @@ class ExecutionApprovals:
     def emergency_stopped(self) -> bool:
         return bool(self.store.emergency_stop_state().get("active"))
 
-    def profile_for(self, client_id: str) -> str:
-        """Return effective profile for an approved client (emergency stop forces safe)."""
-        if self.emergency_stopped() or not self.client_approved(client_id):
-            return PROFILE_SAFE
-        with self.store._db() as db:
-            row = db.execute(
-                "SELECT encrypted FROM exec_client_profiles WHERE issuer=? AND client_id=?",
-                (self.store.issuer, client_id),
-            ).fetchone()
-        if row:
-            try:
-                stored = self.store._decrypt(row[0]).get("profile")
-                base = stored if stored in PROFILES else PROFILE_SAFE
-            except Exception:  # noqa: BLE001
-                base = PROFILE_SAFE
-        else:
-            base = self.profile()
+    def _read_explicit_client_profile(self, client_id: str) -> tuple[str | None, bool]:
+        if self._ro_unavailable():
+            return None, False
+        try:
+            with self.store._db() as db:
+                if not self._has_table(db, "exec_client_profiles"):
+                    return None, False
+                row = db.execute(
+                    "SELECT encrypted FROM exec_client_profiles WHERE issuer=? AND client_id=?",
+                    (self.store.issuer, client_id),
+                ).fetchone()
+        except sqlite3.Error:
+            return None, True
+        if not row:
+            return None, False
+        try:
+            stored = self.store._decrypt(row[0]).get("profile")
+            return (stored, False) if stored in PROFILES else (None, True)
+        except Exception:  # noqa: BLE001
+            return None, True
 
+    def client_profile_details(self, client_id: str) -> dict[str, Any]:
+        """Return global default, explicit override, temporary grant boost, and inheritance source."""
+        default_prof = self.profile()
+        if self.emergency_stopped():
+            return self._fixed_profile_detail(default_prof, PROFILE_SAFE, "emergency_stop")
+        if not self.client_approved(client_id):
+            return self._fixed_profile_detail(default_prof, PROFILE_SAFE, "unapproved")
+        explicit_prof, explicit_corrupt = self._read_explicit_client_profile(client_id)
+        if explicit_corrupt:
+            base, source = PROFILE_SAFE, "corrupt_fallback"
+        elif explicit_prof is not None:
+            base, source = explicit_prof, "custom_override"
+        else:
+            base, source = default_prof, "inherited_default"
+        effective = base
         for grant in self.active_temporary_grants(client_id):
             gp = grant.get("profile")
-            if gp in PROFILES and _PROFILE_RANK[gp] > _PROFILE_RANK[base]:
-                base = gp
-        return base
+            if gp in PROFILES and _PROFILE_RANK[gp] > _PROFILE_RANK[effective]:
+                effective = gp
+                source = "temporary_grant"
+        return {
+            "default_profile": default_prof,
+            "explicit_profile": explicit_prof,
+            "explicit_corrupt": explicit_corrupt,
+            "effective_profile": effective,
+            "source": source,
+        }
+
+    @staticmethod
+    def _fixed_profile_detail(default_prof: str, effective: str, source: str) -> dict[str, Any]:
+        return {
+            "default_profile": default_prof,
+            "explicit_profile": None,
+            "explicit_corrupt": False,
+            "effective_profile": effective,
+            "source": source,
+        }
+
+    def profile_for(self, client_id: str) -> str:
+        """Return effective profile for an approved client (emergency stop forces safe)."""
+        return str(self.client_profile_details(client_id)["effective_profile"])
 
     def set_client_profile(self, client_id: str, profile: str) -> None:
         """Called exclusively from the local GUI, never an exposed MCP route."""
+        self._assert_writable()
         if not isinstance(profile, str) or profile not in PROFILES:
             raise ValueError("Unknown access scenario")
         if not isinstance(client_id, str) or not client_id or client_id == "mcp-app-user":
@@ -300,12 +385,19 @@ class ExecutionApprovals:
 
     def client_profiles(self) -> dict[str, str]:
         """Return mapping of client_id -> overridden profile for the active issuer."""
+        if self._ro_unavailable():
+            return {}
         out: dict[str, str] = {}
-        with self.store._db() as db:
-            rows = db.execute(
-                "SELECT client_id, encrypted FROM exec_client_profiles WHERE issuer=?",
-                (self.store.issuer,),
-            ).fetchall()
+        try:
+            with self.store._db() as db:
+                if not self._has_table(db, "exec_client_profiles"):
+                    return {}
+                rows = db.execute(
+                    "SELECT client_id, encrypted FROM exec_client_profiles WHERE issuer=?",
+                    (self.store.issuer,),
+                ).fetchall()
+        except sqlite3.Error:
+            return {}
         for row in rows:
             cid = str(row[0] or "")
             if not cid:
@@ -319,6 +411,7 @@ class ExecutionApprovals:
 
     def clear_client_profile(self, client_id: str) -> bool:
         """Remove any explicit per-client profile override so global default applies."""
+        self._assert_writable()
         if not isinstance(client_id, str) or not client_id:
             return False
         with self.store._db() as db:
@@ -329,23 +422,38 @@ class ExecutionApprovals:
             return cur.rowcount > 0
 
     def client_allowlist(self, client_id: str) -> dict | None:
-        with self.store._db() as db:
-            row = db.execute(
-                "SELECT encrypted FROM exec_client_allowlists WHERE issuer=? AND client_id=?",
-                (self.store.issuer, client_id),
-            ).fetchone()
+        if self._ro_unavailable():
+            return None
+        try:
+            with self.store._db() as db:
+                if not self._has_table(db, "exec_client_allowlists"):
+                    return None
+                row = db.execute(
+                    "SELECT encrypted FROM exec_client_allowlists WHERE issuer=? AND client_id=?",
+                    (self.store.issuer, client_id),
+                ).fetchone()
+        except sqlite3.Error:
+            return {"windows": (), "hosts": (), "ssh_commands": (), "corrupt": True}
         if not row:
             return None
-        payload = self.store._decrypt(row[0])
-        return {
-            "windows": tuple(payload.get("windows", ())),
-            "hosts": tuple(payload.get("hosts", ())),
-            "ssh_commands": tuple(payload.get("ssh_commands", ())),
-        }
+        try:
+            payload = self.store._decrypt(row[0])
+            if not isinstance(payload, dict):
+                return {"windows": (), "hosts": (), "ssh_commands": (), "corrupt": True}
+            return {
+                "windows": tuple(payload.get("windows", ())),
+                "hosts": tuple(payload.get("hosts", ())),
+                "ssh_commands": tuple(payload.get("ssh_commands", ())),
+                "corrupt": False,
+            }
+        except Exception:  # noqa: BLE001
+            # Fail closed on corrupted per-client allowlist instead of falling back to global allowlist.
+            return {"windows": (), "hosts": (), "ssh_commands": (), "corrupt": True}
 
     def set_client_allowlist(
         self, client_id: str, *, windows: str, hosts: str, ssh_commands: str
     ) -> None:
+        self._assert_writable()
         if not self.client_approved(client_id):
             raise ValueError("Cannot assign allowlist to unapproved or revoked client")
         payload = {
@@ -361,6 +469,7 @@ class ExecutionApprovals:
             )
 
     def clear_client_allowlist(self, client_id: str) -> bool:
+        self._assert_writable()
         with self.store._db() as db:
             cur = db.execute(
                 "DELETE FROM exec_client_allowlists WHERE issuer=? AND client_id=?",
@@ -370,11 +479,20 @@ class ExecutionApprovals:
 
     def client_tool_policy(self, client_id: str) -> dict[str, tuple[str, ...]]:
         """Return per-client MCP tool restrictions (fail-closed on tampered ciphertext)."""
-        with self.store._db() as db:
-            row = db.execute(
-                "SELECT encrypted FROM exec_client_policies WHERE issuer=? AND client_id=?",
-                (self.store.issuer, client_id),
-            ).fetchone()
+        if self._ro_unavailable():
+            if getattr(self.store, "_storage_error", ""):
+                return {"denied_tools": ("*",), "allowed_tools_only": ()}
+            return {"denied_tools": (), "allowed_tools_only": ()}
+        try:
+            with self.store._db() as db:
+                if not self._has_table(db, "exec_client_policies"):
+                    return {"denied_tools": (), "allowed_tools_only": ()}
+                row = db.execute(
+                    "SELECT encrypted FROM exec_client_policies WHERE issuer=? AND client_id=?",
+                    (self.store.issuer, client_id),
+                ).fetchone()
+        except sqlite3.Error:
+            return {"denied_tools": ("*",), "allowed_tools_only": ()}
         if not row:
             return {"denied_tools": (), "allowed_tools_only": ()}
         try:
@@ -394,6 +512,7 @@ class ExecutionApprovals:
         denied_tools: tuple[str, ...] | list[str] = (),
         allowed_tools_only: tuple[str, ...] | list[str] = (),
     ) -> None:
+        self._assert_writable()
         if not self.client_approved(client_id):
             raise ValueError("Cannot assign tool policy to unapproved or revoked client")
         clean_denied = _normalize_tool_list(denied_tools)
@@ -416,6 +535,7 @@ class ExecutionApprovals:
             )
 
     def clear_client_tool_policy(self, client_id: str) -> bool:
+        self._assert_writable()
         with self.store._db() as db:
             cur = db.execute(
                 "DELETE FROM exec_client_policies WHERE issuer=? AND client_id=?",
@@ -424,15 +544,20 @@ class ExecutionApprovals:
             return cur.rowcount > 0
 
     def has_client_overrides(self, client_id: str) -> bool:
-        if not isinstance(client_id, str) or not client_id:
+        if not isinstance(client_id, str) or not client_id or self._ro_unavailable():
             return False
-        with self.store._db() as db:
-            for tbl in ("exec_client_profiles", "exec_client_allowlists", "exec_client_policies"):
-                if db.execute(
-                    f"SELECT 1 FROM {tbl} WHERE issuer=? AND client_id=?",
-                    (self.store.issuer, client_id),
-                ).fetchone():
-                    return True
+        try:
+            with self.store._db() as db:
+                for tbl in ("exec_client_profiles", "exec_client_allowlists", "exec_client_policies"):
+                    if not self._has_table(db, tbl):
+                        continue
+                    if db.execute(
+                        f"SELECT 1 FROM {tbl} WHERE issuer=? AND client_id=?",
+                        (self.store.issuer, client_id),
+                    ).fetchone():
+                        return True
+        except sqlite3.Error:
+            return False
         return False
 
     def effective_policy_for(self, client_id: str) -> dict:
@@ -463,17 +588,19 @@ class ExecutionApprovals:
         reason: str = "",
     ) -> str:
         """Issue an encrypted time-bounded grant for an approved OAuth client."""
+        self._assert_writable()
         if not self.client_approved(client_id):
             raise ValueError("Cannot issue temporary grant to unapproved client")
         if profile is not None and profile not in PROFILES:
             raise ValueError("Invalid temporary grant profile")
+        clean_tools = _normalize_tool_list(tool_names) if tool_names else ()
         ttl = max(1, min(int(ttl_seconds), 86400))
         grant_id = secrets.token_hex(8)
         now = int(time.time())
         expires_at = now + ttl
         payload = {
             "profile": profile,
-            "tool_names": list(tool_names),
+            "tool_names": list(clean_tools),
             "windows_commands": list(_parse_rules("\n".join(windows_commands))),
             "ssh_hosts": list(_parse_rules("\n".join(ssh_hosts), host=True)),
             "ssh_commands": list(_parse_rules("\n".join(ssh_commands))),
@@ -491,22 +618,89 @@ class ExecutionApprovals:
         return grant_id
 
     def active_temporary_grants(self, client_id: str) -> list[dict]:
+        if self._ro_unavailable():
+            return []
         now = int(time.time())
-        with self.store._db() as db:
-            rows = db.execute(
-                "SELECT grant_id, encrypted, expires_at FROM exec_temp_grants "
-                "WHERE issuer=? AND client_id=? AND expires_at>=?",
-                (self.store.issuer, client_id, now),
-            ).fetchall()
+        try:
+            with self.store._db() as db:
+                if not self._has_table(db, "exec_temp_grants"):
+                    return []
+                rows = db.execute(
+                    "SELECT grant_id, encrypted, expires_at FROM exec_temp_grants "
+                    "WHERE issuer=? AND client_id=? AND expires_at>=?",
+                    (self.store.issuer, client_id, now),
+                ).fetchall()
+        except sqlite3.Error:
+            return []
         grants: list[dict] = []
         for grant_id, enc, expires_at in rows:
-            data = self.store._decrypt(enc)
+            try:
+                data = self.store._decrypt(enc)
+                if not isinstance(data, dict):
+                    continue
+            except Exception:  # noqa: BLE001
+                continue
             data["grant_id"] = grant_id
             data["expires_at"] = expires_at
             grants.append(data)
         return grants
 
+    def _decode_grant_row(self, row: tuple[Any, ...], ts_now: int) -> dict[str, Any]:
+        grant_id, cid, enc, expires_at = row
+        exp = int(expires_at or 0)
+        expired = exp < ts_now
+        try:
+            data = self.store._decrypt(enc)
+            if not isinstance(data, dict):
+                raise ValueError("Invalid grant payload")
+            corrupt = False
+        except Exception:  # noqa: BLE001
+            data = {}
+            corrupt = True
+        prof = data.get("profile")
+        return {
+            "grant_id": str(grant_id),
+            "client_id": str(cid),
+            "profile": prof if prof in PROFILES else None,
+            "tool_names": [str(t) for t in (data.get("tool_names") or ()) if str(t).strip()],
+            "windows_commands": [str(c) for c in (data.get("windows_commands") or ()) if str(c).strip()],
+            "ssh_hosts": [str(h) for h in (data.get("ssh_hosts") or ()) if str(h).strip()],
+            "ssh_commands": [str(c) for c in (data.get("ssh_commands") or ()) if str(c).strip()],
+            "reason": str(data.get("reason") or "")[:200],
+            "created_at": data.get("created_at"),
+            "expires_at": exp,
+            "active": not expired and not corrupt,
+            "expired": expired,
+            "corrupt": corrupt,
+        }
+
+    def list_all_temporary_grants(
+        self,
+        *,
+        include_expired: bool = False,
+        now: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read-only listing of temporary grants for the active issuer without mutating rows."""
+        if self._ro_unavailable():
+            return []
+        ts_now = int(time.time()) if now is None else int(now)
+        sql = "SELECT grant_id, client_id, encrypted, expires_at FROM exec_temp_grants WHERE issuer=?"
+        args: list[Any] = [self.store.issuer]
+        if not include_expired:
+            sql += " AND expires_at>=?"
+            args.append(ts_now)
+        sql += " ORDER BY expires_at DESC"
+        try:
+            with self.store._db() as db:
+                if not self._has_table(db, "exec_temp_grants"):
+                    return []
+                rows = db.execute(sql, tuple(args)).fetchall()
+        except sqlite3.Error:
+            return []
+        return [self._decode_grant_row(row, ts_now) for row in rows]
+
     def revoke_temporary_grant(self, grant_id: str) -> bool:
+        self._assert_writable()
         with self.store._db() as db:
             cur = db.execute(
                 "DELETE FROM exec_temp_grants WHERE issuer=? AND grant_id=?",
@@ -515,6 +709,7 @@ class ExecutionApprovals:
             return cur.rowcount > 0
 
     def revoke_client_temporary_grants(self, client_id: str) -> int:
+        self._assert_writable()
         with self.store._db() as db:
             cur = db.execute(
                 "DELETE FROM exec_temp_grants WHERE issuer=? AND client_id=?",
@@ -523,6 +718,7 @@ class ExecutionApprovals:
             return cur.rowcount
 
     def prune_expired_grants(self) -> int:
+        self._assert_writable()
         with self.store._db() as db:
             cur = db.execute(
                 "DELETE FROM exec_temp_grants WHERE issuer=? AND expires_at<?",
@@ -530,7 +726,43 @@ class ExecutionApprovals:
             )
             return cur.rowcount
 
+    def _mutate_global_policy(self, mutator) -> None:  # noqa: ANN001
+        self._assert_writable()
+        with self.store._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT encrypted FROM exec_policy WHERE issuer=?", (self.store.issuer,)
+            ).fetchone()
+            base: dict[str, Any] = {
+                "profile": PROFILE_SAFE,
+                "windows": list(DEFAULT_WINDOWS_ALLOWLIST),
+                "hosts": [],
+                "ssh_commands": [],
+            }
+            if row:
+                try:
+                    loaded = self.store._decrypt(row[0])
+                    if isinstance(loaded, dict):
+                        base = {
+                            "profile": loaded.get("profile", PROFILE_SAFE)
+                            if loaded.get("profile") in PROFILES
+                            else PROFILE_SAFE,
+                            "windows": list(loaded.get("windows", DEFAULT_WINDOWS_ALLOWLIST)),
+                            "hosts": list(loaded.get("hosts", ())),
+                            "ssh_commands": list(loaded.get("ssh_commands", ())),
+                        }
+                except Exception:  # noqa: BLE001
+                    pass
+            mutator(base)
+            db.execute(
+                "INSERT OR REPLACE INTO exec_policy(issuer,encrypted) VALUES (?,?)",
+                (self.store.issuer, self.store._encrypt(base)),
+            )
+            if self._has_table(db, "exec_requests"):
+                db.execute("DELETE FROM exec_requests WHERE issuer=?", (self.store.issuer,))
+
     def _save(self, policy: dict) -> None:
+        self._assert_writable()
         with self.store._db() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute(
@@ -544,30 +776,38 @@ class ExecutionApprovals:
         """Local GUI only. Full access requires an explicit UI warning."""
         if profile not in PROFILES:
             raise ValueError("Unknown access scenario")
-        policy = self.policy()
-        policy["profile"] = profile
-        self._save(policy)
+        self._mutate_global_policy(lambda pol: pol.__setitem__("profile", profile))
 
     def set_policy(self, *, windows: str, hosts: str, ssh_commands: str) -> None:
         """Owner-edited exact allowlists; profile remains unchanged."""
-        policy = self.policy()
-        policy.update({
-            "windows": _parse_rules(windows),
-            "hosts": _parse_rules(hosts, host=True),
-            "ssh_commands": _parse_rules(ssh_commands),
-        })
-        self._save(policy)
+        parsed_win = list(_parse_rules(windows))
+        parsed_hosts = list(_parse_rules(hosts, host=True))
+        parsed_ssh = list(_parse_rules(ssh_commands))
+
+        def _apply(pol: dict[str, Any]) -> None:
+            pol["windows"] = parsed_win
+            pol["hosts"] = parsed_hosts
+            pol["ssh_commands"] = parsed_ssh
+
+        self._mutate_global_policy(_apply)
 
     def client_approved(self, client_id: str) -> bool:
         if not isinstance(client_id, str) or not client_id or client_id == "mcp-app-user":
             return False
-        with self.store._db() as db:
-            return bool(
-                db.execute(
-                    "SELECT 1 FROM clients WHERE issuer=? AND client_id=? AND approved_at IS NOT NULL",
-                    (self.store.issuer, client_id),
-                ).fetchone()
-            )
+        if self._ro_unavailable():
+            return False
+        try:
+            with self.store._db() as db:
+                if not self._has_table(db, "clients"):
+                    return False
+                return bool(
+                    db.execute(
+                        "SELECT 1 FROM clients WHERE issuer=? AND client_id=? AND approved_at IS NOT NULL",
+                        (self.store.issuer, client_id),
+                    ).fetchone()
+                )
+        except sqlite3.Error:
+            return False
 
     def can_request(
         self,

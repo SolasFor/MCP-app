@@ -395,6 +395,20 @@ class GatewayRouter:
             for p in self.store.list_profiles()
         ]
 
+    async def disconnect_client(self, client_id: str) -> int:
+        """Close all cached per-client upstream sessions for ``client_id`` without touching others."""
+        if not client_id:
+            return 0
+        target_session = f"client:{client_id}"
+        keys = [key for key in self._handles if key[1] == target_session]
+        closed = 0
+        for key in keys:
+            handle = self._handles.pop(key, None)
+            if handle is not None:
+                await handle.close()
+                closed += 1
+        return closed
+
     async def close_all(self) -> None:
         handles = list(self._handles.values())
         self._handles.clear()

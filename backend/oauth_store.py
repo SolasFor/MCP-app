@@ -19,6 +19,7 @@ import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from cryptography.fernet import Fernet
@@ -82,17 +83,24 @@ def _win_dpapi(blob: bytes, *, decrypt: bool) -> bytes:
     return platform.dpapi_protect(blob, "MCPApp OAuth key")
 
 
+def _load_existing_key(db_path: Path) -> bytes:
+    key_path = db_path.with_suffix(".key")
+    if not key_path.exists():
+        raise FileNotFoundError("OAuth encryption key missing for existing database")
+    data = key_path.read_bytes()
+    if sys.platform == "win32" and data.startswith(_KEY_PREFIX_WIN):
+        return _win_dpapi(data[len(_KEY_PREFIX_WIN):], decrypt=True)
+    if sys.platform != "win32" and data.startswith(_KEY_PREFIX_POSIX):
+        if key_path.stat().st_mode & 0o077:
+            raise PermissionError("OAuth key must not be group/world readable")
+        return data[len(_KEY_PREFIX_POSIX):]
+    raise ValueError("OAuth storage key is not readable on this platform")
+
+
 def _load_or_create_key(db_path: Path) -> bytes:
     key_path = db_path.with_suffix(".key")
     if key_path.exists():
-        data = key_path.read_bytes()
-        if sys.platform == "win32" and data.startswith(_KEY_PREFIX_WIN):
-            return _win_dpapi(data[len(_KEY_PREFIX_WIN):], decrypt=True)
-        if sys.platform != "win32" and data.startswith(_KEY_PREFIX_POSIX):
-            if key_path.stat().st_mode & 0o077:
-                raise PermissionError("OAuth key must not be group/world readable")
-            return data[len(_KEY_PREFIX_POSIX):]
-        raise ValueError("OAuth storage key is not readable on this platform")
+        return _load_existing_key(db_path)
     # Do not silently replace a lost key for an existing DB: that could discard
     # active authorizations while leaving old data unreadable.
     if db_path.exists() and db_path.stat().st_size:
@@ -115,8 +123,18 @@ def _digest(raw: str) -> str:
 
 
 class OAuthStore:
-    def __init__(self, path: str | Path, issuer: str, resource_url: str) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        issuer: str,
+        resource_url: str,
+        *,
+        read_only: bool = False,
+    ) -> None:
         self.path = Path(path).expanduser().resolve()
+        self._read_only = bool(read_only)
+        self._db_missing = False
+        self._storage_error = ""
         canon_issuer, canon_resource = canonical_oauth_urls(resource_url or issuer)
         if canon_issuer and (not issuer or canonical_oauth_urls(issuer)[0] == canon_issuer):
             self.issuer = canon_issuer
@@ -124,11 +142,48 @@ class OAuthStore:
         else:
             self.issuer = issuer.rstrip("/")
             self.resource_url = resource_url.rstrip("/")
+        if self._read_only:
+            self._cipher: Fernet | None = None
+            try:
+                self._db_missing = not self.path.is_file() or self.path.stat().st_size == 0
+            except OSError as exc:
+                self._db_missing = True
+                self._storage_error = f"{type(exc).__name__}: {exc}"
+                return
+            if not self._db_missing:
+                try:
+                    self._cipher = Fernet(_load_existing_key(self.path))
+                except Exception as exc:  # noqa: BLE001
+                    self._storage_error = f"{type(exc).__name__}: {exc}"
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         _user_private(self.path.parent, directory=True)
         self._cipher = Fernet(_load_or_create_key(self.path))
         self._apply_migrations()
         _user_private(self.path)
+
+    def _assert_writable(self) -> None:
+        if self._read_only:
+            raise RuntimeError("OAuthStore is opened in read-only mode")
+
+    @staticmethod
+    def _table_exists(db: sqlite3.Connection, table_name: str) -> bool:
+        return bool(
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (table_name,),
+            ).fetchone()
+        )
+
+    def storage_status(self) -> dict[str, Any]:
+        return {
+            "exists": not self._db_missing,
+            "corrupt": bool(self._storage_error),
+            "error": self._storage_error,
+            "issuer": self.issuer,
+            "resource_url": self.resource_url,
+            "read_only": self._read_only,
+        }
 
     def _apply_migrations(self) -> None:
         with self._db() as db:
@@ -206,12 +261,38 @@ class OAuthStore:
                 )
 
     def schema_version(self) -> int:
+        if self._read_only:
+            if self._db_missing or self._storage_error:
+                return 0
+            try:
+                with self._db_ro() as db:
+                    if not self._table_exists(db, "schema_migrations"):
+                        return 0
+                    row = db.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
+                    return int(row[0] or 0) if row else 0
+            except sqlite3.Error:
+                return 0
         with self._db() as db:
             row = db.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
         return int(row[0] or 0) if row else 0
 
     @contextmanager
+    def _db_ro(self):
+        uri = f"{self.path.as_uri()}?mode=ro"
+        db = sqlite3.connect(uri, uri=True, timeout=5)
+        try:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA busy_timeout=5000")
+            yield db
+        finally:
+            db.close()
+
+    @contextmanager
     def _db(self):
+        if self._read_only:
+            with self._db_ro() as db:
+                yield db
+            return
         db = sqlite3.connect(str(self.path), timeout=10)
         db.execute("PRAGMA busy_timeout=10000")
         try:
@@ -224,9 +305,13 @@ class OAuthStore:
             db.close()
 
     def _encrypt(self, value: dict) -> bytes:
+        if self._cipher is None:
+            raise RuntimeError("OAuth cipher is unavailable")
         return self._cipher.encrypt(json.dumps(value, ensure_ascii=False).encode("utf-8"))
 
     def _decrypt(self, value: bytes) -> dict:
+        if self._cipher is None:
+            raise RuntimeError("OAuth cipher is unavailable")
         return json.loads(self._cipher.decrypt(value).decode("utf-8"))
 
     @staticmethod
@@ -259,6 +344,7 @@ class OAuthStore:
             db.execute(sql, args)
 
     def set_emergency_stop(self, active: bool, reason: str = "") -> None:
+        self._assert_writable()
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute(
@@ -268,11 +354,18 @@ class OAuthStore:
             )
 
     def emergency_stop_state(self) -> dict:
-        with self._db() as db:
-            row = db.execute(
-                "SELECT emergency_stop, reason, updated_at FROM runtime_control WHERE issuer=?",
-                (self.issuer,),
-            ).fetchone()
+        if self._read_only and (self._db_missing or self._storage_error):
+            return {"active": False, "reason": "", "updated_at": None}
+        try:
+            with self._db() as db:
+                if not self._table_exists(db, "runtime_control"):
+                    return {"active": False, "reason": "", "updated_at": None}
+                row = db.execute(
+                    "SELECT emergency_stop, reason, updated_at FROM runtime_control WHERE issuer=?",
+                    (self.issuer,),
+                ).fetchone()
+        except sqlite3.Error:
+            return {"active": False, "reason": "", "updated_at": None}
         if not row:
             return {"active": False, "reason": "", "updated_at": None}
         return {"active": bool(row[0]), "reason": row[1], "updated_at": row[2]}
@@ -288,6 +381,7 @@ class OAuthStore:
         - Resource URL change on the same issuer: wipes tokens, client registrations,
           and execution records completely.
         """
+        self._assert_writable()
         v2_fp = _digest("MCPApp/OAuth/owner/v2\0" + secret)
         v1_fp = _digest("MCPApp/OAuth/owner/v1\0" + secret + "\0" + self.resource_url)
         with self._db() as db:
@@ -332,6 +426,7 @@ class OAuthStore:
             )
 
     def remove_old_quick_tunnels(self) -> None:
+        self._assert_writable()
         hostname = (urlsplit(self.issuer).hostname or "").lower()
         if not hostname.endswith(".trycloudflare.com"):
             return
@@ -381,12 +476,20 @@ class OAuthStore:
         return ""
 
     def count_clients(self) -> int:
-        with self._db() as db:
-            return db.execute(
-                "SELECT count(*) FROM clients WHERE issuer=?", (self.issuer,)
-            ).fetchone()[0]
+        if self._read_only and (self._db_missing or self._storage_error):
+            return 0
+        try:
+            with self._db() as db:
+                if not self._table_exists(db, "clients"):
+                    return 0
+                return db.execute(
+                    "SELECT count(*) FROM clients WHERE issuer=?", (self.issuer,)
+                ).fetchone()[0]
+        except sqlite3.Error:
+            return 0
 
     def save_client(self, client: OAuthClientInformationFull) -> None:
+        self._assert_writable()
         if not client.client_id:
             raise ValueError("Client must have an ID")
         payload = self._encrypt(client.model_dump(mode="json"))
@@ -399,14 +502,24 @@ class OAuthStore:
             )
 
     def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
-        with self._db() as db:
-            record = db.execute(
-                "SELECT encrypted FROM clients WHERE issuer=? AND client_id=?",
-                (self.issuer, client_id),
-            ).fetchone()
-        return OAuthClientInformationFull.model_validate(self._decrypt(record[0])) if record else None
+        if self._read_only and (self._db_missing or self._storage_error or self._cipher is None):
+            return None
+        try:
+            with self._db() as db:
+                if not self._table_exists(db, "clients"):
+                    return None
+                record = db.execute(
+                    "SELECT encrypted FROM clients WHERE issuer=? AND client_id=?",
+                    (self.issuer, client_id),
+                ).fetchone()
+            return OAuthClientInformationFull.model_validate(self._decrypt(record[0])) if record else None
+        except Exception:  # noqa: BLE001
+            if self._read_only:
+                return None
+            raise
 
     def mark_approved(self, client_id: str) -> None:
+        self._assert_writable()
         with self._db() as db:
             db.execute(
                 "UPDATE clients SET approved_at=? WHERE issuer=? AND client_id=?",
@@ -414,25 +527,174 @@ class OAuthStore:
             )
 
     def list_clients(self) -> list[dict]:
-        with self._db() as db:
-            rows = db.execute(
-                """SELECT client_id, encrypted, registered_at, approved_at
-                   FROM clients WHERE issuer=?
-                   ORDER BY approved_at DESC, registered_at DESC""",
-                (self.issuer,),
-            ).fetchall()
-        return [
-            {
+        if self._read_only and (self._db_missing or self._storage_error or self._cipher is None):
+            return []
+        try:
+            with self._db() as db:
+                if not self._table_exists(db, "clients"):
+                    return []
+                rows = db.execute(
+                    """SELECT client_id, encrypted, registered_at, approved_at
+                       FROM clients WHERE issuer=?
+                       ORDER BY approved_at DESC, registered_at DESC""",
+                    (self.issuer,),
+                ).fetchall()
+        except sqlite3.Error:
+            if self._read_only:
+                return []
+            raise
+        out: list[dict] = []
+        for ident, enc, registered, approved in rows:
+            try:
+                cname = self._decrypt(enc).get("client_name") or "Без названия"
+                corrupt = False
+            except Exception:  # noqa: BLE001
+                if not self._read_only:
+                    raise
+                cname = str(ident)
+                corrupt = True
+            item: dict[str, Any] = {
                 "client_id": ident,
-                "client_name": self._decrypt(enc).get("client_name") or "Без названия",
+                "client_name": cname,
                 "registered_at": registered,
                 "approved_at": approved,
             }
-            for ident, enc, registered, approved in rows
-        ]
+            if corrupt:
+                item["corrupt"] = True
+            out.append(item)
+        return out
+
+    def get_client_metadata_safe(self, client_id: str) -> dict[str, Any]:
+        """Return non-secret OAuth registration fields without client_secret or tokens."""
+        if self._db_missing or self._storage_error or self._cipher is None:
+            return {}
+        try:
+            with self._db() as db:
+                if not self._table_exists(db, "clients"):
+                    return {}
+                row = db.execute(
+                    "SELECT encrypted, registered_at, approved_at FROM clients WHERE issuer=? AND client_id=?",
+                    (self.issuer, client_id),
+                ).fetchone()
+        except sqlite3.Error:
+            return {}
+        if not row:
+            return {}
+        try:
+            data = self._decrypt(row[0])
+        except Exception:  # noqa: BLE001
+            return {"client_id": client_id, "corrupt": True, "registered_at": row[1], "approved_at": row[2]}
+        if not isinstance(data, dict):
+            return {"client_id": client_id, "corrupt": True, "registered_at": row[1], "approved_at": row[2]}
+        uris = [str(u) for u in (data.get("redirect_uris") or ()) if str(u).strip()]
+        grants = [str(g) for g in (data.get("grant_types") or ()) if str(g).strip()]
+        return {
+            "client_id": client_id,
+            "client_name": str(data.get("client_name") or client_id),
+            "redirect_uris": uris[:16],
+            "grant_types": grants[:8],
+            "token_endpoint_auth_method": str(data.get("token_endpoint_auth_method") or ""),
+            "registered_at": row[1],
+            "approved_at": row[2],
+            "corrupt": False,
+        }
+
+    def list_issuers(self) -> list[str]:
+        """Return distinct configured OAuth issuers excluding __default__."""
+        if self._read_only and self._db_missing:
+            return []
+        try:
+            with self._db() as db:
+                return sorted(self._collect_issuers_from_db(db))
+        except sqlite3.Error:
+            return []
+
+    def _collect_issuers_from_db(self, db: sqlite3.Connection) -> set[str]:
+        issuers: set[str] = set()
+        for tbl in ("clients", "meta"):
+            if not self._table_exists(db, tbl):
+                continue
+            for (val,) in db.execute(f"SELECT DISTINCT issuer FROM {tbl}").fetchall():
+                clean = str(val or "").strip()
+                if clean and clean != "__default__":
+                    issuers.add(clean)
+        return issuers
+
+    @staticmethod
+    def _empty_token_summary() -> dict[str, Any]:
+        return {
+            "active_access_count": 0,
+            "active_refresh_count": 0,
+            "access_expires_at": None,
+            "refresh_expires_at": None,
+            "scopes": [],
+            "has_mcp_read": False,
+            "resource_mismatch": False,
+            "corrupt_tokens": 0,
+        }
+
+    def _accumulate_token_row(
+        self, entry: dict[str, Any], kind: str, enc: bytes, exp: int, ts_now: int
+    ) -> None:
+        if exp and exp < ts_now:
+            return
+        try:
+            payload = self._decrypt(enc)
+        except Exception:  # noqa: BLE001
+            entry["corrupt_tokens"] += 1
+            return
+        if not isinstance(payload, dict):
+            entry["corrupt_tokens"] += 1
+            return
+        tok_res = str(payload.get("resource") or "").rstrip("/")
+        if tok_res != self.resource_url:
+            entry["resource_mismatch"] = True
+            return
+        scopes = [str(s) for s in (payload.get("scopes") or ()) if isinstance(s, str) and s.strip()]
+        for sc in scopes:
+            if sc not in entry["scopes"]:
+                entry["scopes"].append(sc)
+        if "mcp:read" in scopes:
+            entry["has_mcp_read"] = True
+        self._bump_token_kind(entry, kind, exp)
+
+    @staticmethod
+    def _bump_token_kind(entry: dict[str, Any], kind: str, exp: int) -> None:
+        if kind == "access":
+            entry["active_access_count"] += 1
+            if exp and (entry["access_expires_at"] is None or exp > entry["access_expires_at"]):
+                entry["access_expires_at"] = exp
+        elif kind == "refresh":
+            entry["active_refresh_count"] += 1
+            if exp and (entry["refresh_expires_at"] is None or exp > entry["refresh_expires_at"]):
+                entry["refresh_expires_at"] = exp
+
+    def client_token_summaries(self, *, now: int | None = None) -> dict[str, dict[str, Any]]:
+        """Read-only per-client token state (scopes, expiry, mismatch) without returning secrets."""
+        if self._db_missing or self._storage_error or self._cipher is None:
+            return {}
+        ts_now = int(time.time()) if now is None else int(now)
+        try:
+            with self._db() as db:
+                if not self._table_exists(db, "tokens"):
+                    return {}
+                rows = db.execute(
+                    "SELECT client_id, kind, encrypted, expires_at FROM tokens WHERE issuer=?",
+                    (self.issuer,),
+                ).fetchall()
+        except sqlite3.Error:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for client_id, kind, enc, expires_at in rows:
+            cid = str(client_id or "")
+            if cid:
+                entry = out.setdefault(cid, self._empty_token_summary())
+                self._accumulate_token_row(entry, str(kind), enc, int(expires_at or 0), ts_now)
+        return out
 
     def revoke_client(self, client_id: str) -> bool:
         """Transactionally invalidate all client tokens and its registration."""
+        self._assert_writable()
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             cursor = db.execute(
@@ -448,6 +710,7 @@ class OAuthStore:
         self, prefixes: tuple[str, ...] = ("sched-owner-", "playground-ephemeral-")
     ) -> int:
         """Remove any leftover temporary execution principals (e.g., after an abrupt crash)."""
+        self._assert_writable()
         clean_prefixes = tuple(p for p in prefixes if p)
         if not clean_prefixes:
             return 0
@@ -476,6 +739,7 @@ class OAuthStore:
             return removed
 
     def save_token(self, token: AccessToken | RefreshToken, kind: str, family: str) -> None:
+        self._assert_writable()
         if kind not in ("access", "refresh"):
             raise ValueError("Invalid token type")
         if not isinstance(token.resource, str) or token.resource.rstrip("/") != self.resource_url:
@@ -498,7 +762,13 @@ class OAuthStore:
             )
 
     def get_token(self, raw: str, kind: str):
+        if self._read_only and (self._db_missing or self._storage_error or self._cipher is None):
+            return None
         with self._db() as db:
+            if self._read_only and (
+                not self._table_exists(db, "tokens") or not self._table_exists(db, "clients")
+            ):
+                return None
             record = db.execute(
                 """SELECT encrypted,expires_at,client_id FROM tokens
                    WHERE digest=? AND issuer=? AND kind=?""",
@@ -508,7 +778,8 @@ class OAuthStore:
                 return None
             enc, expiry, client_id = record
             if expiry and expiry < time.time():
-                db.execute("DELETE FROM tokens WHERE digest=?", (_digest(raw),))
+                if not self._read_only:
+                    db.execute("DELETE FROM tokens WHERE digest=?", (_digest(raw),))
                 return None
             active = db.execute(
                 "SELECT 1 FROM clients WHERE issuer=? AND client_id=?",
@@ -524,7 +795,11 @@ class OAuthStore:
         return cls.model_validate(payload)
 
     def family(self, raw: str) -> str | None:
+        if self._read_only and (self._db_missing or self._storage_error):
+            return None
         with self._db() as db:
+            if self._read_only and not self._table_exists(db, "tokens"):
+                return None
             row = db.execute(
                 "SELECT family FROM tokens WHERE digest=? AND issuer=?",
                 (_digest(raw), self.issuer),
@@ -533,6 +808,7 @@ class OAuthStore:
 
     def consume_refresh(self, raw: str, client_id: str) -> str | None:
         """Single-use refresh token rotation across concurrent backend requests."""
+        self._assert_writable()
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
@@ -553,12 +829,14 @@ class OAuthStore:
             return family
 
     def revoke_family(self, family: str) -> None:
+        self._assert_writable()
         with self._db() as db:
             db.execute(
                 "DELETE FROM tokens WHERE issuer=? AND family=?", (self.issuer, family)
             )
 
     def prune_expired(self) -> None:
+        self._assert_writable()
         now = int(time.time())
         with self._db() as db:
             db.execute(

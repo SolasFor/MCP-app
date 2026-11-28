@@ -230,3 +230,125 @@ class LocalAdminClient:
         return self._request_json(
             "POST", f"/api/v1/workspaces/{q_wid}/tasks/{q_cmd}/run", body={}, timeout=timeout
         )
+
+    # ------------------------------------------------------------------ Security Center (N06)
+    def security_snapshot(self, *, client_id: str = "", timeout: float = 5.0) -> dict[str, Any]:
+        suffix = f"?{urllib.parse.urlencode({'client_id': client_id})}" if client_id else ""
+        return self._request_json("GET", f"/api/v1/security/snapshot{suffix}", timeout=timeout)
+
+    def security_events(
+        self,
+        *,
+        client_id: str = "",
+        category: str = "",
+        outcome: str = "",
+        query: str = "",
+        offset: int = 0,
+        limit: int = 50,
+        timeout: float = 5.0,
+    ) -> dict[str, Any]:
+        params = {
+            "client_id": client_id,
+            "category": category,
+            "outcome": outcome,
+            "query": query,
+            "offset": int(offset),
+            "limit": int(limit),
+        }
+        clean = {k: v for k, v in params.items() if v != "" or k in ("offset", "limit")}
+        return self._request_json(
+            "GET", f"/api/v1/security/events?{urllib.parse.urlencode(clean)}", timeout=timeout
+        )
+
+    def security_revoke_client(
+        self, client_id: str, *, reason: str = "", expected_revision: str = "", timeout: float = 10.0
+    ) -> dict[str, Any]:
+        q_cid = urllib.parse.quote(client_id, safe="")
+        return self._request_json(
+            "POST",
+            f"/api/v1/security/clients/{q_cid}/revoke",
+            body={"reason": reason, "expected_revision": expected_revision},
+            timeout=timeout,
+        )
+
+    def security_reset_client_overrides(
+        self, client_id: str, *, expected_revision: str = "", timeout: float = 5.0
+    ) -> dict[str, Any]:
+        q_cid = urllib.parse.quote(client_id, safe="")
+        return self._request_json(
+            "POST",
+            f"/api/v1/security/clients/{q_cid}/reset-overrides",
+            body={"expected_revision": expected_revision},
+            timeout=timeout,
+        )
+
+    def security_set_client_profile(
+        self,
+        client_id: str,
+        *,
+        profile: str,
+        allowlist: dict[str, Any] | None = None,
+        tool_policy: dict[str, Any] | None = None,
+        expected_revision: str = "",
+        timeout: float = 5.0,
+    ) -> dict[str, Any]:
+        q_cid = urllib.parse.quote(client_id, safe="")
+        body: dict[str, Any] = {"profile": profile, "expected_revision": expected_revision}
+        if allowlist is not None:
+            body["allowlist"] = allowlist
+        if tool_policy is not None:
+            body["tool_policy"] = tool_policy
+        return self._request_json("POST", f"/api/v1/security/clients/{q_cid}/profile", body=body, timeout=timeout)
+
+    def security_issue_temp_grant(
+        self,
+        client_id: str,
+        *,
+        duration_minutes: int,
+        profile: str,
+        windows_commands: list[str] | tuple[str, ...] = (),
+        ssh_hosts: list[str] | tuple[str, ...] = (),
+        reason: str = "",
+        expected_revision: str = "",
+        timeout: float = 5.0,
+    ) -> dict[str, Any]:
+        q_cid = urllib.parse.quote(client_id, safe="")
+        return self._request_json(
+            "POST",
+            f"/api/v1/security/clients/{q_cid}/temp-grants",
+            body={
+                "duration_minutes": int(duration_minutes),
+                "profile": profile,
+                "windows_commands": list(windows_commands),
+                "ssh_hosts": list(ssh_hosts),
+                "reason": reason,
+                "expected_revision": expected_revision,
+            },
+            timeout=timeout,
+        )
+
+    def security_revoke_temp_grant(
+        self, grant_id: str, *, expected_revision: str = "", timeout: float = 5.0
+    ) -> dict[str, Any]:
+        q_gid = urllib.parse.quote(grant_id, safe="")
+        suffix = (
+            f"?{urllib.parse.urlencode({'expected_revision': expected_revision})}"
+            if expected_revision
+            else ""
+        )
+        return self._request_json("DELETE", f"/api/v1/security/temp-grants/{q_gid}{suffix}", timeout=timeout)
+
+    def security_set_emergency_stop(
+        self, active: bool, *, reason: str = "", expected_revision: str = "", timeout: float = 5.0
+    ) -> dict[str, Any]:
+        return self._request_json(
+            "POST",
+            "/api/v1/security/emergency-stop",
+            body={"active": bool(active), "reason": reason, "expected_revision": expected_revision},
+            timeout=timeout,
+        )
+
+    def security_update_desktop_policy(
+        self, payload: dict[str, Any], *, timeout: float = 5.0
+    ) -> dict[str, Any]:
+        return self._request_json("POST", "/api/v1/security/desktop-policy", body=payload, timeout=timeout)

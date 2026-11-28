@@ -100,10 +100,13 @@ if __package__:
         AutomationScheduler,
         MetricsRegistry,
         ScheduleSpec,
+        SecurityRevisionConflictError,
         build_admin_app,
         collect_system_snapshot,
         export_redacted_diagnostics,
     )
+    from .security_audit import SecurityAuditStore, default_security_audit_path, sanitize_audit_text
+    from .security_center import SecurityCenterService
     from .tool_registry import (
         DEFAULT_REGISTRY,
         DESKTOP_CONTROL_TOOLS,
@@ -254,10 +257,13 @@ else:
         AutomationScheduler,
         MetricsRegistry,
         ScheduleSpec,
+        SecurityRevisionConflictError,
         build_admin_app,
         collect_system_snapshot,
         export_redacted_diagnostics,
     )
+    from security_audit import SecurityAuditStore, default_security_audit_path, sanitize_audit_text
+    from security_center import SecurityCenterService
     from tool_registry import (
         DEFAULT_REGISTRY,
         DESKTOP_CONTROL_TOOLS,
@@ -367,6 +373,12 @@ EXEC_AUDIT = ExecutionAudit(
     os.environ.get("MCP_EXEC_AUDIT_PATH")
     or Path(AUDIT_LOG).with_name("mcp_execution_audit.jsonl")
 )
+_DEFAULT_LOGS_BASE = Path(os.environ.get("MCP_LOGS_DIR") or default_logs_dir())
+SECURITY_AUDIT = SecurityAuditStore(
+    os.environ.get("MCP_SECURITY_AUDIT_PATH")
+    or (_DEFAULT_LOGS_BASE / "security_events.jsonl"),
+    execution_audit_path=EXEC_AUDIT.path,
+)
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -399,6 +411,7 @@ OWNER_SECRET = _load_owner_secret(SECRET_TOKEN)
 REDACTOR = SecretRedactor()
 REDACTOR.register(SECRET_TOKEN, allow_short=True)
 REDACTOR.register(OWNER_SECRET, allow_short=True)
+SECURITY_AUDIT.redactor = REDACTOR
 _REDACT_FILTER = RedactingLogFilter(REDACTOR)
 logger.addFilter(_REDACT_FILTER)
 for _handler in logging.getLogger().handlers:
@@ -533,6 +546,7 @@ _DESKTOP_DEFAULT_DIR = (
 DESKTOP_POLICY_STORE = DesktopPolicyStore(
     Path(os.environ.get("MCP_DESKTOP_POLICY_PATH") or (_DESKTOP_DEFAULT_DIR / "policy.json"))
 )
+SECURITY_AUDIT.desktop_audit_path = DESKTOP_POLICY_STORE.path.with_name("desktop_policy_audit.jsonl")
 _DESKTOP_BACKEND: DesktopBackend = (
     Win32DesktopBackend() if sys.platform == "win32" else UnavailableDesktopBackend()
 )
@@ -580,6 +594,7 @@ ADMIN_PORT = int(os.environ.get("MCP_ADMIN_PORT", "0") or "0")
 ADMIN_TOKEN = (os.environ.get("MCP_ADMIN_TOKEN") or "").strip() or secrets.token_urlsafe(24)
 _SCHEDULER_POLL_SECONDS = max(0.05, float(os.environ.get("MCP_SCHEDULER_TICK_SECONDS", "1.0") or "1.0"))
 REDACTOR.register(ADMIN_TOKEN)
+_ = default_security_audit_path
 # All remote tools use one server-wide Bearer token at present. Keep privileged
 # tools unregistered unless an administrator explicitly opts in.
 OAUTH_ENABLED = _env_flag("MCP_ENABLE_OAUTH", True)
@@ -691,6 +706,17 @@ class HybridAuthMiddleware:
                             f"MCP Bearer rejected HTTP {status} method={scope.get('method')} path={path}",
                             event_code="mcp_auth_rejected",
                         )
+                        try:
+                            SECURITY_AUDIT.record_event(
+                                category="auth",
+                                event="mcp_auth_rejected",
+                                outcome="denied",
+                                actor="client",
+                                reason=f"MCP Bearer rejected HTTP {status}",
+                                details={"http_status": status},
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
                     elif scope.get("method") not in ("HEAD", "OPTIONS"):
                         logger.info(
                             "MCP запрос без Bearer отклонён HTTP %d ← %s %s",
@@ -817,6 +843,7 @@ oauth_provider = (
         default_profile=DEFAULT_ACCESS_PROFILE,
         transport_secret=SECRET_TOKEN,
         bind_owner=TOKEN_FROM_ENV,
+        security_audit=SECURITY_AUDIT,
     )
     if OAUTH_ENABLED else None
 )
@@ -837,6 +864,14 @@ class _ActiveSessionToolTracker:
     def observe(self, session: Any, principal: Any, allowed_names: frozenset[str]) -> None:
         if session is not None:
             self._sessions[session] = (principal, frozenset(allowed_names))
+
+    def has_recent_session(self, client_id: str) -> bool:
+        if not client_id:
+            return False
+        for _session, (principal, _names) in list(self._sessions.items()):
+            if getattr(principal, "client_id", None) == client_id:
+                return True
+        return False
 
     async def check_and_notify(self) -> None:
         if oauth_provider is None or oauth_execution is None:
@@ -1179,6 +1214,7 @@ mcp = (
                 metrics_registry=METRICS_REGISTRY,
                 desktop_policy_store=DESKTOP_POLICY_STORE,
                 session_tracker=SESSION_TRACKER,
+                security_audit=SECURITY_AUDIT,
             )
         ],
     )
@@ -3304,6 +3340,8 @@ def _authorize_task_spec(client_id: str, spec: TaskSpec) -> str:
         )
         return profile
     if spec.kind == "windows":
+        if client_id != "owner":
+            _live_client_authorizer(client_id, TASK_START)
         max_to = 600 if profile == "full" else 15
         if not (1 <= spec.timeout <= max_to) or (profile != "full" and spec.shell != "cmd"):
             raise PermissionError("Windows task timeout or shell is outside the active profile")
@@ -3312,6 +3350,8 @@ def _authorize_task_spec(client_id: str, spec: TaskSpec) -> str:
         ):
             raise PermissionError("Windows command is not permitted in the active profile")
     else:
+        if client_id != "owner":
+            _live_client_authorizer(client_id, TASK_START)
         max_to = 600 if profile == "full" else 12
         if not (1 <= spec.timeout <= max_to):
             raise PermissionError("SSH task timeout is outside the active profile")
@@ -4339,11 +4379,294 @@ async def _admin_emit_event(event_name: str, payload: dict[str, Any]) -> list[di
     return await AUTOMATION_SCHEDULER.emit_event_async(event_name, payload=payload)
 
 
+class _SecurityAdminController:
+    """Owner-only live Security Center handler for localhost Admin API."""
+
+    def _service(self) -> SecurityCenterService:
+        oauth_path = (
+            oauth_provider.store.path
+            if oauth_provider is not None and oauth_provider.store is not None
+            else Path(os.environ.get("MCP_OAUTH_STORE_PATH") or default_store_path())
+        )
+        return SecurityCenterService(
+            oauth_store_path=oauth_path,
+            oauth_url=RESOURCE_URL,
+            default_profile=DEFAULT_ACCESS_PROFILE,
+            desktop_policy_path=DESKTOP_POLICY_STORE.path,
+            workspaces_path=WORKSPACE_STORE.path,
+            servers_path=MANAGED_SERVERS.store.path,
+            devices_path=REMOTE_STORE.path,
+            extensions_dir=Path(os.environ.get("MCP_EXTENSIONS_DIR") or _EXTENSIONS_DEFAULT_DIR),
+            gateway_path=GATEWAY_STORE.path,
+            gateway_router=GATEWAY_ROUTER,
+            session_tracker=SESSION_TRACKER,
+            audit_store=SECURITY_AUDIT,
+            registry=DEFAULT_REGISTRY,
+            redactor=REDACTOR,
+        )
+
+    def snapshot(self, client_id_filter: str = "") -> dict[str, Any]:
+        return self._service().build_snapshot(
+            online=True,
+            active_provider=os.environ.get("MCP_TRANSPORT_PROVIDER", ""),
+            client_id_filter=client_id_filter.strip(),
+        )
+
+    def events(
+        self,
+        *,
+        client_id: str = "",
+        category: str = "",
+        outcome: str = "",
+        query: str = "",
+        offset: int = 0,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        res = SECURITY_AUDIT.query_events(
+            limit=limit,
+            offset=offset,
+            category=category,
+            client_id=client_id,
+            outcome=outcome,
+            query=query,
+        )
+        return REDACTOR.redact_mapping(res)
+
+    def _require_revision(self, expected_revision: Any) -> None:
+        exp = str(expected_revision or "").strip()
+        if not exp:
+            return
+        current = str(self.snapshot()["policy_revision"])
+        if exp != current:
+            raise SecurityRevisionConflictError("Security policy changed; refresh snapshot and retry.")
+
+    @staticmethod
+    def _require_writable_oauth() -> tuple[Any, Any]:
+        if not OAUTH_ENABLED or oauth_provider is None or oauth_provider.store is None or oauth_execution is None:
+            raise RuntimeError("OAuth store unavailable")
+        return oauth_provider.store, oauth_execution
+
+    def _require_client(self, client_id: str) -> str:
+        cid = str(client_id or "").strip()
+        if not cid or cid in ("owner", "mcp-app-user"):
+            raise PermissionError(f"Invalid target client_id: {client_id!r}")
+        store, _ = self._require_writable_oauth()
+        if not any(str(c.get("client_id")) == cid for c in store.list_clients()):
+            raise KeyError(f"Unknown OAuth client: {cid!r}")
+        return cid
+
+    async def revoke_client(self, client_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        self._require_revision(body.get("expected_revision"))
+        store, approvals = self._require_writable_oauth()
+        cid = self._require_client(client_id)
+        reason = sanitize_audit_text(str(body.get("reason") or "Revoked by owner"), REDACTOR, max_len=160)
+        approvals.revoke_client_temporary_grants(cid)
+        revoked = store.revoke_client(cid)
+        if oauth_provider is not None:
+            oauth_provider.revoke_client_memory(cid)
+        try:
+            DESKTOP_POLICY_STORE.set_client_override(cid, "inherit")
+        except ValueError:
+            pass
+        cancelled = 0
+        for rec in TASK_STORE.list_tasks(owner_client_id=cid, active_only=True, limit=200):
+            try:
+                TASK_MANAGER.cancel(rec.task_id, owner_client_id=cid)
+                cancelled += 1
+            except (KeyError, PermissionError, RuntimeError):
+                pass
+        await GATEWAY_ROUTER.disconnect_client(cid)
+        await SESSION_TRACKER.check_and_notify()
+        SECURITY_AUDIT.record_event(
+            category="revoke",
+            event="client_revoked",
+            outcome="warn",
+            client_id=cid,
+            actor="owner",
+            reason=reason,
+            details={"cancelled_tasks": cancelled},
+        )
+        return {
+            "revoked": bool(revoked),
+            "client_id": cid,
+            "cancelled_tasks": cancelled,
+            "policy_revision": self.snapshot()["policy_revision"],
+        }
+
+    async def reset_client_overrides(self, client_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        self._require_revision(body.get("expected_revision"))
+        _, approvals = self._require_writable_oauth()
+        cid = self._require_client(client_id)
+        approvals.clear_client_profile(cid)
+        approvals.clear_client_allowlist(cid)
+        approvals.clear_client_tool_policy(cid)
+        approvals.revoke_client_temporary_grants(cid)
+        try:
+            DESKTOP_POLICY_STORE.set_client_override(cid, "inherit")
+        except ValueError:
+            pass
+        await SESSION_TRACKER.check_and_notify()
+        SECURITY_AUDIT.record_event(
+            category="policy",
+            event="client_overrides_reset",
+            outcome="ok",
+            client_id=cid,
+            actor="owner",
+            reason="Explicit client overrides reset to global defaults",
+        )
+        return {"reset": True, "client_id": cid, "policy_revision": self.snapshot()["policy_revision"]}
+
+    async def set_client_profile(self, client_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        self._require_revision(body.get("expected_revision"))
+        _, approvals = self._require_writable_oauth()
+        cid = self._require_client(client_id)
+        prof = str(body.get("profile") or "").strip().lower()
+        if prof in ("", "inherit", "default"):
+            approvals.clear_client_profile(cid)
+        else:
+            approvals.set_client_profile(cid, prof)
+        if "allowlist" in body:
+            al = body.get("allowlist")
+            if al is None:
+                approvals.clear_client_allowlist(cid)
+            elif isinstance(al, dict):
+                approvals.set_client_allowlist(
+                    cid,
+                    windows=str(al.get("windows") or ""),
+                    hosts=str(al.get("hosts") or ""),
+                    ssh_commands=str(al.get("ssh_commands") or ""),
+                )
+        if "tool_policy" in body:
+            tp = body.get("tool_policy") or {}
+            if not isinstance(tp, dict):
+                raise ValueError("tool_policy must be an object")
+            approvals.set_client_tool_policy(
+                cid,
+                denied_tools=list(tp.get("denied_tools") or ()),
+                allowed_tools_only=list(tp.get("allowed_tools_only") or ()),
+            )
+        await SESSION_TRACKER.check_and_notify()
+        eff = approvals.profile_for(cid)
+        SECURITY_AUDIT.record_event(
+            category="policy",
+            event="client_policy_updated",
+            outcome="ok",
+            client_id=cid,
+            actor="owner",
+            reason=f"Client profile updated to {eff}",
+            details={"profile": eff},
+        )
+        return {"updated": True, "client_id": cid, "effective_profile": eff, "policy_revision": self.snapshot()["policy_revision"]}
+
+    async def issue_temp_grant(self, client_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        self._require_revision(body.get("expected_revision"))
+        _, approvals = self._require_writable_oauth()
+        cid = self._require_client(client_id)
+        minutes = int(body.get("duration_minutes") or 15)
+        ttl_s = max(60, min(minutes * 60, 86400))
+        prof_raw = str(body.get("profile") or "").strip().lower()
+        profile = prof_raw or None
+        gid = approvals.grant_temporary_access(
+            cid,
+            profile=profile,
+            tool_names=tuple(str(t) for t in (body.get("tool_names") or ())),
+            windows_commands=tuple(str(c) for c in (body.get("windows_commands") or ())),
+            ssh_hosts=tuple(str(h) for h in (body.get("ssh_hosts") or ())),
+            ssh_commands=tuple(str(c) for c in (body.get("ssh_commands") or ())),
+            ttl_seconds=ttl_s,
+            reason=str(body.get("reason") or ""),
+        )
+        await SESSION_TRACKER.check_and_notify()
+        SECURITY_AUDIT.record_event(
+            category="access",
+            event="temp_grant_issued",
+            outcome="warn",
+            client_id=cid,
+            actor="owner",
+            reason=str(body.get("reason") or "Temporary grant issued"),
+            details={"grant_id": gid, "profile": profile or "allowlist"},
+        )
+        return {"grant_id": gid, "client_id": cid, "policy_revision": self.snapshot()["policy_revision"]}
+
+    async def revoke_temp_grant(self, grant_id: str, expected_revision: str = "") -> dict[str, Any]:
+        self._require_revision(expected_revision)
+        _, approvals = self._require_writable_oauth()
+        clean_gid = str(grant_id or "").strip()
+        if not clean_gid:
+            raise ValueError("grant_id is required")
+        removed = approvals.revoke_temporary_grant(clean_gid)
+        if not removed:
+            raise KeyError(f"Unknown temporary grant: {clean_gid!r}")
+        await SESSION_TRACKER.check_and_notify()
+        SECURITY_AUDIT.record_event(
+            category="access",
+            event="temp_grant_revoked",
+            outcome="ok",
+            actor="owner",
+            reason=f"Temporary grant {clean_gid} revoked",
+            details={"grant_id": clean_gid},
+        )
+        return {"revoked": True, "grant_id": clean_gid, "policy_revision": self.snapshot()["policy_revision"]}
+
+    async def set_emergency_stop(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._require_revision(body.get("expected_revision"))
+        store, _ = self._require_writable_oauth()
+        active = bool(body.get("active", True))
+        reason = sanitize_audit_text(str(body.get("reason") or ("Emergency stop" if active else "Cleared")), REDACTOR, max_len=200)
+        store.set_emergency_stop(active, reason=reason)
+        DESKTOP_POLICY_STORE.set_emergency_stop(active, reason=reason)
+        if active:
+            for rec in TASK_STORE.list_tasks(active_only=True, limit=200):
+                try:
+                    TASK_MANAGER.cancel(rec.task_id, owner_client_id=rec.owner_client_id)
+                except (KeyError, PermissionError, RuntimeError):
+                    pass
+        if oauth_provider is not None and active:
+            for cli in store.list_clients():
+                cid = str(cli.get("client_id") or "")
+                if cid:
+                    await GATEWAY_ROUTER.disconnect_client(cid)
+        await SESSION_TRACKER.check_and_notify()
+        SECURITY_AUDIT.record_event(
+            category="emergency",
+            event="emergency_stop_triggered" if active else "emergency_stop_cleared",
+            outcome="warn" if active else "ok",
+            actor="owner",
+            reason=reason,
+            details={"active": active},
+        )
+        return {"active": active, "reason": reason, "policy_revision": self.snapshot()["policy_revision"]}
+
+    async def update_desktop_policy(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._require_revision(body.get("expected_revision"))
+        if "client_id" in body and "client_override" in body:
+            cid = self._require_client(str(body.get("client_id") or ""))
+            override = str(body.get("client_override") or "inherit").strip()
+            updated = DESKTOP_POLICY_STORE.set_client_override(cid, override)
+        else:
+            changes = {
+                key: bool(body[key])
+                for key in ("enabled", "allow_screen_capture", "allow_input_control", "allow_secret_typing")
+                if key in body
+            }
+            updated = DESKTOP_POLICY_STORE.update(**changes) if changes else DESKTOP_POLICY_STORE.load()
+        await SESSION_TRACKER.check_and_notify()
+        SECURITY_AUDIT.record_event(
+            category="desktop",
+            event="desktop_policy_updated",
+            outcome="ok",
+            actor="owner",
+            reason="Computer Use policy updated via Security Center",
+        )
+        return {"desktop": updated.to_dict(), "policy_revision": self.snapshot()["policy_revision"]}
+
+
 def build_local_admin_app(*, read_only_token: str = ""):
     """Strictly separate localhost-only Admin REST API (never mounted on public tunnels)."""
     tokens: dict[str, frozenset[str]] = {ADMIN_TOKEN: frozenset({"admin:read", "admin:write"})}
     if read_only_token.strip():
         tokens[read_only_token.strip()] = frozenset({"admin:read"})
+    sec_ctrl = _SecurityAdminController()
 
     def _snapshot() -> dict[str, Any]:
         clients = oauth_provider.store.list_clients() if oauth_provider is not None else []
@@ -4398,6 +4721,15 @@ def build_local_admin_app(*, read_only_token: str = ""):
         workspace_run_task_fn=lambda wid, cname: WORKSPACE_MANAGER.run_workspace_task(
             wid, cname, client_id="owner"
         ),
+        security_snapshot_fn=sec_ctrl.snapshot,
+        security_events_fn=sec_ctrl.events,
+        security_revoke_client_fn=sec_ctrl.revoke_client,
+        security_reset_client_fn=sec_ctrl.reset_client_overrides,
+        security_set_client_profile_fn=sec_ctrl.set_client_profile,
+        security_issue_temp_grant_fn=sec_ctrl.issue_temp_grant,
+        security_revoke_temp_grant_fn=sec_ctrl.revoke_temp_grant,
+        security_emergency_stop_fn=sec_ctrl.set_emergency_stop,
+        security_desktop_policy_fn=sec_ctrl.update_desktop_policy,
     )
 
 

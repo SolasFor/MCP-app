@@ -1,7 +1,7 @@
 """Stage 11 Automation, Monitoring, Backup/Restore, Staged Updater, and Admin REST API."""
 from __future__ import annotations
 
-from backend.automation.admin_api import build_admin_app
+from backend.automation.admin_api import SecurityRevisionConflictError, build_admin_app
 from backend.automation.backup_updater import (
     BACKUP_SCHEMA_VERSION,
     BackupManager,
@@ -31,6 +31,7 @@ __all__ = [
     "MetricsRegistry",
     "ScheduleRunRecord",
     "ScheduleSpec",
+    "SecurityRevisionConflictError",
     "StagedUpdater",
     "UpdateCandidate",
     "build_admin_app",

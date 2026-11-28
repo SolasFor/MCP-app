@@ -82,6 +82,13 @@ async def _read_json_object(request: Request) -> dict[str, Any]:
     return parsed
 
 
+_LOOPBACK_HOSTS = _ALLOWED_HOSTS
+
+
+class SecurityRevisionConflictError(ValueError):
+    """Raised when optimistic-concurrency policy_revision check fails (HTTP 409)."""
+
+
 class _AdminEndpoints:
     """Endpoint methods extracted from factory closure to keep handler complexity low."""
 
@@ -108,6 +115,15 @@ class _AdminEndpoints:
         server_metrics_fn: Callable[[str], dict[str, Any]] | None = None,
         server_autostart_fn: Callable[[], list[dict[str, Any]]] | None = None,
         workspace_run_task_fn: Callable[[str, str], Any] | None = None,
+        security_snapshot_fn: Callable[[str], dict[str, Any]] | None = None,
+        security_events_fn: Callable[..., dict[str, Any]] | None = None,
+        security_revoke_client_fn: Callable[[str, dict[str, Any]], Any] | None = None,
+        security_reset_client_fn: Callable[[str, dict[str, Any]], Any] | None = None,
+        security_set_client_profile_fn: Callable[[str, dict[str, Any]], Any] | None = None,
+        security_issue_temp_grant_fn: Callable[[str, dict[str, Any]], Any] | None = None,
+        security_revoke_temp_grant_fn: Callable[[str, str], Any] | None = None,
+        security_emergency_stop_fn: Callable[[dict[str, Any]], Any] | None = None,
+        security_desktop_policy_fn: Callable[[dict[str, Any]], Any] | None = None,
     ) -> None:
         self._tokens = admin_tokens
         self._snapshot = snapshot_provider
@@ -129,6 +145,15 @@ class _AdminEndpoints:
         self._srv_metrics = server_metrics_fn
         self._srv_autostart = server_autostart_fn
         self._ws_run_task = workspace_run_task_fn
+        self._sec_snapshot = security_snapshot_fn
+        self._sec_events = security_events_fn
+        self._sec_revoke_client = security_revoke_client_fn
+        self._sec_reset_client = security_reset_client_fn
+        self._sec_set_profile = security_set_client_profile_fn
+        self._sec_issue_grant = security_issue_temp_grant_fn
+        self._sec_revoke_grant = security_revoke_temp_grant_fn
+        self._sec_emergency_stop = security_emergency_stop_fn
+        self._sec_desktop_policy = security_desktop_policy_fn
 
     def _deny(self, request: Request, scope: str) -> Response | None:
         return _authorize_request(request, self._tokens, scope)
@@ -237,6 +262,8 @@ class _AdminEndpoints:
 
     @staticmethod
     def _error_response(exc: BaseException) -> Response:
+        if isinstance(exc, SecurityRevisionConflictError):
+            return JSONResponse({"error": str(exc)}, status_code=409)
         if isinstance(exc, PermissionError):
             return JSONResponse({"error": str(exc)}, status_code=403)
         if isinstance(exc, KeyError):
@@ -388,6 +415,90 @@ class _AdminEndpoints:
         except Exception as exc:  # noqa: BLE001
             return self._error_response(exc)
 
+    async def _run_security_read(
+        self, request: Request, handler: Callable[..., Any] | None, *args: Any, **kwargs: Any
+    ) -> Response:
+        denied = self._deny(request, "admin:read")
+        if denied is not None:
+            return denied
+        if handler is None:
+            return JSONResponse({"error": "Security Center endpoint not configured"}, status_code=501)
+        try:
+            res = await _maybe_await(handler(*args, **kwargs))
+            return JSONResponse(res)
+        except Exception as exc:  # noqa: BLE001
+            return self._error_response(exc)
+
+    async def _run_security_post(
+        self, request: Request, handler: Callable[..., Any] | None, *, pass_client: bool = False
+    ) -> Response:
+        denied = self._deny(request, "admin:write")
+        if denied is not None:
+            return denied
+        if handler is None:
+            return JSONResponse({"error": "Security Center endpoint not configured"}, status_code=501)
+        try:
+            body = await _read_json_object(request)
+            res = (
+                await _maybe_await(handler(request.path_params["client_id"], body))
+                if pass_client
+                else await _maybe_await(handler(body))
+            )
+            return JSONResponse(res)
+        except Exception as exc:  # noqa: BLE001
+            return self._error_response(exc)
+
+    async def security_snapshot(self, request: Request) -> Response:
+        cid = str(request.query_params.get("client_id") or "").strip()
+        return await self._run_security_read(request, self._sec_snapshot, cid)
+
+    async def security_events(self, request: Request) -> Response:
+        qp = request.query_params
+        return await self._run_security_read(
+            request,
+            self._sec_events,
+            client_id=str(qp.get("client_id") or "").strip(),
+            category=str(qp.get("category") or "").strip(),
+            outcome=str(qp.get("outcome") or "").strip(),
+            query=str(qp.get("query") or "").strip(),
+            offset=int(qp.get("offset", "0") or "0"),
+            limit=int(qp.get("limit", "50") or "50"),
+        )
+
+    async def security_revoke_client(self, request: Request) -> Response:
+        return await self._run_security_post(request, self._sec_revoke_client, pass_client=True)
+
+    async def security_reset_client(self, request: Request) -> Response:
+        return await self._run_security_post(request, self._sec_reset_client, pass_client=True)
+
+    async def security_set_client_profile(self, request: Request) -> Response:
+        return await self._run_security_post(request, self._sec_set_profile, pass_client=True)
+
+    async def security_issue_temp_grant(self, request: Request) -> Response:
+        return await self._run_security_post(request, self._sec_issue_grant, pass_client=True)
+
+    async def security_revoke_temp_grant(self, request: Request) -> Response:
+        denied = self._deny(request, "admin:write")
+        if denied is not None:
+            return denied
+        if self._sec_revoke_grant is None:
+            return JSONResponse({"error": "Security Center endpoint not configured"}, status_code=501)
+        try:
+            body = await _read_json_object(request)
+            exp_rev = str(
+                request.query_params.get("expected_revision") or body.get("expected_revision") or ""
+            ).strip()
+            res = await _maybe_await(self._sec_revoke_grant(request.path_params["grant_id"], exp_rev))
+            return JSONResponse(res)
+        except Exception as exc:  # noqa: BLE001
+            return self._error_response(exc)
+
+    async def security_emergency_stop(self, request: Request) -> Response:
+        return await self._run_security_post(request, self._sec_emergency_stop, pass_client=False)
+
+    async def security_desktop_policy(self, request: Request) -> Response:
+        return await self._run_security_post(request, self._sec_desktop_policy, pass_client=False)
+
 
 def build_admin_app(
     *,
@@ -411,6 +522,15 @@ def build_admin_app(
     server_metrics_fn: Callable[[str], dict[str, Any]] | None = None,
     server_autostart_fn: Callable[[], list[dict[str, Any]]] | None = None,
     workspace_run_task_fn: Callable[[str, str], Any] | None = None,
+    security_snapshot_fn: Callable[[str], dict[str, Any]] | None = None,
+    security_events_fn: Callable[..., dict[str, Any]] | None = None,
+    security_revoke_client_fn: Callable[[str, dict[str, Any]], Any] | None = None,
+    security_reset_client_fn: Callable[[str, dict[str, Any]], Any] | None = None,
+    security_set_client_profile_fn: Callable[[str, dict[str, Any]], Any] | None = None,
+    security_issue_temp_grant_fn: Callable[[str, dict[str, Any]], Any] | None = None,
+    security_revoke_temp_grant_fn: Callable[[str, str], Any] | None = None,
+    security_emergency_stop_fn: Callable[[dict[str, Any]], Any] | None = None,
+    security_desktop_policy_fn: Callable[[dict[str, Any]], Any] | None = None,
 ) -> Starlette:
     """Create Starlette app enforcing loopback Host, no tunnel headers, and scoped bearer auth."""
     ep = _AdminEndpoints(
@@ -434,6 +554,15 @@ def build_admin_app(
         server_metrics_fn=server_metrics_fn,
         server_autostart_fn=server_autostart_fn,
         workspace_run_task_fn=workspace_run_task_fn,
+        security_snapshot_fn=security_snapshot_fn,
+        security_events_fn=security_events_fn,
+        security_revoke_client_fn=security_revoke_client_fn,
+        security_reset_client_fn=security_reset_client_fn,
+        security_set_client_profile_fn=security_set_client_profile_fn,
+        security_issue_temp_grant_fn=security_issue_temp_grant_fn,
+        security_revoke_temp_grant_fn=security_revoke_temp_grant_fn,
+        security_emergency_stop_fn=security_emergency_stop_fn,
+        security_desktop_policy_fn=security_desktop_policy_fn,
     )
     routes = [
         Route("/api/v1/monitoring", ep.get_monitoring, methods=["GET"]),
@@ -455,5 +584,14 @@ def build_admin_app(
         Route("/api/v1/servers/{server_name}/logs", ep.server_logs, methods=["GET"]),
         Route("/api/v1/servers/{server_name}/metrics", ep.server_metrics, methods=["GET"]),
         Route("/api/v1/workspaces/{workspace_id}/tasks/{command_name}/run", ep.run_workspace_task, methods=["POST"]),
+        Route("/api/v1/security/snapshot", ep.security_snapshot, methods=["GET"]),
+        Route("/api/v1/security/events", ep.security_events, methods=["GET"]),
+        Route("/api/v1/security/clients/{client_id}/revoke", ep.security_revoke_client, methods=["POST"]),
+        Route("/api/v1/security/clients/{client_id}/reset-overrides", ep.security_reset_client, methods=["POST"]),
+        Route("/api/v1/security/clients/{client_id}/profile", ep.security_set_client_profile, methods=["POST"]),
+        Route("/api/v1/security/clients/{client_id}/temp-grants", ep.security_issue_temp_grant, methods=["POST"]),
+        Route("/api/v1/security/temp-grants/{grant_id}", ep.security_revoke_temp_grant, methods=["DELETE"]),
+        Route("/api/v1/security/emergency-stop", ep.security_emergency_stop, methods=["POST"]),
+        Route("/api/v1/security/desktop-policy", ep.security_desktop_policy, methods=["POST"]),
     ]
     return Starlette(routes=routes)

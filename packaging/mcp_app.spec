@@ -38,6 +38,8 @@ hiddenimports = [
     "backend.process_runner",
     "backend.output_stream",
     "backend.tool_registry",
+    "backend.security_audit",
+    "backend.security_center",
     "app.backend_entry",
     "app.selftest",
     "app.platform",

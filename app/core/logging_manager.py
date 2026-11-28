@@ -72,6 +72,7 @@ DEFAULT_LEVEL = "INFO"
 _PROTECTED_AUDIT_NAMES = frozenset({
     "mcp_execution_audit.jsonl",
     "desktop_policy_audit.jsonl",
+    "security_events.jsonl",
 })
 
 _LEVEL_MAP_STD = {

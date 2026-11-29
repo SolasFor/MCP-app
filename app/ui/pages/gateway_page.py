@@ -1,10 +1,12 @@
-"""MCP Gateway page: automated server onboarding wizard, upstream health, schemas & context menus."""
+"""MCP Gateway page: automated server onboarding wizard, upstream health, schemas & Playground."""
 from __future__ import annotations
 
 import asyncio
 import json
 import shlex
+import time
 from pathlib import Path
+from typing import Any, Callable
 
 from PyQt6.QtCore import QPoint, Qt, pyqtSignal
 from PyQt6.QtGui import QGuiApplication
@@ -17,6 +19,7 @@ from PyQt6.QtWidgets import (
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
+    QLabel,
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
@@ -28,9 +31,10 @@ from PyQt6.QtWidgets import (
 from app.core.redaction import SecretRedactor
 from app.paths import user_data_dir
 from app.ui import tokens
+from app.ui.automation_tools import run_local_playground_call
 from app.ui.components.cards import EmptyState, SectionHeader
-from app.ui.components.management_layout import ManagementTabs, management_list, management_split, management_toolbar
 from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, make_toolbar_menu_button
+from app.ui.components.management_layout import ManagementTabs, management_list, management_split, management_toolbar
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.safe_spin import SafeDoubleSpinBox
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
@@ -38,6 +42,7 @@ from app.ui.components.table import DataTable
 from app.ui.gateway_add_wizard import AddMcpServerWizard
 from app.ui.i18n import tr
 from app.ui.pages.base import PageScaffold
+from backend.automation.monitoring import MetricsRegistry
 from backend.gateway.models import (
     AUTH_BEARER,
     AUTH_HEADERS,
@@ -54,6 +59,7 @@ from backend.gateway.models import (
 )
 from backend.gateway.router import GatewayRouter
 from backend.gateway.store import GatewayConfigStore, solidworks_mcp_template
+from backend.tool_registry import DEFAULT_REGISTRY
 
 
 def _parse_kv_lines(raw: str, sep: str = "=") -> dict[str, str]:
@@ -328,7 +334,7 @@ class GatewayImportPreviewDialog(SilentDialog):
 
 
 class GatewayPage(PageScaffold):
-    """Universal MCP Gateway manager page."""
+    """Universal MCP Gateway manager page with compact MCP Playground inspector tab."""
 
     config_changed = pyqtSignal()
     status_message = pyqtSignal(str, str)
@@ -337,11 +343,19 @@ class GatewayPage(PageScaffold):
         self,
         *,
         config_path: Path | None = None,
+        config_root: Path | None = None,
+        redactor: SecretRedactor | None = None,
+        playground_runner: Callable[[str, dict[str, Any], str], dict[str, Any]] | None = None,
+        metrics_registry: MetricsRegistry | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(scroll=False, parent=parent)
         self.content.setSpacing(10)
         self._config_path = config_path or (user_data_dir() / "gateway" / "servers.json")
+        self._config_root = Path(config_root) if config_root else self._config_path.parent.parent
+        self._redactor = redactor or SecretRedactor()
+        self._playground_runner = playground_runner
+        self._metrics = metrics_registry or MetricsRegistry()
         self.store = GatewayConfigStore(self._config_path)
         self._statuses: dict[str, GatewayServerStatus] = {}
         self._catalog_by_server: dict[str, list[UpstreamToolEntry]] = {}
@@ -371,9 +385,15 @@ class GatewayPage(PageScaffold):
         self.empty_state.cta_button.clicked.connect(self._open_add_wizard)
         list_panel = management_list(self.table_card, self.empty_state)
 
-        # Details splitter: Tools/Schemas on left, Logs/Health on right
         self.detail_tabs = ManagementTabs()
+        self._build_detail_tabs()
+        self.content.addWidget(management_split(list_panel, self.detail_tabs), 1)
 
+        self.retranslate()
+        self.apply_theme()
+        self.reload()
+
+    def _build_detail_tabs(self) -> None:
         tools_pane = QWidget()
         tools_lay = QVBoxLayout(tools_pane)
         tools_lay.setContentsMargins(10, 10, 10, 10)
@@ -400,10 +420,52 @@ class GatewayPage(PageScaffold):
         self.logs_view.setReadOnly(True)
         logs_lay.addWidget(self.logs_view, 1)
         self.detail_tabs.add_section(logs_pane, "gateway.details.logs_title", self.logs_header)
-        self.content.addWidget(management_split(list_panel, self.detail_tabs), 1)
 
-        self.retranslate()
-        self.reload()
+        pg_pane = QWidget()
+        pg_lay = QVBoxLayout(pg_pane)
+        pg_lay.setContentsMargins(10, 8, 10, 8)
+        pg_lay.setSpacing(6)
+        self.playground_header = SectionHeader()
+        pg_lay.addWidget(self.playground_header)
+
+        self._live_warn_lbl = QLabel()
+        self._live_warn_lbl.setObjectName("Error")
+        self._live_warn_lbl.setWordWrap(True)
+        pg_lay.addWidget(self._live_warn_lbl)
+
+        pg_row = QHBoxLayout()
+        pg_row.setSpacing(6)
+        self.playground_profile = SafeComboBox()
+        for prof in ("safe", "allowlist", "full"):
+            self.playground_profile.addItem(prof, prof)
+        self.playground_tool = SafeComboBox()
+        for tname in sorted(DEFAULT_REGISTRY.registered_names()):
+            self.playground_tool.addItem(tname, tname)
+        self.playground_tool.currentIndexChanged.connect(self._update_playground_hint)
+        self.playground_run_btn = self._make_btn(lambda: self.run_playground(), obj="Accent")
+        pg_row.addWidget(self.playground_profile)
+        pg_row.addWidget(self.playground_tool, 1)
+        pg_row.addWidget(self.playground_run_btn)
+        pg_lay.addLayout(pg_row)
+
+        self.playground_hint = QLabel()
+        self.playground_hint.setObjectName("Hint")
+        self.playground_hint.setWordWrap(True)
+        pg_lay.addWidget(self.playground_hint)
+
+        self.playground_args = QPlainTextEdit("{}")
+        self.playground_args.setObjectName("ConsoleLog")
+        self.playground_args.setFixedHeight(44)
+        pg_lay.addWidget(self.playground_args)
+
+        self.playground_output = QPlainTextEdit()
+        self.playground_output.setObjectName("ConsoleLog")
+        self.playground_output.setReadOnly(True)
+        pg_lay.addWidget(self.playground_output, 1)
+        self.detail_tabs.add_section(
+            pg_pane, "automation.tab.playground", self.playground_header, controls=True
+        )
+        self._update_playground_hint()
 
     def _make_btn(self, slot, obj: str | None = None) -> QPushButton:  # noqa: ANN001
         btn = QPushButton()
@@ -411,6 +473,9 @@ class GatewayPage(PageScaffold):
             btn.setObjectName(obj)
         btn.clicked.connect(slot)
         return btn
+
+    def focus_playground(self) -> None:
+        self.detail_tabs.setCurrentIndex(2)
 
     def _selected_server_id(self) -> str | None:
         row = self.server_table.currentRow()
@@ -445,6 +510,13 @@ class GatewayPage(PageScaffold):
                 label=tr("gateway.wizard.mode.manual"),
                 icon_name="edit",
                 callback=self._open_add_dialog,
+            ),
+            MenuActionSpec(
+                key="playground",
+                label=tr("automation.tab.playground"),
+                icon_name="terminal",
+                separator_before=True,
+                callback=self.focus_playground,
             ),
             MenuActionSpec(
                 key="export",
@@ -502,6 +574,60 @@ class GatewayPage(PageScaffold):
                 callback=lambda s=sid: self._delete_server(s),
             ),
         ]
+
+    def _update_playground_hint(self) -> None:
+        tname = str(self.playground_tool.currentData() or "server_info")
+        spec = DEFAULT_REGISTRY._specs.get(tname)
+        if spec is None:
+            self.playground_hint.setText("")
+            return
+        self.playground_hint.setText(
+            f"category={spec.category} | min_profile={spec.min_profile} | requires_execution={spec.requires_execution}"
+        )
+
+    def _resolve_playground_args(self, arguments: dict[str, Any] | None) -> dict[str, Any]:
+        if arguments is not None:
+            return dict(arguments)
+        parsed = json.loads(self.playground_args.toPlainText().strip() or "{}")
+        if not isinstance(parsed, dict):
+            raise ValueError("Playground arguments JSON must be an object")
+        return parsed
+
+    def run_playground(
+        self,
+        *,
+        tool_name: str | None = None,
+        arguments: dict[str, Any] | None = None,
+        profile: str | None = None,
+    ) -> dict[str, Any]:
+        tname = tool_name or str(self.playground_tool.currentData() or "server_info")
+        prof = profile or str(self.playground_profile.currentData() or "safe")
+        t0 = time.monotonic()
+        try:
+            args_dict = self._resolve_playground_args(arguments)
+        except Exception as exc:  # noqa: BLE001
+            self._metrics.record_call(tname, (time.monotonic() - t0) * 1000.0, error=True)
+            err_res = {"allowed": False, "live_execution": True, "error": str(exc)}
+            self.playground_output.setPlainText(
+                self._redactor.redact_text(json.dumps(err_res, indent=2, ensure_ascii=False))
+            )
+            return err_res
+
+        res = self._invoke_playground_runner(tname, args_dict, prof)
+        is_err = (not bool(res.get("allowed", False))) or bool(res.get("is_error", False))
+        self._metrics.record_call(tname, (time.monotonic() - t0) * 1000.0, error=is_err)
+        rendered = json.dumps(res, indent=2, ensure_ascii=False, default=str)
+        self.playground_output.setPlainText(self._redactor.redact_text(rendered))
+        return res
+
+    def _invoke_playground_runner(
+        self, tool_name: str, args_dict: dict[str, Any], profile: str
+    ) -> dict[str, Any]:
+        if self._playground_runner is not None:
+            return self._playground_runner(tool_name, args_dict, profile)
+        return run_local_playground_call(
+            tool_name, args_dict, profile, config_root=self._config_root, redactor=self._redactor
+        )
 
     def reload(self) -> None:
         self.store.load()
@@ -801,6 +927,10 @@ class GatewayPage(PageScaffold):
         )
         self.tools_header.set_texts(tr("gateway.details.tools_title"))
         self.logs_header.set_texts(tr("gateway.details.logs_title"))
+        self.playground_header.set_texts(tr("automation.tab.playground"))
+        self._live_warn_lbl.setText(tr("automation.playground.live_warning"))
+        self.playground_run_btn.setText(tr("automation.playground.run"))
+        self.playground_output.setPlaceholderText(tr("automation.playground.output_title"))
         self.tools_table.setHorizontalHeaderLabels(
             [
                 tr("gateway.tools.col.name"),
@@ -814,5 +944,5 @@ class GatewayPage(PageScaffold):
     def apply_theme(self) -> None:
         self.empty_state.apply_theme()
         mono = tokens.FONT_MONO
-        for view in (self.schema_view, self.logs_view):
+        for view in (self.schema_view, self.logs_view, self.playground_args, self.playground_output):
             view.setStyleSheet(f"font-family: {mono}; font-size: 11px;")

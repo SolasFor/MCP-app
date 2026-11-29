@@ -28,7 +28,8 @@
   - `app/ui/theme.py` — `ThemeManager`, генерация `@1x/@2x` SVG/QPainter переключателей и QSS.
   - `app/ui/i18n.py` — живая локализация **RU / EN** с контролем паритета ключей.
   - `app/ui/components/` — `Sidebar`, `CommandPaletteDialog`, `DataTable`, `LogViewerWidget`, `ToastManager`, `Card`, `Badge`, `EmptyState`, `ErrorBanner`.
-  - `app/ui/pages/` — модульные страницы **12 основных разделов** (`HomePage`, `ConnectionsPage`, `ClientsPage`, `GatewayPage`, `TasksPage`, единый `WorkspacesPage` с привязанными/непривязанными серверами, `ExtensionsPage`, `DevicesPage`, `SecurityPage`, `LogsPage`, `SettingsPage`, `AutomationPage`).
+  - `app/ui/pages/` — модульные страницы **11 основных разделов** (`HomePage`, `ConnectionsPage`, `ClientsPage`, `GatewayPage` с вкладкой `MCP Playground`, `TasksPage` с очередью и расписаниями, единый `WorkspacesPage` с привязанными/непривязанными серверами, `ExtensionsPage`, `DevicesPage`, `SecurityPage`, `LogsPage` с мониторингом/аудитом и экспортом redacted diagnostics, `SettingsPage` с секциями обновлений и резервных копий).
+  - `app/ui/update_controller.py` — единый контроллер `UpdateUiController` (`UpdateManager`, фоновый startup auto-check, отмена загрузки и корректный `shutdown()`).
 
 ## Горячие клавиши и доступность
 

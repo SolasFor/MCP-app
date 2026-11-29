@@ -23,7 +23,7 @@ from PyQt6.QtWidgets import QApplication
 from starlette.testclient import TestClient
 
 from app.core.redaction import SecretRedactor
-from app.ui.pages.automation_page import AutomationPage
+from app.ui.pages.tasks_page import TasksPage
 from backend.automation.scheduler import AutomationScheduler, ScheduleSpec
 from backend.gateway.models import GatewayServerStatus, UpstreamServerProfile, UpstreamToolEntry
 
@@ -125,9 +125,11 @@ class AutomationSchedulerLifecycleTests(unittest.TestCase):
             cfg = Path(tmp) / "cfg"
             cfg.mkdir()
             toasts: list[tuple[str, str]] = []
-            page = AutomationPage(
+            page = TasksPage(
+                db_path=cfg / "tasks.sqlite3",
+                spool_dir=cfg / "spool",
+                artifacts_dir=cfg / "artifacts",
                 automation_dir=cfg / "automation",
-                config_root=cfg,
                 redactor=SecretRedactor(),
                 admin_client_provider=lambda: None,
                 backend_running_checker=lambda: False,
@@ -200,9 +202,11 @@ class AutomationSchedulerLifecycleTests(unittest.TestCase):
                 while time.monotonic() < deadline and not server.started:
                     time.sleep(0.05)
 
-                page = AutomationPage(
+                page = TasksPage(
+                    db_path=cfg / "tasks.sqlite3",
+                    spool_dir=cfg / "spool",
+                    artifacts_dir=cfg / "artifacts",
                     automation_dir=tpath / "other_ui_dir",
-                    config_root=cfg,
                     redactor=SecretRedactor(),
                     admin_client_provider=lambda: client,
                     backend_running_checker=lambda: True,
@@ -566,9 +570,11 @@ class AutomationSchedulerLifecycleTests(unittest.TestCase):
                     time.sleep(0.05)
 
                 client = LocalAdminClient(port=port, token=admin_token)
-                page = AutomationPage(
+                page = TasksPage(
+                    db_path=cfg / "tasks.sqlite3",
+                    spool_dir=cfg / "spool",
+                    artifacts_dir=cfg / "artifacts",
                     automation_dir=cfg / "auto",
-                    config_root=cfg,
                     redactor=SecretRedactor(),
                     admin_client_provider=lambda: client,
                     backend_running_checker=lambda: True,

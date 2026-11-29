@@ -11,8 +11,8 @@
 | N04 | Мастер добавления Workspaces | N03 | MERGED (PR #40, bebf7ea; независимые 22/22 N04 tests и venv drift regression) |
 | N05 | Мастер SSH-подключения устройств | N01 | MERGED (PR #41, 759d44e; независимые 32 PASS, 1 SKIPPED N05/N03) |
 | N06 | Центр безопасности | N01 | MERGED (PR #42, 34a9f0f; независимые 15/15 N06 tests) |
-| N06A | Аудит готовых технологий | N06 | VERIFIED (сравнительный read-only аудит по закреплённым ревизиям завершён, 0 новых зависимостей и 0 PORT-заимствований; ожидает независимой приёмки ChatGPT и владельца перед N06B) |
-| N06B | Убрать вкладку автоматизации; бэкапы и обновления в настройки | N06A | TODO |
+| N06A | Аудит готовых технологий | N06 | VERIFIED (сравнительный read-only аудит по закреплённым ревизиям завершён, приняты уточнения по Tenacity/Windows-MCP/MPL-2.0/SHA-256 и блокер GPL/LGPL) |
+| N06B | Убрать вкладку автоматизации; бэкапы и обновления в настройки | N06A | VERIFIED (реализовано на `feat/n06b-navigation-simplification`; ожидает независимой приёмки ChatGPT и владельца перед N07) |
 | N07 | Восстановление соединений | N01, N06A, N06B | TODO |
 | N08 | Мониторинг и главная страница | N06, N07 | TODO |
 | N09 | Gateway: удобство и права инструментов | N06 | TODO |
@@ -53,7 +53,7 @@ N06A: завершить read-only сравнительный аудит по do
 Windows/Linux: capability-based OS detection, реальные метрики/службы для соответствующей ОС, read/write SFTP с canonical path, symlink/root/quota проверками и fail-closed для неизвестных платформ, безопасное подтверждение mutating операций через права. Не обещать удалённый GUI Computer Use. Расширения: версии/категории/метаданные, trusted provenance, проверка подписей или pin, права, update/rollback; отдельный процесс не OS sandbox. Автоматизация: визуальный редактор графа/последовательностей, проверка циклов/типов, условия, bounded retries, отмена, журнал, актуальная авторизация каждого шага. Не запускать неизвестные side effects из шаблонов.
 
 ### N13. Выпуск
-Полная CI-матрица, security audit, UI RU/EN Dark/Light/System и DPI, реальные smoke tests с отдельными тестовыми профилями, Windows setup upgrade/uninstall, signed updater positive/negative/rollback tests, SBOM + SHA256SUMS, README/changelog/release notes. Не менять gate или подделывать результаты. Релиз только с отдельного разрешения.
+Полная CI-матрица, security audit, UI RU/EN Dark/Light/System и DPI, реальные smoke tests с отдельными тестовыми профилями, Windows setup upgrade/uninstall, signed updater positive/negative/rollback tests, SBOM + SHA256SUMS, проверка GPL/LGPL compliance и согласованной с владельцем корневой лицензии (`PyQt6` GPL-3.0-only, `PyQt6-Qt6` LGPL v3, `paramiko` LGPL-2.1), README/changelog/release notes. Не менять gate или подделывать результаты. Релиз только с отдельного разрешения.
 
 ## Не входит в scope
 Новые функции резервного копирования не нужны. Существующий BackupManager сохраняется без расширения; техническая копия файлов для безопасной миграции/rollback обновления не является новой функцией бэкапа. Не переписывать стек, не добавлять платные сервисы, не запускать релиз или внешние изменения без разрешения. Общие критерии: docs/acceptance-criteria.md.

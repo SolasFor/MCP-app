@@ -1,14 +1,20 @@
-"""Settings page: flat hairline sections with SettingRow controls."""
+"""Settings page: flat hairline sections including Updates and Backups/Restore."""
 from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Callable
 
 from PyQt6.QtCore import Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QButtonGroup,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QSizePolicy,
     QWidget,
@@ -18,14 +24,20 @@ from app import __version__
 from app.config import LOG_LEVEL_NAMES, Settings
 from app.core import autostart
 from app.core.logging_manager import get_logging_manager
-from app.paths import user_data_dir
-from app.ui import theme
-from app.ui.components.cards import Divider, Section, SettingRow
+from app.core.redaction import SecretRedactor
+from app.paths import automation_dir_path, user_data_dir
+from app.ui import theme, tokens
+from app.ui.components.cards import Divider, FlowLayout, Section, SettingRow
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.safe_spin import SafeSpinBox
+from app.ui.components.silent_dialog import SilentMessageBox
 from app.ui.components.toggle_switch import ToggleSwitch
 from app.ui.i18n import LANG_EN, LANG_RU, tr
 from app.ui.pages.base import PageScaffold
+from app.ui.update_controller import UpdateUiController
+from app.updater.manager import UpdateCheckSnapshot, UpdateManager
+from app.updater.models import UpdateBlockReason, UpdateState
+from backend.automation.backup_updater import BackupManager
 
 
 class SettingsPage(PageScaffold):
@@ -37,19 +49,79 @@ class SettingsPage(PageScaffold):
     minimize_toggled = pyqtSignal(bool)
     auto_restart_toggled = pyqtSignal(bool)
     logging_settings_changed = pyqtSignal(dict)
+    status_message = pyqtSignal(str, str)
+    backup_restored = pyqtSignal()
+    restart_for_update_requested = pyqtSignal()
 
     def __init__(
         self,
         settings: Settings,
         cloudflared_path: str | None,
         tray_available: bool,
+        *,
+        config_root: Path | None = None,
+        automation_dir: Path | None = None,
+        redactor: SecretRedactor | None = None,
+        update_controller: UpdateUiController | None = None,
+        quit_for_update_callback: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(scroll=True, parent=parent)
         self.settings = settings
         self._tray_available = tray_available
+        self._config_root = Path(config_root) if config_root else user_data_dir()
+        self._automation_dir = Path(automation_dir) if automation_dir else automation_dir_path(self._config_root)
+        self._redactor = redactor or SecretRedactor()
+        self._shutting_down = False
+        self._owns_update_controller = update_controller is None
+        self._update_controller = update_controller or UpdateUiController(
+            settings=settings,
+            config_root=self._config_root,
+            quit_for_update_callback=quit_for_update_callback or self.restart_for_update_requested.emit,
+            parent=self,
+        )
 
         # --- Section 1: Appearance & Language
+        self.content.addWidget(self._build_appearance_section())
+        self.content.addWidget(Divider())
+
+        # --- Section 2: Startup & Behavior
+        self.content.addWidget(self._build_startup_section(tray_available))
+        self.content.addWidget(Divider())
+
+        # --- Section 3: Updates (single shared UpdateManager via UpdateUiController)
+        self.content.addWidget(self._build_updates_section())
+        self.content.addWidget(Divider())
+
+        # --- Section 4: Backups & Restore (existing BackupManager without expansion)
+        self.content.addWidget(self._build_backups_section())
+        self.content.addWidget(Divider())
+
+        # --- Section 5: Persistent Logging
+        self.content.addWidget(self._build_logging_section())
+        self.content.addWidget(Divider())
+
+        # --- Section 6: Components & Data
+        self.content.addWidget(self._build_components_section(cloudflared_path))
+
+        self.content.addStretch(1)
+        self._connect_update_controller()
+        self.sync_selections(settings.theme_mode, settings.language, settings.sidebar_collapsed)
+        self.sync_logging_settings(settings)
+        self._apply_updater_snapshot(self._update_controller.snapshot())
+        self.retranslate()
+        self.apply_theme()
+
+    @property
+    def update_manager(self) -> UpdateManager:
+        return self._update_controller.update_manager
+
+    @property
+    def update_controller(self) -> UpdateUiController:
+        return self._update_controller
+
+    # ------------------------------------------------------------------ sections
+    def _build_appearance_section(self) -> Section:
         app_sec = Section(spacing=4)
         self.appearance_title = app_sec.header.title_label
 
@@ -96,15 +168,13 @@ class SettingsPage(PageScaffold):
         app_sec.body.addWidget(Divider())
 
         self.compact_check = ToggleSwitch()
-        self.compact_check.setChecked(settings.sidebar_collapsed)
+        self.compact_check.setChecked(self.settings.sidebar_collapsed)
         self.compact_check.toggled.connect(self.sidebar_compact_toggled.emit)
         self._compact_row = SettingRow("", self.compact_check)
         app_sec.body.addWidget(self._compact_row)
-        self.content.addWidget(app_sec)
+        return app_sec
 
-        self.content.addWidget(Divider())
-
-        # --- Section 2: Startup & Behavior
+    def _build_startup_section(self, tray_available: bool) -> Section:
         start_sec = Section(spacing=4)
         self.startup_title = start_sec.header.title_label
 
@@ -114,16 +184,16 @@ class SettingsPage(PageScaffold):
         self.autostart.toggled.connect(self.autostart_toggled.emit)
 
         self.start_on_launch = ToggleSwitch()
-        self.start_on_launch.setChecked(settings.start_services_on_launch)
+        self.start_on_launch.setChecked(self.settings.start_services_on_launch)
         self.start_on_launch.toggled.connect(self.start_on_launch_toggled.emit)
 
         self.minimize = ToggleSwitch()
         self.minimize.setEnabled(tray_available)
-        self.minimize.setChecked(tray_available and settings.minimize_to_tray_on_close)
+        self.minimize.setChecked(tray_available and self.settings.minimize_to_tray_on_close)
         self.minimize.toggled.connect(self.minimize_toggled.emit)
 
         self.auto_restart = ToggleSwitch()
-        self.auto_restart.setChecked(settings.auto_restart)
+        self.auto_restart.setChecked(self.settings.auto_restart)
         self.auto_restart.toggled.connect(self.auto_restart_toggled.emit)
 
         self._autostart_row = SettingRow("", self.autostart)
@@ -139,11 +209,108 @@ class SettingsPage(PageScaffold):
             if idx > 0:
                 start_sec.body.addWidget(Divider())
             start_sec.body.addWidget(r)
-        self.content.addWidget(start_sec)
+        return start_sec
 
-        self.content.addWidget(Divider())
+    def _build_updates_section(self) -> Section:
+        u_sec = Section(spacing=8)
+        self._updater_hdr = u_sec.header
+        self.updates_title = u_sec.header.title_label
 
-        # --- Section 3: Persistent Logging
+        self.updater_version_lbl = QLabel()
+        self.updater_version_lbl.setObjectName("ServiceDetail")
+        self.updater_version_lbl.setWordWrap(True)
+        u_sec.body.addWidget(self.updater_version_lbl)
+
+        u_actions = FlowLayout(spacing=6)
+        self.updater_check_btn = QPushButton()
+        self.updater_check_btn.setObjectName("Ghost")
+        self.updater_check_btn.clicked.connect(self.check_for_updates)
+        u_actions.addWidget(self.updater_check_btn)
+
+        self.updater_download_btn = QPushButton()
+        self.updater_download_btn.setObjectName("Accent")
+        self.updater_download_btn.setEnabled(False)
+        self.updater_download_btn.clicked.connect(self.download_staged_update)
+        u_actions.addWidget(self.updater_download_btn)
+
+        self.updater_install_btn = QPushButton()
+        self.updater_install_btn.setObjectName("Accent")
+        self.updater_install_btn.setEnabled(False)
+        self.updater_install_btn.clicked.connect(self.restart_and_install_update)
+        u_actions.addWidget(self.updater_install_btn)
+
+        self.updater_cancel_btn = QPushButton()
+        self.updater_cancel_btn.setObjectName("Ghost")
+        self.updater_cancel_btn.setEnabled(False)
+        self.updater_cancel_btn.clicked.connect(self.cancel_update_download)
+        u_actions.addWidget(self.updater_cancel_btn)
+        u_sec.body.addLayout(u_actions)
+
+        self.updater_auto_check_toggle = ToggleSwitch()
+        self.updater_auto_check_toggle.setChecked(self.settings.update_auto_check)
+        self.updater_auto_check_toggle.toggled.connect(self._on_updater_toggles_changed)
+        self._updater_row_check = SettingRow("", self.updater_auto_check_toggle, subtitle=" ")
+        u_sec.body.addWidget(self._updater_row_check)
+        u_sec.body.addWidget(Divider())
+
+        self.updater_auto_download_toggle = ToggleSwitch()
+        self.updater_auto_download_toggle.setChecked(self.settings.update_auto_download)
+        self.updater_auto_download_toggle.toggled.connect(self._on_updater_toggles_changed)
+        self._updater_row_download = SettingRow("", self.updater_auto_download_toggle, subtitle=" ")
+        u_sec.body.addWidget(self._updater_row_download)
+        u_sec.body.addWidget(Divider())
+
+        self.updater_auto_install_toggle = ToggleSwitch()
+        self.updater_auto_install_toggle.setChecked(self.settings.update_auto_install)
+        self.updater_auto_install_toggle.toggled.connect(self._on_updater_toggles_changed)
+        self._updater_row_install = SettingRow("", self.updater_auto_install_toggle, subtitle=" ")
+        u_sec.body.addWidget(self._updater_row_install)
+
+        self.updater_progress = QProgressBar()
+        self.updater_progress.setRange(0, 100)
+        self.updater_progress.setValue(0)
+        self.updater_progress.setVisible(False)
+        u_sec.body.addWidget(self.updater_progress)
+
+        self.updater_status = QLabel()
+        self.updater_status.setObjectName("Hint")
+        self.updater_status.setWordWrap(True)
+        u_sec.body.addWidget(self.updater_status)
+
+        self.updater_block_lbl = QLabel()
+        self.updater_block_lbl.setObjectName("Hint")
+        self.updater_block_lbl.setWordWrap(True)
+        u_sec.body.addWidget(self.updater_block_lbl)
+
+        self.updater_changelog = QPlainTextEdit()
+        self.updater_changelog.setReadOnly(True)
+        self.updater_changelog.setFixedHeight(88)
+        u_sec.body.addWidget(self.updater_changelog)
+        return u_sec
+
+    def _build_backups_section(self) -> Section:
+        b_sec = Section(spacing=8)
+        self._backup_hdr = b_sec.header
+        self.backups_title = b_sec.header.title_label
+
+        b_row = FlowLayout(spacing=6)
+        self.backup_create_btn = QPushButton()
+        self.backup_create_btn.setObjectName("Accent")
+        self.backup_create_btn.clicked.connect(self._on_create_backup_clicked)
+        self.backup_restore_btn = QPushButton()
+        self.backup_restore_btn.setObjectName("Ghost")
+        self.backup_restore_btn.clicked.connect(self._on_restore_backup_clicked)
+        b_row.addWidget(self.backup_create_btn)
+        b_row.addWidget(self.backup_restore_btn)
+        b_sec.body.addLayout(b_row)
+
+        self.backup_status = QLabel("")
+        self.backup_status.setObjectName("Hint")
+        self.backup_status.setWordWrap(True)
+        b_sec.body.addWidget(self.backup_status)
+        return b_sec
+
+    def _build_logging_section(self) -> Section:
         log_sec = Section(spacing=6)
         self.logging_title = log_sec.header.title_label
 
@@ -218,11 +385,9 @@ class SettingsPage(PageScaffold):
         )
         log_path_row.addWidget(self.open_logs_folder_btn)
         log_sec.body.addLayout(log_path_row)
-        self.content.addWidget(log_sec)
+        return log_sec
 
-        self.content.addWidget(Divider())
-
-        # --- Section 4: Components & Data
+    def _build_components_section(self, cloudflared_path: str | None) -> Section:
         comp_sec = Section(spacing=6)
         self.components_title = comp_sec.header.title_label
 
@@ -239,7 +404,7 @@ class SettingsPage(PageScaffold):
         cf_row.addWidget(cf_val, 1)
         comp_sec.body.addLayout(cf_row)
 
-        data_dir = str(user_data_dir())
+        data_dir = str(self._config_root)
         data_row = QHBoxLayout()
         data_row.setSpacing(8)
         data_label = QLabel(data_dir)
@@ -258,13 +423,164 @@ class SettingsPage(PageScaffold):
         ver = QLabel(f"MCP app {__version__}")
         ver.setObjectName("Caption")
         comp_sec.body.addWidget(ver)
-        self.content.addWidget(comp_sec)
+        return comp_sec
 
-        self.content.addStretch(1)
-        self.sync_selections(settings.theme_mode, settings.language, settings.sidebar_collapsed)
-        self.sync_logging_settings(settings)
-        self.retranslate()
+    # ------------------------------------------------------------------ updater wiring
+    def _connect_update_controller(self) -> None:
+        uc = self._update_controller
+        uc.snapshot_changed.connect(self._apply_updater_snapshot)
+        uc.progress_changed.connect(self._on_updater_progress)
+        uc.checking_started.connect(self._on_checking_started)
+        uc.download_started.connect(self._on_download_started)
+        uc.status_message.connect(self._on_controller_status_message)
 
+    def _on_controller_status_message(self, msg: str, level: str) -> None:
+        if not self._shutting_down:
+            self.status_message.emit(msg, level)
+
+    def _on_checking_started(self) -> None:
+        if self._shutting_down:
+            return
+        self.updater_check_btn.setEnabled(False)
+        self.updater_status.setText(tr("automation.updater.checking"))
+
+    def _on_download_started(self) -> None:
+        if self._shutting_down:
+            return
+        self.updater_download_btn.setEnabled(False)
+        self.updater_cancel_btn.setEnabled(True)
+        self.updater_progress.setVisible(True)
+        self.updater_progress.setValue(0)
+
+    def maybe_run_startup_auto_check(self) -> None:
+        self._update_controller.maybe_run_startup_auto_check()
+
+    def check_for_updates(self) -> None:
+        self._update_controller.check_for_updates(force=True)
+
+    def download_staged_update(self) -> None:
+        self._update_controller.download_staged_update()
+
+    def cancel_update_download(self) -> None:
+        self._update_controller.cancel_download()
+        self.updater_cancel_btn.setEnabled(False)
+
+    def restart_and_install_update(self) -> None:
+        self._update_controller.request_restart_and_install()
+
+    def _on_updater_toggles_changed(self, _checked: bool) -> None:
+        ok = self._update_controller.set_auto_flags(
+            auto_check=self.updater_auto_check_toggle.isChecked(),
+            auto_download=self.updater_auto_download_toggle.isChecked(),
+            want_auto_install=self.updater_auto_install_toggle.isChecked(),
+        )
+        if not ok:
+            self.updater_auto_install_toggle.blockSignals(True)
+            self.updater_auto_install_toggle.setChecked(False)
+            self.updater_auto_install_toggle.blockSignals(False)
+
+    def _on_updater_progress(self, done: int, total: int) -> None:
+        if self._shutting_down or total <= 0:
+            return
+        self.updater_progress.setValue(int((done * 100) / total))
+        self.updater_status.setText(tr("automation.updater.downloading", done=done, total=total))
+
+    @staticmethod
+    def _format_updater_status(snap: UpdateCheckSnapshot) -> str:
+        if snap.state == UpdateState.AVAILABLE:
+            return tr("automation.updater.available", version=snap.latest_version)
+        if snap.state == UpdateState.READY_TO_INSTALL:
+            return tr("automation.updater.staged", version=snap.latest_version)
+        if snap.state == UpdateState.FAILED:
+            return tr("automation.updater.failed", detail=snap.block_detail or snap.block_reason)
+        if snap.latest_version:
+            return tr("automation.updater.up_to_date", version=snap.current_version)
+        return tr("automation.updater.idle", mode=snap.install_type)
+
+    def _apply_updater_snapshot(self, snap: object) -> None:
+        if self._shutting_down or not isinstance(snap, UpdateCheckSnapshot):
+            return
+        self.updater_check_btn.setEnabled(True)
+        self.updater_cancel_btn.setEnabled(False)
+        self.updater_progress.setVisible(False)
+        can_dl = snap.state == UpdateState.AVAILABLE and snap.block_reason in {
+            UpdateBlockReason.OK,
+            UpdateBlockReason.NO_AUTHENTICODE_POLICY,
+        }
+        self.updater_download_btn.setEnabled(can_dl)
+        self.updater_install_btn.setEnabled(snap.state == UpdateState.READY_TO_INSTALL)
+
+        avail = snap.latest_version or "—"
+        self.updater_version_lbl.setText(
+            tr("settings.updates.version_line", current=snap.current_version, available=avail)
+        )
+        if snap.changelog:
+            self.updater_changelog.setPlainText(snap.changelog)
+        self.updater_status.setText(self._format_updater_status(snap))
+
+        has_block = snap.block_reason != UpdateBlockReason.OK
+        self.updater_block_lbl.setVisible(has_block)
+        if has_block:
+            reason_text = tr(f"automation.updater.reason.{snap.block_reason}")
+            self.updater_block_lbl.setText(tr("automation.updater.blocked", reason=reason_text))
+
+    # ------------------------------------------------------------------ backups
+    def create_backup_to(self, dest_zip: Path) -> dict[str, Any]:
+        res = BackupManager.create_backup(self._config_root, dest_zip)
+        msg = tr("automation.backup.created_msg", count=res["file_count"], path=res["path"])
+        self.backup_status.setText(msg)
+        self.status_message.emit(msg, "ok")
+        return res
+
+    def restore_backup_from(self, src_zip: Path) -> dict[str, Any]:
+        res = BackupManager.restore_backup(src_zip, self._config_root)
+        msg = tr("automation.backup.restored_msg", count=len(res["restored_files"]))
+        self.backup_status.setText(msg)
+        self.status_message.emit(msg, "ok")
+        self.backup_restored.emit()
+        return res
+
+    def _on_create_backup_clicked(self) -> None:
+        dest, _ = QFileDialog.getSaveFileName(
+            self,
+            tr("automation.backup.create"),
+            str(self._automation_dir / "mcpapp-backup.zip"),
+            "ZIP (*.zip)",
+        )
+        if dest:
+            try:
+                self.create_backup_to(Path(dest))
+            except Exception as exc:  # noqa: BLE001
+                err = self._redactor.redact_text(str(exc)) or type(exc).__name__
+                self.backup_status.setText(err)
+                self.status_message.emit(err, "error")
+
+    def _on_restore_backup_clicked(self) -> None:
+        src, _ = QFileDialog.getOpenFileName(
+            self,
+            tr("automation.backup.restore"),
+            str(self._automation_dir),
+            "ZIP (*.zip)",
+        )
+        if not src:
+            return
+        if not SilentMessageBox.confirm(
+            self,
+            tr("settings.backups.title"),
+            tr("settings.backup.restore_confirm_title"),
+            tr("settings.backup.restore_confirm_body"),
+            accept_label=tr("common.continue"),
+            cancel_label=tr("common.cancel"),
+        ):
+            return
+        try:
+            self.restore_backup_from(Path(src))
+        except Exception as exc:  # noqa: BLE001
+            err = self._redactor.redact_text(str(exc)) or type(exc).__name__
+            self.backup_status.setText(err)
+            self.status_message.emit(err, "error")
+
+    # ------------------------------------------------------------------ logging & sync
     def _emit_logging_settings(self) -> None:
         self.logging_settings_changed.emit({
             "logging_enabled": self.logging_enabled.isChecked(),
@@ -311,6 +627,24 @@ class SettingsPage(PageScaffold):
         self.compact_check.setChecked(sidebar_collapsed)
         self.compact_check.blockSignals(False)
 
+    def shutdown(self) -> None:
+        """Detach UI callbacks and shut down owned update controller safely on exit."""
+        self._shutting_down = True
+        uc = self._update_controller
+        for sig, slot in (
+            (uc.snapshot_changed, self._apply_updater_snapshot),
+            (uc.progress_changed, self._on_updater_progress),
+            (uc.checking_started, self._on_checking_started),
+            (uc.download_started, self._on_download_started),
+            (uc.status_message, self._on_controller_status_message),
+        ):
+            try:
+                sig.disconnect(slot)
+            except (TypeError, RuntimeError):
+                pass
+        if self._owns_update_controller:
+            uc.shutdown()
+
     def retranslate(self) -> None:
         self.set_header(tr("settings.title"), tr("settings.lead"))
         self.appearance_title.setText(tr("settings.appearance.title"))
@@ -327,6 +661,33 @@ class SettingsPage(PageScaffold):
         self._start_launch_row.set_texts(tr("settings.start_on_launch"))
         self._minimize_row.set_texts(tr("settings.minimize"))
         self._auto_restart_row.set_texts(tr("settings.auto_restart"))
+
+        self._updater_hdr.set_texts(
+            tr("settings.updates.title"),
+            tr("automation.updater.notice", version=__version__),
+        )
+        self.updater_check_btn.setText(tr("automation.updater.check"))
+        self.updater_download_btn.setText(tr("automation.updater.download"))
+        self.updater_install_btn.setText(tr("automation.updater.install"))
+        self.updater_cancel_btn.setText(tr("automation.updater.cancel"))
+        self._updater_row_check.set_texts(
+            tr("automation.updater.auto_check"), tr("automation.updater.auto_check_hint")
+        )
+        self._updater_row_download.set_texts(
+            tr("automation.updater.auto_download"), tr("automation.updater.auto_download_hint")
+        )
+        self._updater_row_install.set_texts(
+            tr("automation.updater.auto_install"), tr("automation.updater.auto_install_hint")
+        )
+        self.updater_changelog.setPlaceholderText(tr("automation.updater.changelog_empty"))
+        self._apply_updater_snapshot(self._update_controller.snapshot())
+
+        self._backup_hdr.set_texts(
+            tr("settings.backups.title"),
+            tr("automation.backup.dpapi_notice"),
+        )
+        self.backup_create_btn.setText(tr("automation.backup.create"))
+        self.backup_restore_btn.setText(tr("automation.backup.restore"))
 
         self.logging_title.setText(tr("settings.logging.title"))
         self._log_enabled_row.set_texts(tr("settings.logging.enabled"))
@@ -352,8 +713,12 @@ class SettingsPage(PageScaffold):
             self.start_on_launch,
             self.minimize,
             self.auto_restart,
+            self.updater_auto_check_toggle,
+            self.updater_auto_download_toggle,
+            self.updater_auto_install_toggle,
             self.logging_enabled,
             self.logging_auto_rotate,
             self.logging_archive_enabled,
         ):
             sw.apply_theme()
+        self.updater_changelog.setStyleSheet(f"font-family: {tokens.FONT_MONO}; font-size: 11px;")

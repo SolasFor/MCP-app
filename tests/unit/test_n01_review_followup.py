@@ -26,7 +26,7 @@ from app.core.acl_recovery import diagnose_data_acls
 from app.core.atomic_io import atomic_write_json, atomic_write_text
 from app.core.secret_store import SecretStore
 from app.platform.base import ProcessJobHandle
-from app.ui.pages.automation_page import AutomationPage
+from app.ui.pages.logs_page import LogsPage
 from backend.automation.backup_updater import BackupManager, StagedUpdater, UpdateCandidate
 from backend.automation.scheduler import AutomationScheduler, ScheduleSpec
 from backend.extensions.runtime import ExtensionProcessHost
@@ -769,7 +769,7 @@ class AtomicIoAndAclFollowupTests(unittest.TestCase):
     def test_automation_export_and_updater_stage_clean_tmp_on_enospc(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            page = AutomationPage(automation_dir=root / "auto")
+            page = LogsPage(config_root=root, automation_dir=root / "auto")
             dest = root / "diag.json"
             dest.write_text('{"preserved":true}', encoding="utf-8")
 

@@ -17,7 +17,7 @@
 | N10 | real Windows/Linux probes, unknown OS safe, SFTP path/symlink/quota, service permission checks, no automatic sudo |
 | N11 | signed/pinned packages, invalid archive/signature rejected, update/rollback, permissions unchanged, process isolation honestly described |
 | N12 | cycle detection, type validation, cancellation, bounded retries/concurrency, auth each step, no arbitrary unapproved command |
-| N13 | full CI Linux/Windows, Sonar Quality Gate, test installer & upgrade, EXE selftest, SHA256/SBOM, docs, real UI/external smoke or explicit BLOCKED |
+| N13 | full CI Linux/Windows, Sonar Quality Gate, test installer & upgrade, EXE selftest, SHA256/SBOM, **GPL/LGPL compliance и согласованная владельцем корневая лицензия (`BLOCKED` до отдельного решения)**, docs, real UI/external smoke or explicit BLOCKED |
 
 CI-equivalent: python -m compileall -q backend app tests tools; python -m ruff check app backend tests tools; python -m mypy; python tools/check_licenses.py; python -m pip_audit -r requirements.lock --no-deps --disable-pip; QT_QPA_PLATFORM=offscreen unit/integration unittest discover; official packaging/build.ps1 in disposable environment, not over running dist. GitHub PR checks and gated Build workflow required before release. Offscreen tests do not replace actual Windows visuals or device/network tests.
 

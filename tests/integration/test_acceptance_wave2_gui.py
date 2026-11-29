@@ -114,33 +114,49 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
 
         w = self.window
         cases = (
-            (w.extensions_page, w.extensions_page.ui_preview, w.extensions_page.logs_view,
-             "extensions.details.ui", "extensions.details.logs"),
-            (w.tasks_page, w.tasks_page.logs_view, w.tasks_page.artifact_view,
-             "tasks.details.output_title", "tasks.details.artifacts_title"),
-            (w.gateway_page, w.gateway_page.tools_table, w.gateway_page.logs_view,
-             "gateway.details.tools_title", "gateway.details.logs_title"),
+            (
+                w.extensions_page,
+                (
+                    (w.extensions_page.ui_preview, "extensions.details.ui"),
+                    (w.extensions_page.logs_view, "extensions.details.logs"),
+                ),
+            ),
+            (
+                w.tasks_page,
+                (
+                    (w.tasks_page.logs_view, "tasks.details.output_title"),
+                    (w.tasks_page.artifact_view, "tasks.details.artifacts_title"),
+                    (w.tasks_page.history_view, "automation.sched.history_title"),
+                ),
+            ),
+            (
+                w.gateway_page,
+                (
+                    (w.gateway_page.tools_table, "gateway.details.tools_title"),
+                    (w.gateway_page.logs_view, "gateway.details.logs_title"),
+                    (w.gateway_page.playground_output, "automation.tab.playground"),
+                ),
+            ),
         )
         w.resize(1100, 780)
         w.show()
         for lang in (LANG_RU, LANG_EN):
             w.set_language(lang)
-            for page, first, second, key1, key2 in cases:
+            for page, tab_specs in cases:
                 tabs = page.detail_tabs
-                self.assertEqual(tabs.count(), 2)
+                self.assertEqual(tabs.count(), len(tab_specs))
                 self.assertIsInstance(tabs.parentWidget(), QSplitter)
-                self.assertEqual(tabs.tabText(0), tr(key1))
-                self.assertEqual(tabs.tabText(1), tr(key2))
-                self.assertTrue(tabs.widget(0).isAncestorOf(first))
-                self.assertTrue(tabs.widget(1).isAncestorOf(second))
                 w._stack.setCurrentWidget(page)
-                for index in (0, 1):
+                for index, (widget, key) in enumerate(tab_specs):
+                    self.assertEqual(tabs.tabText(index), tr(key))
+                    self.assertTrue(tabs.widget(index).isAncestorOf(widget))
                     tabs.setCurrentIndex(index)
                     self.app.processEvents()
                     self.assertGreater(tabs.currentWidget().width(), 0)
                     self.assertGreater(tabs.currentWidget().height(), 0)
                 search = page.search_input if page is w.extensions_page else page.search_edit
                 self.assertTrue(search.isClearButtonEnabled())
+            self.assertEqual(w.tasks_page.collection_tabs.count(), 2)
             ws = w.workspaces_page
             self.assertEqual(ws.collection_tabs.count(), 2)
             self.assertEqual(ws.detail_tabs.count(), 5)

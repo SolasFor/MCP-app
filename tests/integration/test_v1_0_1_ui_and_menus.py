@@ -36,12 +36,13 @@ from app.ui.components.toggle_switch import ToggleSwitch
 from app.ui.gateway_add_wizard import AddMcpServerWizard
 from app.ui.main_window import MainWindow
 from app.ui.oauth_clients_dialog import OAuthClientsDialog
-from app.ui.pages.automation_page import AutomationPage
 from app.ui.pages.clients_page import ClientsPage
 from app.ui.pages.devices_page import DevicesPage
 from app.ui.pages.extensions_page import ExtensionsPage
 from app.ui.pages.gateway_page import GatewayPage
+from app.ui.pages.logs_page import LogsPage
 from app.ui.pages.servers_page import RenameServerDialog, ServerProfileDialog, ServersPage, TemplateWizardDialog
+from app.ui.pages.settings_page import SettingsPage
 from app.ui.pages.tasks_page import TasksPage
 from app.ui.pages.workspaces_page import WorkspacesPage
 from backend.oauth_execution import ExecutionApprovals
@@ -278,7 +279,17 @@ class V101UiAndMenuTests(unittest.TestCase):
                 ),
                 (DevicesPage, {"config_path": root / "dev.json", "secrets_dir": root / "dev_s"}),
                 (ExtensionsPage, {"extensions_dir": root / "ext", "secret_store": None}),
-                (AutomationPage, {"automation_dir": root / "auto", "config_root": root}),
+                (LogsPage, {"automation_dir": root / "auto", "config_root": root}),
+                (
+                    SettingsPage,
+                    {
+                        "settings": Settings(),
+                        "cloudflared_path": None,
+                        "tray_available": False,
+                        "automation_dir": root / "auto",
+                        "config_root": root,
+                    },
+                ),
             ):
                 p = page_cls(**kwargs)  # type: ignore[arg-type]
                 try:

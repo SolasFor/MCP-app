@@ -76,8 +76,11 @@ def _check_qt() -> str:
     from app.ui.pages.servers_page import LinkServerDialog, RenameServerDialog, ServerProfileDialog, TemplateWizardDialog  # noqa: F401
     from app.ui.pages.workspaces_page import WorkspacesPage  # noqa: F401
     from app.ui.pages.extensions_page import ExtensionsPage  # noqa: F401
+    from app.ui.automation_tools import ScheduleDialog  # noqa: F401
     from app.ui.pages.devices_page import DevicesPage  # noqa: F401
-    from app.ui.pages.automation_page import AutomationPage  # noqa: F401
+    from app.ui.pages.logs_page import LogsPage  # noqa: F401
+    from app.ui.pages.settings_page import SettingsPage  # noqa: F401
+    from app.ui.update_controller import UpdateUiController  # noqa: F401
     from app.updater import UpdateManager, detect_install_environment  # noqa: F401
 
     return QtCore.PYQT_VERSION_STR

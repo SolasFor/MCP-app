@@ -982,3 +982,6 @@
 ## N06 — MERGED / N07 — подготовка (2026-11-29)
 - PR #42 объединён по разрешению владельца: 34a9f0f0cc7fd7ed26272b786227953c27a93043, проверенный HEAD 13f158361df1d344b37522e4cb7f8a7f5a293c2d. Все четыре CI/SonarCloud SUCCESS. Local MCP восстановлен, fast-forward, независимые 12 unit + 3 integration = 15/15 PASS, exit 0, временный профиль. Полный 439 PASS/1 SKIPPED и frozen smoke по отчёту AG; живой UI отдельно NOT_RUN.
 - D06–D08 оставлены в docs/deferred-review.md до N13. N07: feat/n07-connection-recovery, ANTIGRAVITY_PROMPT.md; реализация не начата. Версия 1.1.0, PR #32 не изменять, production gates N02 BLOCKED, новый релиз не публиковался.
+
+## 2026-11-29 — N06A/N06B
+Исходная ветка feat/n07-connection-recovery, 897ae9e, чистое дерево; origin/main 34a9f0f. PR #42 MERGED, Windows/Linux Verify & Test, windows-package, SonarCloud SUCCESS; релиз v1.1.0 от 2026-11-28. N06A IN_PROGRESS: предварительные публичные источники и локальная инвентаризация; pinned source/license audit NOT_RUN. N06B TODO, N12 отложен, N07 не начат. Только документы; тесты приложения NOT_RUN.

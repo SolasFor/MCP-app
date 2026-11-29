@@ -16,3 +16,6 @@ description: Use when the owner requests a full audit, security/stability review
 9. Update PROGRESS.md with evidence, residual risk, changed files and next action. Provide a concise audit report and review the diff. No main merge, release, real DNS/ACL changes or external source uploads without approval.
 
 Next-cycle scope: use ROADMAP.md N01/N13 and docs/acceptance-criteria.md; historical completed milestones are not restarted. Do not implement during N00. Follow docs/antigravity-workflow.md for selected model or orchestrator.
+
+## N06A/N06B
+N06A → N06B → N07–N11 → N13. N12 отложен. Активный промт ANTIGRAVITY_PROMPT.md. Сначала аудит docs/technology-reuse.md; реализация после отдельной приёмки. Сохранять backend automation, scheduler, MCP/API, данные, права, существующие бэкапы и lifecycle updater, включая trust gate N02. Не добавлять новые функции бэкапа и не устанавливать неподписанные обновления. Проверять фиксированные upstream ревизии, лицензии, зависимости и локальные аналоги.

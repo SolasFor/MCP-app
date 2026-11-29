@@ -38,3 +38,6 @@ Host-key verification до auth, независимая сверка fingerprint
 
 ## Дополнение N07
 Единый recovery lifecycle, backend/process/public health отдельно, bounded backoff/jitter и stable reset, network flap/sleep/DNS/clock handling, Stop/emergency/exit/provider switch отменяют timers/workers/stale callbacks, no duplicate/foreign processes/routes. Same-origin OAuth данные сохранены, changed Quick/ngrok origin предупреждение и no token/grant transfer. Local-only no external probe, provider auth/TLS errors fail closed, no new routes/automatic fallback, bounded redacted connection history. Connections UI RU/EN/themes/DPI, честные unknown/stale metrics. Fake-clock/loopback tests, реальные внешние тесты только с отдельным разрешением; feature-first P2/P3 до N13.
+
+## N06A/N06B
+N06A: каждый кандидат — pinned commit/tag, LICENSE/NOTICE, конкретные файлы, локальный аналог, угрозы, транзитивные зависимости, Python/Windows/PyInstaller, обоснованное решение. N06B: нет пункта Automation, бэкапы и обновления доступны в Settings, один UpdateManager, startup/shutdown/отмена/ошибки и trust gate N02 сохранены; существующие расписания, данные, MCP/API и права не потеряны. Проверить темы, DPI, целевые unit/integration/UI и CI. N13 проверяет имеющийся automation backend, не требует N12.

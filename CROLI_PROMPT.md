@@ -1,3 +1,9 @@
+# Подготовка N07A–N07D — остановка перед реализацией
+N07 MERGED PR #44, origin/main a8cff4d. Croli / Claude Code claude-opus-5.5 / high. Прочитай CLAUDE.md, AGENTS.md, ROADMAP.md, PROGRESS.md, DESIGN.md, docs/design-reference/README.md и соответствующие референсы. Пока разрешено только изучение/обсуждение: не менять runtime и не начинать N07A–N07D, N08–N11. N12 исключён. После отдельной команды владельца сформировать stage-specific prompt; не сливать PR, не публиковать релиз и не запускать чужие команды/маршруты без разрешения.
+
+---
+
+## Исторический промпт N07 (завершён, не исполнять)
 # N07 — Автоматическое восстановление соединений
 Активное задание владельца. Croli / Claude Code / claude-opus-5.5 / high; один агент. База origin/main d3c57fa (N06B MERGED PR #43), версия 1.1.0. Ветка feat/n07-connection-recovery-croli. N07 разрешён; N08–N11 позже, N12 отложен. Не объединять PR и не публиковать релиз.
 ## 0. Baseline и правила

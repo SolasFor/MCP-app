@@ -1,23 +1,70 @@
-# MCP-app Connection Manager (`v1.0.0`)
+# MCP-app Connection Manager — N07 (версия 1.1.0)
 
-Единый слой управления транспортами (`app/core/tunnels/`) с разделением публичного HTTPS-адреса и loopback-цели, единым жизненным циклом, защитой секретов в `SecretStore` и изоляцией OAuth по `issuer` / `resource_url`.
+Четыре публичных UI-провайдера: Cloudflare Quick, Cloudflare Named, ngrok Agent v3 и Tailscale Funnel. Local only остаётся внутренним режимом headless/Admin/тестов. Внешний доступ не отключает OAuth. Публичные MCP schemas/маршруты и 11 разделов навигации N06B сохранены.
 
-## Транспортные провайдеры в интерфейсе (4 провайдера)
+## Восстановление и намерение владельца
 
-В разделе **«Подключения → Транспортные провайдеры»** отображаются только 4 внешних провайдера (без индикаторов «Не найден / Установлен / Доступен», версий агентов и Loopback):
+`ServiceManager` — единственный координатор. Желаемое состояние (`_want_running`, выбранный provider, существующий `Settings.auto_restart`) отделено от состояния процессов, local health, provider readiness, public reachability и проверки защищённого entrypoint. Значение `auto_restart=True` сохраняет прежний default; оно **не включает** `start_services_on_launch` и не запускает ранее остановленный профиль. Переключатели в Connections и Settings управляют одной настройкой, сохранение атомарное.
 
-| Провайдер | Идентификатор | Публичный HTTPS URL | Особенности и ограничения |
-| --- | --- | --- | --- |
-| **Cloudflare Quick** | `cloudflare_quick` | Да (`*.trycloudflare.com`) | Временный URL при каждом запуске; без SSE (`MCP_JSON_RESPONSE=1`); клиенты переавторизуются при смене адреса. |
-| **Cloudflare Named** | `cloudflare_named` | Да (свой домен) | Поддерживает автонастройку через API Token и подключение к существующему туннелю по **Cloudflare Tunnel Token**; сохраняет домен/токен независимо от переключений провайдеров. |
-| **ngrok Agent v3** | `ngrok` | Да (`*.ngrok-free.*` / reserved) | `NGROK_AUTHTOKEN` хранится в DPAPI `SecretStore` (`NGROK_AUTHTOKEN` env). Поддерживает только `HTTP_PROXY`/`HTTPS_PROXY` (при выборе SOCKS5 выводит предупреждение). Читает endpoint из `/api/endpoints`. |
-| **Tailscale Funnel** | `tailscale_funnel` | Да (`*.ts.net` HTTPS) | Использует `tailscale status --json`, `funnel status --json`; порты `443`, `8443`, `10000`. Управляется системным демоном Tailscale напрямую (без прокси-моста MCP-app). При остановке снимается только маршрут MCP-app. |
+| Состояние | Основание / переход |
+|---|---|
+| stopped | Stop завершён, принадлежащих процессов/операции провайдера нет |
+| starting | Явный Start → асинхронный preflight → запуск выбранного provider/backend |
+| healthy | Свежий local `/health=200`, готовый provider и проверенный public endpoint; защищённый `/mcp=401` означает ожидаемый отказ без credentials, а не отказ сервера |
+| unknown / degraded | Нет публичного измерения / оно неуспешно или устарело; живой PID сам по себе не является готовностью |
+| offline | Debounced snapshot интерфейсов подтверждает отсутствие поднятого интерфейса с IP; ошибка перечисления = unknown, не offline |
+| backoff | Выделена одна попытка общего бюджета, показаны n/max и monotonic deadline |
+| recovering | Перезапускается только требующий восстановления принадлежащий компонент |
+| exhausted | Бюджет исчерпан: автоматических запусков больше нет; нужен явный Retry либо устойчивое измеренное восстановление |
+| blocked | Ошибка конфигурации, отсутствующий CLI, auth/TLS/redirect/ownership; действие владельца, без fallback |
+| stopping | Stop/exit/emergency/switch инвалидировали generation; ожидается завершение owned ресурсов |
 
-> **Удаление Loopback и `openai_tunnel` из UI:** Пункт `Loopback / Local only` убран из списка провайдеров GUI, а `openai_tunnel` полностью исключён. Устаревшие конфигурации с `local_only` или `openai_tunnel` безопасно мигрируют в безопасное состояние `none` (`PROVIDER_NONE` — транспорт не выбран, без автопубликации наружу), а внутренний `LocalOnlyProvider` остаётся только для headless/Admin/тестовых режимов.
+### Бюджеты, debounce и отмена
 
-## Изоляция OAuth, переключение провайдеров и владелец маршрутов
+- Один общий `RecoveryBudget` для backend/provider; до **5** повторов. `BackoffPolicy`: база **2 с**, экспоненциальное удвоение, **±25% jitter**, верхняя граница **60 с**. После исчерпания circuit остаётся открытым, без фонового автосброса (безопасный неограниченный cooldown до Retry/подтверждённого stable health).
+- Stable reset — более **60 с** непрерывной измеренной готовности всего соединения. События sleep/clock/network не сбрасывают ни бюджет, ни deadline.
+- Network fingerprint — только локальные `psutil` IP-интерфейсы; опрос **5 с**, debounce **5 с**. Wall/monotonic gap — только hint для повторной проверки: NTP-скачок сам по себе не перезапускает процессы. Grace/coalescing **5 с**.
+- Local/provider health — каждые **2 с**. Устойчивое нездоровье живого процесса (**3** отрицательных измерения, после startup deadline backend) инициирует bounded recovery. Backend startup deadline **20 с**; Quick URL deadline **60 с**.
+- Один retry `QTimer`, одна выполняющаяся provider/preflight operation; отмена через `threading.Event` и `_run_id`. Stop, shutdown, emergency и switch отменяют timers/replies и делают queued результаты неактуальными. Callback не может повторно запустить остановленный профиль. Подготовка ngrok, Tailscale CLI и preflight выполняются вне GUI-потока.
+- Backend-only restart не перезапускает туннель. Provider-only restart не останавливает здоровый backend, кроме необходимого обновления OAuth resource при действительно новом origin. Пользовательские SSH/VPN, независимые managed servers и задачи не используются как recovery targets.
 
-- Одновременно активен один внешний провайдер. При смене провайдера предыдущий транспорт корректно останавливается (включая дочерние процессы и собственные маршруты) без обрыва чужих системных сервисов.
-- Конфигурация каждого провайдера хранится независимо: переключение `Cloudflare Named → Cloudflare Quick / ngrok / Tailscale → Cloudflare Named` и перезапуск приложения полностью сохраняют настроенный домен, `public_url` и DPAPI Tunnel Token.
-- При смене `issuer` выводится явное предупреждение (`IssuerTransitionWarning`): токены OAuth привязаны к конкретному `issuer` и никогда не переносятся автоматически.
-- Подробности: [свой домен](custom-domain.md), [прокси](proxy.md), [логирование](logging.md).
+## Ограниченные и безопасные пробы
+
+`HealthMonitor` использует Qt networking, не отправляет Bearer/owner token/cookies. Local probes идут только на loopback; public probes — только на canonical HTTPS origin текущего выбранного соединения. Userinfo/query/fragment/wildcard/неоднозначный host отклоняются. Никаких сторонних IP-сервисов, изменения DNS/hosts/firewall или произвольных health URLs.
+
+- Local `/health` и Cloudflare `/ready`: inactivity + общий deadline **1500 мс**.
+- Public `/health` и защищённый `/mcp`: общий deadline **5000 мс**, интервал **10 с**, stale после **30 с**. Для Tailscale используется уже утверждённый MCP mount, без нового `/health` route.
+- Ответы ограничены **64 KiB**, redirects не следуются, TLS verification не отключается. DNS/connect/timeout/HTTP/auth/TLS классифицируются отдельно. Auth probe подтверждает доступность защищённого entrypoint, **не** успешную авторизацию реального AI-клиента.
+- Внешняя ошибка сама по себе не является основанием убивать работающий daemon: UI показывает unknown/degraded, без restart storm. Нормальный SSE cancel — не потеря сети.
+
+## Контракт provider и ownership
+
+| Провайдер | Recovery / ограничения |
+|---|---|
+| Cloudflare Named | Только существующие hostname/tunnel/config/SecretStore credentials. Не создаёт DNS/tunnel и не меняет ingress. Тот же origin сохраняет OAuth |
+| Cloudflare Quick | Существующий daemon может переподключиться сам; при разрешённом recovery перезапуск может выдать другой URL. Старый runtime URL очищается сразу при exit; новый origin вызывает явное предупреждение и backend restart |
+| ngrok | Только выбранная конфигурация; bounded loopback agent API (без proxy/redirect), выбор endpoint с соответствующей local upstream целью. Новый динамический origin предупреждается; auth failure блокирует recovery |
+| Tailscale Funnel | Recovery **только проверяет** записанный owned route и daemon; никогда не создаёт отсутствующий route. Явный Start использует существующий provider lifecycle. Перед Stop проверяются точные host/path/proxy target и Funnel flag; foreign/replaced/неоднозначный route не удаляется. Не выполняются login/up/reset, ACL и чужие routes не меняются |
+| Local only | Только loopback backend, никаких внешних probes или tunnel start |
+
+`ManagedProcess` захватывает `ProcessIdentity` при OS spawn; дерево завершается только после проверки сохранённого PID+create_time. `QProcess` владеет исходным process handle. `RouteOwnershipStore` без creation time не доказывает владение. Совпадение порта Tailscale не доказывает владение route. Между проверкой и операцией Tailscale CLI нет транзакционной server-side CAS: внешние конкурентные изменения сетевой конфигурации не поддерживаются; при обнаруженной неоднозначности — fail closed.
+
+## OAuth и изменение адреса
+
+Новый Quick/ngrok origin — новый issuer, а не прозрачный reconnect AI-клиента. UI: **«Адрес изменился — обновите подключение AI-клиента и при необходимости авторизуйтесь заново»**. Старые clients, access/refresh families, approvals и encrypted policy rows не копируются и не удаляются из других issuer scopes при создании нового provider instance. Старый токен отвергается новым issuer; на том же origin данные сохраняются (в тестах проверяются ciphertext/байты SQLite и owner token). Незавершённые consent/code остаются process-local.
+
+## Connections UI и история
+
+Активный provider сверху, безопасный URL/copy, компактный статус, uptime/latency/failures только при измерении. Unknown/stale не заменяются нулём. Recovery toggle, Retry/Stop, последняя причина, номер попытки/следующая задержка. Остальные providers доступны через компактные строки и Configure/Diagnose/Instructions. Refresh/retranslate/theme — read-only.
+
+`%APPDATA%/MCPApp/tunnels/connection-history.json`: максимум **200** событий, retention **7 дней**, ограниченное чтение **256 KiB**, атомарная замена. Время/provider/event/result/reason; причины redacted до persistence/UI, URL целиком удаляются из истории. Retention применяется при чтении и следующей записи; GUI refresh не пишет файл. Ошибка записи истории не выдаётся за успешную запись.
+
+## Проверки и ограничения
+
+- `tests/unit/test_n07_{recovery,provider_security}.py`: бюджет/fake clock, debounce/unknown, origin, redaction/retention, issuer isolation, Tailscale foreign/replaced route.
+- `tests/integration/test_n07_connection_recovery.py`: реальные loopback health, TLS refusal/redirect/size/cancel, fake process races, Stop/emergency/switch, реальный owned backend crash/restart и сохранность токена.
+- `tools/capture_n07_connections.py`: явно демонстрационные состояния без `ServiceManager`/credentials/network, RU/EN, 3 темы, 5 DPI, 2 viewport. [Dark RU](screenshots/n07-connections-dark-ru.png), [Light EN](screenshots/n07-connections-light-en.png).
+- `tools/smoke_n07_frozen.py`: изолированный EXE version/selftest/headless, health 200, unauthenticated MCP 401, повторный старт с неизменным owner token.
+- Live Cloudflare/ngrok/Tailscale, физический sleep/resume/network-switch и независимая приёмка владельца — **NOT_RUN**, не заменяются mocks или demo screenshots. N02 trust/signing/rollback и GPL/LGPL release gates остаются **BLOCKED**. Merge/release и N08 не выполнялись.
+
+Связанные документы: [OAuth persistence](oauth-persistence.md), [Quick OAuth](oauth-quick-tunnel.md), [свой домен](custom-domain.md), [прокси](proxy.md), [стабильность](stability-security.md), [PROGRESS](../PROGRESS.md).

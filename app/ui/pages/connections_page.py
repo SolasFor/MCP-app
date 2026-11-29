@@ -1,6 +1,8 @@
 """Connections & Transports page: flat hairline sections for providers, owner token, and proxy."""
 from __future__ import annotations
 
+from datetime import datetime
+
 from PyQt6.QtCore import QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QAction, QGuiApplication
 from PyQt6.QtWidgets import (
@@ -11,6 +13,7 @@ from PyQt6.QtWidgets import (
     QMenu,
     QPushButton,
     QSizePolicy,
+    QPlainTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -23,6 +26,7 @@ from app.config import (
 )
 from app.ui import icons, theme
 from app.ui.components.cards import Badge, Divider, ErrorBanner, FlowLayout, Section
+from app.ui.components.toggle_switch import ToggleSwitch
 from app.ui.i18n import tr
 from app.ui.pages.base import PageScaffold
 from app.ui.proxy_page import ProxyPage
@@ -57,6 +61,9 @@ class ConnectionsPage(PageScaffold):
     token_save_requested = pyqtSignal()
     token_generate_requested = pyqtSignal()
     copy_requested = pyqtSignal(str, object)
+    recovery_toggled = pyqtSignal(bool)
+    retry_requested = pyqtSignal()
+    stop_requested = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(scroll=True, parent=parent)
@@ -81,6 +88,34 @@ class ConnectionsPage(PageScaffold):
         self.migration_banner.hide()
         self.content.addWidget(self.migration_banner)
 
+        self._snapshot: dict = {}
+        self.active_section = Section(spacing=6)
+        self.active_title = self.active_section.header
+        self.connection_state = Badge()
+        self.active_title.right_box.addWidget(self.connection_state)
+        endpoint_row = QHBoxLayout()
+        self.endpoint = QLineEdit()
+        self.endpoint.setReadOnly(True)
+        self.endpoint.setObjectName("Mono")
+        self.endpoint.setMinimumWidth(0)
+        self.endpoint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.copy_endpoint = _button()
+        self.copy_endpoint.clicked.connect(lambda: self.copy_requested.emit("url", self.copy_endpoint))
+        endpoint_row.addWidget(self.endpoint, 1)
+        endpoint_row.addWidget(self.copy_endpoint)
+        self.active_section.body.addLayout(endpoint_row)
+        self.measurements = QLabel()
+        self.measurements.setObjectName("Hint")
+        self.measurements.setWordWrap(True)
+        self.active_section.body.addWidget(self.measurements)
+        self.url_warning = QLabel()
+        self.url_warning.setObjectName("Warning")
+        self.url_warning.setWordWrap(True)
+        self.url_warning.hide()
+        self.active_section.body.addWidget(self.url_warning)
+        self.content.addWidget(self.active_section)
+        self.content.addWidget(Divider())
+
         # --- Section 1: Compact, aligned transport rows
         self.providers_section = Section(spacing=6)
         self.providers_header = self.providers_section.header
@@ -93,6 +128,8 @@ class ConnectionsPage(PageScaffold):
         list_col = QVBoxLayout()
         list_col.setContentsMargins(0, 2, 0, 0)
         list_col.setSpacing(8)
+        self._providers_layout = list_col
+        self._provider_widgets: dict[str, QFrame] = {}
         for pid, key in _PROVIDER_SPEC:
             row_w = QFrame()
             row_w.setObjectName("ProviderRow")
@@ -105,7 +142,7 @@ class ConnectionsPage(PageScaffold):
             name.setObjectName("ProviderName")
             name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             active_badge = Badge("", variant="ok")
-            active_badge.setObjectName("ProviderStatus")
+            active_badge.setObjectName("Hint")
             active_badge.hide()
             badge_slot = QWidget()
             badge_slot.setFixedWidth(76)
@@ -145,10 +182,36 @@ class ConnectionsPage(PageScaffold):
             row.addWidget(select_btn, 0)
             row.addWidget(menu_btn, 0)
             list_col.addWidget(row_w)
+            self._provider_widgets[pid] = row_w
             self.provider_rows[pid] = (key, name, active_badge, select_btn, menu_btn, menu)
         self.providers_section.body.addLayout(list_col)
 
         self.content.addWidget(self.providers_section)
+        self.content.addWidget(Divider())
+        self.recovery_section = Section(spacing=8)
+        recovery_actions = FlowLayout(spacing=8)
+        self.recovery_toggle = ToggleSwitch()
+        self.recovery_toggle.toggled.connect(self.recovery_toggled.emit)
+        self.retry_button = _button()
+        self.retry_button.clicked.connect(self.retry_requested.emit)
+        self.stop_button = _button()
+        self.stop_button.clicked.connect(self.stop_requested.emit)
+        for button in (self.recovery_toggle, self.retry_button, self.stop_button):
+            recovery_actions.addWidget(button)
+        self.recovery_section.body.addLayout(recovery_actions)
+        self.recovery_detail = QLabel()
+        self.recovery_detail.setObjectName("Hint")
+        self.recovery_detail.setWordWrap(True)
+        self.recovery_section.body.addWidget(self.recovery_detail)
+        self.content.addWidget(self.recovery_section)
+        self.history_section = Section(spacing=6)
+        self.history = QPlainTextEdit()
+        self.history.setReadOnly(True)
+        self.history.setObjectName("Log")
+        self.history.setMaximumBlockCount(200)
+        self.history.setFixedHeight(100)
+        self.history_section.body.addWidget(self.history)
+        self.content.addWidget(self.history_section)
 
         self.content.addWidget(Divider())
 
@@ -266,8 +329,62 @@ class ConnectionsPage(PageScaffold):
             active_badge.setVisible(is_active)
             if is_active:
                 active_badge.setText(tr("conn.badge.active"))
-                active_badge.set_variant("ok")
+                active_badge.set_variant("neutral")
             select_btn.setEnabled(not is_active)
+
+    def refresh_recovery(self, snapshot: dict) -> None:
+        self._snapshot = snapshot
+        state = snapshot.get("state", "stopped")
+        provider = snapshot.get("provider", "")
+        names = dict(_PROVIDER_SPEC)
+        provider_name = tr(f"conn.provider.{names[provider]}") if provider in names else tr("conn.provider.none")
+        self.active_title.set_texts(provider_name)
+        self.connection_state.setText(tr(f"conn.recovery.state.{state}"))
+        self.connection_state.set_variant("ok" if state == "healthy" else "err" if state in ("blocked", "exhausted")
+                                          else "neutral" if state == "stopped" else "warn")
+        url = snapshot.get("url", "")
+        self.endpoint.setText(url)
+        self.endpoint.setToolTip(url)
+        self.copy_endpoint.setEnabled(bool(url))
+        self.recovery_toggle.blockSignals(True)
+        self.recovery_toggle.setChecked(bool(snapshot.get("enabled")))
+        self.recovery_toggle.blockSignals(False)
+        self.retry_button.setVisible(state in ("blocked", "exhausted", "degraded", "offline", "unknown", "backoff"))
+        self.stop_button.setVisible(bool(snapshot.get("wanted")))
+        delay = snapshot.get("next_delay")
+        reason = snapshot.get("reason")
+        reason_text = tr(f"conn.recovery.reason.{reason}") if reason else tr("conn.recovery.no_error")
+        self.recovery_detail.setText(tr("conn.recovery.detail", attempt=snapshot.get("attempt", 0),
+                                         maximum=snapshot.get("max_attempts", 5), reason=reason_text)
+                                     + (tr("conn.recovery.next", seconds=f"{delay:.1f}") if delay is not None else ""))
+        unknown = tr("conn.recovery.unmeasured")
+        uptime, latency, failures = (snapshot.get(key) for key in ("uptime", "latency_ms", "failures"))
+        self.measurements.setText(tr("conn.recovery.measurements",
+                                    uptime=f"{uptime:.0f} s" if uptime is not None else unknown,
+                                    latency=f"{latency:.0f} ms" if latency is not None else unknown,
+                                    failures=str(failures) if failures is not None else unknown)
+                                  + (" · " + tr("conn.recovery.stale") if snapshot.get("stale") else ""))
+        self.url_warning.setVisible(bool(snapshot.get("url_changed")))
+        self.url_warning.setText(tr("conn.recovery.url_changed"))
+        self.url_warning.setStyleSheet(f"color: {theme.WARN};")
+        self.recovery_section.header.set_texts(tr("conn.recovery.title"))
+        self.recovery_toggle.setText(tr("conn.recovery.enabled"))
+        self.retry_button.setText(tr("conn.recovery.retry"))
+        self.stop_button.setText(tr("home.btn.stop"))
+        self.copy_endpoint.setText(tr("conn.recovery.copy"))
+        self.history_section.header.set_texts(tr("conn.recovery.history"))
+        lines = []
+        for row in reversed(snapshot.get("history", [])):
+            stamp = datetime.fromtimestamp(row["ts"]).strftime("%m-%d %H:%M:%S")
+            lines.append(f"{stamp} · {row['provider']} · {row['event']} · {row['result']} · {row['reason']}")
+        text = "\n".join(lines) or tr("conn.recovery.empty_history")
+        if self.history.toPlainText() != text:
+            self.history.setPlainText(text)
+        self.history.setToolTip(tr("conn.recovery.history_unavailable") if snapshot.get("history_error") else "")
+        if provider in self._provider_widgets:
+            widget = self._provider_widgets[provider]
+            self._providers_layout.removeWidget(widget)
+            self._providers_layout.insertWidget(0, widget)
 
     def refresh_transport_status(self, *, is_quick: bool, has_domain: bool) -> None:
         self.refresh_providers(
@@ -329,11 +446,14 @@ class ConnectionsPage(PageScaffold):
         self.token_gen.setText(tr("conn.token.gen"))
         self.proxy_title.setText(tr("conn.proxy.title"))
         self.proxy_page.retranslate()
+        self.refresh_recovery(self._snapshot)
 
     def apply_theme(self) -> None:
         self.migration_banner.apply_theme()
         for _pid, (_k, _n, active_badge, _s, menu_btn, _d) in self.provider_rows.items():
-            active_badge.set_variant("ok")
+            active_badge.set_variant("neutral")
             menu_btn.setIcon(icons.vector_icon("more", theme.TEXT_MUTED, 15))
         self.token_copy.setIcon(icons.vector_icon("copy", theme.TEXT_MUTED, 15))
         self.set_token_visible(self.token_edit.echoMode() == QLineEdit.EchoMode.Normal)
+        self.recovery_toggle.apply_theme()
+        self.refresh_recovery(self._snapshot)

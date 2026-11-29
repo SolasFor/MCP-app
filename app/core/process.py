@@ -14,6 +14,7 @@ from enum import Enum
 from PyQt6.QtCore import QObject, QProcess, QProcessEnvironment, pyqtSignal
 
 from app.core import winjob
+from app.platform import ProcessIdentity, get_platform
 
 
 class ProcState(str, Enum):
@@ -31,6 +32,7 @@ class ManagedProcess(QObject):
     state_changed = pyqtSignal(str, object)   # (name, ProcState)
     log_line = pyqtSignal(str, str)           # (name, строка лога)
     exited = pyqtSignal(str, int, bool)       # (name, exit_code, expected=остановлен нами)
+    started = pyqtSignal(str, object)         # captured ProcessIdentity, after OS spawn
 
     def __init__(self, name: str, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -38,6 +40,7 @@ class ManagedProcess(QObject):
         self._proc: QProcess | None = None
         self._state = ProcState.STOPPED
         self._stop_requested = False
+        self.identity: ProcessIdentity | None = None
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._buffer = ""
         self.healthy_since: float | None = None
@@ -66,6 +69,7 @@ class ManagedProcess(QObject):
         if self.is_alive():
             return
         self._stop_requested = False
+        self.identity: ProcessIdentity | None = None
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._buffer = ""
         self.healthy_since = None
@@ -111,9 +115,10 @@ class ManagedProcess(QObject):
             return
         self._stop_requested = True
         self._set_state(ProcState.STOPPING)
-        pid = self.pid
-        if pid:
-            winjob.kill_process_tree(pid, include_parent=False)  # внуки (команды из MCP)
+        identity = self.identity
+        if identity is not None and get_platform().verify_process_identity(identity):
+            get_platform().terminate_process_tree(identity, grace_seconds=0.0, include_parent=False)
+        # QProcess owns the original OS handle; never recapture an arbitrary PID to kill.
         assert self._proc is not None
         self._proc.kill()
 
@@ -136,7 +141,11 @@ class ManagedProcess(QObject):
     # ------------------------------------------------------------------ slots
     def _on_started(self) -> None:
         pid = self.pid
+        self.identity = get_platform().capture_process_identity(pid) if pid else None
         in_job = bool(pid) and winjob.assign_to_job(pid)
+        self.started.emit(self.name, self.identity)
+        if self._stop_requested:
+            self.stop()
         self._emit(f"PID {pid}" + (" (Job Object)" if in_job else ""))
 
     def _on_output(self) -> None:

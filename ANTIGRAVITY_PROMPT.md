@@ -35,3 +35,6 @@ Compileall, Ruff, MyPy win32/linux, check_licenses, pip-audit, полный CI-e
 ## 5. Результат и границы
 Обнови docs/connection-manager.md, docs/oauth-quick-tunnel.md, docs/stability-security.md, README, ROADMAP.md, PROGRESS.md, acceptance criteria, deferred-review по необходимости. Graphify AST local (индекс не коммитить). Scoped commits в feat/n07-connection-recovery, отдельный PR к main, все 4 CI/SonarCloud на финальном HEAD. Отчёт: реализованные сценарии, таблица переходов/ownership/retry limits, issuer preservation и cancel evidence, screenshots, тесты/exit codes/SHA/CI/остаточные ограничения. Остановись перед независимой приёмкой.
 Не затрагивать PR #32, реальный APPDATA, действующий MCPApp.exe, рабочий dist, реальные provider tokens/конфиги/routes, DNS/firewall, пользовательские процессы и глобальные настройки. Версия 1.1.0, N02 production auto-install/boot-recovery BLOCKED (trust/signing/crypto rollback/power-loss gates), N03–N06 инварианты сохранены. Не начинать N08–N12, не выполнять merge, не менять версию и не публиковать релиз.
+
+## Актуализация
+N06B MERGED PR #43 d3c57fa. Активное задание теперь CROLI_PROMPT.md, модель claude-opus-5.5 high. Этот документ исторический, не использовать старую базу или ветку.

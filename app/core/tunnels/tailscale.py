@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -61,9 +62,9 @@ class TailscaleFunnelProvider(TunnelProvider):
             version = ""
         return ProviderDetection(installed=True, executable=exe, version=version)
 
-    def _query_status_json(self, exe: str) -> tuple[dict[str, Any], str]:
+    def _query_status_json(self, exe: str, cancel_event: threading.Event | None = None) -> tuple[dict[str, Any], str]:
         try:
-            rc, out, err = run_cli_capture([exe, "status", "--json"], timeout=6.0)
+            rc, out, err = run_cli_capture([exe, "status", "--json"], timeout=3.0, cancel_event=cancel_event)
         except (OSError, Exception) as exc:
             return {}, str(exc)
         if rc != 0:
@@ -74,9 +75,9 @@ class TailscaleFunnelProvider(TunnelProvider):
             return {}, "Invalid JSON from tailscale status --json"
         return (data if isinstance(data, dict) else {}), ""
 
-    def _query_funnel_json(self, exe: str) -> tuple[dict[str, Any], str]:
+    def _query_funnel_json(self, exe: str, cancel_event: threading.Event | None = None) -> tuple[dict[str, Any], str]:
         try:
-            rc, out, err = run_cli_capture([exe, "funnel", "status", "--json"], timeout=6.0)
+            rc, out, err = run_cli_capture([exe, "funnel", "status", "--json"], timeout=3.0, cancel_event=cancel_event)
         except (OSError, Exception) as exc:
             return {}, str(exc)
         if rc != 0:
@@ -165,12 +166,10 @@ class TailscaleFunnelProvider(TunnelProvider):
         if not isinstance(existing, dict):
             return None
         owned = self._ownership.get_route(self.provider_id)
-        if owned and owned.get("host_key") == host_key and owned.get("mcp_path") == mcp_path:
+        if (owned and owned.get("host_key") == host_key and owned.get("mcp_path") == mcp_path
+                and owned.get("proxy_target") and existing.get("Proxy") == owned["proxy_target"]):
             return None
-        proxy_target = str(existing.get("Proxy") or "")
-        if f":{local_port}" in proxy_target:
-            return None
-        return f"Foreign Tailscale Funnel route already registered at {host_key}{mcp_path} -> {proxy_target}."
+        return "Foreign Tailscale Funnel route (foreign_route)."
 
     def connection_identity(
         self,
@@ -192,16 +191,9 @@ class TailscaleFunnelProvider(TunnelProvider):
                 owned_route = self._ownership.get_route(self.provider_id)
                 if owned_route and owned_route.get("host_key"):
                     dns = str(owned_route["host_key"]).split(":", 1)[0].strip().rstrip(".")
-            if not dns:
-                now = time.monotonic()
-                if self._dns_cache is not None and (now - self._dns_cache[0]) < _IDENTITY_DNS_CACHE_TTL_S:
-                    dns = self._dns_cache[1]
-                else:
-                    exe = _find_tailscale(str(self._config.get("binary_path") or "").strip())
-                    if exe:
-                        st_json, _ = self._query_status_json(exe)
-                        dns = self._resolve_dns_name(st_json)
-                    self._dns_cache = (now, dns)
+            if not dns and self._dns_cache is not None:
+                dns = self._dns_cache[1]
+            # Identity/UI refresh is read-only and never runs a CLI in the GUI thread.
             port = self._selected_https_port()
             if dns:
                 netloc = dns if port == 443 else f"{dns}:{port}"
@@ -222,83 +214,95 @@ class TailscaleFunnelProvider(TunnelProvider):
             supports_sse=True,
         )
 
+    def check_owned_route(self, *, cancel_event: threading.Event | None = None) -> tuple[bool, str]:
+        route = self._ownership.get_route(self.provider_id)
+        if not route or not route.get("proxy_target"):
+            return False, "route_missing"
+        exe = _find_tailscale(str(self._config.get("binary_path") or "").strip())
+        if not exe:
+            return False, "agent_missing"
+        state, error = self._query_status_json(exe, cancel_event)
+        if error:
+            return False, "provider_unavailable"
+        if state.get("BackendState") != "Running":
+            return False, "auth_error"
+        config, error = self._query_funnel_json(exe, cancel_event)
+        if error:
+            return False, "provider_unavailable"
+        entry = config.get("Web", {}).get(route["host_key"], {}).get("Handlers", {}).get(route["mcp_path"])
+        if not isinstance(entry, dict):
+            return False, "route_missing"
+        if entry.get("Proxy") != route["proxy_target"]:
+            return False, "foreign_route"
+        if not config.get("AllowFunnel", {}).get(route["host_key"]):
+            return False, "auth_error"
+        return True, str(route.get("public_url") or "")
+
     def start(
         self,
         *,
         local_host: str,
         local_port: int,
         mcp_path: str,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[bool, str]:
-        det = self.detect()
-        if not det.installed:
-            return False, det.detail
-        errors = self.validate_config()
-        if errors:
-            return False, errors[0]
-
-        st_json, st_err = self._query_status_json(det.executable)
-        if st_err:
-            return False, st_err
-        if str(st_json.get("BackendState") or "") != "Running":
-            return False, f"Tailscale client state is {st_json.get('BackendState') or 'Stopped'} (sign in via Tailscale app)."
-        dns = self._resolve_dns_name(st_json)
-        if not dns:
-            return False, "Tailscale MagicDNS / HTTPS hostname not available."
-
-        https_port = self._selected_https_port()
+        if cancel_event is not None and cancel_event.is_set():
+            return False, "cancelled"
+        exe = _find_tailscale(str(self._config.get("binary_path") or "").strip())
+        if not exe:
+            return False, "agent_missing"
+        if self.validate_config():
+            return False, "configuration_error"
+        if self._ownership.get_route(self.provider_id):
+            return self.check_owned_route(cancel_event=cancel_event)
+        state, error = self._query_status_json(exe, cancel_event)
+        if error:
+            return False, "provider_unavailable"
+        if state.get("BackendState") != "Running":
+            return False, "auth_error"
+        dns = self._resolve_dns_name(state)
+        from app.core.health import canonical_public_origin, loopback_http_url
+        port = self._selected_https_port()
+        netloc = dns if port == 443 else f"{dns}:{port}"
+        origin = canonical_public_origin(f"https://{netloc}")
+        if not origin or not dns.endswith(".ts.net"):
+            return False, "configuration_error"
+        self._dns_cache = (time.monotonic(), dns)
         path = mcp_path if mcp_path.startswith("/") else f"/{mcp_path}"
-        funnel_json, _ = self._query_funnel_json(det.executable)
-        conflict = self._foreign_conflict(
-            funnel_json,
-            dns_name=dns,
-            https_port=https_port,
-            mcp_path=path,
-            local_port=local_port,
-        )
+        config, error = self._query_funnel_json(exe, cancel_event)
+        if error:
+            return False, "provider_unavailable"
+        conflict = self._foreign_conflict(config, dns_name=dns, https_port=port, mcp_path=path, local_port=local_port)
         if conflict:
             return False, conflict
-
-        cmd = [
-            det.executable,
-            "funnel",
-            "--bg",
-            f"--https={https_port}",
-            f"--set-path={path}",
-            f"http://{local_host}:{local_port}{path}",
-        ]
-        rc, out, err = run_cli_capture(cmd, timeout=10.0)
+        if cancel_event is not None and cancel_event.is_set():
+            return False, "cancelled"
+        target = loopback_http_url(local_host, local_port, path)
+        cmd = [exe, "funnel", "--bg", f"--https={port}", f"--set-path={path}", target]
+        # A route mutation must finish before cancellation cleanup verifies ownership.
+        rc, _out, _err = run_cli_capture(cmd, timeout=5.0)
         if rc != 0:
-            return False, (err or out or "tailscale funnel activation failed").strip()
-
-        netloc = dns if https_port == 443 else f"{dns}:{https_port}"
-        public_url = f"https://{netloc}{path}"
-        self._ownership.record_route(
-            self.provider_id,
-            {
-                "https_port": https_port,
-                "mcp_path": path,
-                "host_key": f"{dns}:{https_port}",
-                "public_url": public_url,
-            },
-        )
-        return True, public_url
+            return False, "provider_unavailable"
+        url = origin + path
+        self._ownership.record_route(self.provider_id, {"https_port": port, "mcp_path": path,
+                                    "host_key": f"{dns}:{port}", "public_url": url, "proxy_target": target})
+        return True, url
 
     def stop(self) -> tuple[bool, str]:
         route = self._ownership.get_route(self.provider_id)
         if route is None:
-            return True, "No MCP-app-owned Tailscale Funnel route recorded."
-        det = self.detect()
-        if not det.installed:
-            return False, "tailscale CLI missing while cleaning up owned route."
-        port = int(route.get("https_port") or 443)
-        path = str(route.get("mcp_path") or "/mcp")
-        # Tear down ONLY the route registered by MCP-app; never call `tailscale funnel reset`.
-        cmd = [det.executable, "funnel", f"--https={port}", f"--set-path={path}", "off"]
-        rc, out, err = run_cli_capture(cmd, timeout=8.0)
+            return True, ""
+        ok, reason = self.check_owned_route()
+        if not ok:
+            # Stale ownership never authorizes deleting a replacement route.
+            return False, reason
+        exe = _find_tailscale(str(self._config.get("binary_path") or "").strip())
+        cmd = [exe, "funnel", f"--https={route['https_port']}", f"--set-path={route['mcp_path']}", "off"]
+        rc, _out, _err = run_cli_capture(cmd, timeout=5.0)
         if rc == 0:
             self._ownership.clear_route(self.provider_id)
             return True, ""
-        return False, (err or out or "Failed to stop owned Tailscale Funnel route").strip()
+        return False, "route_cleanup_failed"
 
     def status(
         self,

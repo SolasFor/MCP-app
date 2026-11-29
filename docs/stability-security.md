@@ -112,3 +112,31 @@
 - **Неизменность инвариантов N02–N05:** `PRODUCTION_TRUST_ROOTS = ()` и
   `PRODUCTION_PUBLISHER_THUMBPRINTS = ()` остаются пустыми; непубликуемые admin-маршруты
   доступны только на loopback с owner-токеном.
+
+
+## N07 — единый bounded recovery lifecycle
+
+Подробный [контракт состояний, ownership и лимитов](connection-manager.md) реализован
+в существующем `ServiceManager`, без отдельного supervisor/библиотек. Один общий бюджет
+из 5 retries, monotonic backoff+jitter, reset только после stable health >60 с или явного
+Retry. Network/sleep/clock hints не обнуляют бюджет. Stop/emergency/exit/provider switch
+инвалидируют generation, отменяют probes/timers и не допускают stale spawn.
+
+Health разделён на local/provider/public/auth, ответы и CLI output ограничены 64 KiB;
+TLS обязателен, redirect refused, credentials/cookies на public probes не отправляются.
+Три устойчивых отрицательных local/provider измерения отличают живой нездоровый процесс
+от здорового PID. Ошибка public DNS/timeout сама по себе не убивает daemon.
+
+`ManagedProcess` сохраняет PID+create_time при spawn; RouteOwnershipStore без creation
+ time не доказывает владение. Tailscale проверяет точные host/path/proxy target перед
+Stop и никогда не удаляет foreign/replaced route. Recovery не выполняет login/up,
+не меняет DNS/ACL и не восстанавливает отсутствующий Funnel route созданием нового.
+Same-origin OAuth ciphertext и owner token сохраняются; changed origin не переносит
+clients/tokens/approval и не очищает другие issuer scopes. История: 200 событий/7 дней,
+redaction и удаление URL до записи, refresh read-only.
+
+Доказательства: `test_n07_recovery`, `test_n07_provider_security`,
+`test_n07_connection_recovery` (включая реальное падение принадлежащего loopback backend,
+TLS refusal, bounded HTTP и Stop/cancel), полные gates и frozen smoke — в PROGRESS.md.
+Внешние providers/физический sleep-network smoke: NOT_RUN. N02 signing/trust/crypto
+rollback и GPL/LGPL release gates остаются BLOCKED; полномочия full не являются sandbox.

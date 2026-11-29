@@ -106,23 +106,18 @@ def run_cli_capture(
     *,
     env: dict[str, str] | None = None,
     timeout: float = 8.0,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[int, str, str]:
-    """Run a short synchronous CLI probe without spawning a visible console window."""
-    merged_env = dict(os.environ)
-    if env:
-        merged_env.update(env)
-    kwargs: dict[str, Any] = {
-        "capture_output": True,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-        "timeout": timeout,
-        "env": merged_env,
-    }
-    if sys.platform == "win32":
-        kwargs["creationflags"] = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
-    proc = subprocess.run(cmd, **kwargs)
-    return int(proc.returncode), proc.stdout, proc.stderr
+    """Bounded provider CLI capture, never an unbounded communicate() allocation."""
+    result = run_cli_capture_bounded(cmd, env=env, timeout=timeout, max_stdout_bytes=64 * 1024,
+                                     max_stderr_bytes=64 * 1024, cancel_event=cancel_event)
+    if result.cancelled:
+        return -1, "", "cancelled"
+    if result.timed_out:
+        return -1, "", "timeout"
+    if result.stdout_limit_exceeded or result.stderr_limit_exceeded:
+        return -1, "", "response_too_large"
+    return result.returncode if result.returncode is not None else -1, result.stdout, result.stderr
 
 
 @dataclass(frozen=True)
@@ -384,7 +379,7 @@ class RouteOwnershipStore:
         recorded_ct = float(entry.get("create_time") or 0.0)
         recorded_exe = str(entry.get("executable") or "")
         if recorded_ct <= 0.0:
-            return self._platform.capture_process_identity(pid) is not None
+            return False
         expected = ProcessIdentity(pid=int(pid), create_time=recorded_ct, executable=recorded_exe)
         return self._platform.verify_process_identity(expected, tolerance_s=2.0)
 

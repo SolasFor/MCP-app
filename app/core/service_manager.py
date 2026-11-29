@@ -67,12 +67,13 @@ from app.core import domain_state, token_store
 from app.core import proxy as px
 from app.core.admin_client import LocalAdminClient
 from app.core.edge_relay import ProxyBridge
-from app.core.health import HealthMonitor
+from app.core.connection_history import ConnectionHistory
+from app.core.health import HealthMonitor, HealthObservation, canonical_public_origin
 from app.core.logging_manager import get_logging_manager, infer_level
 from app.core.netcheck import Diagnosis, diagnose_quick_tunnel
 from app.core.network_watch import SystemResilienceMonitor
 from app.core.process import ManagedProcess, ProcState
-from app.core.reconnect import BackoffPolicy
+from app.core.reconnect import BackoffPolicy, RecoveryBudget
 from app.core.redaction import SecretRedactor
 from app.core.secret_store import SecretStore
 from app.core.tunnel_log import classify_tunnel_error, classify_tunnel_event
@@ -144,6 +145,8 @@ class ServiceManager(QObject):
     settings_changed = pyqtSignal()                  # режим туннеля / параметры доступа / прокси
     # Результат диагностики из фонового потока (доставляется в поток GUI очередью Qt).
     _diagnosis_ready = pyqtSignal(int, object)       # (номер запуска, Diagnosis)
+    recovery_changed = pyqtSignal()
+    _provider_result = pyqtSignal(int, str, object)
 
     def __init__(self, settings: Settings, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -156,6 +159,7 @@ class ServiceManager(QObject):
             proc.log_line.connect(self._forward_log)
             proc.state_changed.connect(self._on_proc_state)
             proc.exited.connect(self._on_exited)
+            proc.started.connect(self._on_process_started)
 
         self.health = HealthMonitor(
             settings.local_host(),
@@ -165,7 +169,8 @@ class ServiceManager(QObject):
             parent=self,
         )
         self.health.server_health.connect(self._on_server_health)
-        self.health.tunnel_health.connect(self.tunnel.mark_health)
+        self.health.tunnel_health.connect(self._on_tunnel_health)
+        self.health.observed.connect(self._on_health_observation)
         # Строка access-лога uvicorn от нашей же проверки: ... "GET /health HTTP/1.1" 200 ...
         self._health_log_marker = f'"GET {self.health.health_path} '
         self._quic_hint_shown = False
@@ -185,15 +190,13 @@ class ServiceManager(QObject):
         self._quick_wait.setSingleShot(True)
         self._quick_wait.timeout.connect(self._on_quick_url_timeout)
 
-        self._restart_timers: dict[str, QTimer] = {}
-        for name in self._procs:
-            timer = QTimer(self)
-            timer.setSingleShot(True)
-            timer.timeout.connect(lambda n=name: self._restart(n))
-            self._restart_timers[name] = timer
-
-        self._restart_attempts = {name: 0 for name in self._procs}
-        self._healthy_at: dict[str, float | None] = {name: None for name in self._procs}
+        self._retry_timer = QTimer(self)
+        self._retry_timer.setSingleShot(True)
+        self._retry_timer.timeout.connect(self._retry_due)
+        self._retry_component = ""
+        self._retry_generation = 0
+        self._recovery_component_pending = ""
+        self._retry_starting = False
         self._backoff = BackoffPolicy(
             base_seconds=2.0,
             max_seconds=60.0,
@@ -202,9 +205,26 @@ class ServiceManager(QObject):
             stable_uptime_seconds=STABLE_UPTIME_S,
         )
         self._redactor = SecretRedactor()
+        self._budget = RecoveryBudget(self._backoff)
+        self._observations: dict[str, HealthObservation] = {}
+        self._bad_health = {SERVER: 0, TUNNEL: 0}
+        self._failure_count = 0
+        self._last_failure = ""
+        self._blocked_reason = ""
+        self._recovery_phase = "stopped"
+        self._connected_since: float | None = None
+        self._previous_origin = ""
+        self._url_changed_warning = False
+        self._network_online: bool | None = None
+        self._provider_busy = False
+        self._provider_cancel = threading.Event()
+        self._provider_thread: threading.Thread | None = None
+        self._provider_result.connect(self._on_provider_result)
+        self._history = ConnectionHistory(user_data_dir() / "tunnels" / "connection-history.json", redactor=self._redactor)
         self._resilience = SystemResilienceMonitor(interval_ms=5000, parent=self)
         self._resilience.system_resumed.connect(self._on_system_resumed)
         self._resilience.network_changed.connect(self._on_network_changed)
+        self._resilience.network_state_changed.connect(self._on_network_state)
         self._recovery_timer = QTimer(self)
         self._recovery_timer.setSingleShot(True)
         self._recovery_timer.setInterval(5000)
@@ -231,7 +251,7 @@ class ServiceManager(QObject):
         self._sync_named_provider_config()
 
         self._external_poll = QTimer(self)
-        self._external_poll.setInterval(1200)
+        self._external_poll.setInterval(5000)
         self._external_poll.timeout.connect(self._poll_external_provider)
 
         # Диагностика сети при сбое выдачи временного адреса — один раз за запуск.
@@ -539,6 +559,9 @@ class ServiceManager(QObject):
         url = normalize_public_url(state.hostname, self.settings.mcp_path)
         if not url or not state.is_configured:
             return "Не указан домен или ключ Cloudflare Tunnel Token."
+        restart = self._want_running
+        if restart:
+            self.stop_all()  # stop the previous provider before replacing its identity/ownership flags
         state.public_url = url
         self.settings.public_url = url
         self.settings.tunnel_mode = TUNNEL_NAMED
@@ -569,7 +592,9 @@ class ServiceManager(QObject):
         self._log(f"✔ Свой домен настроен: {url}")
         self.settings_changed.emit()
         self.public_url_changed.emit(self.public_url)
-        self._restart_if_running("свой домен настроен")  # ключ туннеля мог смениться
+        if restart:
+            self._restart_all_pending = True
+            self._recompute()
         return None
 
     def apply_proxy_settings(self, settings: px.ProxySettings) -> None:
@@ -618,13 +643,16 @@ class ServiceManager(QObject):
             # Cleanly tear down previous transport before switching without touching persisted configs.
             self._halt()
             if prev_provider == PROVIDER_TAILSCALE and self._tailscale_active:
-                self.connections.get(PROVIDER_TAILSCALE).stop()
+                self._stop_tailscale_async()
                 self._tailscale_active = False
             self.tunnel.stop()
             self.connections.ownership.clear_process(prev_provider)
             self.server.stop()
 
         self.settings.active_provider = provider_id
+        self._blocked_reason = ""
+        self._previous_origin = ""
+        self._url_changed_warning = False
         if provider_id == PROVIDER_CF_NAMED:
             self.settings.tunnel_mode = TUNNEL_NAMED
         elif provider_id == PROVIDER_CF_QUICK:
@@ -666,20 +694,39 @@ class ServiceManager(QObject):
     def start_all(self) -> None:
         if self._want_running:
             return
-        self._error = False
-        problems = self.preflight()
-        if problems:
-            for msg in problems:
-                self._log(f"✖ {msg}")
-            self._error = True
-            self._recompute()
+        if self.server.is_alive() or self.tunnel.is_alive() or self._provider_busy:
+            self._restart_all_pending = True
             return
+        self._error = False
+        self._blocked_reason = ""
         self._want_running = True
         self._run_id += 1
+        self._provider_cancel = threading.Event()
+        generation = self._run_id
+        self._provider_busy = True
+
+        def work() -> None:
+            try:
+                problems = self.preflight()
+            except Exception:
+                problems = ["configuration_error"]
+            self._provider_result.emit(generation, "preflight", problems)
+
+        self._provider_thread = threading.Thread(target=work, name="connection-provider", daemon=True)
+        self._provider_thread.start()
+        self._recompute()
+
+    def _launch_all(self) -> None:
         self._diagnosis = None
         self._diagnosing = False
-        self._restart_attempts = {name: 0 for name in self._procs}
-        self._healthy_at = {name: None for name in self._procs}
+        self._budget.reset()
+        self._blocked_reason = ""
+        self._last_failure = ""
+        self._observations.clear()
+        self._bad_health = {SERVER: 0, TUNNEL: 0}
+        self._connected_since = None
+        self._retry_starting = False
+        self._provider_cancel = threading.Event()
         self._quic_hint_shown = False
         self._cancel_hint_shown = False
         self._origin_hint_shown = False
@@ -690,11 +737,15 @@ class ServiceManager(QObject):
         self._set_oauth_emergency_stop(False)
         for secret in self.connections.collect_secret_values():
             self._redactor.register(secret)
+        self.health.set_public_endpoint(self.public_url, path_only=self.active_provider == PROVIDER_TAILSCALE)
         self.health.start()
         self._resilience.start()
-        if self.active_provider == PROVIDER_CF_QUICK:
+        self._record_connection("start", "ok")
+        if self.active_provider in (PROVIDER_CF_QUICK, PROVIDER_NGROK):
             self._log("Запуск: сначала туннель — жду временный адрес от Cloudflare…")
             self._start_tunnel()
+        elif self.active_provider == PROVIDER_TAILSCALE:
+            self._start_tunnel()  # obtain/verify the approved identity before starting OAuth backend
         elif self.active_provider == PROVIDER_LOCAL:
             self._log("Запуск локального MCP-сервера (режим Local only, без публичного туннеля)…")
             self.health.check_tunnel = False
@@ -706,10 +757,13 @@ class ServiceManager(QObject):
 
     def stop_all(self) -> None:
         """Неблокирующая остановка (кнопка «Остановить»)."""
+        self._restart_all_pending = False
         self._halt()
+        self._blocked_reason = ""
+        self._record_connection("stop", "ok")
         self._log("Остановка сервисов…")
         if self._tailscale_active:
-            self.connections.get(PROVIDER_TAILSCALE).stop()
+            self._stop_tailscale_async()
             self._tailscale_active = False
         self.tunnel.stop()
         self.connections.ownership.clear_process(self.active_provider)
@@ -721,11 +775,14 @@ class ServiceManager(QObject):
         self._restart_all_pending = False
         self._halt()
         if self._tailscale_active:
-            self.connections.get(PROVIDER_TAILSCALE).stop()
+            self._stop_tailscale_async()
             self._tailscale_active = False
         self.tunnel.stop_blocking()
         self.connections.ownership.clear_process(self.active_provider)
         self.server.stop_blocking()
+        if self._provider_thread is not None and self._provider_thread.is_alive():
+            self._provider_thread.join(timeout=20.0)
+        self._recompute()
 
     def preflight(self) -> list[str]:
         """Проверки до старта. Возвращает список блокирующих проблем (пусто = можно)."""
@@ -756,6 +813,9 @@ class ServiceManager(QObject):
                 return problems
 
         self._sync_named_provider_config()
+        configured_url = self.public_url
+        if configured_url and not canonical_public_origin(configured_url):
+            problems.append("Invalid public HTTPS origin; credentials, query strings and fragments are not allowed.")
 
         if pid == PROVIDER_NONE:
             msg = (
@@ -1000,6 +1060,15 @@ class ServiceManager(QObject):
         threading.Thread(target=_send, name="sched-event", daemon=True).start()
 
     def _start_server(self) -> None:
+        if (not self._want_running or self._blocked_reason or self._budget.exhausted or self.server.is_alive()
+                or not self.oauth_resource_url):
+            return
+        # A probe sent before a same-origin restart must not mark its successor healthy.
+        self._observations.clear()
+        check_tunnel = self.health.check_tunnel
+        self.health.stop()
+        self.health.check_tunnel = check_tunnel
+        self.health.start()
         self.refresh_gateway_secrets()
         self.refresh_server_secrets()
         self.refresh_workspace_secrets()
@@ -1052,88 +1121,21 @@ class ServiceManager(QObject):
         return {"TUNNEL_TOKEN": wizard.tunnel_token} if wizard.is_configured else {}
 
     def _start_tunnel(self) -> None:
+        if not self._want_running or self._blocked_reason or self._budget.exhausted:
+            return
         pid = self.active_provider
         if pid == PROVIDER_LOCAL:
             self.health.check_tunnel = False
             return
         if pid == PROVIDER_TAILSCALE:
             self.health.check_tunnel = False
-            proxy_cfg = px.load()
-            if proxy_cfg.enabled:
-                msg = (
-                    "Примечание о прокси: Tailscale Funnel использует системный сетевой сервис tailscaled "
-                    "и не маршрутизируется через прокси-мост Cloudflare в MCP-app."
-                )
-                self._logging.warning("proxy", msg, event_code="tailscale_proxy_unsupported")
-                self._log(f"ℹ {msg}")
-            ts = self.connections.get(PROVIDER_TAILSCALE)
-            assert isinstance(ts, TailscaleFunnelProvider)
-            ok, msg = ts.start(
-                local_host=self.settings.local_host(),
-                local_port=self.settings.server_port,
-                mcp_path=self.settings.mcp_path,
-            )
-            if not ok:
-                self._logging.error("tunnel", f"Tailscale Funnel start failed: {msg}", event_code="tailscale_start_failed")
-                self._log(f"✖ Tailscale Funnel: {msg}")
-                self._fail()
-                return
-            self._tailscale_active = True
-            self._runtime_provider_url = msg
-            self._logging.info("tunnel", f"Tailscale Funnel active: {msg}", event_code="tailscale_active")
-            self._log(f"✔ Tailscale Funnel активен: {msg}")
-            self.public_url_changed.emit(self.public_url)
-            self._emit_scheduler_event_async(
-                "tunnel.started", {"provider": PROVIDER_TAILSCALE, "url": self.public_url}
-            )
-            self._emit_scheduler_event_async(
-                "tunnel.ready", {"provider": PROVIDER_TAILSCALE, "url": self.public_url}
-            )
-            if self.server.is_alive() and self._server_url != self.oauth_resource_url:
-                self._restart_server_only("обновлён публичный адрес Tailscale")
-            self._recompute()
+            if not self._provider_busy:
+                self._run_provider_operation("start")
             return
         if pid == PROVIDER_NGROK:
             self.health.check_tunnel = False
-            prov = self.connections.get(pid)
-            spec = prov.build_launch_spec(
-                local_host=self.settings.local_host(),
-                local_port=self.settings.server_port,
-                mcp_path=self.settings.mcp_path,
-            )
-            if spec is None:
-                self._logging.error("tunnel", "ngrok binary not found", event_code="agent_missing")
-                self._log(f"✖ Транспорт {pid}: не удалось подготовить команду запуска.")
-                self._fail()
-                return
-            proxy_cfg = px.load()
-            launch_env = dict(spec.env)
-            if proxy_cfg.enabled:
-                try:
-                    ep = proxy_cfg.resolve_active_endpoint()
-                except (ValueError, OSError) as exc:
-                    msg = f"Прокси для ngrok недоступен: {exc}"
-                    self._logging.error("proxy", msg, event_code="ngrok_proxy_failed")
-                    self._log(f"✖ {msg}")
-                    self._fail()
-                    return
-                if ep is not None:
-                    if ep.scheme == "http":
-                        launch_env["HTTP_PROXY"] = ep.url
-                        launch_env["HTTPS_PROXY"] = ep.url
-                        self._logging.info("proxy", f"ngrok HTTP_PROXY configured via {ep.redacted_url}", event_code="ngrok_proxy_http")
-                        self._log(f"ℹ ngrok использует HTTP-прокси {ep.redacted_url}")
-                    else:
-                        msg = (
-                            f"Выбран прокси {ep.scheme.upper()}, но ngrok Agent поддерживает только HTTP-прокси (proxy_url/HTTP_PROXY); "
-                            "SOCKS5 для ngrok в этом режиме не поддерживается."
-                        )
-                        self._logging.warning("proxy", msg, event_code="ngrok_socks_unsupported")
-                        self._log(f"⚠ {msg}")
-            for secret in self.connections.collect_secret_values():
-                self._redactor.register(secret)
-            self.tunnel.start(spec.program, list(spec.args), workdir=spec.workdir or None, env=launch_env)
-            self._external_poll.start()
+            if not self.tunnel.is_alive():
+                self._run_provider_operation("prepare")
             return
 
         if self.tunnel.is_alive():
@@ -1161,38 +1163,187 @@ class ServiceManager(QObject):
         if self.is_quick and not self._quick_url:
             self._quick_wait.start(QUICK_URL_TIMEOUT_MS)
 
+    def _prepare_ngrok(self):
+        from dataclasses import replace
+
+        prov = self.connections.get(PROVIDER_NGROK)
+        spec = prov.build_launch_spec(local_host=self.settings.local_host(), local_port=self.settings.server_port,
+                                      mcp_path=self.settings.mcp_path)
+        if spec is None:
+            return None, "agent_missing"
+        proxy_cfg = px.load()
+        launch_env = dict(spec.env)
+        if proxy_cfg.enabled:
+            try:
+                endpoint = proxy_cfg.resolve_active_endpoint()
+            except (ValueError, OSError):
+                return None, "configuration_error"
+            if endpoint is not None:
+                if endpoint.scheme == "http":
+                    launch_env["HTTP_PROXY"] = endpoint.url
+                    launch_env["HTTPS_PROXY"] = endpoint.url
+                else:
+                    self._log("⚠ ngrok Agent поддерживает только HTTP-прокси; SOCKS5 не поддерживается.")
+        return replace(spec, env=launch_env), ""
+
     def _poll_external_provider(self) -> None:
-        if not self._want_running or not self.tunnel.is_alive():
+        if not self._want_running or self._provider_busy or self._blocked_reason:
             return
-        pid = self.active_provider
-        if pid == PROVIDER_NGROK:
-            ngrok = self.connections.get(PROVIDER_NGROK)
-            assert isinstance(ngrok, NgrokProvider)
-            url, warnings = ngrok.poll_active_endpoint()
-            if url:
+        if self.active_provider == PROVIDER_NGROK and self.tunnel.is_alive():
+            self._run_provider_operation("poll")
+        elif self.active_provider == PROVIDER_TAILSCALE and self._tailscale_active:
+            self._run_provider_operation("check")
+
+    def _run_provider_operation(self, operation: str) -> None:
+        if self._provider_busy:
+            return
+        provider = self.connections.get(self.active_provider)
+        generation, cancel = self._run_id, self._provider_cancel
+        host, port, path = self.settings.local_host(), self.settings.server_port, self.settings.mcp_path
+        self._provider_busy = True
+
+        def work() -> None:
+            result: Any = (False, "cancelled")
+            try:
+                if isinstance(provider, TailscaleFunnelProvider):
+                    if operation == "start":
+                        result = provider.start(local_host=host, local_port=port, mcp_path=path, cancel_event=cancel)
+                    else:
+                        result = provider.check_owned_route(cancel_event=cancel)
+                    if cancel.is_set() and operation == "start" and result[0]:
+                        provider.stop()  # serialized cleanup before any new generation may use the provider
+                        result = (False, "cancelled")
+                elif isinstance(provider, NgrokProvider) and not cancel.is_set():
+                    if operation == "prepare":
+                        result = self._prepare_ngrok()
+                    else:
+                        url, _warnings = provider.poll_active_endpoint(cancel_event=cancel, local_port=port)
+                        result = (bool(url), url or "endpoint_unknown")
+            except Exception:  # never expose a CLI command, URL query, credential or exception body
+                result = (False, "provider_unavailable")
+            self._provider_result.emit(generation, operation, result)
+
+        self._provider_thread = threading.Thread(target=work, name="connection-provider", daemon=True)
+        self._provider_thread.start()
+
+    def _stop_tailscale_async(self) -> None:
+        if self._provider_busy:
+            return  # in-flight start performs its own cancellation cleanup
+        provider = self.connections.get(PROVIDER_TAILSCALE)
+        generation = self._run_id
+        self._provider_busy = True
+
+        def work() -> None:
+            try:
+                result = provider.stop()
+            except Exception:
+                result = (False, "route_cleanup_failed")
+            self._provider_result.emit(generation, "stop", result)
+
+        self._provider_thread = threading.Thread(target=work, name="connection-provider", daemon=True)
+        self._provider_thread.start()
+
+    def _on_provider_result(self, generation: int, operation: str, result: Any) -> None:
+        self._provider_busy = False
+        if operation == "stop":
+            if not result[0]:
+                self._record_connection("cleanup", "error", "route_cleanup_failed")
+            self._recompute()
+            return
+        if generation != self._run_id or not self._want_running:
+            if self.connections.ownership.get_route(PROVIDER_TAILSCALE):
+                self._stop_tailscale_async()
+            self._recompute()
+            return
+        if operation == "preflight":
+            if result:
+                for problem in result:
+                    self._log(f"✖ {problem}")
+                self._block_recovery("configuration_error")
+            else:
+                self._launch_all()
+            return
+        if operation == "prepare":
+            spec, error = result
+            if not spec:
+                self._block_recovery(error)
+                return
+            self.tunnel.start(spec.program, list(spec.args), workdir=spec.workdir or None, env=spec.env)
+            self._external_poll.start()
+            return
+        ok, value = result
+        if "foreign_route" in value:
+            value = "foreign_route"
+        if ok:
+            self._bad_health[TUNNEL] = 0
+            if self.active_provider == PROVIDER_TAILSCALE:
+                self._tailscale_active = True
+                self._external_poll.start()
+            else:
                 self.tunnel.mark_health(True)
-                full = url.rstrip("/") + self.settings.mcp_path
-                if full != self._runtime_provider_url:
-                    self._runtime_provider_url = full
-                    self._log(f"✔ ngrok endpoint: {full}")
-                    for warn in warnings:
-                        self._log(f"⚠ {warn}")
-                    self.public_url_changed.emit(self.public_url)
-                    self._emit_scheduler_event_async(
-                        "tunnel.started", {"provider": PROVIDER_NGROK, "url": self.public_url}
-                    )
-                    self._emit_scheduler_event_async(
-                        "tunnel.ready", {"provider": PROVIDER_NGROK, "url": self.public_url}
-                    )
-                    if self.server.is_alive() and self._server_url != self.oauth_resource_url:
-                        self._restart_server_only("обновлён публичный адрес ngrok")
-                    self._recompute()
+            self._set_runtime_url(value)
+        elif value in ("foreign_route", "route_missing", "auth_error", "agent_missing", "configuration_error"):
+            self._block_recovery(value)
+        elif operation == "start":
+            self._schedule_restart(TUNNEL, -1)
+        else:
+            self._bad_health[TUNNEL] += 1
+            if self._bad_health[TUNNEL] >= 3:
+                self._schedule_restart(TUNNEL, -1)
+        self._recompute()
+
+    def _set_runtime_url(self, url: str) -> None:
+        origin = canonical_public_origin(url)
+        if not origin:
+            self._block_recovery("invalid_origin")
+            return
+        full = origin + self.settings.mcp_path
+        previous = self._previous_origin
+        self._previous_origin = origin
+        if previous and previous != origin:
+            self._url_changed_warning = True
+            self._record_connection("url_changed", "warn", "reauthorization_required")
+        if full == self._runtime_provider_url and (not self.is_quick or full == self._quick_url):
+            return
+        self._runtime_provider_url = full
+        if self.is_quick:
+            self._quick_url = full
+        self._observations.pop("public", None)
+        self._observations.pop("auth", None)
+        self.health.set_public_endpoint(full, path_only=self.active_provider == PROVIDER_TAILSCALE)
+        self.public_url_changed.emit(self.public_url)
+        if self.server.is_alive() and self._server_url != self.oauth_resource_url:
+            self._restart_server_only("public_origin_changed")
+        elif not self.server.is_alive() and not self._retry_timer.isActive():
+            self._start_server()
+
+    def _retry_due(self) -> None:
+        if self._retry_generation != self._run_id or not self._want_running:
+            return
+        remaining = (self._budget.deadline or 0) - time.monotonic()
+        if remaining > 0:
+            self._retry_timer.start(max(1, int(remaining * 1000)))
+            return
+        name, self._retry_component = self._retry_component, ""
+        self._budget.deadline = None
+        if name:
+            self._restart(name)
 
     def _restart(self, name: str) -> None:
-        if not self._want_running:
+        if not self._want_running or self._budget.exhausted or self._blocked_reason:
             return
-        self._log(f"↻ Перезапуск {name} (попытка {self._restart_attempts[name]}/{MAX_RESTARTS})")
-        if name == SERVER:
+        proc = self._procs[name]
+        self._retry_starting = True
+        self._record_connection("retry", "warn", name)
+        if self.active_provider == PROVIDER_TAILSCALE and name == TUNNEL:
+            # Recovery only revalidates the previously owned route. Never provisions a new one.
+            self._run_provider_operation("check")
+        elif proc.is_alive():
+            self._recovery_component_pending = name
+            if name == SERVER:
+                self._server_wait.stop()
+            proc.stop()
+        elif name == SERVER:
             self._start_server()
         else:
             self._start_tunnel()
@@ -1203,7 +1354,7 @@ class ServiceManager(QObject):
         if not self._want_running:
             return
         if not self.server.is_alive():
-            if not self._restart_timers[SERVER].isActive():
+            if not self._retry_timer.isActive():
                 self._start_server()
             return
         self._log(f"↻ Перезапуск MCP-сервера: {reason}")
@@ -1216,8 +1367,9 @@ class ServiceManager(QObject):
         if not self._want_running:
             return
         self._log(f"↻ Перезапуск сервисов: {reason}")
-        self._restart_all_pending = True
         self.stop_all()
+        self._restart_all_pending = True
+        self._recompute()
 
     # ================================================================== диагностика сети
     def _begin_diagnosis(self) -> None:
@@ -1272,9 +1424,13 @@ class ServiceManager(QObject):
         if self.active_provider == PROVIDER_NGROK:
             ngrok_err = parse_ngrok_log_line(line)
             if ngrok_err:
-                self._log(f"✖ ngrok: {ngrok_err}")
+                self._log(f"✖ ngrok: {self._redactor.redact_text(ngrok_err)}")
+                if any(marker in ngrok_err.lower() for marker in ("auth", "token", "err_ngrok_105", "err_ngrok_107", "err_ngrok_4018")):
+                    self._block_recovery("auth_error")
             return
         low = line.lower()
+        if self._want_running and any(marker in low for marker in ("invalid tunnel secret", "unauthorized", "token is invalid", "token has expired")):
+            self._block_recovery("auth_error")
         # Preserve raw cloudflared error lines. Provide one contextual hint
         # per kind; canceled requests and actual origin failures are different.
         issue = classify_tunnel_error(line)
@@ -1317,21 +1473,14 @@ class ServiceManager(QObject):
                       "и уберите protocol: quic из config.yml.")
 
     def _on_quick_url(self, origin: str) -> None:
-        url = origin + self.settings.mcp_path
-        if url == self._quick_url:
+        if not self._want_running or not self.is_quick or self._blocked_reason:
+            return
+        canonical = canonical_public_origin(origin)
+        if not canonical or not (urlsplit(canonical).hostname or "").endswith(".trycloudflare.com"):
+            self._block_recovery("invalid_origin")
             return
         self._quick_wait.stop()
-        self._set_quick_url(url)
-        self._log(f"✔ Временный адрес: {url}")
-        if not self.server.is_alive():
-            if not self._restart_timers[SERVER].isActive():
-                self._start_server()
-        elif self._server_url != url:
-            # cloudflared перезапустился и получил другой адрес — сервер должен знать новый.
-            self._log("↻ Адрес изменился — перезапускаю сервер")
-            self._server_restart_pending = True
-            self._server_wait.stop()
-            self.server.stop()
+        self._set_runtime_url(canonical)
         self._recompute()
 
     def _on_quick_url_timeout(self) -> None:
@@ -1339,96 +1488,114 @@ class ServiceManager(QObject):
             self._log(f"✖ Cloudflare не выдал временный адрес за {QUICK_URL_TIMEOUT_MS // 1000} с. "
                       "trycloudflare.com иногда ограничивает выдачу — попробуйте позже "
                       f"или подключите свой домен. {DOMAIN_GUIDE_HINT}")
-            self._fail()
+            self._schedule_restart(TUNNEL, 0)
 
     def _on_server_health(self, ok: bool) -> None:
+        if not self._want_running or self._blocked_reason:
+            return
         self.server.mark_health(ok)
-        if ok and self._want_running and self.server.is_alive():
+        if ok and self.server.is_alive():
             self._server_wait.stop()
-            pid = self.active_provider
-            if pid == PROVIDER_LOCAL:
-                return
-            if pid == PROVIDER_TAILSCALE:
-                if not self._tailscale_active and not self._restart_timers[TUNNEL].isActive():
+            self._bad_health[SERVER] = 0
+            if self.active_provider != PROVIDER_LOCAL and not self._retry_timer.isActive() and not self._budget.exhausted:
+                if self.active_provider == PROVIDER_TAILSCALE:
+                    if not self._tailscale_active:
+                        self._start_tunnel()
+                elif not self.is_quick and not self.tunnel.is_alive():
                     self._start_tunnel()
-                return
-            # named / ngrok / openai: туннель стартует только когда локальный сервер отвечает.
-            if (not self.is_quick and not self.tunnel.is_alive()
-                    and not self._restart_timers[TUNNEL].isActive()):
-                self._start_tunnel()
+        elif self.server.is_alive() and not self._server_wait.isActive():
+            self._bad_health[SERVER] += 1
+            if self._bad_health[SERVER] >= 3:
+                self._schedule_restart(SERVER, 0)
+        self._recompute()
+
+    def _on_tunnel_health(self, ok: bool) -> None:
+        if not self._want_running or self._blocked_reason:
+            return
+        self.tunnel.mark_health(ok)
+        if ok:
+            self._bad_health[TUNNEL] = 0
+        elif self.tunnel.is_alive() and not self._quick_wait.isActive():
+            self._bad_health[TUNNEL] += 1
+            if self._bad_health[TUNNEL] >= 3 and self._network_online is not False:
+                self._schedule_restart(TUNNEL, 0)
+        self._recompute()
+
+    def _on_health_observation(self, observation: HealthObservation) -> None:
+        if not self._want_running:
+            return
+        self._observations[observation.target] = observation
+        if observation.target in ("public", "auth") and not observation.ok:
+            self._last_failure = observation.outcome
+            # Endpoint failure alone is not proof the owned daemon needs a restart.
+            if observation.outcome in ("tls_error", "redirect_refused", "auth_error"):
+                self._block_recovery(observation.outcome)
+        self._recompute()
 
     def _on_server_ready_timeout(self) -> None:
         if self._want_running and self.server.state != ProcState.RUNNING:
-            self._log(f"✖ Сервер не ответил на порту {self.settings.server_port} за {SERVER_READY_TIMEOUT_MS // 1000} с")
-            self._fail()
+            self._schedule_restart(SERVER, 0)
 
     def _on_exited(self, name: str, exit_code: int, expected: bool) -> None:
-        if name == TUNNEL and self.is_quick and self._quick_url:
-            self._set_quick_url("")  # старый адрес умер вместе с процессом
-        if name == SERVER and expected and self._server_restart_pending:
-            self._server_restart_pending = False
-            if self._want_running:
-                self._start_server()
-                self._recompute()
-                return
-        if expected or not self._want_running:
-            self._recompute()
-            return
-        if name == SERVER:
+        if name == TUNNEL:
+            self.connections.ownership.clear_process(self.active_provider)
+            self._quick_wait.stop()
+            self._observations.pop("provider", None)
+            self._observations.pop("public", None)
+            self._observations.pop("auth", None)
+            self.health.set_public_endpoint("")
+            if self.is_quick:
+                self._set_quick_url("")
+            elif self.active_provider == PROVIDER_NGROK:
+                self._runtime_provider_url = ""
+                self.public_url_changed.emit("")
+        else:
             self._server_wait.stop()
-        if (name == TUNNEL and self.is_quick and self._provision_failed
-                and self._diagnosis is None and not self._diagnosing):
-            if self._bridge.active:
-                # Связь идёт через прокси: прямая проверка сети ничего не покажет.
-                if not self._proxy_hint_shown:
-                    self._proxy_hint_shown = True
-                    self._log("⚠ Через прокси временный адрес не выдан. Проверьте прокси: "
-                              "«Прокси» → «Проверить».")
+            self._observations.pop("local", None)
+        if expected and self._want_running and name == self._recovery_component_pending:
+            self._recovery_component_pending = ""
+            if name == SERVER:
+                self._start_server()
             else:
-                # Первый сбой выдачи адреса за запуск: сначала проверить сеть, потом решать.
-                self._begin_diagnosis()
-                return
-        self._schedule_restart(name, exit_code)
-
-    def _schedule_restart(self, name: str, exit_code: int) -> None:
-        if not self.settings.auto_restart:
-            self._log(f"✖ {name} упал (код {exit_code}); автоперезапуск выключен")
-            self._fail()
-            return
-
-        healthy_at = self._healthy_at[name]
-        if self._backoff.should_reset_attempts(healthy_at):
-            self._restart_attempts[name] = 0  # долго работал — это не crash-loop
-        self._healthy_at[name] = None
-        self._restart_attempts[name] += 1
-        attempt = self._restart_attempts[name]
-        if self._backoff.exhausted(attempt):
-            self._log(f"✖ {name} падает слишком часто — останавливаю всё")
-            if name == TUNNEL and self.is_quick and not self._quick_url:
-                self._log(f"   • Временный адрес так и не выдан. Попробуйте позже или подключите свой домен. "
-                          f"{DOMAIN_GUIDE_HINT}")
-            self._fail()
-            return
-        delay_s = self._backoff.next_delay(attempt)
-        self._log(f"⚠ {name} упал (код {exit_code}), перезапуск через {delay_s:.1f} с")
-        self._restart_timers[name].start(int(round(delay_s * 1000)))
+                self._start_tunnel()
+        elif name == SERVER and expected and self._server_restart_pending:
+            self._server_restart_pending = False
+            if self._want_running and not self._budget.exhausted and not self._blocked_reason:
+                self._start_server()
+        elif not expected and self._want_running:
+            self._schedule_restart(name, exit_code)
         self._recompute()
 
-    def _on_proc_state(self, name: str, state: ProcState) -> None:
-        if name == TUNNEL and state == ProcState.STARTING and self.tunnel.pid:
+    def _schedule_restart(self, name: str, exit_code: int) -> None:
+        if not self._want_running or self._blocked_reason or self._budget.exhausted or self._retry_timer.isActive():
+            return
+        self._connected_since = None
+        self._bad_health[name] = 0
+        self._failure_count += 1
+        self._last_failure = f"{name}_unhealthy" if exit_code == 0 else f"{name}_failed"
+        self._record_connection("failure", "error", self._last_failure)
+        if not self.settings.auto_restart:
+            self._block_recovery("recovery_disabled")
+            return
+        delay = self._budget.reserve(time.monotonic())
+        if delay is None:
+            self._retry_starting = False
+            self._last_failure = "retry_budget_exhausted"
+            self._record_connection("exhausted", "error", self._last_failure)
+            self._recompute()
+            return
+        self._retry_component = name
+        self._retry_generation = self._run_id
+        self._retry_timer.start(max(1, int(round(delay * 1000))))
+        self._recompute()
+
+    def _on_process_started(self, name: str, identity: object) -> None:
+        if name == TUNNEL and self.tunnel.pid and identity is not None:
             self.connections.ownership.record_process(self.active_provider, self.tunnel.pid)
+
+    def _on_proc_state(self, name: str, state: ProcState) -> None:
         if state == ProcState.RUNNING:
-            if self._healthy_at[name] is None:
-                self._healthy_at[name] = time.monotonic()
             self._log("✔ Сервер отвечает" if name == SERVER else f"✔ Транспорт подключён ({self.active_provider})")
-            if name == TUNNEL:
-                self._emit_scheduler_event_async(
-                    "tunnel.started", {"provider": self.active_provider, "url": self.public_url}
-                )
-                if self.public_url:
-                    self._emit_scheduler_event_async(
-                        "tunnel.ready", {"provider": self.active_provider, "url": self.public_url}
-                    )
         self.service_state_changed.emit(name, state)
         self._recompute()
 
@@ -1497,13 +1664,20 @@ class ServiceManager(QObject):
 
     def _halt(self) -> None:
         self._want_running = False
+        self._run_id += 1
+        self._provider_cancel.set()
         self._server_restart_pending = False
+        self._recovery_component_pending = ""
+        self._retry_component = ""
+        self._retry_starting = False
+        self._budget.deadline = None
+        self._connected_since = None
+        self._observations.clear()
         self._diagnosing = False
         self._server_wait.stop()
         self._quick_wait.stop()
         self._external_poll.stop()
-        for timer in self._restart_timers.values():
-            timer.stop()
+        self._retry_timer.stop()
         self.health.stop()
         self._resilience.stop()
         self._recovery_timer.stop()
@@ -1512,30 +1686,30 @@ class ServiceManager(QObject):
     def _on_system_resumed(self, gap_seconds: float) -> None:
         if not self._want_running:
             return
-        self._log(f"↻ Выход из спящего режима (~{gap_seconds:.0f} с): проверяю соединение…")
-        self._restart_attempts = {name: 0 for name in self._procs}
+        self._record_connection("resume_hint", "warn")
         self.health.probe_now()
-        self._recovery_timer.start()
+        if not self._recovery_timer.isActive():
+            self._recovery_timer.start()
+
+    def _on_network_state(self, online: bool | None) -> None:
+        self._network_online = online
+        self._recompute()
 
     def _on_network_changed(self, summary: str) -> None:
         if not self._want_running:
             return
-        self._log(f"↻ Изменение сети ({summary}): проверяю сервер и туннель…")
-        self._restart_attempts = {name: 0 for name in self._procs}
+        self._record_connection("network_changed", "warn", summary)
         self.health.probe_now()
-        self._recovery_timer.start()
+        if not self._recovery_timer.isActive():
+            self._recovery_timer.start()
 
     def _on_recovery_grace_timeout(self) -> None:
-        if self.active_provider in (PROVIDER_LOCAL, PROVIDER_TAILSCALE):
+        if not self._want_running:
             return
-        if not self._want_running or self._diagnosing or self._restart_timers[TUNNEL].isActive():
-            return
-        if self.tunnel.state != ProcState.RUNNING:
-            self._log("↻ Туннель не восстановился после смены сети/сна — переподключаю…")
-            if self.tunnel.is_alive():
-                self.tunnel.stop()
-            else:
-                self._start_tunnel()
+        # A network/clock hint is not proof that a process needs restarting.
+        self.health.probe_now()
+        self._poll_external_provider()
+        self._recompute()
 
     def security_audit_path(self) -> Path:
         from backend.security_audit import SECURITY_AUDIT_FILENAME
@@ -1664,48 +1838,151 @@ class ServiceManager(QObject):
             self._redactor.register(secret)
         return self._redactor.redact_text(text)
 
+    def _block_recovery(self, reason: str) -> None:
+        self._blocked_reason = reason
+        self._last_failure = reason
+        self._retry_timer.stop()
+        self._retry_component = ""
+        self._budget.deadline = None
+        self._retry_starting = False
+        self._record_connection("blocked", "error", reason)
+        self._recompute()
+
+    def set_recovery_enabled(self, enabled: bool) -> None:
+        old = self.settings.auto_restart
+        self.settings.auto_restart = bool(enabled)
+        if not self._save_settings():
+            self.settings.auto_restart = old
+            self.recovery_changed.emit()
+            return
+        if not enabled:
+            self._retry_timer.stop()
+            self._retry_component = ""
+            self._budget.deadline = None
+        # Enabling cannot restart an explicitly stopped profile or reopen an exhausted circuit.
+        self.settings_changed.emit()
+        self._recompute()
+
+    def retry_connection(self) -> None:
+        if not self._want_running:
+            self.start_all()
+            return
+        self._run_id += 1
+        self._provider_cancel.set()
+        self._provider_cancel = threading.Event()
+        self._retry_timer.stop()
+        self._retry_component = ""
+        self._recovery_component_pending = ""
+        self._blocked_reason = ""
+        self._budget.reset()
+        self._record_connection("manual_retry", "ok")
+        self.health.stop()
+        self.health.check_tunnel = self.active_provider in (PROVIDER_CF_QUICK, PROVIDER_CF_NAMED)
+        self.health.start()
+        self._observations.clear()
+        self.health.probe_now()
+        name = SERVER if not self.server.is_alive() else TUNNEL
+        if self.active_provider == PROVIDER_LOCAL:
+            name = SERVER
+        # Manual Retry is an explicit one-shot request even when auto recovery is disabled.
+        self._budget.reserve(time.monotonic())
+        self._budget.deadline = time.monotonic()
+        self._retry_component = name
+        self._retry_generation = self._run_id
+        self._retry_timer.start(0)
+        self._recompute()
+
+    def _record_connection(self, event: str, result: str, reason: str = "") -> None:
+        self._history.record(self.active_provider, event, result, reason)
+
+    def _fresh_ok(self, target: str, now: float) -> bool:
+        observation = self._observations.get(target)
+        return bool(observation and observation.ok and now - observation.checked_at <= 30.0)
+
+    @property
+    def recovery_snapshot(self) -> dict[str, Any]:
+        now = time.monotonic()
+        observation = self._observations.get("public" if self.active_provider != PROVIDER_LOCAL else "local")
+        fresh = observation is not None and now - observation.checked_at <= 30.0
+        return {
+            "state": self._recovery_phase, "provider": self.active_provider,
+            "enabled": self.settings.auto_restart, "wanted": self._want_running,
+            "reason": self._last_failure, "attempt": self._budget.attempt,
+            "max_attempts": self._backoff.max_attempts,
+            "next_delay": max(0.0, self._budget.deadline - now) if self._budget.deadline is not None else None,
+            "url": self.public_url, "url_changed": self._url_changed_warning,
+            "uptime": max(0.0, now - self._connected_since) if self._connected_since is not None else None,
+            "latency_ms": observation.latency_ms if fresh and observation.ok else None,
+            "stale": observation is not None and not fresh,
+            "failures": self._failure_count if self._failure_count else None,
+            "observations": {target: obs.outcome if now - obs.checked_at <= 30 else "stale"
+                             for target, obs in self._observations.items()},
+            "history": self._history.rows(), "history_error": self._history.error,
+        }
+
     def _fail(self) -> None:
         self._error = True
+        self._blocked_reason = "configuration_error"
         self._restart_all_pending = False
         self.stop_all()
+        self._blocked_reason = "configuration_error"
+        self._recompute()
 
     def _recompute(self) -> None:
-        pid = self.active_provider
-        daemon_tunnel = pid in (PROVIDER_CF_QUICK, PROVIDER_CF_NAMED, PROVIDER_NGROK)
-        if self._want_running:
-            if pid == PROVIDER_LOCAL:
-                if self.server.state == ProcState.RUNNING:
-                    overall = Overall.RUNNING
-                elif self.server.state == ProcState.FAILED or self._restart_timers[SERVER].isActive():
-                    overall = Overall.DEGRADED
-                else:
-                    overall = Overall.STARTING
-            elif pid == PROVIDER_TAILSCALE:
-                if self.server.state == ProcState.RUNNING and self._tailscale_active:
-                    overall = Overall.RUNNING
-                elif self.server.state == ProcState.FAILED or self._restart_timers[SERVER].isActive():
-                    overall = Overall.DEGRADED
-                else:
-                    overall = Overall.STARTING
-            else:
-                states = {self.server.state, self.tunnel.state}
-                if states == {ProcState.RUNNING}:
-                    overall = Overall.RUNNING
-                elif (ProcState.FAILED in states or self._diagnosing
-                      or any(t.isActive() for t in self._restart_timers.values())):
-                    overall = Overall.DEGRADED
-                else:
-                    overall = Overall.STARTING
-        elif self.server.is_alive() or (daemon_tunnel and self.tunnel.is_alive()):
-            overall = Overall.STOPPING
+        if not hasattr(self, "_history"):
+            return
+        now = time.monotonic()
+        local_ok = self.server.state == ProcState.RUNNING and self._fresh_ok("local", now)
+        if self.active_provider == PROVIDER_LOCAL:
+            provider_ok = True
+        elif self.active_provider == PROVIDER_TAILSCALE:
+            provider_ok = self._tailscale_active and self._bad_health[TUNNEL] == 0
         else:
-            overall = Overall.ERROR if self._error else Overall.STOPPED
+            provider_ok = self.tunnel.state == ProcState.RUNNING
+        public_ok = (self.active_provider == PROVIDER_LOCAL
+                     or self._fresh_ok("public", now) and self._fresh_ok("auth", now))
+        healthy = local_ok and provider_ok and public_ok and self._want_running and not self._blocked_reason
+        self._budget.observe_healthy(healthy, now)
+        if healthy:
+            if self._connected_since is None:
+                self._connected_since = now
+            self._retry_starting = False
+            self._retry_timer.stop()
+            self._retry_component = ""
+            self._budget.deadline = None
+        else:
+            self._connected_since = None
+        if self._blocked_reason:
+            phase = "blocked"
+        elif not self._want_running:
+            phase = "stopping" if self.server.is_alive() or self.tunnel.is_alive() or self._provider_busy else "stopped"
+        elif self._budget.exhausted:
+            phase = "exhausted"
+        elif self._retry_timer.isActive():
+            phase = "backoff"
+        elif self._retry_starting or self._recovery_component_pending:
+            phase = "recovering"
+        elif healthy:
+            phase = "healthy"
+        elif self._network_online is False and self.active_provider != PROVIDER_LOCAL:
+            phase = "offline"
+        elif self.server.is_alive() and self.server.state == ProcState.RUNNING and provider_ok:
+            phase = "degraded" if self._observations.get("public") else "unknown"
+        else:
+            phase = "starting"
+        overall = {"stopped": Overall.STOPPED, "stopping": Overall.STOPPING, "healthy": Overall.RUNNING,
+                   "starting": Overall.STARTING, "exhausted": Overall.ERROR, "blocked": Overall.ERROR}.get(phase, Overall.DEGRADED)
         if overall != self._overall:
             self._overall = overall
             self.overall_state_changed.emit(overall)
-        if overall == Overall.STOPPED and self._restart_all_pending:
+        if phase != self._recovery_phase:
+            self._recovery_phase = phase
+            self._record_connection(phase, "ok" if phase in ("stopped", "healthy") else "warn", self._last_failure)
+        self.recovery_changed.emit()
+        if phase == "stopped" and self._restart_all_pending:
             self._restart_all_pending = False
-            QTimer.singleShot(0, self.start_all)
+            generation = self._run_id
+            QTimer.singleShot(0, lambda: self.start_all() if generation == self._run_id else None)
 
     def _log(self, text: str) -> None:
         safe = self.redact_text(text)

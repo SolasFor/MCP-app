@@ -714,7 +714,8 @@ class LocalConsentOAuthProvider(
         self._families: dict[str, str] = {}
         self.store = OAuthStore(store_path, self.issuer, self.resource_url) if store_path else None
         if self.store:
-            self.store.remove_old_quick_tunnels()
+            # New origins get an isolated issuer scope. Recovery must never delete
+            # registrations, grants or token families belonging to other issuers.
             if bind_owner:
                 self.store.bind_owner(owner_secret)
             self.store.prune_expired()

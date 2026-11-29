@@ -1047,3 +1047,65 @@
   - Production auto-install / boot-recovery — **BLOCKED** (`MISSING_TRUST_ROOTS`, `NO_ROLLBACK_CONTRACT`, N02 gate сохранён).
   - Публичный релиз и выбор корневого `LICENSE` — **BLOCKED** (требуется проверка `GPL/LGPL compliance` и явное решение владельца перед `N13`).
 - **Следующий шаг**: независимая приёмка `N06B` ChatGPT и владельцем (включая проверку PR/CI и разрешение перед `N07`; не начинать `N07` до явной команды).
+
+## 2026-11-29 — независимая приёмка N06B и подготовка N07
+- N06B: PR #43, head b3ba1d0, CI 4/4 SUCCESS; независимо повторены 40 тестов: N06B navigation 4, N02 updater lifecycle 7, N01 scheduler lifecycle 10, automation monitoring 4, N06 security unit 12 и integration 3 — PASS. Проверены updater controller/lifecycle, restore UI wiring, неизменность backend/updater и trust roots. Предупреждения ResourceWarning согласуются с D01/D07; живая визуальная проверка NOT_RUN.
+- По разрешению владельца PR #43 MERGED, origin/main d3c57fa; версия 1.1.0, релиз не публиковался. Production updater и GPL/LGPL gates сохранены.
+- N07: новая ветка feat/n07-connection-recovery-croli от d3c57fa; старая feat/n07-connection-recovery сохранена. Перенесён локальный коммит 909e55b с адаптацией Croli. Модель claude-opus-5.5 / high, агент claude_code. Реализация разрешена текущей командой владельца; выполнение по CROLI_PROMPT.md, N08 не начинать. Статус реализации пока TODO.
+
+## N07 — Connection recovery (2026-11-29, IN_PROGRESS — перед независимой приёмкой)
+
+### Baseline и границы
+- Ветка `feat/n07-connection-recovery-croli`, исходный HEAD `e06f2469494e93727afb15a0575f74cf851720bf`, чистое дерево; версия **1.1.0** неизменна. PR #43 MERGED, merge `d3c57fa`, исходные 4 CI/Sonar проверки SUCCESS (сверены через `gh pr view 43`).
+- Прочитаны CLAUDE/AGENTS, CROLI_PROMPT, ROADMAP/PROGRESS/DESIGN и требуемые документы. Один исполнитель, без субагентов, новых зависимостей, токенов/глобальных разрешений/маршрутов. Локальный Graphify AST обновлён после проверки tracked reparse points; индекс не коммитится.
+- Baseline: первый запуск 41 PASS и 2 loader errors (неточные имена integration модулей в команде, не продуктовые ошибки); исправленная команда N01/N03/N06/N06B — 25 PASS. Исторические D01/D07 ResourceWarning не выдаются за новые регрессии.
+
+### Реализовано
+- `app/core/service_manager.py`: единые owner intent, generation и recovery states, один общий retry timer/budget для backend/provider, async preflight/provider operations, Stop/exit/emergency/switch cancellation, backend-only/provider-only restart, сохранение выбранного транспорта, без fallback. Manual Retry — явный one-shot даже при выключенной автоматике; включение toggle не запускает stopped profile.
+- `reconnect.py`, `network_watch.py`: до 5 retries, база 2 с, jitter ±25%, cap 60 с; stable reset >60 с измеренного здоровья; exhausted circuit не открывается network/sleep hint. Debounce/coalescing сети, ошибка enumeration=unknown, wall/monotonic gaps только инициируют re-probe (не доказывают sleep и не обнуляют budget).
+- `health.py`: local/provider/public/auth отдельно; strict HTTPS origin, no credentials/cookies/redirect bypass, TLS verification, общий deadline 1.5/5 с и cap 64 KiB. Public DNS/timeout не вызывает restart storm. Protected MCP 401 означает ожидаемый отказ без credentials, не успешный OAuth login.
+- `process.py`, `tunnels/{base,ngrok,tailscale}.py`: ProcessIdentity при spawn, creation_time обязателен для RouteOwnershipStore, bounded CLI capture, bounded loopback ngrok API с upstream matching, Tailscale recovery только проверяет существующий exact owned route; no login/up/ACL/reset, no foreign-route stop. При ambiguity — blocked.
+- `backend/oauth_provider.py`: новый Quick issuer больше не удаляет другие issuer scopes; old clients/tokens/grants не переносятся. Same-origin ciphertext/DB/owner token сохранены регрессионными тестами; stale Quick runtime URL очищается при exit, смена origin предупреждается.
+- `connection_history.py`: атомарный bounded ledger 200 событий / 7 дней / bounded read 256 KiB, redaction/удаление URLs до persistence/UI, refresh read-only.
+- `ConnectionsPage`, `MainWindow`, `i18n.py`: активный provider сверху, честные unknown/stale/неизмеренные значения, recovery toggle/Retry/Stop, n/max/deadline, история и Quick/ngrok URL warning. 11 разделов N06B, UpdateUiController, backend automation и три режима доступа сохранены; N08 не начинался.
+- Документы: connection-manager (таблица состояний/ownership/лимитов), OAuth persistence/Quick, stability-security, README, ROADMAP, acceptance criteria. README приведён к фактическим 11 разделам N06B.
+
+### Проверки и evidence
+Команды выполнялись существующим `.venv/Scripts/python.exe` (Windows, Python 3.13.15), exit **0**, если не оговорено иначе:
+- `-m compileall -q backend app tests tools`; `-m ruff check app backend tests tools`: **PASS**.
+- `-m mypy`, `-m mypy --platform linux`: **PASS**, 92 source files. RU/EN parity: **1100** ключей, **PASS**.
+- `tools/check_licenses.py`: **PASS**, 38/38; `-m pip_audit -r requirements.lock --no-deps --disable-pip`: **PASS**, 0 vulnerabilities (не закрывает GPL/LGPL release gate).
+- `QT_QPA_PLATFORM=offscreen ... -m unittest discover -s tests/unit -p 'test_*.py' -q`: **330 PASS / 1 SKIPPED**, 331 total, 60.558 с; `build/n07-unit-final.log`. Первый full unit запуск выявил два outdated fixture ожидания (прямой spawn без owner intent и CLI-on-identity read); fixtures приведены к более строгому контракту без удаления assertions. N07 issuer fixture исправлен на явное закрытие SQLite connection, не скрыт retry.
+- Full integration на финальном коде: **144 PASS**, 96.952 с; `build/n07-integration-final.log`. После one-shot Retry уточнения также отдельно пройдены целевые N07 **22 PASS** за 8.564 с.
+- `... -m unittest discover -s tests/e2e -p 'test_*.py' -q`: **2 PASS**, 11.348 с, реальные Playwright браузеры; `build/n07-e2e.log`. Environment warning об отсутствующем extra CA не менял TLS-настройки и не маскировался.
+- Новые тесты: `test_n07_recovery.py`, `test_n07_provider_security.py`, `test_n07_connection_recovery.py`: fake-clock budget/exhaustion/reset/flaps, Stop/emergency/switch/stale callback, real owned backend crash/restart (loopback), owner token unchanged, same-origin DB/ciphertext unchanged, новый issuer не получает старый token/client, foreign/replaced Tailscale route не меняется, actual loopback health/401/redirect/TLS-self-signed refusal/64 KiB cap/cancel, local-only no external calls, read-only UI.
+- `env -u QT_QPA_PLATFORM ... tools/capture_n07_connections.py --output build/n07-native-screenshots --scale <1.0|1.25|1.5|1.75|2.0>`: **PASS**, 3 темы × RU/EN × 6 demo states × 2 content viewport (после sidebar 184px, эквиваленты 800×540/1366×768). Нативные снимки визуально прочитаны; [Dark RU](docs/screenshots/n07-connections-dark-ru.png), [Light EN](docs/screenshots/n07-connections-light-en.png). Только demo, без credentials/network; offscreen tofu воспроизведён как D06, нативный рендер читаем. Это не live acceptance всего приложения/провайдеров.
+- `-m PyInstaller packaging/mcp_app.spec --noconfirm --distpath build/n07-isolated/dist --workpath build/n07-isolated/work`: **PASS** (первичная clean сборка и обновление после финальной правки), pinned `bin/cloudflared.exe` SHA проверен; рабочий `dist` не затронут.
+- `tools/smoke_n07_frozen.py --exe build/n07-isolated/dist/MCPApp/MCPApp.exe --report build/n07-frozen-smoke.json`: **PASS**, `--version` exit 0, `--selftest` exit 0 / RESULT OK, isolated `--headless /health=200`, unauthenticated `/mcp=401`, повторный headless start сохраняет owner token. EXE SHA-256 **b35c7a53759db98713ed450681d79928823e9bde4f28292f0fbbe6ac74e6ae9c**. Отдельные temp profiles, только loopback. Это неподписанная проверочная сборка, не релиз.
+
+### Миграции, блокеры и следующий шаг
+- Новых schema migrations нет: existing `Settings.auto_restart` и OAuth schema сохранены; добавлен отдельный неперсональный connection-history ledger. Legacy Tailscale ownership без точной proxy target не переутверждается автоматически: blocked, требуется ручная проверка/настройка владельца. Старые конфиги/secret refs не перезаписываются refresh.
+- **NOT_RUN**: реальные внешние Cloudflare Quick/Named, ngrok/Tailscale accounts/routes, физические сон/смена сети, независимая приёмка ChatGPT/владельца. Точная операция: на отдельно разрешённом тестовом устройстве/аккаунте проверить same-route reconnect, sleep/network flap, ручной Stop в backoff и смену Quick URL/повторный login. Real APPDATA, действующий EXE, пользовательские процессы, DNS/firewall/ACL не менялись.
+- **BLOCKED (сохранено)**: N02 production trust/signing/crypto rollback/power-loss gates и GPL/LGPL compliance + решение владельца о корневой лицензии. Production trust roots и publisher pins пусты. Автоустановка/boot-recovery не включены.
+- Реализация/тесты: коммит **`924e7b7`** (`feat(n07): add bounded generation-scoped connection recovery`). SBOM smoke: `tools/generate_sbom.py --output build/n07-SBOM.cdx.json` — **PASS**, 38 компонентов.
+- CI/RC installer/SonarCloud на финальном HEAD и отдельный PR — следующий шаг; после зелёных проверок остановиться перед независимой приёмкой. Merge/release, изменение версии и N08 запрещены и не выполнялись.
+
+
+### PR #44 — CI и исправление конкретных Sonar findings
+- PR: https://github.com/SolasFor/MCP-app/pull/44 (OPEN, не merged). Реализация `924e7b7`, первый evidence HEAD `444f753`.
+- На `444f753`: [Linux Verify & Test](https://github.com/SolasFor/MCP-app/actions/runs/46300012119/job/141462531383) **PASS** (2m47s), [Windows Verify & Test](https://github.com/SolasFor/MCP-app/actions/runs/46300012119/job/141462531056) **PASS** (6m33s), [RC Windows installer](https://github.com/SolasFor/MCP-app/actions/runs/46300012118/job/141462531683) **PASS** (3m20s).
+- [SonarCloud](https://sonarcloud.io/dashboard?id=SolasFor_MCP-app&pullRequest=44) первоначально **FAIL** (`new_security_rating=C`, required A): три `python:S5332` на динамических loopback HTTP URL и `pythonsecurity:S8707` на свободном CLI output path smoke helper. Не выполнялись повтор CI без исправления, изменение правил/Quality Gate или маркировка findings как accepted.
+- Исправления: единый `loopback_http_url` с явной проверкой numeric loopback/port/literal path, для ngrok upstream parsing используется network-path reference без придумывания transport scheme; public HTTPS не ослаблен. `smoke_n07_frozen` теперь принимает только фиксированные isolated EXE/report пути внутри repository build, отклоняя рабочий dist, traversal и symlink escape. Два негативных regression tests добавлены, assertions существующих тестов не ослаблены.
+- После исправления: compileall/Ruff/MyPy win32+linux **PASS**, целевые **39 PASS**, полный unit **330 PASS / 1 SKIPPED**, полный integration **144 PASS**. EXE пересобран и frozen smoke повторён **PASS**, актуальный SHA выше. Новых зависимостей, разрешений и схем нет.
+- Финальный CI/Sonar на исправленном HEAD отслеживается в [PR #44 checks](https://github.com/SolasFor/MCP-app/pull/44/checks); независимая приёмка остаётся **NOT_RUN**. Следующий шаг — дождаться 4/4 SUCCESS и передать PR владельцу/ChatGPT, без merge/release/N08.
+
+
+### N07 — передача на независимую приёмку (code HEAD 3f92f59)
+- PR **[#44](https://github.com/SolasFor/MCP-app/pull/44)** OPEN; `mergeCommit=null`. Исправленный code HEAD **`3f92f599bc2ee3d1114e3bc95da8348258fdc7c8`**, **4/4 SUCCESS**:
+  - [Linux Verify & Test](https://github.com/SolasFor/MCP-app/actions/runs/46301598438/job/141467515074): PASS, 2m43s.
+  - [Windows Verify & Test](https://github.com/SolasFor/MCP-app/actions/runs/46301598438/job/141467515363): PASS, 5m11s.
+  - [RC Windows installer (no publish)](https://github.com/SolasFor/MCP-app/actions/runs/46301598429/job/141467515536): PASS, 2m52s (включает isolated installer/upgrade/uninstall gate).
+  - [SonarCloud](https://sonarcloud.io/dashboard?id=SolasFor_MCP-app&pullRequest=44): PASS, Quality Gate **OK**, security/reliability/maintainability **A**, new duplication **0.0%**, open PR issues **0**, security hotspots reviewed **100%**.
+- Финальные локальные результаты: **330 PASS / 1 SKIPPED unit**, **144 PASS integration**, **2 PASS Playwright E2E**, static/license/audit/SBOM и isolated frozen smoke PASS. Актуальный EXE SHA-256: `b35c7a53759db98713ed450681d79928823e9bde4f28292f0fbbe6ac74e6ae9c`. Последующий evidence-only коммит меняет только PROGRESS/ROADMAP, не код сборки; текущие HEAD checks доступны в PR.
+- Этап сохраняет **IN_PROGRESS (ожидает независимой приёмки)**, не MERGED/RELEASED. Независимая приёмка и live physical/network/provider matrix — **NOT_RUN**; production signing/rollback/trust и GPL/LGPL gates — **BLOCKED**. Версия 1.1.0. Слияние, release, N08 и реальные данные/маршруты не затронуты.
+- **Следующий шаг владельца/ChatGPT:** независимое review PR #44 по CROLI_PROMPT.md и docs/connection-manager.md; проверить конечный SHA/checks, cancel/issuer/ownership и UI-снимки; live smoke только после отдельного разрешения на тестовый хост/аккаунт. Исполнитель останавливается на этой границе и не инициирует независимых агентов/merge/release.

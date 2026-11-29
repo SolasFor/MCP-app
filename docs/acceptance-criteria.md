@@ -41,3 +41,12 @@ Host-key verification до auth, независимая сверка fingerprint
 
 ## N06A/N06B
 N06A: каждый кандидат — pinned commit/tag, LICENSE/NOTICE, конкретные файлы, локальный аналог, угрозы, транзитивные зависимости, Python/Windows/PyInstaller, обоснованное решение. N06B: нет пункта Automation, бэкапы и обновления доступны в Settings, один UpdateManager, startup/shutdown/отмена/ошибки и trust gate N02 сохранены; существующие расписания, данные, MCP/API и права не потеряны. Проверить темы, DPI, целевые unit/integration/UI и CI. N13 проверяет имеющийся automation backend, не требует N12.
+
+
+### Доказательства реализации N07 (приёмка независимым владельцем ещё не выполнена)
+- Один общий budget (5, база 2 с, jitter ±25%, cap 60 с), circuit до explicit Retry/stable health >60 с. Debounce network 5 с; ошибки enumeration = unknown; clock/sleep hints только инициируют probes.
+- `test_n07_connection_recovery`: fake clocks/processes, backend-only/provider-only retry, network budget preservation, stale callback/Stop/emergency/switch, manual Retry при выключенной автоматики; реальный owned backend crash/restart на loopback и token preservation.
+- `test_n07_provider_security`: same-origin ciphertext/DB unchanged, новый Quick issuer не получает чужие client/token/grant scopes; Tailscale одинаковый порт/подменённая цель не доказывают ownership.
+- Loopback HealthMonitor: 401 protected readiness, no credentials/cookies, redirects refused, TLS self-signed refused, response >64 KiB rejected, stop/restart stale callbacks discarded, local-only no external calls.
+- Connections read-only refresh/theme/retranslate, RU/EN parity, demo rendering Dark/Light/System, DPI 100–200%; скриншоты явно демонстрационные, не доказательство live provider.
+- Полные unit/integration/E2E, static/licenses/audit, isolated frozen version/selftest/headless health/401 и CI/RC ссылки: PROGRESS.md. Независимая приёмка, физический sleep/network и real external providers не заменяются этими тестами.

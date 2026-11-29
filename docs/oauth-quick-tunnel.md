@@ -103,3 +103,17 @@ clients and review the full-access warning before enabling it.
 - Actual Windows + cloudflared and Gemini / Notion sign-in must still be
   tested manually and documented; plans and regional availability can block
   those integrations independent of server quality.
+
+## N07 recovery and URL changes
+
+Recovery uses the existing selected provider only. A crashed Quick daemon may receive
+another origin when explicitly enabled automatic recovery restarts it. The old runtime
+URL is removed immediately; Connections displays the new address and a persistent,
+silent warning to update the AI client connection and authorize again if needed.
+Same-origin restarts preserve encrypted OAuth client/token/policy records. A new origin
+gets a separate issuer scope: no access/refresh families, approvals or client-specific
+rights are copied, and other issuers are not purged by recovery. The preceding PR-04/05
+sections describe historical behavior; [the N07 connection contract](connection-manager.md)
+is authoritative for current recovery and readiness semantics. Existing default access
+profiles and N06 live revoke remain unchanged. No new public routes are created by
+recovery; physical/live cloud testing remains NOT_RUN without separate owner approval.

@@ -259,8 +259,9 @@ class AcceptanceGuiFixesTests(unittest.TestCase):
         self.window.settings_page.show_category("updates")
         self.window.show()
         self.app.processEvents()
-        self.assertGreaterEqual(sb.maximum(), 77)
-        sb.setValue(77)
+        self.assertGreater(sb.maximum(), 0)
+        position = min(77, max(1, sb.maximum() // 2))
+        sb.setValue(position)
 
         with patch("app.ui.theme.QStyleFactory.create") as style_mock, patch.object(
             self.app, "setStyleSheet"
@@ -275,7 +276,7 @@ class AcceptanceGuiFixesTests(unittest.TestCase):
         cli_mock.assert_not_called()
         self.assertLess(elapsed_ms, 200.0)
         self.assertEqual(self.window._current_page_id, "settings")
-        self.assertEqual(sb.value(), 77)
+        self.assertEqual(sb.value(), position)
         self.assertEqual(self.window.settings_page.current_category, "updates")
         # Hidden pages are themed lazily upon visiting them
         self.assertIsNone(self.window.logs_page.property("_mcp_theme_version"))

@@ -1,11 +1,11 @@
-"""Settings page: flat hairline sections including Updates and Backups/Restore."""
+"""Settings page with independent categories and existing settings controllers."""
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, Callable
 
-from PyQt6.QtCore import Qt, QUrl, pyqtSignal
-from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtCore import QSignalBlocker, Qt, QUrl, pyqtSignal
+from PyQt6.QtGui import QDesktopServices, QResizeEvent
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QFileDialog,
@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QPlainTextEdit,
     QProgressBar,
+    QVBoxLayout,
     QPushButton,
     QSizePolicy,
     QWidget,
@@ -81,30 +82,48 @@ class SettingsPage(PageScaffold):
             parent=self,
         )
 
-        # --- Section 1: Appearance & Language
-        self.content.addWidget(self._build_appearance_section())
-        self.content.addWidget(Divider())
-
-        # --- Section 2: Startup & Behavior
-        self.content.addWidget(self._build_startup_section(tray_available))
-        self.content.addWidget(Divider())
-
-        # --- Section 3: Updates (single shared UpdateManager via UpdateUiController)
-        self.content.addWidget(self._build_updates_section())
-        self.content.addWidget(Divider())
-
-        # --- Section 4: Backups & Restore (existing BackupManager without expansion)
-        self.content.addWidget(self._build_backups_section())
-        self.content.addWidget(Divider())
-
-        # --- Section 5: Persistent Logging
-        self.content.addWidget(self._build_logging_section())
-        self.content.addWidget(Divider())
-
-        # --- Section 6: Components & Data
-        self.content.addWidget(self._build_components_section(cloudflared_path))
-
-        self.content.addStretch(1)
+        # Build each existing form once. Changing category has no side effects.
+        self.categories = {
+            "general": ("settings.category.general", self._build_startup_section(tray_available)),
+            "appearance": ("settings.category.appearance", self._build_appearance_section()),
+            "components": ("settings.category.components", self._build_components_section(cloudflared_path)),
+            "logging": ("settings.category.logging", self._build_logging_section()),
+            "backups": ("settings.category.backups", self._build_backups_section()),
+            "updates": ("settings.category.updates", self._build_updates_section()),
+            "about": ("settings.category.about", self._build_about_section()),
+        }
+        self.category_buttons: dict[str, QPushButton] = {}
+        self._category_group = QButtonGroup(self)
+        self._category_group.setExclusive(True)
+        self.category_nav = QWidget()
+        nav = QVBoxLayout(self.category_nav)
+        nav.setContentsMargins(0, 0, 0, 0)
+        nav.setSpacing(3)
+        self.category_combo = SafeComboBox()
+        self.category_combo.hide()
+        self.content.addWidget(self.category_combo)
+        forms = QVBoxLayout()
+        forms.setSpacing(8)
+        for key, (_, section) in self.categories.items():
+            button = QPushButton()
+            button.setObjectName("SettingsCategory")
+            button.setCheckable(True)
+            button.clicked.connect(lambda _checked=False, k=key: self.show_category(k))
+            self._category_group.addButton(button)
+            self.category_buttons[key] = button
+            self.category_combo.addItem("", key)
+            nav.addWidget(button)
+            forms.addWidget(section)
+        nav.addStretch(1)
+        forms.addStretch(1)
+        host = QHBoxLayout()
+        host.setSpacing(20)
+        host.addWidget(self.category_nav)
+        host.addLayout(forms, 1)
+        self.content.addLayout(host, 1)
+        self.current_category = "general"
+        self.show_category("general")
+        self.category_combo.currentIndexChanged.connect(self._category_combo_changed)
         self._connect_update_controller()
         self.sync_selections(settings.theme_mode, settings.language, settings.sidebar_collapsed)
         self.sync_logging_settings(settings)
@@ -119,6 +138,39 @@ class SettingsPage(PageScaffold):
     @property
     def update_controller(self) -> UpdateUiController:
         return self._update_controller
+
+    def show_category(self, key: str) -> None:
+        if key not in self.categories:
+            return
+        self.current_category = key
+        for name, (_, section) in self.categories.items():
+            section.setVisible(name == key)
+        self.category_buttons[key].setChecked(True)
+        with QSignalBlocker(self.category_combo):
+            self.category_combo.setCurrentIndex(self.category_combo.findData(key))
+
+    def _category_combo_changed(self, _index: int) -> None:
+        self.show_category(str(self.category_combo.currentData()))
+
+    def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if hasattr(self, "category_nav"):
+            compact = self.width() < 1000
+            self.category_nav.setVisible(not compact)
+            self.category_combo.setVisible(compact)
+
+    def _build_about_section(self) -> Section:
+        section = Section(spacing=8)
+        self.about_title = section.header.title_label
+        version = QLabel(f"MCP App {__version__}")
+        version.setObjectName("SectionTitle")
+        section.body.addWidget(version)
+        repo = QLabel("github.com/SolasFor/MCP-app")
+        repo.setObjectName("ServiceDetail")
+        repo.setWordWrap(True)
+        repo.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        section.body.addWidget(repo)
+        return section
 
     # ------------------------------------------------------------------ sections
     def _build_appearance_section(self) -> Section:
@@ -420,9 +472,6 @@ class SettingsPage(PageScaffold):
         data_row.addWidget(self.open_folder_btn)
         comp_sec.body.addLayout(data_row)
 
-        ver = QLabel(f"MCP app {__version__}")
-        ver.setObjectName("Caption")
-        comp_sec.body.addWidget(ver)
         return comp_sec
 
     # ------------------------------------------------------------------ updater wiring
@@ -647,6 +696,13 @@ class SettingsPage(PageScaffold):
 
     def retranslate(self) -> None:
         self.set_header(tr("settings.title"), tr("settings.lead"))
+        self.about_title.setText(tr("settings.category.about"))
+        for key, (label_key, _) in self.categories.items():
+            label = tr(label_key)
+            self.category_buttons[key].setText(label)
+            self.category_buttons[key].setAccessibleName(label)
+            self.category_combo.setItemText(self.category_combo.findData(key), label)
+        self.category_combo.setAccessibleName(tr("settings.title"))
         self.appearance_title.setText(tr("settings.appearance.title"))
         self.theme_label.setText(tr("settings.theme.label"))
         for mode in (theme.THEME_SYSTEM, theme.THEME_DARK, theme.THEME_LIGHT):

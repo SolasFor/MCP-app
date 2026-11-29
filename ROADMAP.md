@@ -15,8 +15,8 @@
 | N06B | Убрать вкладку автоматизации; бэкапы и обновления в настройки | N06A | MERGED (PR #43, d3c57fa; 40 независимых целевых тестов PASS, CI 4/4 SUCCESS) |
 | N07 | Восстановление соединений | N01, N06A, N06B | MERGED (PR #44, a8cff4d; независимые 55/55 PASS, CI 4/4 SUCCESS) |
 | N07A | Удаление остаточной автоматизации | N07 | MERGED (PR #45, 6bb18da; CI 4/4 SUCCESS) |
-| N07B | Единая дизайн-система PyQt6 | N07A | IN_PROGRESS (grouped navigation and adaptive split implemented; review pending) |
-| N07C | Главная, Подключение, Настройки, Журналы | N07B | TODO |
+| N07B | Единая дизайн-система PyQt6 | N07A | MERGED (PR #46, 730c274; CI 4/4 SUCCESS) |
+| N07C | Главная, Подключение, Настройки, Журналы | N07B | IN_PROGRESS (system UI local targeted acceptance PASS; CI and visual review pending) |
 | N07D | Интерфейсы управления и безопасности | N07B, N07C | TODO |
 | N08 | Мониторинг и главная страница | N06, N07D | TODO |
 | N09 | Gateway: удобство и права инструментов | N06, N07D | TODO |

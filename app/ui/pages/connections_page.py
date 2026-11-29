@@ -4,8 +4,9 @@ from __future__ import annotations
 from datetime import datetime
 
 from PyQt6.QtCore import QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QAction, QGuiApplication
+from PyQt6.QtGui import QAction, QGuiApplication, QResizeEvent
 from PyQt6.QtWidgets import (
+    QBoxLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -74,7 +75,8 @@ class ConnectionsPage(PageScaffold):
         self.connection_panel = QFrame()
         self.connection_panel.setObjectName("ConnectionPanel")
         self.content = QVBoxLayout(self.connection_panel)
-        self.content.setContentsMargins(14, 14, 14, 14)
+        self.canvas_layout.setContentsMargins(12, 0, 12, 0)
+        self.content.setContentsMargins(6, 12, 6, 12)
         self.content.setSpacing(14)
         if header_item is not None:
             self.content.addItem(header_item)
@@ -113,8 +115,7 @@ class ConnectionsPage(PageScaffold):
         self.url_warning.setWordWrap(True)
         self.url_warning.hide()
         self.active_section.body.addWidget(self.url_warning)
-        self.content.addWidget(self.active_section)
-        self.content.addWidget(Divider())
+
 
         # --- Section 1: Compact, aligned transport rows
         self.providers_section = Section(spacing=6)
@@ -186,8 +187,6 @@ class ConnectionsPage(PageScaffold):
             self.provider_rows[pid] = (key, name, active_badge, select_btn, menu_btn, menu)
         self.providers_section.body.addLayout(list_col)
 
-        self.content.addWidget(self.providers_section)
-        self.content.addWidget(Divider())
         self.recovery_section = Section(spacing=8)
         recovery_actions = FlowLayout(spacing=8)
         self.recovery_toggle = ToggleSwitch()
@@ -203,7 +202,6 @@ class ConnectionsPage(PageScaffold):
         self.recovery_detail.setObjectName("Hint")
         self.recovery_detail.setWordWrap(True)
         self.recovery_section.body.addWidget(self.recovery_detail)
-        self.content.addWidget(self.recovery_section)
         self.history_section = Section(spacing=6)
         self.history = QPlainTextEdit()
         self.history.setReadOnly(True)
@@ -211,8 +209,23 @@ class ConnectionsPage(PageScaffold):
         self.history.setMaximumBlockCount(200)
         self.history.setFixedHeight(100)
         self.history_section.body.addWidget(self.history)
-        self.content.addWidget(self.history_section)
-
+        self.connection_columns = QBoxLayout(QBoxLayout.Direction.TopToBottom)
+        self.connection_columns.setSpacing(18)
+        status_column = QVBoxLayout()
+        status_column.setSpacing(12)
+        status_column.addWidget(self.active_section)
+        status_column.addWidget(Divider())
+        status_column.addWidget(self.recovery_section)
+        status_column.addStretch(1)
+        provider_column = QVBoxLayout()
+        provider_column.setSpacing(12)
+        provider_column.addWidget(self.providers_section)
+        provider_column.addWidget(Divider())
+        provider_column.addWidget(self.history_section)
+        provider_column.addStretch(1)
+        self.connection_columns.addLayout(status_column, 1)
+        self.connection_columns.addLayout(provider_column, 1)
+        self.content.addLayout(self.connection_columns)
         self.content.addWidget(Divider())
 
         # --- Section 2: MCP Owner Token
@@ -286,6 +299,14 @@ class ConnectionsPage(PageScaffold):
 
         self.retranslate()
         self.apply_theme()
+
+    def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if hasattr(self, "connection_columns"):
+            direction = (QBoxLayout.Direction.LeftToRight if self.width() >= 1050
+                         else QBoxLayout.Direction.TopToBottom)
+            if self.connection_columns.direction() != direction:
+                self.connection_columns.setDirection(direction)
 
     def _open_token_menu(self, pos) -> None:  # noqa: ANN001
         menu = self.token_edit.createStandardContextMenu()

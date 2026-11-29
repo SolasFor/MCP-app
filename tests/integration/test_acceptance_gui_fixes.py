@@ -255,7 +255,11 @@ class AcceptanceGuiFixesTests(unittest.TestCase):
         assert area is not None
         sb = area.verticalScrollBar()
         self.assertIsNotNone(sb)
-        sb.setRange(0, 200)
+        self.window.resize(800, 540)
+        self.window.settings_page.show_category("updates")
+        self.window.show()
+        self.app.processEvents()
+        self.assertGreaterEqual(sb.maximum(), 77)
         sb.setValue(77)
 
         with patch("app.ui.theme.QStyleFactory.create") as style_mock, patch.object(
@@ -272,6 +276,7 @@ class AcceptanceGuiFixesTests(unittest.TestCase):
         self.assertLess(elapsed_ms, 200.0)
         self.assertEqual(self.window._current_page_id, "settings")
         self.assertEqual(sb.value(), 77)
+        self.assertEqual(self.window.settings_page.current_category, "updates")
         # Hidden pages are themed lazily upon visiting them
         self.assertIsNone(self.window.logs_page.property("_mcp_theme_version"))
         self.window.show_page("logs")

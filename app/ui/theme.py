@@ -303,6 +303,17 @@ QFrame#SidebarFooter {
     background: transparent;
     border: none;
 }
+QPushButton#SettingsCategory {
+    text-align: left;
+    padding: 7px 10px;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    color: $TEXT_MUTED;
+}
+QPushButton#SettingsCategory:checked { background: $ACTIVE; color: $TEXT_STRONG; font-weight: 600; }
+QPushButton#SettingsCategory:hover { background: $CONTROL_HOVER; }
+QPushButton#SettingsCategory:focus { border-color: $BORDER_STRONG; }
 QLabel#NavGroup { color: $TEXT_MUTED; font-size: 10px; font-weight: 600; }
 QLabel#SidebarStatus {
     color: $TEXT_MUTED;

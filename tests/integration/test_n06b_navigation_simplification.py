@@ -305,6 +305,48 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         self.assertEqual(w.sidebar.width(), 184)
         w.set_language(LANG_RU)
 
+    def test_n07c_categories_connections_and_log_inspector(self) -> None:
+        from PyQt6.QtWidgets import QBoxLayout, QScrollArea
+        from app.ui.i18n import tr
+
+        w = self.window
+        w.show()
+        w.show_page("settings")
+        page = w.settings_page
+        area = page.findChild(QScrollArea)
+        self.assertIsNotNone(area)
+        controller = page.update_controller
+        self.assertEqual(len(page.categories), 7)
+        for size in ((1366, 768), (800, 540)):
+            w.resize(*size)
+            for lang in (LANG_RU, LANG_EN):
+                w.set_language(lang)
+                for key, (label, section) in page.categories.items():
+                    page.show_category(key)
+                    self.app.processEvents()
+                    self.assertEqual(page.category_buttons[key].text(), tr(label))
+                    self.assertTrue(section.isVisible())
+                    self.assertEqual(sum(item.isVisible() for _, item in page.categories.values()), 1)
+                    self.assertEqual(area.horizontalScrollBar().maximum(), 0, (size, lang, key))
+                    self.assertIs(page.update_controller, controller)
+        w.show_page("connections")
+        for size, expected in (((1366, 768), QBoxLayout.Direction.LeftToRight),
+                               ((800, 540), QBoxLayout.Direction.TopToBottom)):
+            w.resize(*size)
+            self.app.processEvents()
+            self.assertEqual(w.connections_page.connection_columns.direction(), expected)
+        w.show_page("home")
+        w.home_page.quick_links["logs"].click()
+        self.assertEqual(w._current_page_id, "logs")
+        viewer = w.logs_page.viewer
+        viewer.log_view.set_redactor(lambda text: text.replace("fixture-secret", "[redacted]"))
+        viewer.log_view.append_line("backend", "event fixture-secret", stamp="12:00:00")
+        viewer.log_view._flush()
+        viewer.log_view.moveCursor(viewer.log_view.textCursor().MoveOperation.End)
+        self.assertIn("[redacted]", viewer.detail_text.toPlainText())
+        self.assertNotIn("fixture-secret", viewer.detail_text.toPlainText())
+        w.set_language(LANG_RU)
+
     def test_themes_i18n_responsive_sizes_and_no_nested_cards(self) -> None:
         self.window.show()
         for width, height in ((800, 540), (1366, 768)):

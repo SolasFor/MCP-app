@@ -86,3 +86,5 @@ N07 принят и объединён PR #44 (merge a8cff4d). Текущая п
 Owner authorized N07A-N07D sequentially. ChatGPT develops; Croli Claude Opus 5.5 High reviews. N07A locally verified; require CI and independent review before acceptance. No merge, release or N08. Retired schedules, Playground and monitoring remain unavailable; archives, task tools, backups, updater and audit remain intact.
 
 Current stage N07B, owner authorized N07A merge and sequential N07B-D implementation. N07A merged PR #45. ChatGPT implements; Croli Opus 5.5 High independent review only. Preserve IDs, shortcuts, permissions, saved preferences and runtime behavior. No N08, release, or merge of new PR without separate authorization.
+
+Current owner instruction supersedes the Croli review requirement: ChatGPT performs implementation and review independently, no new Croli runs. N07B merged PR #46 with all CI green; N07C-D authorized. No N08, release or merge of subsequent PRs without owner approval.

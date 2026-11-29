@@ -1,1 +1,711 @@
-<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MCP App · Design reference</title><link rel="stylesheet" href="reference.css"></head><body data-theme="dark"><div class="window"><div class="titlebar"><span class="brandmark">M</span><span>MCP App</span><span class="demo">DESIGN REFERENCE · ДЕМО</span><div class="grow"></div><button class="small" id="theme" title="Переключить тему">Light</button><span class="windowicons">—　□　×</span></div><div class="body"><aside><div class="navbrand"><span class="brandmark">M</span><b>MCP App</b></div><nav id="nav"></nav><div class="sidefoot"><span class="dot ok"></span><span>Сервер работает</span><span class="navversion">v1.1.0</span></div></aside><main><div class="pagehead"><div><div class="eyebrow" id="group"></div><h1 id="title"></h1><div class="subtitle" id="subtitle"></div></div><div class="grow"></div><div id="actions"></div></div><div id="content"></div></main></div><footer><span><i class="dot ok"></i> Local MCP · demo</span><span>Макет, не действующее приложение</span><span>RU / EN · Dark / Light / System</span></footer></div><script src="pages.js"></script><script src="reference.js"></script></body></html>
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MCP App · Design reference</title><link rel="stylesheet" href="reference.css"></head><body data-theme="dark"><div class="window"><div class="titlebar"><span class="brandmark">M</span><span>MCP App</span><span class="demo">DESIGN REFERENCE · ДЕМО</span><div class="grow"></div><button class="small" id="theme" title="Переключить тему">Light</button><span class="windowicons">—　□　×</span></div><div class="body"><aside><div class="navbrand"><span class="brandmark">M</span><b>MCP App</b></div><nav id="nav"></nav><div class="sidefoot"><span class="dot ok"></span><span>Сервер работает</span><span class="navversion">v1.1.0</span></div></aside><main><div class="pagehead"><div><div class="eyebrow" id="group"></div><h1 id="title"></h1><div class="subtitle" id="subtitle"></div></div><div class="grow"></div><div id="actions"></div></div><div id="content"></div></main></div><footer><span><i class="dot ok"></i> Local MCP · demo</span><span>Макет, не действующее приложение</span><span>RU / EN · Dark / Light / System</span></footer></div><script type="application/json" id="reference-data">
+{
+  "pages": [
+    {
+      "id": "home",
+      "title": "Главная",
+      "en": "Overview",
+      "group": "Обзор",
+      "icon": "home",
+      "subtitle": "Состояние MCP App в одном месте",
+      "actions": [
+        "Открыть подключение"
+      ],
+      "kind": "home"
+    },
+    {
+      "id": "connections",
+      "title": "Подключение",
+      "en": "Connection",
+      "group": "Обзор",
+      "icon": "link",
+      "subtitle": "Сервер, публичный адрес и восстановление",
+      "actions": [
+        "Диагностика",
+        "Остановить"
+      ],
+      "kind": "connections"
+    },
+    {
+      "id": "clients",
+      "title": "AI-клиенты",
+      "en": "AI Clients",
+      "group": "Управление",
+      "icon": "bot",
+      "subtitle": "OAuth-клиенты, авторизация и доступ",
+      "actions": [
+        "+ Подключить клиента"
+      ],
+      "tabs": [
+        "Все",
+        "Авторизованные",
+        "Отозванные"
+      ],
+      "items": [
+        [
+          "ChatGPT",
+          "OAuth · последнее обращение 12:42",
+          "Активен",
+          "ok"
+        ],
+        [
+          "Claude",
+          "OAuth · последнее обращение 12:39",
+          "Активен",
+          "ok"
+        ],
+        [
+          "Codex",
+          "OAuth · последнее обращение 10:14",
+          "Активен",
+          "ok"
+        ],
+        [
+          "Test client",
+          "OAuth · доступ отозван",
+          "Отозван",
+          "muted"
+        ]
+      ],
+      "detail": {
+        "tabs": [
+          "Обзор",
+          "Разрешения",
+          "Активность"
+        ],
+        "meta": "OAuth-клиент · зарегистрирован 24.11.2026",
+        "kv": [
+          [
+            "Режим доступа",
+            "Allowlist"
+          ],
+          [
+            "Авторизация",
+            "Активна"
+          ],
+          [
+            "Публичный адрес",
+            "mcp.example.com"
+          ],
+          [
+            "Последняя активность",
+            "Сегодня, 12:42"
+          ],
+          [
+            "Computer Use",
+            "Выключен"
+          ]
+        ],
+        "actions": [
+          "Изменить права",
+          "Отозвать доступ"
+        ],
+        "note": "Токены и секреты не отображаются. Детальные ограничения — в «Безопасности».",
+        "extra": [
+          "Сведения о клиенте",
+          "Имя, идентификатор и авторизация — без секретов."
+        ]
+      }
+    },
+    {
+      "id": "devices",
+      "title": "Устройства",
+      "en": "Devices",
+      "group": "Управление",
+      "icon": "device",
+      "subtitle": "Локальные и удалённые компьютеры",
+      "actions": [
+        "+ Подключить"
+      ],
+      "tabs": [
+        "Все",
+        "Локальные",
+        "Удалённые"
+      ],
+      "items": [
+        [
+          "Local PC",
+          "Windows 11 · локальный",
+          "В сети",
+          "ok"
+        ],
+        [
+          "Workstation",
+          "Windows · SSH · 192.0.2.10",
+          "Подключён",
+          "ok"
+        ],
+        [
+          "Home server",
+          "Linux · SSH · 192.0.2.20",
+          "Не в сети",
+          "muted"
+        ]
+      ],
+      "detail": {
+        "tabs": [
+          "Обзор",
+          "Подключение",
+          "Возможности"
+        ],
+        "meta": "Удалённое устройство · SSH",
+        "kv": [
+          [
+            "Операционная система",
+            "Windows"
+          ],
+          [
+            "Адрес",
+            "192.0.2.10"
+          ],
+          [
+            "SSH-порт",
+            "22"
+          ],
+          [
+            "Проверка ключа хоста",
+            "Подтверждён"
+          ],
+          [
+            "Состояние",
+            "Подключён"
+          ]
+        ],
+        "actions": [
+          "Проверить связь",
+          "Изменить",
+          "Отключить"
+        ],
+        "note": "Файлы, службы и метрики — этап N10. Не показывать доступ к неизвестным возможностям.",
+        "extra": [
+          "Проверка возможностей",
+          "Команды и файловые операции — только в рамках предоставленных прав."
+        ],
+        "selected": 1
+      }
+    },
+    {
+      "id": "workspaces",
+      "title": "Workspaces",
+      "en": "Workspaces",
+      "group": "Управление",
+      "icon": "folder",
+      "subtitle": "Проекты и связанные MCP-серверы",
+      "actions": [
+        "+ Добавить"
+      ],
+      "tabs": [
+        "Проекты",
+        "Серверы"
+      ],
+      "items": [
+        [
+          "MCP App",
+          "D:\\Coding\\MCP App · Git",
+          "Активен",
+          "ok"
+        ],
+        [
+          "Engineering",
+          "D:\\Projects\\Engineering",
+          "Локальный",
+          "muted"
+        ],
+        [
+          "Web Project",
+          "Home server · /srv/web",
+          "Удалённый",
+          "muted"
+        ]
+      ],
+      "detail": {
+        "tabs": [
+          "Обзор",
+          "Серверы",
+          "Файлы",
+          "Git"
+        ],
+        "meta": "Локальное рабочее пространство",
+        "kv": [
+          [
+            "Путь",
+            "D:\\Coding\\MCP App"
+          ],
+          [
+            "Устройство",
+            "Local PC"
+          ],
+          [
+            "Ветка",
+            "feat/n07-demo"
+          ],
+          [
+            "Связанные серверы",
+            "2 профиля"
+          ],
+          [
+            "Процессы",
+            "1 запущен"
+          ]
+        ],
+        "actions": [
+          "Открыть папку",
+          "Изменить"
+        ],
+        "note": "Несвязанные серверы остаются доступны в разделе «Серверы». Не запускать автоматически при добавлении.",
+        "extra": [
+          "Связанные серверы",
+          "Local MCP · работает\nDev server · остановлен"
+        ]
+      }
+    },
+    {
+      "id": "gateway",
+      "title": "MCP Gateway",
+      "en": "MCP Gateway",
+      "group": "Управление",
+      "icon": "gateway",
+      "subtitle": "Внешние MCP-серверы и их инструменты",
+      "actions": [
+        "+ Добавить сервер"
+      ],
+      "tabs": [
+        "Все",
+        "Подключённые",
+        "Отключённые"
+      ],
+      "items": [
+        [
+          "GitHub",
+          "STDIO · 26 инструментов",
+          "Подключён",
+          "ok"
+        ],
+        [
+          "Context7",
+          "HTTP · 2 инструмента",
+          "Подключён",
+          "ok"
+        ],
+        [
+          "SolidWorks",
+          "STDIO · локальный",
+          "Остановлен",
+          "muted"
+        ],
+        [
+          "Mathcad",
+          "STDIO · локальный",
+          "Остановлен",
+          "muted"
+        ],
+        [
+          "KOMPAS-3D",
+          "STDIO · локальный",
+          "Остановлен",
+          "muted"
+        ]
+      ],
+      "detail": {
+        "tabs": [
+          "Инструменты",
+          "Обзор",
+          "Разрешения"
+        ],
+        "meta": "STDIO · подключён",
+        "kv": [
+          [
+            "Транспорт",
+            "STDIO"
+          ],
+          [
+            "Доступные инструменты",
+            "26"
+          ],
+          [
+            "Состояние",
+            "Подключён"
+          ],
+          [
+            "Источник",
+            "Локальная конфигурация"
+          ]
+        ],
+        "actions": [
+          "Настроить",
+          "Переподключить"
+        ],
+        "note": "Глобальное включение инструмента не даёт клиенту дополнительные права. Детальные политики N09.",
+        "extra": [
+          "Инструменты",
+          "search_repositories\nget_file_contents\nlist_issues\ncreate_issue\ncreate_pull_request"
+        ]
+      }
+    },
+    {
+      "id": "extensions",
+      "title": "Расширения",
+      "en": "Extensions",
+      "group": "Управление",
+      "icon": "puzzle",
+      "subtitle": "Установленные расширения, состояние и разрешения",
+      "actions": [
+        "+ Установить"
+      ],
+      "tabs": [
+        "Установленные",
+        "Каталог · N11"
+      ],
+      "items": [
+        [
+          "Browser Automation",
+          "v1.2.0 · встроенный источник",
+          "Включено",
+          "ok"
+        ],
+        [
+          "CAD Tools",
+          "v0.4.1 · локальный пакет",
+          "Выключено",
+          "muted"
+        ],
+        [
+          "Engineering Tools",
+          "v0.2.0 · локальный пакет",
+          "Выключено",
+          "muted"
+        ]
+      ],
+      "detail": {
+        "tabs": [
+          "Обзор",
+          "Инструменты",
+          "Разрешения"
+        ],
+        "meta": "Расширение · демонстрационный пакет",
+        "kv": [
+          [
+            "Версия",
+            "1.2.0"
+          ],
+          [
+            "Источник",
+            "Встроенный"
+          ],
+          [
+            "Состояние",
+            "Включено"
+          ],
+          [
+            "Доверие",
+            "Проверять по реальным данным"
+          ],
+          [
+            "Исполнение",
+            "Отдельный процесс"
+          ]
+        ],
+        "actions": [
+          "Настроить",
+          "Выключить"
+        ],
+        "note": "Каталог и обновления расширений — N11. Подпись и SHA-256 не подменяют друг друга.",
+        "extra": [
+          "Разрешения",
+          "Исполнение в отдельном процессе не является OS sandbox."
+        ]
+      }
+    },
+    {
+      "id": "tasks",
+      "title": "Задачи",
+      "en": "Tasks",
+      "group": "Управление",
+      "icon": "task",
+      "subtitle": "Фоновые MCP-операции, вывод и результаты",
+      "actions": [
+        "Очистить завершённые"
+      ],
+      "tabs": [
+        "Все",
+        "Активные",
+        "Завершённые"
+      ],
+      "items": [
+        [
+          "Сборка проекта",
+          "Claude · Local PC · 02:34",
+          "В работе",
+          "info"
+        ],
+        [
+          "Анализ файлов",
+          "ChatGPT · Local PC · 00:48",
+          "В работе",
+          "info"
+        ],
+        [
+          "Запуск тестов",
+          "Claude · Local PC · 01:26",
+          "Завершена",
+          "ok"
+        ],
+        [
+          "Проверка диска",
+          "ChatGPT · Local PC · 00:04",
+          "Ошибка",
+          "err"
+        ],
+        [
+          "Экспорт отчёта",
+          "Codex · Local PC · 00:11",
+          "Отменена",
+          "muted"
+        ]
+      ],
+      "detail": {
+        "tabs": [
+          "Обзор",
+          "Вывод",
+          "Результаты"
+        ],
+        "meta": "task_demo_001 · команда",
+        "kv": [
+          [
+            "Клиент",
+            "Claude"
+          ],
+          [
+            "Устройство",
+            "Local PC"
+          ],
+          [
+            "Статус",
+            "Выполняется"
+          ],
+          [
+            "Начало",
+            "12:40:03"
+          ],
+          [
+            "Длительность",
+            "02:34"
+          ]
+        ],
+        "actions": [
+          "Отменить задачу"
+        ],
+        "note": "Отмена и очистка доступны только для подходящего состояния. Расписаний больше нет.",
+        "extra": [
+          "Последний вывод",
+          "[12:40:03] Starting build…\n[12:40:04] Checking source files\n[12:41:12] Compiling modules…\n[12:42:31] Processing resources"
+        ]
+      }
+    },
+    {
+      "id": "security",
+      "title": "Безопасность",
+      "en": "Security",
+      "group": "Система",
+      "icon": "shield",
+      "subtitle": "Политики доступа, Computer Use и контроль риска",
+      "actions": [
+        "Аварийная остановка"
+      ],
+      "kind": "security"
+    },
+    {
+      "id": "logs",
+      "title": "Журналы",
+      "en": "Logs",
+      "group": "Система",
+      "icon": "logs",
+      "subtitle": "События сервера, соединений и безопасности",
+      "actions": [
+        "Экспорт",
+        "Очистить"
+      ],
+      "kind": "logs"
+    },
+    {
+      "id": "settings",
+      "title": "Настройки",
+      "en": "Settings",
+      "group": "Система",
+      "icon": "settings",
+      "subtitle": "Параметры приложения по категориям",
+      "actions": [],
+      "kind": "settings"
+    }
+  ],
+  "categories": [
+    {
+      "name": "Основные",
+      "icon": "settings",
+      "desc": "Запуск и поведение приложения",
+      "rows": [
+        [
+          "Запуск вместе с Windows",
+          "Запускать MCP App после входа в систему",
+          "on"
+        ],
+        [
+          "Запускать сервисы автоматически",
+          "Использовать выбранный в подключении провайдер",
+          "on"
+        ],
+        [
+          "Сворачивать в системный трей",
+          "Сохранять работу сервера при сворачивании",
+          "on"
+        ],
+        [
+          "Закрытие окна",
+          "Поведение при нажатии ×",
+          "В трей"
+        ]
+      ]
+    },
+    {
+      "name": "Внешний вид",
+      "icon": "sun",
+      "desc": "Тема, язык и навигация",
+      "rows": [
+        [
+          "Тема",
+          "Следовать системным настройкам или выбрать вручную",
+          "Системная"
+        ],
+        [
+          "Язык",
+          "Язык интерфейса",
+          "Русский"
+        ],
+        [
+          "Боковая панель",
+          "Компактная навигация с доступными подписями",
+          "Развёрнута"
+        ]
+      ]
+    },
+    {
+      "name": "Компоненты",
+      "icon": "gateway",
+      "desc": "Состояние установленных компонентов",
+      "rows": [
+        [
+          "Cloudflare CLI",
+          "Обнаруженная версия и путь",
+          "Обнаружен"
+        ],
+        [
+          "ngrok",
+          "Состояние внешнего агента",
+          "Не найден"
+        ],
+        [
+          "Tailscale",
+          "Состояние внешнего агента",
+          "Обнаружен"
+        ]
+      ]
+    },
+    {
+      "name": "Журналирование",
+      "icon": "logs",
+      "desc": "Объём и детализация журналов",
+      "rows": [
+        [
+          "Уровень логирования",
+          "Детализация существующих журналов",
+          "INFO"
+        ],
+        [
+          "Максимальный размер файла",
+          "Ротация журналов",
+          "10 МБ"
+        ],
+        [
+          "Количество файлов",
+          "Лимит хранения ротаций",
+          "5"
+        ]
+      ]
+    },
+    {
+      "name": "Резервные копии",
+      "icon": "archive",
+      "desc": "Существующее резервное копирование",
+      "rows": [
+        [
+          "Создать резервную копию",
+          "Сохранить существующий набор данных в ZIP",
+          "Создать…"
+        ],
+        [
+          "Восстановить резервную копию",
+          "Выбрать архив и подтвердить восстановление",
+          "Выбрать файл…"
+        ]
+      ],
+      "note": "Перед восстановлением требуется подтверждение. Ограничения DPAPI и переносимости существующих секретов сохраняются. Новых функций бэкапа нет."
+    },
+    {
+      "name": "Обновления",
+      "icon": "download",
+      "desc": "Проверка и установка обновлений",
+      "rows": [
+        [
+          "Текущая версия",
+          "Установленная сборка",
+          "1.1.0"
+        ],
+        [
+          "Автоматическая проверка",
+          "Проверять доступность новой версии",
+          "on"
+        ],
+        [
+          "Автоматическая загрузка",
+          "Существующая настройка",
+          "off"
+        ],
+        [
+          "Автоматическая установка",
+          "Заблокирована до настройки доверия N02",
+          "off"
+        ],
+        [
+          "Доступные обновления",
+          "Только проверенные пакеты",
+          "Проверить"
+        ]
+      ],
+      "note": "BLOCKED · Production trust roots не настроены. Неподписанные обновления не устанавливаются."
+    },
+    {
+      "name": "О приложении",
+      "icon": "info",
+      "desc": "Версия, документация и лицензии",
+      "rows": [
+        [
+          "Версия",
+          "MCP App",
+          "1.1.0"
+        ],
+        [
+          "Репозиторий",
+          "SolasFor/MCP-app",
+          "GitHub"
+        ],
+        [
+          "Лицензии",
+          "Сведения о сторонних компонентах",
+          "Открыть"
+        ]
+      ]
+    }
+  ]
+}
+</script>
+<script src="pages.js"></script><script src="reference.js"></script></body></html>

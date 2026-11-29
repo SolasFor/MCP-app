@@ -978,3 +978,72 @@
   - Изолированная сборка PyInstaller (`D:\Coding\.mcpapp-n06-tmp\dist\MCPApp\MCPApp.exe`, каталог очищен после проверки, `D:\Coding\MCP App\dist` не затронут): `--version` → `MCP app 1.1.0`, `--selftest` → `RESULT OK` (exit `0`), `--headless` (`127.0.0.1`) `/health` → `200`, неавторизованный `POST /mcp` → `401`.
 - **Отложенные некритичные замечания до N13 ([`docs/deferred-review.md`](docs/deferred-review.md))**: `D06` (`offscreen` tofu глифы на headless-снимках), `D07` (`ResourceWarning` на `mcp_audit.log` при импорте `backend/server.py` в unit-тестах), `D08` (отсутствие inline-комбобоксов в `desktop_clients_table`).
 - **Остающиеся ручные / внешние проверки**: живая визуальная проверка окна «Центр безопасности» на Windows Desktop GUI (не `offscreen`), подтверждение PR CI и SonarCloud Quality Gate, явное решение владельца по merge; production auto-install и boot-recovery остаются `BLOCKED` (`MISSING_TRUST_ROOTS`, `NO_ROLLBACK_CONTRACT`).
+
+## N06 — MERGED / N07 — подготовка (2026-11-29)
+- PR #42 объединён по разрешению владельца: 34a9f0f0cc7fd7ed26272b786227953c27a93043, проверенный HEAD 13f158361df1d344b37522e4cb7f8a7f5a293c2d. Все четыре CI/SonarCloud SUCCESS. Local MCP восстановлен, fast-forward, независимые 12 unit + 3 integration = 15/15 PASS, exit 0, временный профиль. Полный 439 PASS/1 SKIPPED и frozen smoke по отчёту AG; живой UI отдельно NOT_RUN.
+- D06–D08 оставлены в docs/deferred-review.md до N13. N07: feat/n07-connection-recovery, ANTIGRAVITY_PROMPT.md; реализация не начата. Версия 1.1.0, PR #32 не изменять, production gates N02 BLOCKED, новый релиз не публиковался.
+
+## 2026-11-29 — N06A/N06B
+Исходная ветка feat/n07-connection-recovery, 897ae9e, чистое дерево; origin/main 34a9f0f. PR #42 MERGED, Windows/Linux Verify & Test, windows-package, SonarCloud SUCCESS; релиз v1.1.0 от 2026-11-28. N06A IN_PROGRESS: предварительные публичные источники и локальная инвентаризация; pinned source/license audit NOT_RUN. N06B TODO, N12 отложен, N07 не начат. Только документы; тесты приложения NOT_RUN.
+
+
+## N06A — Сравнительный аудит готовых технологий (VERIFIED локально; ожидает независимой приёмки ChatGPT и владельца, 2026-11-29)
+- **Базовый коммит / ветка / версия**: `339d5910fefe0f72541f4ec5c944c61df766165c` / `comparative_audit_technologies_n06a` (база `main` `34a9f0f`, релиз `v1.1.0` сохранён; `PR #32`, реальный `%APPDATA%\MCPApp`, `dist\` и глобальные настройки AG не затронуты).
+- **Итоги сравнительного read-only аудита (13 позиций / 16 upstream-репозиториев на закреплённых SHA)**:
+  - **Ключевые находки по лицензиям, стеку и безопасности**:
+    - `CursorTouch/Windows-MCP` (`79d2c2a`): требует `Python >=3.14`, тянет opt-out телеметрию `posthog>=7.4.0` и `comtypes` (проблема с PyInstaller), а `src/windows_mcp/uia/core.py` содержит код `Apache-2.0` (`yinkaisheng`) при корневом `MIT` без `NOTICE` → `INSPIRED` (только уроки по UIA-таймаутам/стабильности), `REJECT` для зависимости и `PORT`.
+    - `wonderwhy-er/DesktopCommanderMCP` (`c747342`, `MIT`): содержит opt-out телеметрию (`PRIVACY.md`) и `postinstall` (`track-installation.js`) → `INSPIRED`, `REJECT` на пакет и Node runtime.
+    - `Protime-it/mcp-deskmanager` (`31d3077`): закрытая коммерческая лицензия (`spdx: NONE`, исходников нет) → `INSPIRED` (строго публичные UX-идеи из `README.md`), `REJECT` (код/бинарники).
+    - `tornado909/asc-remote-hub` (`e6aea76`, `v1.0.3`): подтверждена лицензия `MIT` (`LICENSE`); агентная модель с центральным хабом расходится с безагентным SSH/SFTP (`Paramiko` + N05 pin) → `INSPIRED` для N10/N08.
+    - `mcpjungle/MCPJungle` (`5676b76`, `0.4.7`): Go `1.26` и пофайловый copyleft `MPL-2.0` → `INSPIRED` (N09 `list_changed` и группировка без дублей).
+    - `openai/tunnel-client` (`393bbd7`, `v0.0.21`): `Apache-2.0` + обязательный `NOTICE`, другая auth-граница (OpenAI Platform RBAC) → `REJECT` в N07–N13 (`INSPIRED` `liveness`/`readiness` для N07).
+    - `modelcontextprotocol/registry` (`56e4b06`, `v1.8.21`) и `modelcontextprotocol/mcpb` (`70fe3b3`, `v2.1.2`): переходная лицензия `MIT → Apache-2.0` + `CC-BY-4.0`; `mcpb` использует Node CLI и дописывает PKCS#7-блок `MCPB_SIG_V1` в конец ZIP с поддержкой `--self-signed` → `INTEGRATE` только на уровне JSON-схемы `server.json` (N09/N11) и read-only stdlib `zipfile`-адаптера `.mcpb` поверх `Ed25519`/`SHA-256` pin и `SecretStore` (N11), с `REJECT` для Node CLI и автодоверия PKCS#7.
+  - **Принятые решения (`0` новых зависимостей, `0` `PORT`-заимствований)**:
+    - **`USE`** (уже в `requirements.lock`): `psutil==7.2.2` (N07/N08), `paramiko==5.1.0` (N10), `mcp==2.3.0` (N09), `PyQt6==6.12.1`, `httpx2==2.16.2`, `truststore==0.10.5`, `cryptography==50.0.2`, `pywin32==312`, `cloudflared==2026.11.2`.
+    - **`INTEGRATE`** (схемы/протоколы в Python без новых пакетов): `server.json` v0.1 (`modelcontextprotocol/registry`) в N09/N11; read-only `.mcpb` (`manifest.json` v0.3/v0.4) адаптер в N11.
+    - **`INSPIRED`** (clean-room идеи): `DeskMCP`, `ChatGPT Local Bridge`, `MCP DeskManager`, `ASC Remote Hub`, `Desktop Commander`, `Windows-MCP`, `MCPHub`, `MCPJungle`, `Docker MCP Toolkit`.
+    - **`REJECT`**: `Tenacity` (в пользу `BackoffPolicy` + Qt `QTimer`), `openai/tunnel-client` в N07–N13, Node/.NET/Go пакеты и `PORT`-заимствования.
+- **Обновлённые документы**: [`docs/technology-reuse.md`](docs/technology-reuse.md), [`docs/third-party-licenses.md`](docs/third-party-licenses.md), [`ROADMAP.md`](ROADMAP.md), [`PROGRESS.md`](PROGRESS.md).
+- **Проверки**:
+  - `git diff --name-only`: **PASS** (только 4 документа, `0` изменений кода, `requirements*`, `pyproject.toml`, `packaging/*`).
+  - `tools/check_licenses.py`: **PASS** (`38/38` компонентов, exit `0`).
+  - `python -m pip_audit -r requirements.lock --no-deps --disable-pip`: **PASS** (`No known vulnerabilities found`, exit `0`).
+  - Инварианты `app.__version__ == '1.1.0'` и `PRODUCTION_TRUST_ROOTS == ()`, `PRODUCTION_PUBLISHER_THUMBPRINTS == ()`: **PASS** (`INVARIANTS_OK`).
+  - `graphify query` (локальный read-only AST-запрос по `graphify-out/graph.json`): **PASS** (индекс не изменялся и не отслеживается Git).
+- **Честные `NOT_RUN` / `BLOCKED`**:
+  - `tests/unit`, `tests/integration`, `tests/e2e`, PyInstaller-сборка и пересъёмка скриншотов: **NOT_RUN** (на этапе `N06A` функциональный код не изменялся; базовый прогон `v1.1.0` был выполнен на этапе `N06`).
+  - Публикация корневого `LICENSE` / `COPYING` в репозитории и проверка GPL/LGPL compliance: **BLOCKED** (выбор корневой лицензии не выполняется агентом самостоятельно и остаётся решением владельца; публичный релиз заблокирован отдельной проверкой GPL/LGPL compliance для `PyQt6` `GPL-3.0-only`, `PyQt6-Qt6` `LGPL v3`, `paramiko` `LGPL-2.1`).
+  - Production auto-install и boot-recovery: **BLOCKED** (`MISSING_TRUST_ROOTS`, `NO_ROLLBACK_CONTRACT`, N02 gate сохранён).
+- **Следующий шаг**: независимая приёмка ChatGPT и отдельное разрешение владельца на переход к `N06B` (выполнен далее на ветке `feat/n06b-navigation-simplification`).
+
+## N06B — Упрощение навигации MCP App и уточнения N06A (VERIFIED локально; ожидает независимой приёмки ChatGPT и владельца перед N07, 2026-11-29)
+- **База / Git-синхронизация / ветка / версия**: подготовительная ветка `docs/n06a-n06b-preparation` в `D:/Coding/MCP App` fast-forward обновлена до `7f37c7d` (`comparative_audit_technologies_n06a`); создана feature-ветка `feat/n06b-navigation-simplification`; версия `1.1.0` (`app.__version__`) не изменялась; `PR #32`, реальный `%APPDATA%\MCPApp`, работающий `dist/` и глобальные настройки AG не затронуты; N07 и N12 не начинались.
+- **Уточнения N06A ([`docs/technology-reuse.md`](docs/technology-reuse.md), [`docs/third-party-licenses.md`](docs/third-party-licenses.md), [`ROADMAP.md`](ROADMAP.md), [`docs/acceptance-criteria.md`](docs/acceptance-criteria.md))**:
+  - `Tenacity`: уточнено, что он **избыточен** (покрыт `BackoffPolicy` + Qt `QTimer` с привязкой к `_run_id`), а не доказанно несовместим с Qt.
+  - `Windows-MCP`: уточнено, что риски упаковки `comtypes` в PyInstaller носят статический характер и при пересмотре требовали бы практического подтверждения (`REJECT` сохраняется из-за `Python >= 3.14`, телеметрии `posthog` и наличия собственного `ctypes` `Win32DesktopBackend`).
+  - `MCPJungle` (`MPL-2.0`): уточнено, что `MPL-2.0` накладывает обязательства пофайлового copyleft и сохранения уведомлений, а не запрещает копирование.
+  - `SHA-256` pin: уточнено, что pin проверяет целостность относительно доверенного значения дайджеста, но сам по себе не подтверждает личность издателя.
+  - Корневая лицензия не выбиралась; зафиксирован отдельный **блокер публичного релиза (`BLOCKED`)** для проверки **GPL/LGPL compliance** (`PyQt6` `GPL-3.0-only`, `PyQt6-Qt6` `LGPL v3`, `paramiko` `LGPL-2.1`).
+- **Архитектура переноса компонентов N06B**:
+  - **Навигация (`app/ui/main_window.py`, `app/gui.py`, `app/ui/pages/__init__.py`, `app/ui/i18n.py`, `app/selftest.py`)**: удалён пункт `"automation"` из `NAV_SPECS` (`11` разделов), Command Palette и `i18n` (`nav.automation`, `planned.automation.*`), удалён `app/ui/pages/automation_page.py`, ранее удалённые вкладки (`servers`, `loopback`) не возвращены; устаревший идентификатор `"automation"` в `_LEGACY_PAGE_REDIRECTS` безопасно перенаправляется в `"settings"`, а индекс вне диапазона — в `"home"`.
+  - **Единый жизненный цикл обновлений ([`app/ui/update_controller.py`](app/ui/update_controller.py))**: выделен `UpdateUiController`, владеющий единственным экземпляром `UpdateManager` (`window.update_manager is window.settings_page.update_manager`), запускающий `startup auto-check` по таймеру `4000 ms` независимо от открытия Настроек, сериализующий фоновые проверки/загрузки, отменяющий активную загрузку и корректно завершающий потоки без пост-уничтожения UI в `shutdown()` / `shutdown_subsystems()`.
+  - **Настройки ([`app/ui/pages/settings_page.py`](app/ui/pages/settings_page.py))**: плоские hairline-секции **«Обновления»** (текущая/доступная версии, проверка, загрузка, прогресс/отмена, перезапуск и установка, авто-переключатели, changelog, явный статус `BLOCKED`, неизменный trust gate `N02`: `PRODUCTION_TRUST_ROOTS = ()`, `PRODUCTION_PUBLISHER_THUMBPRINTS = ()`) и **«Резервные копии»** (существующие создание и восстановление ZIP без новых функций бэкапа, с DPAPI-уведомлением и диалогом подтверждения).
+  - **Задачи ([`app/ui/pages/tasks_page.py`](app/ui/pages/tasks_page.py), [`app/ui/automation_tools.py`](app/ui/automation_tools.py))**: вкладки `Очередь задач` и `Расписание`, `ScheduleDialog`, меню действий строки и вкладка `История запусков` поверх `LocalAdminClient` / offline-фасада `AutomationScheduler` без потери расписаний `schedules.json`/`history.json`.
+  - **MCP Gateway ([`app/ui/pages/gateway_page.py`](app/ui/pages/gateway_page.py), [`app/ui/automation_tools.py`](app/ui/automation_tools.py))**: компактная вкладка инспектора `MCP Playground` с `run_local_playground_call` (fail-closed `Safe`/`Allowlist`/`Full`) и записью метрик.
+  - **Журналы ([`app/ui/pages/logs_page.py`](app/ui/pages/logs_page.py))**: вкладки `Журналы` (`LogViewerWidget` без кнопки `export_btn` и со скрытым пустым `lead_label`) и `Мониторинг и аудит` (Loopback snapshot / `MetricsRegistry`, фильтр `mcp_audit.log` и экспорт redacted diagnostics JSON); главная страница (`HomePage`) не перегружена.
+- **Фактические проверки (выполнены после финальной правки кода, `QT_QPA_PLATFORM=offscreen`, изолированные временные профили)**:
+  - `& 'D:\Coding\MCP App\.venv\Scripts\python.exe' -m compileall -q app backend tests tools main.py`: **PASS** (`exit 0`).
+  - `& 'D:\Coding\MCP App\.venv\Scripts\python.exe' -m ruff check app backend tests tools main.py`: **PASS** (`All checks passed!`).
+  - `& 'D:\Coding\MCP App\.venv\Scripts\python.exe' -m mypy --platform win32` и `--platform linux`: **PASS** (`Success: no issues found in 92 source files`).
+  - `check_n06b.py`: **PASS** (`INVARIANTS_OK version=1.1.0 keys=1055`, когнитивная сложность всех новых/изменённых функций `< 15`, `PRODUCTION_TRUST_ROOTS == ()`, `PRODUCTION_PUBLISHER_THUMBPRINTS == ()`).
+  - `tools/check_licenses.py`: **PASS** (`38/38`); `pip_audit -r requirements.lock --no-deps --disable-pip`: **PASS** (`No known vulnerabilities found`).
+  - `tests/unit`: **PASS** (`320` тестов: **319 PASS, 1 SKIPPED** pre-existing IPv6 loopback, `0 FAILED`, `39.761s`).
+  - `tests/integration`: **PASS** (`122` теста: **122 PASS, 0 SKIPPED, 0 FAILED**, `91.230s`, включая новый `tests/integration/test_n06b_navigation_simplification.py` и обновлённые UI/lifecycle наборы без ослабления проверок).
+  - `tests/e2e` (Playwright): **PASS** (`2` теста: **2 PASS, 0 FAILED**, `8.407s`).
+  - `tools/capture_ui_screenshots.py`: **PASS** (`DPI check scale=1.0..2.0: OK`; сохранены `25` скриншотов в `docs/screenshots/`, включая `settings-dark.png`, `settings-light.png`, `settings-updates-dark.png`, `tasks-schedules-dark.png`, `gateway-playground-dark.png`, `logs-monitoring-dark.png`; визуально проверены через `read_file`).
+- **Незавершённые / заблокированные проверки**:
+  - Живая визуальная проверка Windows Desktop GUI (не `offscreen` — на headless рендере шрифтовые глифы отображаются как `offscreen` placeholder boxes `D06`) — **NOT_RUN**.
+  - `graphify.exe update .` — **NOT_RUN** (`graphify.exe` отсутствует в локальном `.venv`).
+  - Production auto-install / boot-recovery — **BLOCKED** (`MISSING_TRUST_ROOTS`, `NO_ROLLBACK_CONTRACT`, N02 gate сохранён).
+  - Публичный релиз и выбор корневого `LICENSE` — **BLOCKED** (требуется проверка `GPL/LGPL compliance` и явное решение владельца перед `N13`).
+- **Следующий шаг**: независимая приёмка `N06B` ChatGPT и владельцем (включая проверку PR/CI и разрешение перед `N07`; не начинать `N07` до явной команды).

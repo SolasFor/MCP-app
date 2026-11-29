@@ -50,7 +50,6 @@ from app.ui.i18n import LANG_EN, LANG_RU, i18n, tr
 from app.ui.oauth_execution_dialogs import ExecutionPolicyDialog
 from app.ui.provider_wizards import ProviderConfigDialog
 from app.ui.pages import (
-    AutomationPage,
     ClientsPage,
     ConnectionsPage,
     DevicesPage,
@@ -64,7 +63,10 @@ from app.ui.pages import (
     TasksPage,
     WorkspacesPage,
 )
+from app.ui.update_controller import UpdateUiController
 from app.ui.widgets import StatusRow, repolish
+from app.updater.manager import UpdateManager
+from backend.automation.monitoring import MetricsRegistry
 from backend.oauth_execution import ExecutionApprovals
 from backend.oauth_store import OAuthStore, canonical_oauth_urls, default_store_path
 
@@ -84,13 +86,13 @@ NAV_SPECS: tuple[NavItemSpec, ...] = (
     NavItemSpec("security", "nav.security", "security", "primary", shortcut="Ctrl+8"),
     NavItemSpec("logs", "nav.logs", "logs", "primary", shortcut="Ctrl+9"),
     NavItemSpec("settings", "nav.settings", "settings", "primary", shortcut=""),
-    NavItemSpec("automation", "nav.automation", "automation", "primary", shortcut=""),
 )
 
 _LEGACY_PAGE_REDIRECTS: dict[str, str] = {
     "servers": "workspaces",
     "server_manager": "workspaces",
     "managed_servers": "workspaces",
+    "automation": "settings",
 }
 
 PAGE_IDS: tuple[str, ...] = tuple(spec.page_id for spec in NAV_SPECS)
@@ -111,7 +113,6 @@ PAGE_DEVICES = PAGE_IDS.index("devices")
 PAGE_SECURITY = PAGE_IDS.index("security")
 PAGE_LOGS = PAGE_IDS.index("logs")
 PAGE_SETTINGS = PAGE_IDS.index("settings")
-PAGE_AUTOMATION = PAGE_IDS.index("automation")
 
 _PAGE_NAV_KEY = {spec.page_id: spec.i18n_key for spec in NAV_SPECS}
 
@@ -136,6 +137,15 @@ class MainWindow(QMainWindow):
         self._domain_guide: DomainGuideDialog | None = None
         self._domain_wizard: DomainWizard | None = None
         self._current_page_id = "home"
+        self._subsystems_shut_down = False
+        data_root = user_data_dir()
+        self.metrics_registry = MetricsRegistry()
+        self.update_controller = UpdateUiController(
+            settings=settings,
+            config_root=data_root,
+            quit_for_update_callback=self.request_restart_for_update,
+            parent=self,
+        )
 
         self.setObjectName("MainWindow")
         self.setWindowTitle(APP_NAME)
@@ -174,12 +184,20 @@ class MainWindow(QMainWindow):
             admin_client_provider=manager.admin_client,
             security_audit_path=manager.security_audit_path(),
         )
-        self.gateway_page = GatewayPage(config_path=manager.gateway_config_path())
+        self.gateway_page = GatewayPage(
+            config_path=manager.gateway_config_path(),
+            config_root=data_root,
+            redactor=manager._redactor,
+            metrics_registry=self.metrics_registry,
+        )
         self.tasks_page = TasksPage(
             db_path=manager.tasks_db_path(),
             spool_dir=manager.tasks_spool_dir(),
             artifacts_dir=manager.tasks_artifacts_dir(),
+            automation_dir=manager.automation_dir(),
             redactor=manager._redactor,
+            admin_client_provider=manager.admin_client,
+            backend_running_checker=manager.is_backend_running,
         )
         self.workspaces_page = WorkspacesPage(
             config_path=manager.workspaces_config_path(),
@@ -215,15 +233,22 @@ class MainWindow(QMainWindow):
             admin_client_provider=manager.admin_client,
             active_provider_fn=lambda: manager.active_provider,
         )
-        self.logs_page = LogsPage()
-        self.settings_page = SettingsPage(settings, manager.cloudflared_path(), tray_available)
-        self.automation_page = AutomationPage(
+        self.logs_page = LogsPage(
+            config_root=data_root,
             automation_dir=manager.automation_dir(),
-            config_root=user_data_dir(),
             redactor=manager._redactor,
             admin_client_provider=manager.admin_client,
             backend_running_checker=manager.is_backend_running,
-            settings=settings,
+            metrics_registry=self.metrics_registry,
+        )
+        self.settings_page = SettingsPage(
+            settings,
+            manager.cloudflared_path(),
+            tray_available,
+            config_root=data_root,
+            automation_dir=manager.automation_dir(),
+            redactor=manager._redactor,
+            update_controller=self.update_controller,
             quit_for_update_callback=self.request_restart_for_update,
         )
         self._pending_update_handoff = False
@@ -240,7 +265,6 @@ class MainWindow(QMainWindow):
             "security": self.security_page,
             "logs": self.logs_page,
             "settings": self.settings_page,
-            "automation": self.automation_page,
         }
         self._planned_pages: dict[str, PlannedPage] = {}
         for spec in NAV_SPECS:
@@ -368,8 +392,6 @@ class MainWindow(QMainWindow):
         ws.config_changed.connect(self.manager.refresh_server_secrets)
         ws.status_message.connect(self.toasts.show_toast)
 
-        self.automation_page.status_message.connect(self.toasts.show_toast)
-
         s = self.security_page
         s.access_profile_changed.connect(self._on_access_profile_changed)
         s.allowlist_requested.connect(self._open_allowlist)
@@ -380,6 +402,7 @@ class MainWindow(QMainWindow):
         self.clients_page.clients_mutated.connect(lambda: self.security_page.refresh_snapshot_async())
 
         self.logs_page.viewer.copy_requested.connect(self._copy)
+        self.logs_page.status_message.connect(self.toasts.show_toast)
 
         st = self.settings_page
         st.theme_mode_selected.connect(self.set_theme_mode)
@@ -390,6 +413,9 @@ class MainWindow(QMainWindow):
         st.minimize_toggled.connect(self._on_minimize_toggled)
         st.auto_restart_toggled.connect(self._on_auto_restart)
         st.logging_settings_changed.connect(self._on_logging_settings_changed)
+        st.status_message.connect(self.toasts.show_toast)
+        st.backup_restored.connect(self._on_backup_restored)
+        st.restart_for_update_requested.connect(self.request_restart_for_update)
 
     def _connect_manager_signals(self) -> None:
         m = self.manager
@@ -434,28 +460,29 @@ class MainWindow(QMainWindow):
         self._stack.setCurrentIndex(index)
         self.sidebar.set_current(page_id)
         self._topbar_title.setText(tr(_PAGE_NAV_KEY[page_id]))
+        self._on_page_entered(page_id)
+
+    def _on_page_entered(self, page_id: str) -> None:
         if page_id == "logs":
             self._unseen_errors = 0
             self.sidebar.set_badge("logs", 0)
             self.logs_page.viewer.reload_from_disk()
-        elif page_id == "connections":
-            self._refresh_services()
-        elif page_id == "clients":
-            self.clients_page.set_public_url(self._effective_oauth_url())
-        elif page_id == "gateway":
-            self.gateway_page.reload()
-        elif page_id == "tasks":
-            self.tasks_page.reload()
-        elif page_id == "workspaces":
-            self.workspaces_page.reload()
-        elif page_id == "extensions":
-            self.extensions_page.refresh_all()
-        elif page_id == "devices":
-            self.devices_page.refresh_all()
-        elif page_id == "security":
-            self.security_page.refresh_snapshot_async()
-        elif page_id == "automation":
-            self.automation_page.reload()
+            if self.logs_page.tabs.currentIndex() == 1:
+                self.logs_page.refresh_monitoring()
+            return
+        actions = {
+            "connections": self._refresh_services,
+            "clients": lambda: self.clients_page.set_public_url(self._effective_oauth_url()),
+            "gateway": self.gateway_page.reload,
+            "tasks": self.tasks_page.reload,
+            "workspaces": self.workspaces_page.reload,
+            "extensions": self.extensions_page.refresh_all,
+            "devices": self.devices_page.refresh_all,
+            "security": self.security_page.refresh_snapshot_async,
+        }
+        handler = actions.get(page_id)
+        if handler is not None:
+            handler()
 
     def _ensure_page_themed(self, page_id: str) -> None:
         page = self._pages_by_id.get(page_id)
@@ -467,10 +494,15 @@ class MainWindow(QMainWindow):
     def build_palette_actions(self) -> list[PaletteAction]:
         actions: list[PaletteAction] = []
         nav_cat = tr("nav.section.primary")
+        keywords_map = {
+            "workspaces": "workspaces servers server_manager managed_servers серверы менеджер серверов проекты",
+            "gateway": "gateway playground tool test тестирование инструментов",
+            "tasks": "tasks schedules cron расписание автоматизация задачи",
+            "logs": "logs monitoring audit diagnostics мониторинг аудит диагностика журналы",
+            "settings": "settings backup restore updates updater резервные копии бэкап обновления",
+        }
         for spec in NAV_SPECS:
-            keywords = spec.page_id
-            if spec.page_id == "workspaces":
-                keywords = "workspaces servers server_manager managed_servers серверы менеджер серверов проекты"
+            keywords = keywords_map.get(spec.page_id, spec.page_id)
             actions.append(
                 PaletteAction(
                     action_id=f"nav.{spec.page_id}",
@@ -1391,6 +1423,39 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    @property
+    def update_manager(self) -> UpdateManager:
+        return self.update_controller.update_manager
+
+    def schedule_startup_auto_check(self, delay_ms: int = 4000) -> None:
+        self.update_controller.schedule_startup_auto_check(delay_ms)
+
+    def maybe_run_startup_auto_check(self) -> None:
+        self.update_controller.maybe_run_startup_auto_check()
+
+    def _on_backup_restored(self) -> None:
+        self.gateway_page.reload()
+        self.tasks_page.reload()
+        self.workspaces_page.reload()
+        self.extensions_page.refresh_all()
+        self.devices_page.refresh_all()
+        self.security_page.reload_desktop_policy()
+        self.logs_page.refresh_monitoring()
+
+    def shutdown_subsystems(self) -> None:
+        """Idempotently stop polling timers, updater workers, and page background threads."""
+        if self._subsystems_shut_down:
+            return
+        self._subsystems_shut_down = True
+        self._desktop_poll.stop()
+        self.update_controller.shutdown()
+        self.settings_page.shutdown()
+        self.tasks_page.shutdown()
+        self.workspaces_page.shutdown()
+        self.extensions_page.shutdown()
+        self.devices_page.shutdown()
+        self.security_page.shutdown()
+
     def allow_close(self) -> None:
         self._allow_close = True
 
@@ -1414,12 +1479,7 @@ class MainWindow(QMainWindow):
                     sig.disconnect(slot)
                 except (TypeError, RuntimeError):
                     pass
-            self._desktop_poll.stop()
-            self.workspaces_page.shutdown()
-            self.extensions_page.shutdown()
-            self.devices_page.shutdown()
-            self.security_page.shutdown()
-            self.automation_page.shutdown()
+            self.shutdown_subsystems()
             event.accept()
             return
         event.ignore()

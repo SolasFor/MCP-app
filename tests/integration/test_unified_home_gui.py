@@ -73,9 +73,9 @@ class UnifiedHomeTests(unittest.TestCase):
                 "Безопасность",
                 "Журналы",
                 "Настройки",
-                "Автоматизация",
             ),
         )
+        self.assertNotIn("Автоматизация", NAV_TITLES)
         self.assertEqual(self.window._stack.count(), len(PAGE_IDS))
         self.assertTrue(hasattr(self.window, "_toggle"))
         self.assertTrue(hasattr(self.window, "_mode_buttons"))

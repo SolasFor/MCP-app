@@ -45,3 +45,9 @@ Claude Opus high reasoning либо Carbon как единственный ор�
 
 ## N06 — профиль запуска / feature-first
 Claude Opus High Reasoning либо Carbon как единственный оркестратор. Superpowers/TDD, Ponytail, Graphify AST, один UI/UX Pro Max или Impeccable, Break UI, Context7 при необходимости, GitHub и SonarCloud CI. Реализация функций N06–N12 последовательно, точечная независимая приёмка и обязательные gates; P2/P3 в docs/deferred-review.md, комплексная доработка N13. Не менять глобальные настройки. Sonar MCP OAuth NOT_RUN не блокирует PR-check.
+
+## N07 — профиль запуска
+Claude Opus High Reasoning или Carbon как единственный оркестратор. Superpowers/TDD, Ponytail, Graphify AST, UI/UX Pro Max или Impeccable, Break UI, Context7/официальная документация providers, GitHub/SonarCloud. Fake clocks и loopback/mocks; не изменять реальные provider routes, DNS, SSH, настройки или credentials. Feature-first, целевая приёмка + CI, P2/P3 до N13. Sonar MCP OAuth NOT_RUN не блокирует PR-check.
+
+## N06A/N06B
+Claude Opus High Reasoning (если доступна), одна модель. Superpowers, Graphify AST, GitHub/Context7 выборочно. На N06A только read-only анализ и документы, без установки/запуска чужих компонентов. N06B — один UI skill и Break UI, целевые тесты. Глобальные настройки AG не менять.

@@ -43,11 +43,20 @@ Security enforcement:
 - Constant-time (`hmac.compare_digest`) scoped bearer/`X-MCP-Admin-Token` authentication (`401` missing/invalid, `403` insufficient scope).
 - Never mounted onto public Cloudflare / ngrok / Tailscale / OpenAI endpoints.
 
-## 4. MCP Playground (`AutomationPage` & `backend/server.py:invoke_playground_tool`)
+## 4. MCP Playground (`GatewayPage` & `backend/server.py:invoke_playground_tool`)
 
+- Расположен компактно во вкладке инспектора `MCP Playground` на странице **Gateway** (`app/ui/pages/gateway_page.py`, локальный безопасный раннер `run_local_playground_call` в `app/ui/automation_tools.py`).
 - **LIVE EXECUTION WARNING**: The Playground executes tools against real local stores/endpoints inside the selected profile (`safe`, `allowlist`, `full`), never mocked success. Avoid running mutating commands against production files without backups.
 - Supports testing both **allowed** calls (e.g., `server_info` under `safe`, `device_list` under `allowlist`) and **denied** calls (e.g., `oauth_windows_command` under `safe`).
 - Ephemeral OAuth test principals created for full backend Playground tests are immediately revoked in a `finally:` block.
+
+## 5. Перенесённый UI в N06B и единый жизненный цикл (`UpdateUiController`)
+
+- Отдельная вкладка боковой панели «Автоматизация» удалена (`NAV_SPECS`: `11` разделов; legacy page ID `"automation"` безопасно перенаправляется в `"settings"`).
+- **Настройки (`SettingsPage`)**: плоские hairline-секции **«Обновления»** (текущая/доступная версии, проверка, загрузка, прогресс/отмена, перезапуск и установка, автонастройки, changelog, blocked-состояния и неизменный trust gate `N02`) и **«Резервные копии»** (существующие создание и восстановление ZIP без расширения функциональности). Единственный экземпляр `UpdateManager` и startup auto-check живут в `UpdateUiController` (`app/ui/update_controller.py`) на уровне `MainWindow` независимо от открытия «Настроек».
+- **Задачи (`TasksPage`)**: вкладка «Расписание», `ScheduleDialog` (`app/ui/automation_tools.py`) и вкладка «История запусков» поверх `LocalAdminClient` / offline-фасада `AutomationScheduler`.
+- **Журналы (`LogsPage`)**: вкладка «Мониторинг и аудит» (снимок `/api/v1/monitoring` или `collect_system_snapshot`, фильтр аудита и экспорт redacted diagnostics JSON) при сохранении чистого заголовка и панели инструментов `LogViewerWidget`.
+- **Gateway (`GatewayPage`)**: компактная вкладка инспектора `MCP Playground`.
 
 ## 5. Redacted Backup/Restore & Staged Updater (`backend/automation/backup_updater.py`)
 

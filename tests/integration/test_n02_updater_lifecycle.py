@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from app.config import Settings
 from app.core.redaction import SecretRedactor
 from app.ui.i18n import LANG_EN, LANG_RU, i18n
-from app.ui.pages.automation_page import AutomationPage
+from app.ui.pages.settings_page import SettingsPage
 from app.updater.detector import InstallEnvironment, detect_install_environment
 from app.updater.helper import (
     apply_installed_transaction,
@@ -302,11 +302,13 @@ class UpdaterLifecycleIntegrationTests(unittest.TestCase):
             cfg = Path(tmp) / "cfg"
             cfg.mkdir()
             settings = Settings()
-            page = AutomationPage(
+            page = SettingsPage(
+                settings,
+                None,
+                False,
                 automation_dir=cfg / "automation",
                 config_root=cfg,
                 redactor=SecretRedactor([]),
-                settings=settings,
             )
             try:
                 self.assertTrue(hasattr(page, "updater_auto_check_toggle"))

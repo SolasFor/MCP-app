@@ -25,10 +25,15 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from PyQt6.QtWidgets import QApplication
 from starlette.testclient import TestClient
 
+from app.config import Settings
 from app.core.redaction import SecretRedactor
 from app.ui.i18n import LANG_EN, LANG_RU, i18n
-from app.ui.pages.automation_page import AutomationPage
+from app.ui.pages.gateway_page import GatewayPage
+from app.ui.pages.logs_page import LogsPage
+from app.ui.pages.settings_page import SettingsPage
+from app.ui.pages.tasks_page import TasksPage
 from backend.automation import BackupManager, ScheduleSpec, StagedUpdater, UpdateCandidate
+from backend.automation.monitoring import MetricsRegistry
 
 
 def _free_port() -> int:
@@ -268,52 +273,85 @@ class AutomationMonitoringIntegrationTests(unittest.TestCase):
             cfg = Path(tmp) / "cfg"
             cfg.mkdir()
             (cfg / "settings.json").write_text('{"ok":true}', encoding="utf-8")
-            page = AutomationPage(
+            redactor = SecretRedactor(["secret-gui-val"])
+            metrics = MetricsRegistry()
+            tasks_page = TasksPage(
+                db_path=cfg / "tasks.sqlite3",
+                spool_dir=cfg / "spool",
+                artifacts_dir=cfg / "artifacts",
                 automation_dir=cfg / "automation",
+                redactor=redactor,
+            )
+            gateway_page = GatewayPage(
+                config_path=cfg / "gateway" / "servers.json",
                 config_root=cfg,
-                redactor=SecretRedactor(["secret-gui-val"]),
+                redactor=redactor,
+                metrics_registry=metrics,
+            )
+            logs_page = LogsPage(
+                config_root=cfg,
+                automation_dir=cfg / "automation",
+                redactor=redactor,
+                metrics_registry=metrics,
+            )
+            settings_page = SettingsPage(
+                Settings(),
+                None,
+                False,
+                config_root=cfg,
+                automation_dir=cfg / "automation",
+                redactor=redactor,
             )
             try:
                 toasts: list[tuple[str, str]] = []
-                page.status_message.connect(lambda msg, lvl: toasts.append((msg, lvl)))
+                tasks_page.status_message.connect(lambda msg, lvl: toasts.append((msg, lvl)))
                 spec = ScheduleSpec(
                     schedule_id="gui-job",
                     name="GUI Job",
                     trigger_type="interval",
                     tool_name="server_info",
                 )
-                page.create_schedule(spec)
-                self.assertEqual(page.schedules_table.rowCount(), 1)
-                page.schedules_table.selectRow(0)
-                page.run_selected_schedule()
+                tasks_page.create_schedule(spec)
+                self.assertEqual(tasks_page.schedules_table.rowCount(), 1)
+                tasks_page.schedules_table.selectRow(0)
+                tasks_page.run_selected_schedule()
                 self.assertTrue(any(lvl == "error" for _, lvl in toasts), toasts)
-                self.assertNotIn("succeeded", page.history_view.toPlainText())
+                self.assertNotIn("succeeded", tasks_page.history_view.toPlainText())
 
-                pg_ok = page.run_playground(tool_name="server_info", arguments={}, profile="safe")
+                pg_ok = gateway_page.run_playground(tool_name="server_info", arguments={}, profile="safe")
                 self.assertTrue(pg_ok["allowed"])
-                pg_deny = page.run_playground(
+                pg_deny = gateway_page.run_playground(
                     tool_name="oauth_windows_command", arguments={"command": "whoami"}, profile="safe"
                 )
                 self.assertFalse(pg_deny["allowed"])
 
-                diag_text = page.export_diagnostics()
+                diag_text = logs_page.export_diagnostics()
                 self.assertIn("mcp_metrics", diag_text)
 
                 bkp = cfg / "ui_bkp.zip"
-                res = page.create_backup_to(bkp)
+                res = settings_page.create_backup_to(bkp)
                 self.assertEqual(res["file_count"], 2)
                 self.assertTrue(bkp.is_file())
 
                 i18n.set_language(LANG_EN)
-                page.retranslate()
-                self.assertEqual(page.tabs.tabText(0), "Schedules")
+                for pg in (tasks_page, gateway_page, logs_page, settings_page):
+                    pg.retranslate()
+                self.assertEqual(tasks_page.collection_tabs.tabText(1), "Schedules")
+                self.assertEqual(gateway_page.detail_tabs.tabText(2), "MCP Playground")
+                self.assertEqual(logs_page.tabs.tabText(1), "Monitoring & Audit")
+                self.assertEqual(settings_page.backup_create_btn.text(), "Create Backup (ZIP)")
                 i18n.set_language(LANG_RU)
-                page.retranslate()
-                self.assertEqual(page.tabs.tabText(0), "Расписание")
+                for pg in (tasks_page, gateway_page, logs_page, settings_page):
+                    pg.retranslate()
+                self.assertEqual(tasks_page.collection_tabs.tabText(1), "Расписание")
+                self.assertEqual(logs_page.tabs.tabText(1), "Мониторинг и аудит")
+                self.assertEqual(settings_page.backup_create_btn.text(), "Создать бэкап (ZIP)")
             finally:
                 i18n.set_language(LANG_RU)
-                page.shutdown()
-                page.close()
+                tasks_page.shutdown()
+                settings_page.shutdown()
+                for pg in (tasks_page, gateway_page, logs_page, settings_page):
+                    pg.close()
 
 
 if __name__ == "__main__":

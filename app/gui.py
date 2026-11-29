@@ -202,7 +202,7 @@ def _launch_pending_update_handoff(window: MainWindow, lm) -> None:  # noqa: ANN
     if not window.consume_pending_update_handoff():
         return
     try:
-        launched = window.automation_page.update_manager.launch_staged_install_handoff(restart_gui=True)
+        launched = window.update_manager.launch_staged_install_handoff(restart_gui=True)
         lm.info("app", f"Launched out-of-tree updater helper: {launched}", event_code="updater_handoff")
     except Exception as exc:  # noqa: BLE001
         lm.warning("app", f"Updater handoff failed: {exc}", event_code="updater_handoff_err")
@@ -309,6 +309,7 @@ def run_gui(argv: list[str]) -> int:
 
     def on_about_to_quit() -> None:
         window.allow_close()
+        window.shutdown_subsystems()
         if tray is not None:
             tray.hide()  # иначе в трее остаётся «призрак» до наведения мыши
         manager.shutdown()  # блокирующая остановка туннеля и сервера (до ~6 с)
@@ -332,6 +333,6 @@ def run_gui(argv: list[str]) -> int:
     QTimer.singleShot(0, window.workspaces_page.start_autostart_servers)
     if settings.start_services_on_launch and settings.active_provider != PROVIDER_NONE:
         QTimer.singleShot(0, manager.start_all)
-    QTimer.singleShot(4000, window.automation_page.maybe_run_startup_auto_check)
+    window.schedule_startup_auto_check(4000)
 
     return app.exec()

@@ -17,7 +17,7 @@
 | N10 | real Windows/Linux probes, unknown OS safe, SFTP path/symlink/quota, service permission checks, no automatic sudo |
 | N11 | signed/pinned packages, invalid archive/signature rejected, update/rollback, permissions unchanged, process isolation honestly described |
 | N12 | cycle detection, type validation, cancellation, bounded retries/concurrency, auth each step, no arbitrary unapproved command |
-| N13 | full CI Linux/Windows, Sonar Quality Gate, test installer & upgrade, EXE selftest, SHA256/SBOM, docs, real UI/external smoke or explicit BLOCKED |
+| N13 | full CI Linux/Windows, Sonar Quality Gate, test installer & upgrade, EXE selftest, SHA256/SBOM, **GPL/LGPL compliance и согласованная владельцем корневая лицензия (`BLOCKED` до отдельного решения)**, docs, real UI/external smoke or explicit BLOCKED |
 
 CI-equivalent: python -m compileall -q backend app tests tools; python -m ruff check app backend tests tools; python -m mypy; python tools/check_licenses.py; python -m pip_audit -r requirements.lock --no-deps --disable-pip; QT_QPA_PLATFORM=offscreen unit/integration unittest discover; official packaging/build.ps1 in disposable environment, not over running dist. GitHub PR checks and gated Build workflow required before release. Offscreen tests do not replace actual Windows visuals or device/network tests.
 
@@ -35,3 +35,9 @@ Host-key verification до auth, независимая сверка fingerprint
 
 ### Базовый контракт N06
 Единый источник effective rights (реальные tools/list и authorize_call, scopes, approval, profile/override, temporary grants, global/desktop/emergency и resource ACL). Условный доступ обозначен честно. Owner-only Admin API/локальное управление, no owner spoof, no public admin, UI refresh read-only, no stale writes/privilege widening, live revoke/downgrade/expiry до новых calls/dispatch. Bounded audit без секретов, last seen только по реальным событиям. Сохранить существующие данные, три режима, MCP schemas и N02–N05 gates. RU/EN/themes/DPI. Feature-first: целевая функциональная приёмка + CI, некритичные P2/P3 до N13.
+
+## Дополнение N07
+Единый recovery lifecycle, backend/process/public health отдельно, bounded backoff/jitter и stable reset, network flap/sleep/DNS/clock handling, Stop/emergency/exit/provider switch отменяют timers/workers/stale callbacks, no duplicate/foreign processes/routes. Same-origin OAuth данные сохранены, changed Quick/ngrok origin предупреждение и no token/grant transfer. Local-only no external probe, provider auth/TLS errors fail closed, no new routes/automatic fallback, bounded redacted connection history. Connections UI RU/EN/themes/DPI, честные unknown/stale metrics. Fake-clock/loopback tests, реальные внешние тесты только с отдельным разрешением; feature-first P2/P3 до N13.
+
+## N06A/N06B
+N06A: каждый кандидат — pinned commit/tag, LICENSE/NOTICE, конкретные файлы, локальный аналог, угрозы, транзитивные зависимости, Python/Windows/PyInstaller, обоснованное решение. N06B: нет пункта Automation, бэкапы и обновления доступны в Settings, один UpdateManager, startup/shutdown/отмена/ошибки и trust gate N02 сохранены; существующие расписания, данные, MCP/API и права не потеряны. Проверить темы, DPI, целевые unit/integration/UI и CI. N13 проверяет имеющийся automation backend, не требует N12.

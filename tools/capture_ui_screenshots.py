@@ -158,15 +158,27 @@ def capture_screenshots(out_dir: Path) -> list[Path]:
             win.grab().save(str(p3))
             saved.append(p3)
 
-            # 4. Logs Light (RU)
+            # 4. Logs Light (RU) + Monitoring & Audit Dark (RU)
             win.set_theme_mode(theme.THEME_LIGHT)
             win.set_language(LANG_RU)
             win.show_page("logs")
+            win.logs_page.tabs.setCurrentIndex(0)
             win.toasts.clear_all()
             app.processEvents()
             p4 = out_dir / "logs-light.png"
             win.grab().save(str(p4))
             saved.append(p4)
+
+            win.set_theme_mode(theme.THEME_DARK)
+            win.show_page("logs")
+            win.logs_page.tabs.setCurrentIndex(1)
+            win.logs_page.refresh_monitoring()
+            win.toasts.clear_all()
+            app.processEvents()
+            p4_mon = out_dir / "logs-monitoring-dark.png"
+            win.grab().save(str(p4_mon))
+            saved.append(p4_mon)
+            win.logs_page.tabs.setCurrentIndex(0)
 
             # 5. Security Dark (RU) - Default access profile & Computer Use ToggleSwitches
             win.set_theme_mode(theme.THEME_DARK)
@@ -187,7 +199,7 @@ def capture_screenshots(out_dir: Path) -> list[Path]:
             win.grab().save(str(p5_light))
             saved.append(p5_light)
 
-            # 7. Settings Dark (RU) - Persistent Logging & Appearance
+            # 7. Settings Dark & Light (RU) - Appearance, Updates, Backups, Persistent Logging
             win.set_theme_mode(theme.THEME_DARK)
             win.show_page("settings")
             win.toasts.clear_all()
@@ -195,6 +207,27 @@ def capture_screenshots(out_dir: Path) -> list[Path]:
             p6 = out_dir / "settings-dark.png"
             win.grab().save(str(p6))
             saved.append(p6)
+
+            win.set_theme_mode(theme.THEME_LIGHT)
+            win.show_page("settings")
+            win.toasts.clear_all()
+            app.processEvents()
+            p6_light = out_dir / "settings-light.png"
+            win.grab().save(str(p6_light))
+            saved.append(p6_light)
+
+            win.set_theme_mode(theme.THEME_DARK)
+            win.show_page("settings")
+            from PyQt6.QtWidgets import QScrollArea
+
+            area = win.settings_page.findChild(QScrollArea)
+            if area is not None:
+                area.ensureWidgetVisible(win.settings_page.backup_create_btn, 0, 140)
+            win.toasts.clear_all()
+            app.processEvents()
+            p6_upd = out_dir / "settings-updates-dark.png"
+            win.grab().save(str(p6_upd))
+            saved.append(p6_upd)
 
             # 8. AI Clients Dark & Light (RU) - inline scenario combo & context menu button
             win.set_theme_mode(theme.THEME_DARK)
@@ -216,14 +249,51 @@ def capture_screenshots(out_dir: Path) -> list[Path]:
             win.grab().save(str(p8))
             saved.append(p8)
 
-            # 9. Tasks Dark (RU)
+            # 9. Tasks Dark & Schedules Dark (RU)
+            try:
+                from backend.automation.scheduler import ScheduleSpec
+
+                win.tasks_page.create_schedule(
+                    ScheduleSpec(
+                        schedule_id="daily-health",
+                        name="Daily Health Probe",
+                        trigger_type="cron",
+                        cron_expr="0 * * * *",
+                        tool_name="server_info",
+                    )
+                )
+            except Exception:
+                pass
             win.set_theme_mode(theme.THEME_DARK)
             win.show_page("tasks")
+            win.tasks_page.collection_tabs.setCurrentIndex(0)
             win.toasts.clear_all()
             app.processEvents()
             p9 = out_dir / "tasks-dark.png"
             win.grab().save(str(p9))
             saved.append(p9)
+
+            win.tasks_page.collection_tabs.setCurrentIndex(1)
+            win.tasks_page.detail_tabs.setCurrentIndex(2)
+            win.toasts.clear_all()
+            app.processEvents()
+            p9_sched = out_dir / "tasks-schedules-dark.png"
+            win.grab().save(str(p9_sched))
+            saved.append(p9_sched)
+            win.tasks_page.collection_tabs.setCurrentIndex(0)
+            win.tasks_page.detail_tabs.setCurrentIndex(0)
+
+            # 9b. Gateway Playground Dark (RU)
+            win.set_theme_mode(theme.THEME_DARK)
+            win.show_page("gateway")
+            win.gateway_page.focus_playground()
+            win.gateway_page.run_playground(tool_name="server_info", arguments={}, profile="safe")
+            win.toasts.clear_all()
+            app.processEvents()
+            p9_pg = out_dir / "gateway-playground-dark.png"
+            win.grab().save(str(p9_pg))
+            saved.append(p9_pg)
+            win.gateway_page.detail_tabs.setCurrentIndex(0)
 
             # 10. Gateway Add Wizard Dark (RU)
             from app.ui.gateway_add_wizard import AddMcpServerWizard

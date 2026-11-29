@@ -98,7 +98,8 @@ class N03WorkspaceServersE2ETests(unittest.TestCase):
         self.assertNotIn("servers", nav_ids)
         self.assertNotIn("servers", ACTIVE_PAGE_IDS)
         self.assertNotIn("servers", PAGE_IDS)
-        self.assertEqual(len(NAV_SPECS), 12)
+        self.assertNotIn("automation", nav_ids)
+        self.assertEqual(len(NAV_SPECS), 11)
 
         settings = Settings()
         svc = ServiceManager(settings)

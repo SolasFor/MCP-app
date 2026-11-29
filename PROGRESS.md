@@ -1098,3 +1098,14 @@
 - Исправления: единый `loopback_http_url` с явной проверкой numeric loopback/port/literal path, для ngrok upstream parsing используется network-path reference без придумывания transport scheme; public HTTPS не ослаблен. `smoke_n07_frozen` теперь принимает только фиксированные isolated EXE/report пути внутри repository build, отклоняя рабочий dist, traversal и symlink escape. Два негативных regression tests добавлены, assertions существующих тестов не ослаблены.
 - После исправления: compileall/Ruff/MyPy win32+linux **PASS**, целевые **39 PASS**, полный unit **330 PASS / 1 SKIPPED**, полный integration **144 PASS**. EXE пересобран и frozen smoke повторён **PASS**, актуальный SHA выше. Новых зависимостей, разрешений и схем нет.
 - Финальный CI/Sonar на исправленном HEAD отслеживается в [PR #44 checks](https://github.com/SolasFor/MCP-app/pull/44/checks); независимая приёмка остаётся **NOT_RUN**. Следующий шаг — дождаться 4/4 SUCCESS и передать PR владельцу/ChatGPT, без merge/release/N08.
+
+
+### N07 — передача на независимую приёмку (code HEAD 3f92f59)
+- PR **[#44](https://github.com/SolasFor/MCP-app/pull/44)** OPEN; `mergeCommit=null`. Исправленный code HEAD **`3f92f599bc2ee3d1114e3bc95da8348258fdc7c8`**, **4/4 SUCCESS**:
+  - [Linux Verify & Test](https://github.com/SolasFor/MCP-app/actions/runs/46301598438/job/141467515074): PASS, 2m43s.
+  - [Windows Verify & Test](https://github.com/SolasFor/MCP-app/actions/runs/46301598438/job/141467515363): PASS, 5m11s.
+  - [RC Windows installer (no publish)](https://github.com/SolasFor/MCP-app/actions/runs/46301598429/job/141467515536): PASS, 2m52s (включает isolated installer/upgrade/uninstall gate).
+  - [SonarCloud](https://sonarcloud.io/dashboard?id=SolasFor_MCP-app&pullRequest=44): PASS, Quality Gate **OK**, security/reliability/maintainability **A**, new duplication **0.0%**, open PR issues **0**, security hotspots reviewed **100%**.
+- Финальные локальные результаты: **330 PASS / 1 SKIPPED unit**, **144 PASS integration**, **2 PASS Playwright E2E**, static/license/audit/SBOM и isolated frozen smoke PASS. Актуальный EXE SHA-256: `b35c7a53759db98713ed450681d79928823e9bde4f28292f0fbbe6ac74e6ae9c`. Последующий evidence-only коммит меняет только PROGRESS/ROADMAP, не код сборки; текущие HEAD checks доступны в PR.
+- Этап сохраняет **IN_PROGRESS (ожидает независимой приёмки)**, не MERGED/RELEASED. Независимая приёмка и live physical/network/provider matrix — **NOT_RUN**; production signing/rollback/trust и GPL/LGPL gates — **BLOCKED**. Версия 1.1.0. Слияние, release, N08 и реальные данные/маршруты не затронуты.
+- **Следующий шаг владельца/ChatGPT:** независимое review PR #44 по CROLI_PROMPT.md и docs/connection-manager.md; проверить конечный SHA/checks, cancel/issuer/ownership и UI-снимки; live smoke только после отдельного разрешения на тестовый хост/аккаунт. Исполнитель останавливается на этой границе и не инициирует независимых агентов/merge/release.

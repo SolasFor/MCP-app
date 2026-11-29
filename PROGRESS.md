@@ -1117,3 +1117,5 @@
 
 ### N07A local acceptance
 Croli run ba8a42dd-5fa3-46ee-b714-d1bbe9f3ddee completed. Independent target suite: 54 PASS, 1 SKIPPED (obsolete long-running scheduler UI/background lifecycle). Restored confirmed backup UI regression, 4/4 N06B PASS. Ruff and mypy PASS. Legacy authenticated endpoints return 410; archive bytes unchanged during startup and retired requests. Historical ResourceWarning remains. CI pending; no N08, merge or release.
+
+Full unit regression found one obsolete diagnostics UI export test (331 run, 1 error, 1 skip). Replaced retired export call with the retained atomic writer; original ENOSPC preservation and updater staging assertions remain, 3/3 targeted PASS. Sonar PR 45 measured 498 duplicated lines in demo pages.js; normalized shared descriptor constructors and verified exact data equality and 44 viewport renders. CI must rerun on new head.

@@ -26,7 +26,6 @@ from app.core.acl_recovery import diagnose_data_acls
 from app.core.atomic_io import atomic_write_json, atomic_write_text
 from app.core.secret_store import SecretStore
 from app.platform.base import ProcessJobHandle
-from app.ui.pages.logs_page import LogsPage
 from backend.automation.backup_updater import BackupManager, StagedUpdater, UpdateCandidate
 from backend.automation.scheduler import AutomationScheduler, ScheduleSpec
 from backend.extensions.runtime import ExtensionProcessHost
@@ -766,10 +765,9 @@ class AtomicIoAndAclFollowupTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_automation_export_and_updater_stage_clean_tmp_on_enospc(self) -> None:
+    def test_atomic_write_and_updater_stage_clean_tmp_on_enospc(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            page = LogsPage(config_root=root, automation_dir=root / "auto")
             dest = root / "diag.json"
             dest.write_text('{"preserved":true}', encoding="utf-8")
 
@@ -795,7 +793,7 @@ class AtomicIoAndAclFollowupTests(unittest.TestCase):
             ):
                 mock_pub.return_value = MagicMock()
                 with self.assertRaises(OSError):
-                    page.export_diagnostics(dest_path=dest)
+                    atomic_write_text(dest, '{"replacement":true}', restrict_acl=True)
                 with self.assertRaises(OSError):
                     updater.stage_bytes(cand, payload)
 

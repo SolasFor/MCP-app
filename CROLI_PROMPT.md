@@ -1,0 +1,4 @@
+# Croli — активная граница N06B → N07
+
+Claude Code, claude-opus-5.5, high. Одна модель, без swarm. N06B PR #43 (b3ba1d0) ожидает независимой приёмки и merge. До отдельного разрешения владельца только read-only review/подготовка, не реализация N07.
+Прочитай CLAUDE.md, AGENTS.md, ROADMAP.md, PROGRESS.md, DESIGN.md, docs/technology-reuse.md, docs/acceptance-criteria.md и docs/croli-workflow.md. После приёмки и merge N06B создай N07 от актуального origin/main, не от старой ветки N07. Используй технические требования разделов 1–5 сохранённого ANTIGRAVITY_PROMPT.md для N07; его исторические baseline/модель/ветка и упоминания N12 не действуют. N07–N11 затем N13, N12 отложен. Не добавляй Tenacity/новый supervisor/транспорт; применяй решения N06A. Сохрани UpdateUiController, перенос функций N06B, токены, права, backend scheduler, N02 trust gates. Не публикуй релиз, не меняй версию, не объединяй PR без разрешения.

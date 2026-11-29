@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from html import escape
 
 from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QResizeEvent
 from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -159,14 +160,36 @@ class ManagementTabs(QTabWidget):
             self._hide_duplicate_header(*self._section_headers[index])
 
 
+class AdaptiveManagementSplit(QSplitter):
+    """Two panes on wide canvases, stacked on narrow ones; never recreate children."""
+
+    def __init__(self, primary: QWidget, inspector: QWidget) -> None:
+        super().__init__(Qt.Orientation.Vertical)
+        self.setChildrenCollapsible(False)
+        self.setHandleWidth(8)
+        self.addWidget(primary)
+        self.addWidget(inspector)
+        self.setStretchFactor(0, 3)
+        self.setStretchFactor(1, 2)
+        self.setSizes([300, 220])
+
+    def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        primary = self.widget(0)
+        inspector = self.widget(1)
+        if primary is None or inspector is None:
+            return
+        required = sum(max(w.minimumWidth(), w.minimumSizeHint().width())
+                       for w in (primary, inspector)) + self.handleWidth()
+        wide = self.width() >= max(860, required)
+        orientation = Qt.Orientation.Horizontal if wide else Qt.Orientation.Vertical
+        if self.orientation() == orientation:
+            return
+        self.setOrientation(orientation)
+        extent = self.width() if wide else self.height()
+        ratio = 0.40 if wide else 0.58
+        self.setSizes([int(extent * ratio), int(extent * (1 - ratio))])
+
+
 def management_split(primary: QWidget, inspector: QWidget) -> QSplitter:
-    """Let the owner resize the collection and inspector independently."""
-    splitter = QSplitter(Qt.Orientation.Vertical)
-    splitter.setChildrenCollapsible(False)
-    splitter.setHandleWidth(8)
-    splitter.addWidget(primary)
-    splitter.addWidget(inspector)
-    splitter.setStretchFactor(0, 3)
-    splitter.setStretchFactor(1, 2)
-    splitter.setSizes([300, 220])
-    return splitter
+    return AdaptiveManagementSplit(primary, inspector)

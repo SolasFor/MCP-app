@@ -6,7 +6,7 @@ from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QVBoxLayou
 
 
 class PageScaffold(QWidget):
-    MAX_WIDTH = 960
+    MAX_WIDTH = 1160
 
     def __init__(self, *, scroll: bool = True, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -20,7 +20,7 @@ class PageScaffold(QWidget):
         column.setMaximumWidth(self.MAX_WIDTH)
         self.content = QVBoxLayout(column)
         self.content.setContentsMargins(0, 8, 0, 20)
-        self.content.setSpacing(16)
+        self.content.setSpacing(12)
 
         header = QHBoxLayout()
         header.setSpacing(12)

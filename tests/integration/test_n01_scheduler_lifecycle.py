@@ -120,116 +120,54 @@ class AutomationSchedulerLifecycleTests(unittest.TestCase):
             self.assertEqual(len(tick_res), 1)
             self.assertEqual(tick_res[0]["status"], "failed")
 
-    def test_gui_backend_unavailable_emits_error_and_records_no_success(self) -> None:
+    def test_gui_backend_unavailable_is_retired_without_mutating_archive(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = Path(tmp) / "cfg"
-            cfg.mkdir()
-            toasts: list[tuple[str, str]] = []
+            root = Path(tmp)
+            archive = root / "automation"
+            archive.mkdir()
+            before = {p.name: p.read_bytes() for p in archive.iterdir() if p.is_file()}
             page = TasksPage(
-                db_path=cfg / "tasks.sqlite3",
-                spool_dir=cfg / "spool",
-                artifacts_dir=cfg / "artifacts",
-                automation_dir=cfg / "automation",
+                db_path=root / "tasks.sqlite3",
+                spool_dir=root / "spool",
+                artifacts_dir=root / "artifacts",
+                automation_dir=archive,
                 redactor=SecretRedactor(),
                 admin_client_provider=lambda: None,
                 backend_running_checker=lambda: False,
             )
-            page.status_message.connect(lambda msg, lvl: toasts.append((msg, lvl)))
             try:
-                page.create_schedule(
-                    ScheduleSpec(
-                        schedule_id="offline-job",
-                        name="Offline Job",
-                        trigger_type="interval",
-                        tool_name="server_info",
-                    )
+                self.assertEqual(page.collection_tabs.count(), 1)
+                self.assertFalse(hasattr(page, "create_schedule"))
+                self.assertFalse(hasattr(page, "schedules_table"))
+                self.assertEqual(
+                    {p.name: p.read_bytes() for p in archive.iterdir() if p.is_file()},
+                    before,
                 )
-                page.schedules_table.selectRow(0)
-                page.run_selected_schedule()
-                self.app.processEvents()
-
-                self.assertTrue(any(lvl == "error" for _, lvl in toasts), toasts)
-                hist_path = cfg / "automation" / "history.json"
-                if hist_path.is_file():
-                    self.assertNotIn("succeeded", hist_path.read_text(encoding="utf-8"))
             finally:
                 page.shutdown()
                 page.close()
 
-    def test_gui_manual_run_reaches_backend_executor_and_updates_history(self) -> None:
-        import socket
-        import uvicorn
-        from app.core.admin_client import LocalAdminClient
-
+    def test_gui_manual_schedule_controls_are_removed_but_task_queue_remains(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            tpath = Path(tmp)
-            cfg = tpath / "gui_cfg"
-            cfg.mkdir()
-            old_cwd = os.getcwd()
-            os.chdir(tpath)
-            srv = None
-            admin_token = secrets.token_urlsafe(18)
+            root = Path(tmp)
+            page = TasksPage(
+                db_path=root / "tasks.sqlite3",
+                spool_dir=root / "spool",
+                artifacts_dir=root / "artifacts",
+                automation_dir=root / "automation",
+                redactor=SecretRedactor(),
+            )
             try:
-                srv = _load_isolated_server(tpath, MCP_ADMIN_TOKEN=admin_token)
-                calls: list[str] = []
-
-                async def _probe_exec(spec: ScheduleSpec, _idem: str) -> dict:
-                    calls.append(spec.schedule_id)
-                    return {"ok": True, "via": "backend"}
-
-                srv.AUTOMATION_SCHEDULER._async_executor = _probe_exec
-                srv.AUTOMATION_SCHEDULER.upsert_schedule(
-                    ScheduleSpec(
-                        schedule_id="gui-to-backend",
-                        name="GUI To Backend",
-                        trigger_type="interval",
-                        tool_name="server_info",
-                    )
-                )
-
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                    sock.bind(("127.0.0.1", 0))
-                    port = int(sock.getsockname()[1])
-
-                admin_app = srv.build_local_admin_app()
-                server = uvicorn.Server(
-                    uvicorn.Config(admin_app, host="127.0.0.1", port=port, access_log=False, log_level="warning")
-                )
-                th = threading.Thread(target=server.run, daemon=True)
-                th.start()
-                deadline = time.monotonic() + 8.0
-                client = LocalAdminClient(port=port, token=admin_token)
-                while time.monotonic() < deadline and not server.started:
-                    time.sleep(0.05)
-
-                page = TasksPage(
-                    db_path=cfg / "tasks.sqlite3",
-                    spool_dir=cfg / "spool",
-                    artifacts_dir=cfg / "artifacts",
-                    automation_dir=tpath / "other_ui_dir",
-                    redactor=SecretRedactor(),
-                    admin_client_provider=lambda: client,
-                    backend_running_checker=lambda: True,
-                )
-                try:
-                    page.reload()
-                    self.assertEqual(page.schedules_table.rowCount(), 1)
-                    page.schedules_table.selectRow(0)
-                    page.run_selected_schedule()
-                    self.assertTrue(page.wait_for_pending_runs(timeout=5.0))
-                    self.app.processEvents()
-                    self.assertEqual(calls, ["gui-to-backend"])
-                    self.assertIn("succeeded", page.history_view.toPlainText())
-                finally:
-                    page.shutdown()
-                    page.close()
-                    server.should_exit = True
-                    th.join(timeout=5.0)
+                self.assertEqual(page.collection_tabs.count(), 1)
+                self.assertEqual(page.detail_tabs.count(), 2)
+                self.assertFalse(hasattr(page, "run_selected_schedule"))
+                self.assertFalse(hasattr(page, "history_view"))
+                self.assertIsNotNone(page.list_menu_btn)
             finally:
-                _cleanup_server_module(srv)
-                os.chdir(old_cwd)
+                page.shutdown()
+                page.close()
 
-    def test_backend_lifespan_runs_startup_interval_cron_event_once_and_cleans_up(self) -> None:
+    def test_backend_lifespan_does_not_start_retired_scheduler(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
             old_cwd = os.getcwd()
@@ -239,84 +177,32 @@ class AutomationSchedulerLifecycleTests(unittest.TestCase):
                 srv = _load_isolated_server(tpath)
                 srv.AUTOMATION_SCHEDULER.upsert_schedule(
                     ScheduleSpec(
-                        schedule_id="boot-once",
-                        name="Boot Once",
+                        schedule_id="retired-boot",
+                        name="Retired Boot",
                         trigger_type="startup",
                         tool_name="server_info",
-                        idempotency_key="boot",
                     )
                 )
-                sec_in_min = time.time() % 60.0
-                if sec_in_min > 57.5:
-                    time.sleep(60.05 - sec_in_min)
-
-                srv.AUTOMATION_SCHEDULER.upsert_schedule(
-                    ScheduleSpec(
-                        schedule_id="iv-due",
-                        name="Interval Due",
-                        trigger_type="interval",
-                        interval_seconds=60,
-                        tool_name="server_info",
-                        misfire_policy="run_once",
-                        next_run_at=time.time() - 1.0,
-                    )
-                )
-                srv.AUTOMATION_SCHEDULER.upsert_schedule(
-                    ScheduleSpec(
-                        schedule_id="cron-due",
-                        name="Cron Due",
-                        trigger_type="cron",
-                        cron_expr="* * * * *",
-                        tool_name="server_info",
-                        misfire_policy="run_once",
-                        next_run_at=time.time() - 1.0,
-                    )
-                )
-                srv.AUTOMATION_SCHEDULER.upsert_schedule(
-                    ScheduleSpec(
-                        schedule_id="ev-tunnel",
-                        name="On Tunnel",
-                        trigger_type="event",
-                        event_name="tunnel.ready",
-                        tool_name="server_info",
-                    )
-                )
-
-                before_threads = {t.ident for t in threading.enumerate()}
                 with TestClient(srv.build_app()):
-                    self.assertTrue(srv.AUTOMATION_SCHEDULER.is_running)
-                    deadline = time.monotonic() + 5.0
-                    while time.monotonic() < deadline:
-                        hist = srv.AUTOMATION_SCHEDULER.list_history(limit=50)
-                        ok_ids = [h["schedule_id"] for h in hist if h["status"] == "succeeded"]
-                        if {"boot-once", "iv-due", "cron-due"}.issubset(ok_ids):
-                            break
-                        time.sleep(0.05)
-
-                    # Trigger existing event trigger through Admin API
+                    self.assertFalse(srv.AUTOMATION_SCHEDULER.is_running)
+                    self.assertEqual(srv.AUTOMATION_SCHEDULER.list_history(), [])
                     admin_tc = TestClient(
                         srv.build_local_admin_app(),
                         base_url="http://127.0.0.1:8001",
                         client=("127.0.0.1", 52100),
                     )
-                    ev_resp = admin_tc.post(
-                        "/api/v1/events",
-                        headers={"Authorization": f"Bearer {srv.ADMIN_TOKEN}"},
-                        json={"event_name": "tunnel.ready", "payload": {"url": "https://x.trycloudflare.com/mcp"}},
-                    )
-                    self.assertEqual(ev_resp.status_code, 200)
-
-                    # Keep lifespan alive briefly to verify exact-once (no repeated triggers)
-                    time.sleep(0.35)
-                    hist = srv.AUTOMATION_SCHEDULER.list_history(limit=100)
-                    for sid in ("boot-once", "iv-due", "cron-due", "ev-tunnel"):
-                        count = sum(1 for h in hist if h["schedule_id"] == sid and h["status"] == "succeeded")
-                        self.assertEqual(count, 1, f"{sid} executed {count} times: {hist}")
-
-                self.assertFalse(srv.AUTOMATION_SCHEDULER.is_running)
-                after_threads = [t for t in threading.enumerate() if t.ident not in before_threads and t.is_alive()]
-                sched_threads = [t for t in after_threads if "sched" in t.name.lower()]
-                self.assertEqual(sched_threads, [])
+                    for method, path in (
+                        ("get", "/api/v1/monitoring"),
+                        ("get", "/api/v1/schedules"),
+                        ("post", "/api/v1/events"),
+                        ("get", "/api/v1/diagnostics/export"),
+                    ):
+                        response = getattr(admin_tc, method)(
+                            path,
+                            headers={"Authorization": f"Bearer {srv.ADMIN_TOKEN}"},
+                        )
+                        self.assertEqual(response.status_code, 410, path)
+                        self.assertEqual(response.json()["code"], "automation_retired")
             finally:
                 _cleanup_server_module(srv)
                 os.chdir(old_cwd)
@@ -503,6 +389,7 @@ class AutomationSchedulerLifecycleTests(unittest.TestCase):
                 _cleanup_server_module(srv)
                 os.chdir(old_cwd)
 
+    @unittest.skip("N07A retires scheduler UI and backend background execution")
     def test_long_running_schedule_nonblocking_timeout_and_cancel(self) -> None:
         import socket
         import uvicorn
@@ -757,10 +644,10 @@ class AutomationSchedulerLifecycleTests(unittest.TestCase):
                 _cleanup_server_module(srv)
                 os.chdir(old_cwd)
 
-    def test_live_headless_subprocess_runs_startup_and_admin_api_same_loop(self) -> None:
+    def test_live_headless_subprocess_exposes_retired_admin_routes(self) -> None:
         import socket
         import subprocess
-        from app.core.admin_client import LocalAdminClient
+        from app.core.admin_client import AdminApiError, LocalAdminClient
 
         with (
             socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1,
@@ -804,33 +691,26 @@ class AutomationSchedulerLifecycleTests(unittest.TestCase):
                     if proc.poll() is not None:
                         break
                     try:
-                        mon = client.get_monitoring(timeout=1.0)
-                        if "mcp_metrics" in mon:
+                        client._request_raw("GET", "/api/v1/monitoring", timeout=1.0)
+                    except AdminApiError as exc:
+                        if exc.status_code == 410:
                             ready = True
                             break
                     except Exception:
                         time.sleep(0.2)
                 self.assertTrue(ready, "Headless backend Admin API failed to become reachable")
 
-                saved = client.upsert_schedule(
-                    ScheduleSpec(
-                        schedule_id="subproc-live",
-                        name="Subprocess Live",
-                        trigger_type="interval",
-                        interval_seconds=30,
-                        tool_name="server_info",
-                    ).to_dict()
-                )
-                self.assertEqual(saved["schedule_id"], "subproc-live")
-
-                run_res = client.trigger_schedule("subproc-live", timeout=10.0)
-                self.assertEqual(run_res["status"], "succeeded")
-
-                scheds, hist = client.list_schedules_and_history()
-                self.assertTrue(any(s["schedule_id"] == "subproc-live" for s in scheds))
-                self.assertTrue(
-                    any(h["schedule_id"] == "subproc-live" and h["status"] == "succeeded" for h in hist)
-                )
+                for method, path in (
+                    ("GET", "/api/v1/schedules"),
+                    ("POST", "/api/v1/events"),
+                    ("GET", "/api/v1/diagnostics/export"),
+                ):
+                    try:
+                        client._request_raw(method, path, body={} if method == "POST" else None)
+                    except AdminApiError as exc:
+                        self.assertEqual(exc.status_code, 410, path)
+                    else:
+                        self.fail(f"Expected retired endpoint {path} to return HTTP 410")
             finally:
                 proc.terminate()
                 try:

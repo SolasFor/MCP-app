@@ -1044,20 +1044,6 @@ class ServiceManager(QObject):
             return None
         return LocalAdminClient(port=self._admin_port, token=self._admin_token)
 
-    def _emit_scheduler_event_async(
-        self, event_name: str, payload: dict[str, Any] | None = None
-    ) -> None:
-        client = self.admin_client()
-        if client is None:
-            return
-
-        def _send() -> None:
-            try:
-                client.emit_event(event_name, payload or {}, timeout=3.0)
-            except Exception:  # noqa: BLE001
-                pass
-
-        threading.Thread(target=_send, name="sched-event", daemon=True).start()
 
     def _start_server(self) -> None:
         if (not self._want_running or self._blocked_reason or self._budget.exhausted or self.server.is_alive()

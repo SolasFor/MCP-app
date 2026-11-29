@@ -1,7 +1,6 @@
 """Integration & UI tests for N06B navigation simplification and capability relocation."""
 from __future__ import annotations
 
-import json
 import os
 import tempfile
 import threading
@@ -25,7 +24,7 @@ from app.ui.update_controller import UpdateUiController
 from app.updater.manager import UpdateCheckSnapshot
 from app.updater.models import UpdateBlockReason, UpdateState
 from app.updater.trust import PRODUCTION_PUBLISHER_THUMBPRINTS, PRODUCTION_TRUST_ROOTS
-from backend.automation.scheduler import AutomationScheduler, ScheduleSpec
+from tests.fixtures.n07a_environment import archive_bytes, archive_schedules
 
 
 class N06BNavigationSimplificationTests(unittest.TestCase):
@@ -106,13 +105,7 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
 
         actions = self.window.build_palette_actions()
         self.assertFalse(any(a.action_id == "nav.automation" for a in actions))
-        for query, expected_id in (
-            ("backup", "nav.settings"),
-            ("updates", "nav.settings"),
-            ("schedules", "nav.tasks"),
-            ("playground", "nav.gateway"),
-            ("monitoring", "nav.logs"),
-        ):
+        for query, expected_id in (("backup", "nav.settings"), ("updates", "nav.settings")):
             dlg = CommandPaletteDialog(actions, self.window)
             try:
                 dlg.search_input.setText(query)
@@ -121,6 +114,16 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
                     any(act.action_id == expected_id for act in dlg._filtered),
                     f"Expected {expected_id} for query {query!r}",
                 )
+            finally:
+                dlg.close()
+
+        # Removed schedule/monitoring/Playground surfaces are not discoverable.
+        for query in ("schedules", "playground", "monitoring"):
+            dlg = CommandPaletteDialog(actions, self.window)
+            try:
+                dlg.search_input.setText(query)
+                self.app.processEvents()
+                self.assertFalse(dlg._filtered, f"Retired action leaked for query {query!r}")
             finally:
                 dlg.close()
 
@@ -209,76 +212,53 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
             self.assertTrue(cancelled.is_set())
             self.assertEqual(emitted_after_shutdown, [])
 
-    def test_relocated_features_preserve_schedules_backups_playground_monitoring_and_permissions(self) -> None:
-        # 1. Existing schedules preserved and accessible via TasksPage
-        sched_store = AutomationScheduler(self.root / "automation")
-        sched_store.upsert_schedule(
-            ScheduleSpec(
-                schedule_id="kept-cron",
-                name="Kept Cron Job",
-                trigger_type="cron",
-                cron_expr="0 * * * *",
-                tool_name="server_info",
-            ),
-            actor_id="owner",
-            actor_profile="full",
-        )
+    def test_retired_automation_keeps_archive_and_active_capabilities(self) -> None:
+        # N07A removes the schedule/Playground/monitoring UI, but never rewrites its archive.
+        archive_before = archive_schedules(self.root)
         self.window.show_page("tasks")
         self.app.processEvents()
-        self.assertEqual(self.window.tasks_page.schedules_table.rowCount(), 1)
-        self.assertEqual(
-            self.window.tasks_page.schedules_table.item(0, 0).text(),
-            "kept-cron",
-        )
+        self.assertEqual(self.window.tasks_page.collection_tabs.count(), 1)
+        self.assertEqual(self.window.tasks_page.detail_tabs.count(), 2)
+        self.assertFalse(hasattr(self.window.tasks_page, "schedules_table"))
+        self.assertFalse(hasattr(self.window.tasks_page, "create_schedule"))
 
-        # 2. Backup & Restore in SettingsPage preserves schedules without copying secrets
+        self.window.show_page("gateway")
+        self.app.processEvents()
+        self.assertEqual(self.window.gateway_page.detail_tabs.count(), 2)
+        self.assertFalse(hasattr(self.window.gateway_page, "playground_output"))
+        self.assertFalse(hasattr(self.window.gateway_page, "run_playground"))
+
+        self.window.show_page("logs")
+        self.app.processEvents()
+        self.assertEqual(self.window.logs_page.tabs.count(), 2)
+        self.assertTrue(hasattr(self.window.logs_page, "audit_view"))
+        self.assertFalse(hasattr(self.window.logs_page, "refresh_monitoring"))
+
+        # Existing backup and updater surfaces remain available in Settings.
         (self.root / "secrets").mkdir(exist_ok=True)
         (self.root / "secrets" / "secrets.key").write_bytes(b"SUPER-SECRET-KEY")
-        bkp = self.root / "n06b-backup.zip"
+        bkp = self.root / "n07a-backup.zip"
         res = self.window.settings_page.create_backup_to(bkp)
         self.assertTrue(bkp.is_file())
         self.assertGreaterEqual(res["file_count"], 2)
+        self.assertEqual((self.root / "secrets" / "secrets.key").read_bytes(), b"SUPER-SECRET-KEY")
+        self.assertEqual(archive_bytes(self.root), archive_before)
 
-        # Mutate schedule & restore with interactive confirmation
-        sched_store.remove_schedule("kept-cron", actor_id="owner", actor_profile="full")
-        self.window.tasks_page.reload()
-        self.assertEqual(self.window.tasks_page.schedules_table.rowCount(), 0)
+        # Exercise the existing confirmed restore path without reactivating schedules.
+        archive = self.root / "automation" / "schedules.json"
+        archive.write_text('{"version": 2, "schedules": {}}', encoding="utf-8")
         with (
-            patch(
-                "app.ui.pages.settings_page.QFileDialog.getOpenFileName",
-                return_value=(str(bkp), "ZIP (*.zip)"),
-            ),
-            patch(
-                "app.ui.pages.settings_page.SilentMessageBox.confirm",
-                return_value=True,
-            ) as confirm_mock,
+            patch("app.ui.pages.settings_page.QFileDialog.getOpenFileName",
+                  return_value=(str(bkp), "ZIP (*.zip)")),
+            patch("app.ui.pages.settings_page.SilentMessageBox.confirm",
+                  return_value=True) as confirm_mock,
         ):
             self.window.settings_page._on_restore_backup_clicked()
             self.assertTrue(confirm_mock.called)
-        self.assertEqual(self.window.tasks_page.schedules_table.rowCount(), 1)
+        self.assertEqual(archive_bytes(self.root), archive_before)
         self.assertTrue((self.root / ".pre_restore_backup.zip").is_file())
-        self.assertEqual((self.root / "secrets" / "secrets.key").read_bytes(), b"SUPER-SECRET-KEY")
+        self.assertFalse(hasattr(self.window.tasks_page, "schedules_table"))
 
-        # 3. Playground in GatewayPage enforces Safe/Allowlist/Full permissions fail-closed
-        pg_safe = self.window.gateway_page.run_playground(
-            tool_name="server_info", arguments={}, profile="safe"
-        )
-        self.assertTrue(pg_safe["allowed"])
-        pg_denied = self.window.gateway_page.run_playground(
-            tool_name="oauth_windows_command", arguments={"command": "whoami"}, profile="safe"
-        )
-        self.assertFalse(pg_denied["allowed"])
-
-        # 4. Monitoring & Diagnostics in LogsPage keeps Wave2 viewer invariants intact
-        self.assertEqual(self.window.logs_page.lead_label.text(), "")
-        self.assertTrue(self.window.logs_page.lead_label.isHidden())
-        self.assertFalse(hasattr(self.window.logs_page.viewer, "export_btn"))
-        diag_json = self.window.logs_page.export_diagnostics()
-        parsed_diag = json.loads(diag_json)
-        self.assertEqual(parsed_diag["schema_version"], 1)
-        self.assertIn("mcp_metrics", parsed_diag["snapshot"])
-
-        # 5. N06 security permissions & profiles preserved
         self.assertEqual(tuple(ACCESS_PROFILES), ("safe", "allowlist", "full"))
         self.window.show_page("security")
         self.app.processEvents()

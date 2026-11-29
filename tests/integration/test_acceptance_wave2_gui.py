@@ -126,7 +126,6 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
                 (
                     (w.tasks_page.logs_view, "tasks.details.output_title"),
                     (w.tasks_page.artifact_view, "tasks.details.artifacts_title"),
-                    (w.tasks_page.history_view, "automation.sched.history_title"),
                 ),
             ),
             (
@@ -134,7 +133,6 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
                 (
                     (w.gateway_page.tools_table, "gateway.details.tools_title"),
                     (w.gateway_page.logs_view, "gateway.details.logs_title"),
-                    (w.gateway_page.playground_output, "automation.tab.playground"),
                 ),
             ),
         )
@@ -156,7 +154,7 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
                     self.assertGreater(tabs.currentWidget().height(), 0)
                 search = page.search_input if page is w.extensions_page else page.search_edit
                 self.assertTrue(search.isClearButtonEnabled())
-            self.assertEqual(w.tasks_page.collection_tabs.count(), 2)
+            self.assertEqual(w.tasks_page.collection_tabs.count(), 1)
             ws = w.workspaces_page
             self.assertEqual(ws.collection_tabs.count(), 2)
             self.assertEqual(ws.detail_tabs.count(), 5)

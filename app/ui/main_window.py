@@ -472,7 +472,7 @@ class MainWindow(QMainWindow):
             self.sidebar.set_badge("logs", 0)
             self.logs_page.viewer.reload_from_disk()
             if self.logs_page.tabs.currentIndex() == 1:
-                self.logs_page.refresh_monitoring()
+                self.logs_page.refresh_audit()
             return
         actions = {
             "connections": self._refresh_services,
@@ -500,9 +500,9 @@ class MainWindow(QMainWindow):
         nav_cat = tr("nav.section.primary")
         keywords_map = {
             "workspaces": "workspaces servers server_manager managed_servers серверы менеджер серверов проекты",
-            "gateway": "gateway playground tool test тестирование инструментов",
-            "tasks": "tasks schedules cron расписание автоматизация задачи",
-            "logs": "logs monitoring audit diagnostics мониторинг аудит диагностика журналы",
+            "gateway": "gateway tools инструменты",
+            "tasks": "tasks queue jobs задачи",
+            "logs": "logs audit аудит журналы",
             "settings": "settings backup restore updates updater резервные копии бэкап обновления",
         }
         for spec in NAV_SPECS:
@@ -1433,7 +1433,7 @@ class MainWindow(QMainWindow):
         self.extensions_page.refresh_all()
         self.devices_page.refresh_all()
         self.security_page.reload_desktop_policy()
-        self.logs_page.refresh_monitoring()
+        self.logs_page.refresh_audit()
 
     def shutdown_subsystems(self) -> None:
         """Idempotently stop polling timers, updater workers, and page background threads."""

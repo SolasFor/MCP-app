@@ -1047,3 +1047,8 @@
   - Production auto-install / boot-recovery — **BLOCKED** (`MISSING_TRUST_ROOTS`, `NO_ROLLBACK_CONTRACT`, N02 gate сохранён).
   - Публичный релиз и выбор корневого `LICENSE` — **BLOCKED** (требуется проверка `GPL/LGPL compliance` и явное решение владельца перед `N13`).
 - **Следующий шаг**: независимая приёмка `N06B` ChatGPT и владельцем (включая проверку PR/CI и разрешение перед `N07`; не начинать `N07` до явной команды).
+
+## 2026-11-29 — независимая приёмка N06B и подготовка N07
+- N06B: PR #43, head b3ba1d0, CI 4/4 SUCCESS; независимо повторены 40 тестов: N06B navigation 4, N02 updater lifecycle 7, N01 scheduler lifecycle 10, automation monitoring 4, N06 security unit 12 и integration 3 — PASS. Проверены updater controller/lifecycle, restore UI wiring, неизменность backend/updater и trust roots. Предупреждения ResourceWarning согласуются с D01/D07; живая визуальная проверка NOT_RUN.
+- По разрешению владельца PR #43 MERGED, origin/main d3c57fa; версия 1.1.0, релиз не публиковался. Production updater и GPL/LGPL gates сохранены.
+- N07: новая ветка feat/n07-connection-recovery-croli от d3c57fa; старая feat/n07-connection-recovery сохранена. Перенесён локальный коммит 909e55b с адаптацией Croli. Модель claude-opus-5.5 / high, агент claude_code. Реализация разрешена текущей командой владельца; выполнение по CROLI_PROMPT.md, N08 не начинать. Статус реализации пока TODO.

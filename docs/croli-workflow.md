@@ -5,3 +5,6 @@
 - CLI: сначала status и agents; для проверки использовать --agent claude_code --model claude-opus-5.5 --effort high --mode plan --permissions deny --workspace <path> --no-stdin --prompt <text>. Для реализации — только после разрешения владельца, на согласованной ветке, с нормальными подтверждениями. Не использовать detach для обещаний фоновой работы.
 - Глобальные Skills и MCP из Antigravity не считаются автоматически доступными Croli. Проверять наличие через интерфейс/документированные команды; Git/gh и локальные тесты предпочтительны. Не копировать токены и credential stores, не устанавливать пакеты без проверки источника и необходимости. Graphify локальный AST. UI/UX Pro Max найден в ~/.agents/skills, но доступность в Croli не подтверждена.
 - N06B PR #43: CI четырёх проверок SUCCESS, независимая приёмка ещё не завершена. N07 только после merge и разрешения. GPL/LGPL и N02 production trust gates остаются блокерами публичного выпуска/автоустановки.
+
+## N07 active baseline
+N06B PR #43 merged d3c57fa, independent 40/40 targeted tests. Use feat/n07-connection-recovery-croli and CROLI_PROMPT.md. Owner explicitly authorized N07 implementation. For agent execution use normal permission prompts (wait), no bypass. Existing project audit adapter available; other global Skills/MCP availability still unverified. No merge/release or N08.

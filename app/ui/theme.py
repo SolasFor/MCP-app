@@ -303,6 +303,7 @@ QFrame#SidebarFooter {
     background: transparent;
     border: none;
 }
+QLabel#NavGroup { color: $TEXT_MUTED; font-size: 10px; font-weight: 600; }
 QLabel#SidebarStatus {
     color: $TEXT_MUTED;
     font-size: 12px;

@@ -1407,6 +1407,11 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
         super().resizeEvent(event)
+        if hasattr(self, "sidebar"):
+            # Automatic compact layout never writes the saved user preference.
+            collapsed = self.settings.sidebar_collapsed or event.size().width() <= 900
+            if self.sidebar.is_collapsed != collapsed:
+                self.sidebar.set_collapsed(collapsed, emit=False)
         self.toasts.reposition()
 
     def show_and_raise(self) -> None:

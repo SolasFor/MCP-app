@@ -264,6 +264,47 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(self.window.security_page.access_profile.count(), 3)
 
+    def test_n07b_grouped_navigation_and_adaptive_inspectors(self) -> None:
+        from PyQt6.QtCore import Qt
+        from app.ui.components.management_layout import AdaptiveManagementSplit
+        from app.ui.components.sidebar import NAV_GROUPS
+        from app.ui.i18n import tr
+
+        w = self.window
+        w.show()
+        w.resize(1366, 768)
+        self.app.processEvents()
+        self.assertEqual(w.sidebar._order, [pid for _, ids in NAV_GROUPS for pid in ids])
+        self.assertEqual(set(w.sidebar._order), set(PAGE_IDS))
+        self.assertEqual(w.sidebar.width(), 184)
+        for lang in (LANG_RU, LANG_EN):
+            w.set_language(lang)
+            for key, label in w.sidebar._group_labels.items():
+                self.assertEqual(label.text(), tr(key))
+                self.assertTrue(label.isVisible())
+        preference = w.settings.sidebar_collapsed
+        for pid in ("tasks", "gateway", "devices", "workspaces", "extensions"):
+            w.show_page(pid)
+            self.app.processEvents()
+            pane = w._pages_by_id[pid].findChild(AdaptiveManagementSplit)
+            self.assertIsNotNone(pane)
+            primary, inspector = pane.widget(0), pane.widget(1)
+            self.assertEqual(pane.orientation(), Qt.Orientation.Horizontal)
+            w.resize(800, 540)
+            self.app.processEvents()
+            self.assertEqual((w.width(), w.height()), (800, 540))
+            self.assertEqual(w.sidebar.width(), 52)
+            self.assertTrue(all(label.isHidden() for label in w.sidebar._group_labels.values()))
+            self.assertEqual(pane.orientation(), Qt.Orientation.Vertical)
+            self.assertIs(pane.widget(0), primary)
+            self.assertIs(pane.widget(1), inspector)
+            self.assertEqual(w.settings.sidebar_collapsed, preference)
+            w.resize(1366, 768)
+            self.app.processEvents()
+            self.assertEqual(pane.orientation(), Qt.Orientation.Horizontal)
+        self.assertEqual(w.sidebar.width(), 184)
+        w.set_language(LANG_RU)
+
     def test_themes_i18n_responsive_sizes_and_no_nested_cards(self) -> None:
         self.window.show()
         for width, height in ((800, 540), (1366, 768)):

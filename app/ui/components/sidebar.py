@@ -31,6 +31,14 @@ class NavItemSpec:
     shortcut: str = ""
 
 
+# Presentation order is separate from the stable page IDs and shortcuts.
+NAV_GROUPS = (
+    ("nav.group.overview", ("home", "connections")),
+    ("nav.group.management", ("clients", "devices", "workspaces", "gateway", "extensions", "tasks")),
+    ("nav.group.system", ("security", "logs", "settings")),
+)
+
+
 class Sidebar(QFrame):
     """Compact navigation rail with 16px vector icons and clean bottom server status."""
 
@@ -47,7 +55,8 @@ class Sidebar(QFrame):
         self._specs = specs
         self._collapsed = False
         self._buttons: dict[str, NavButton] = {}
-        self._order: list[str] = [s.page_id for s in specs]
+        self._order: list[str] = []
+        self._group_labels: dict[str, QLabel] = {}
         self._current_id = specs[0].page_id if specs else "home"
 
         self.setFixedWidth(self.EXPANDED_WIDTH)
@@ -86,9 +95,22 @@ class Sidebar(QFrame):
         nav_col.setContentsMargins(0, 2, 0, 2)
         nav_col.setSpacing(2)
 
-        for spec in specs:
-            btn = self._create_nav_btn(spec)
-            nav_col.addWidget(btn)
+        remaining = {spec.page_id: spec for spec in specs}
+        for key, page_ids in NAV_GROUPS:
+            members = [remaining.pop(pid) for pid in page_ids if pid in remaining]
+            if not members:
+                continue
+            label = QLabel(tr(key))
+            label.setObjectName("NavGroup")
+            label.setContentsMargins(8, 7, 0, 1)
+            self._group_labels[key] = label
+            nav_col.addWidget(label)
+            for spec in members:
+                self._order.append(spec.page_id)
+                nav_col.addWidget(self._create_nav_btn(spec))
+        for spec in remaining.values():
+            self._order.append(spec.page_id)
+            nav_col.addWidget(self._create_nav_btn(spec))
 
         nav_col.addStretch(1)
         scroll.setWidget(nav_host)
@@ -137,6 +159,9 @@ class Sidebar(QFrame):
         self._collapsed = collapsed
         self.setFixedWidth(self.COLLAPSED_WIDTH if collapsed else self.EXPANDED_WIDTH)
         self._wordmark.setVisible(not collapsed)
+        self._logo.setVisible(not collapsed)
+        for label in self._group_labels.values():
+            label.setVisible(not collapsed)
         self._chip_text.setVisible(not collapsed)
         tip = tr("sidebar.expand" if collapsed else "sidebar.collapse")
         self._collapse_btn.setToolTip(tip)
@@ -168,6 +193,8 @@ class Sidebar(QFrame):
         tip = tr("sidebar.expand" if self._collapsed else "sidebar.collapse")
         self._collapse_btn.setToolTip(tip)
         self._collapse_btn.setAccessibleName(tip)
+        for key, label in self._group_labels.items():
+            label.setText(tr(key))
         for spec in self._specs:
             btn = self._buttons[spec.page_id]
             title = tr(spec.i18n_key)

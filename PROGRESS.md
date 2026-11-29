@@ -985,3 +985,33 @@
 
 ## 2026-11-29 — N06A/N06B
 Исходная ветка feat/n07-connection-recovery, 897ae9e, чистое дерево; origin/main 34a9f0f. PR #42 MERGED, Windows/Linux Verify & Test, windows-package, SonarCloud SUCCESS; релиз v1.1.0 от 2026-11-28. N06A IN_PROGRESS: предварительные публичные источники и локальная инвентаризация; pinned source/license audit NOT_RUN. N06B TODO, N12 отложен, N07 не начат. Только документы; тесты приложения NOT_RUN.
+
+
+## N06A — Сравнительный аудит готовых технологий (VERIFIED локально; ожидает независимой приёмки ChatGPT и владельца, 2026-11-29)
+- **Базовый коммит / ветка / версия**: `339d5910fefe0f72541f4ec5c944c61df766165c` / `comparative_audit_technologies_n06a` (база `main` `34a9f0f`, релиз `v1.1.0` сохранён; `PR #32`, реальный `%APPDATA%\MCPApp`, `dist\` и глобальные настройки AG не затронуты).
+- **Итоги сравнительного read-only аудита (13 позиций / 16 upstream-репозиториев на закреплённых SHA)**:
+  - **Ключевые находки по лицензиям, стеку и безопасности**:
+    - `CursorTouch/Windows-MCP` (`79d2c2a`): требует `Python >=3.14`, тянет opt-out телеметрию `posthog>=7.4.0` и `comtypes` (проблема с PyInstaller), а `src/windows_mcp/uia/core.py` содержит код `Apache-2.0` (`yinkaisheng`) при корневом `MIT` без `NOTICE` → `INSPIRED` (только уроки по UIA-таймаутам/стабильности), `REJECT` для зависимости и `PORT`.
+    - `wonderwhy-er/DesktopCommanderMCP` (`c747342`, `MIT`): содержит opt-out телеметрию (`PRIVACY.md`) и `postinstall` (`track-installation.js`) → `INSPIRED`, `REJECT` на пакет и Node runtime.
+    - `Protime-it/mcp-deskmanager` (`31d3077`): закрытая коммерческая лицензия (`spdx: NONE`, исходников нет) → `INSPIRED` (строго публичные UX-идеи из `README.md`), `REJECT` (код/бинарники).
+    - `tornado909/asc-remote-hub` (`e6aea76`, `v1.0.3`): подтверждена лицензия `MIT` (`LICENSE`); агентная модель с центральным хабом расходится с безагентным SSH/SFTP (`Paramiko` + N05 pin) → `INSPIRED` для N10/N08.
+    - `mcpjungle/MCPJungle` (`5676b76`, `0.4.7`): Go `1.26` и пофайловый copyleft `MPL-2.0` → `INSPIRED` (N09 `list_changed` и группировка без дублей).
+    - `openai/tunnel-client` (`393bbd7`, `v0.0.21`): `Apache-2.0` + обязательный `NOTICE`, другая auth-граница (OpenAI Platform RBAC) → `REJECT` в N07–N13 (`INSPIRED` `liveness`/`readiness` для N07).
+    - `modelcontextprotocol/registry` (`56e4b06`, `v1.8.21`) и `modelcontextprotocol/mcpb` (`70fe3b3`, `v2.1.2`): переходная лицензия `MIT → Apache-2.0` + `CC-BY-4.0`; `mcpb` использует Node CLI и дописывает PKCS#7-блок `MCPB_SIG_V1` в конец ZIP с поддержкой `--self-signed` → `INTEGRATE` только на уровне JSON-схемы `server.json` (N09/N11) и read-only stdlib `zipfile`-адаптера `.mcpb` поверх `Ed25519`/`SHA-256` pin и `SecretStore` (N11), с `REJECT` для Node CLI и автодоверия PKCS#7.
+  - **Принятые решения (`0` новых зависимостей, `0` `PORT`-заимствований)**:
+    - **`USE`** (уже в `requirements.lock`): `psutil==7.2.2` (N07/N08), `paramiko==5.1.0` (N10), `mcp==2.3.0` (N09), `PyQt6==6.12.1`, `httpx2==2.16.2`, `truststore==0.10.5`, `cryptography==50.0.2`, `pywin32==312`, `cloudflared==2026.11.2`.
+    - **`INTEGRATE`** (схемы/протоколы в Python без новых пакетов): `server.json` v0.1 (`modelcontextprotocol/registry`) в N09/N11; read-only `.mcpb` (`manifest.json` v0.3/v0.4) адаптер в N11.
+    - **`INSPIRED`** (clean-room идеи): `DeskMCP`, `ChatGPT Local Bridge`, `MCP DeskManager`, `ASC Remote Hub`, `Desktop Commander`, `Windows-MCP`, `MCPHub`, `MCPJungle`, `Docker MCP Toolkit`.
+    - **`REJECT`**: `Tenacity` (в пользу `BackoffPolicy` + Qt `QTimer`), `openai/tunnel-client` в N07–N13, Node/.NET/Go пакеты и `PORT`-заимствования.
+- **Обновлённые документы**: [`docs/technology-reuse.md`](docs/technology-reuse.md), [`docs/third-party-licenses.md`](docs/third-party-licenses.md), [`ROADMAP.md`](ROADMAP.md), [`PROGRESS.md`](PROGRESS.md).
+- **Проверки**:
+  - `git diff --name-only`: **PASS** (только 4 документа, `0` изменений кода, `requirements*`, `pyproject.toml`, `packaging/*`).
+  - `tools/check_licenses.py`: **PASS** (`38/38` компонентов, exit `0`).
+  - `python -m pip_audit -r requirements.lock --no-deps --disable-pip`: **PASS** (`No known vulnerabilities found`, exit `0`).
+  - Инварианты `app.__version__ == '1.1.0'` и `PRODUCTION_TRUST_ROOTS == ()`, `PRODUCTION_PUBLISHER_THUMBPRINTS == ()`: **PASS** (`INVARIANTS_OK`).
+  - `graphify query` (локальный read-only AST-запрос по `graphify-out/graph.json`): **PASS** (индекс не изменялся и не отслеживается Git).
+- **Честные `NOT_RUN` / `BLOCKED`**:
+  - `tests/unit`, `tests/integration`, `tests/e2e`, PyInstaller-сборка и пересъёмка скриншотов: **NOT_RUN** (на этапе `N06A` функциональный код не изменялся; базовый прогон `v1.1.0` был выполнен на этапе `N06`).
+  - Публикация корневого `LICENSE` / `COPYING` в репозитории: **BLOCKED** (требует отдельного решения владельца при учёте `PyQt6` `GPL-3.0-only`).
+  - Production auto-install и boot-recovery: **BLOCKED** (`MISSING_TRUST_ROOTS`, `NO_ROLLBACK_CONTRACT`, N02 gate сохранён).
+- **Следующий шаг**: независимая приёмка ChatGPT и отдельное разрешение владельца на переход к `N06B` (удаление вкладки «Автоматизация», перенос бэкапов и обновлений в Настройки без расширения и с сохранением N02/N06 инвариантов).

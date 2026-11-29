@@ -50,3 +50,8 @@ N06A: каждый кандидат — pinned commit/tag, LICENSE/NOTICE, ко�
 - Loopback HealthMonitor: 401 protected readiness, no credentials/cookies, redirects refused, TLS self-signed refused, response >64 KiB rejected, stop/restart stale callbacks discarded, local-only no external calls.
 - Connections read-only refresh/theme/retranslate, RU/EN parity, demo rendering Dark/Light/System, DPI 100–200%; скриншоты явно демонстрационные, не доказательство live provider.
 - Полные unit/integration/E2E, static/licenses/audit, isolated frozen version/selftest/headless health/401 и CI/RC ссылки: PROGRESS.md. Независимая приёмка, физический sleep/network и real external providers не заменяются этими тестами.
+
+## N07A–N07D — будущие gates
+- N07A: scheduler прекращает запуск; UI не содержит расписаний, Playground и старой панели мониторинга. Данные не удалены; legacy endpoints/tool callers проверены на совместимый понятный отказ. TaskManager, security audit, N02 BackupManager/updater и N07 recovery не регрессируют; новые функции резервного копирования запрещены.
+- N07B–D: реальные Qt-снимки всех 11 экранов и сравнение с [референсами](design-reference/README.md); RU/EN, Dark/Light/System, 1366×768 и 800×540, DPI 100–200%, keyboard/focus, длинные данные/ошибки/empty states. Не добавлять ложные live-метрики и доступы. Проверить переходы, отсутствие горизонтального overflow и сохранение разрешений. Браузерные макеты не засчитывать за реальные Qt-тесты.
+- Не реализовывать N08–N11 в рамках дизайна. Каждый этап — согласованный scope, проверка diff, актуальный CI и независимое ревью. Реальные внешние тесты с отдельным разрешением. N12 исключён.

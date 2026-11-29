@@ -158,6 +158,22 @@ class _AdminEndpoints:
     def _deny(self, request: Request, scope: str) -> Response | None:
         return _authorize_request(request, self._tokens, scope)
 
+    async def retired_automation_read(self, request: Request) -> Response:
+        return self._retired_automation(request, "admin:read")
+
+    async def retired_automation_write(self, request: Request) -> Response:
+        return self._retired_automation(request, "admin:write")
+
+    def _retired_automation(self, request: Request, scope: str) -> Response:
+        denied = self._deny(request, scope)
+        if denied is not None:
+            return denied
+        return JSONResponse(
+            {"error": "Automation has been retired; existing data is preserved.",
+             "code": "automation_retired"},
+            status_code=410,
+        )
+
     async def get_monitoring(self, request: Request) -> Response:
         denied = self._deny(request, "admin:read")
         return denied if denied is not None else JSONResponse(self._snapshot())
@@ -507,6 +523,7 @@ def build_admin_app(
     scheduler_list_provider: Callable[[], list[dict[str, Any]]],
     scheduler_trigger_fn: Callable[[str], Any],
     diagnostics_export_fn: Callable[[], str],
+    automation_retired: bool = False,
     scheduler_history_provider: Callable[[], list[dict[str, Any]]] | None = None,
     scheduler_upsert_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     scheduler_delete_fn: Callable[[str], bool] | None = None,
@@ -564,16 +581,18 @@ def build_admin_app(
         security_emergency_stop_fn=security_emergency_stop_fn,
         security_desktop_policy_fn=security_desktop_policy_fn,
     )
+    read_retired = ep.retired_automation_read
+    write_retired = ep.retired_automation_write
     routes = [
-        Route("/api/v1/monitoring", ep.get_monitoring, methods=["GET"]),
-        Route("/api/v1/schedules", ep.get_schedules, methods=["GET"]),
-        Route("/api/v1/schedules", ep.upsert_schedule, methods=["POST"]),
-        Route("/api/v1/schedules/history", ep.get_schedule_history, methods=["GET"]),
-        Route("/api/v1/schedules/{schedule_id}", ep.delete_schedule, methods=["DELETE"]),
-        Route("/api/v1/schedules/{schedule_id}/enabled", ep.set_schedule_enabled, methods=["POST"]),
-        Route("/api/v1/schedules/{schedule_id}/run", ep.trigger_schedule, methods=["POST"]),
-        Route("/api/v1/events", ep.dispatch_event, methods=["POST"]),
-        Route("/api/v1/diagnostics/export", ep.export_diagnostics, methods=["GET"]),
+        Route("/api/v1/monitoring", read_retired if automation_retired else ep.get_monitoring, methods=["GET"]),
+        Route("/api/v1/schedules", read_retired if automation_retired else ep.get_schedules, methods=["GET"]),
+        Route("/api/v1/schedules", write_retired if automation_retired else ep.upsert_schedule, methods=["POST"]),
+        Route("/api/v1/schedules/history", read_retired if automation_retired else ep.get_schedule_history, methods=["GET"]),
+        Route("/api/v1/schedules/{schedule_id}", write_retired if automation_retired else ep.delete_schedule, methods=["DELETE"]),
+        Route("/api/v1/schedules/{schedule_id}/enabled", write_retired if automation_retired else ep.set_schedule_enabled, methods=["POST"]),
+        Route("/api/v1/schedules/{schedule_id}/run", write_retired if automation_retired else ep.trigger_schedule, methods=["POST"]),
+        Route("/api/v1/events", write_retired if automation_retired else ep.dispatch_event, methods=["POST"]),
+        Route("/api/v1/diagnostics/export", read_retired if automation_retired else ep.export_diagnostics, methods=["GET"]),
         Route("/api/v1/servers", ep.list_servers, methods=["GET"]),
         Route("/api/v1/servers/autostart", ep.autostart_servers, methods=["POST"]),
         Route("/api/v1/servers/{server_name}/status", ep.server_status, methods=["GET"]),

@@ -78,3 +78,9 @@ N06A (`7f37c7d`) + уточнения документации приняты; N
 
 ## Активная граница N07 — Croli (заменяет прежние границы)
 N06B MERGED PR #43, d3c57fa, независимые 40 PASS. Текущий исполнитель Croli Claude Code claude-opus-5.5 high, единый агент; активный план CROLI_PROMPT.md, CLAUDE.md импортирует AGENTS.md. Ветка feat/n07-connection-recovery-croli от origin/main d3c57fa. Владелец разрешил N07; не начинать N08, N12 отложен. Сохранить инварианты N02/N06/N06B и решения N06A. Не менять версию, не сливать PR и не публиковать релиз без отдельного разрешения. Глобальные Skills/MCP и авторизацию не изменять ради выполнения; использовать доступные инструменты выборочно. NOT_RUN/BLOCKED честно фиксировать.
+
+## Активная граница N07A–N07D (после N07)
+N07 принят и объединён PR #44 (merge a8cff4d). Текущая подготовительная ветка docs/n07-design-references. Реализация не разрешена. Сначала согласовать [референсы и scope](docs/design-reference/README.md) с владельцем; затем N07A (удаление остаточной автоматизации без потери сохранённых данных), N07B (общие Qt-компоненты), N07C (системные интерфейсы), N07D (управление и безопасность). N12 исключён. N08–N11 не начинать до закрытия этого цикла. Сохранить task MCP tools, OAuth/токены/ACL/профили, бэкапы без расширения, updater N02 и N07 recovery. Демо HTML только документация, не runtime. По каждому этапу независимая приёмка. Никакого merge/release или исполнения следующего этапа без явного разрешения. Основной исполнитель — Croli / Claude Code claude-opus-5.5 high, один агент.
+
+## N07A implementation authorization
+Owner authorized N07A-N07D sequentially. ChatGPT develops; Croli Claude Opus 5.5 High reviews. N07A locally verified; require CI and independent review before acceptance. No merge, release or N08. Retired schedules, Playground and monitoring remain unavailable; archives, task tools, backups, updater and audit remain intact.

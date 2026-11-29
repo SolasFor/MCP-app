@@ -4345,14 +4345,9 @@ def build_app():
 
             watcher_task = asyncio.create_task(_watch())
             _purge_stale_ephemeral_oauth_clients()
-            AUTOMATION_SCHEDULER.start_background_loop(
-                poll_interval=_SCHEDULER_POLL_SECONDS,
-                startup_hook=_purge_stale_ephemeral_oauth_clients,
-            )
             try:
                 yield
             finally:
-                await AUTOMATION_SCHEDULER.stop_background_loop()
                 _purge_stale_ephemeral_oauth_clients()
                 stop_event.set()
                 watcher_task.cancel()
@@ -4675,7 +4670,7 @@ def build_local_admin_app(*, read_only_token: str = ""):
             clients=clients,
             tunnel_status={"public_url": PUBLIC_URL, "json_response": JSON_RESPONSE},
             gateway_status={"servers": len(GATEWAY_STORE.list_profiles())},
-            scheduler_stats={"schedules": len(AUTOMATION_SCHEDULER.list_schedules())},
+            scheduler_stats={},
         )
 
     def _export_diag() -> str:
@@ -4690,6 +4685,7 @@ def build_local_admin_app(*, read_only_token: str = ""):
 
     return build_admin_app(
         admin_tokens=tokens,
+        automation_retired=True,
         snapshot_provider=_snapshot,
         scheduler_list_provider=AUTOMATION_SCHEDULER.list_schedules,
         scheduler_trigger_fn=lambda sid: AUTOMATION_SCHEDULER.trigger_now_async(sid, trigger="admin_api"),

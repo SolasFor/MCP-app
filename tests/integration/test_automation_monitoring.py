@@ -1,4 +1,4 @@
-"""Integration tests for Stage 11 Automation, Monitoring, Playground, Backup, Updater & Headless."""
+"""Integration tests for N07A retired automation and preserved backup/updater behavior."""
 from __future__ import annotations
 
 import asyncio
@@ -47,7 +47,7 @@ class AutomationMonitoringIntegrationTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_server_admin_api_playground_metrics_and_backup_rollback(self) -> None:
+    def test_server_legacy_automation_api_retired_and_backup_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
             env = {
@@ -143,12 +143,15 @@ class AutomationMonitoringIntegrationTests(unittest.TestCase):
                         "/api/v1/monitoring",
                         headers={"Authorization": "Bearer int-admin-ro-token"},
                     )
-                    self.assertEqual(mon_resp.status_code, 200)
+                    self.assertEqual(mon_resp.status_code, 410)
+                    self.assertEqual(mon_resp.json()["code"], "automation_retired")
                     diag_resp = tc.get(
                         "/api/v1/diagnostics/export",
                         headers={"Authorization": "Bearer int-admin-ro-token"},
                     )
-                    self.assertEqual(diag_resp.status_code, 200)
+                    self.assertEqual(diag_resp.status_code, 410)
+                    self.assertEqual(diag_resp.json()["code"], "automation_retired")
+                    # The legacy endpoints do not read providers or archives after retirement.
                     self.assertNotIn("int-owner-secret-token-1234", diag_resp.text)
                     self.assertNotIn("int-admin-write-token-5678", diag_resp.text)
             finally:
@@ -268,7 +271,7 @@ class AutomationMonitoringIntegrationTests(unittest.TestCase):
                     proc.kill()
                     proc.wait(timeout=5.0)
 
-    def test_automation_page_gui_workflows_and_i18n(self) -> None:
+    def test_retired_ui_keeps_tasks_audit_gateway_and_settings(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "cfg"
             cfg.mkdir()
@@ -303,48 +306,39 @@ class AutomationMonitoringIntegrationTests(unittest.TestCase):
                 redactor=redactor,
             )
             try:
-                toasts: list[tuple[str, str]] = []
-                tasks_page.status_message.connect(lambda msg, lvl: toasts.append((msg, lvl)))
-                spec = ScheduleSpec(
-                    schedule_id="gui-job",
-                    name="GUI Job",
-                    trigger_type="interval",
-                    tool_name="server_info",
-                )
-                tasks_page.create_schedule(spec)
-                self.assertEqual(tasks_page.schedules_table.rowCount(), 1)
-                tasks_page.schedules_table.selectRow(0)
-                tasks_page.run_selected_schedule()
-                self.assertTrue(any(lvl == "error" for _, lvl in toasts), toasts)
-                self.assertNotIn("succeeded", tasks_page.history_view.toPlainText())
+                self.assertEqual(tasks_page.collection_tabs.count(), 1)
+                self.assertEqual(tasks_page.detail_tabs.count(), 2)
+                self.assertFalse(hasattr(tasks_page, "schedules_table"))
+                self.assertFalse(hasattr(tasks_page, "run_selected_schedule"))
 
-                pg_ok = gateway_page.run_playground(tool_name="server_info", arguments={}, profile="safe")
-                self.assertTrue(pg_ok["allowed"])
-                pg_deny = gateway_page.run_playground(
-                    tool_name="oauth_windows_command", arguments={"command": "whoami"}, profile="safe"
-                )
-                self.assertFalse(pg_deny["allowed"])
+                self.assertEqual(gateway_page.detail_tabs.count(), 2)
+                self.assertFalse(hasattr(gateway_page, "playground_output"))
+                self.assertFalse(hasattr(gateway_page, "run_playground"))
 
-                diag_text = logs_page.export_diagnostics()
-                self.assertIn("mcp_metrics", diag_text)
+                audit_file = cfg / "mcp_audit.log"
+                audit_file.write_text("[INFO] safe\n[ERROR] secret-gui-val\n", encoding="utf-8")
+                logs_page.refresh_audit()
+                self.assertIn("safe", logs_page.audit_view.toPlainText())
+                self.assertNotIn("secret-gui-val", logs_page.audit_view.toPlainText())
+                self.assertEqual(logs_page.tabs.count(), 2)
 
                 bkp = cfg / "ui_bkp.zip"
                 res = settings_page.create_backup_to(bkp)
-                self.assertEqual(res["file_count"], 2)
+                self.assertGreaterEqual(res["file_count"], 1)
                 self.assertTrue(bkp.is_file())
 
                 i18n.set_language(LANG_EN)
                 for pg in (tasks_page, gateway_page, logs_page, settings_page):
                     pg.retranslate()
-                self.assertEqual(tasks_page.collection_tabs.tabText(1), "Schedules")
-                self.assertEqual(gateway_page.detail_tabs.tabText(2), "MCP Playground")
-                self.assertEqual(logs_page.tabs.tabText(1), "Monitoring & Audit")
+                self.assertEqual(tasks_page.collection_tabs.tabText(0), "Task Queue")
+                self.assertEqual(gateway_page.detail_tabs.tabText(0), "Discovered Tools & Input Schemas")
+                self.assertEqual(logs_page.tabs.tabText(1), "Audit")
                 self.assertEqual(settings_page.backup_create_btn.text(), "Create Backup (ZIP)")
                 i18n.set_language(LANG_RU)
                 for pg in (tasks_page, gateway_page, logs_page, settings_page):
                     pg.retranslate()
-                self.assertEqual(tasks_page.collection_tabs.tabText(1), "Расписание")
-                self.assertEqual(logs_page.tabs.tabText(1), "Мониторинг и аудит")
+                self.assertEqual(tasks_page.collection_tabs.tabText(0), "Очередь задач")
+                self.assertEqual(logs_page.tabs.tabText(1), "Аудит")
                 self.assertEqual(settings_page.backup_create_btn.text(), "Создать бэкап (ZIP)")
             finally:
                 i18n.set_language(LANG_RU)

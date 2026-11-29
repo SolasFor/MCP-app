@@ -1125,3 +1125,6 @@ PR #45 final head 56464c9: CI 4/4 SUCCESS, unit 330 PASS / 1 SKIP, integration 1
 
 ### N07B merged / N07C system UI
 PR #46 merged 730c274 after CI 4/4 and owner approval. Existing Croli review still running; owner instructed to continue without Croli. N07C: seven settings categories with responsive selector, connection/recovery and provider/history columns, home quick links, redacted log line detail. Initial grouped GUI process crashed without a report; isolated final targeted suite 62/62 PASS, Ruff/mypy PASS. Qt screenshots and full CI pending. No N08 or release.
+
+### N07C / N07D implementation evidence
+N07C PR #47 final cbea8ae CI 4/4 SUCCESS; cross-platform theme scroll test uses actual range. N07D native Qt compact collections and selected summaries on seven management pages, retains full columns toggle, current permissions/actions and backend APIs. Corrected stale remote logs and workspace server inspector context. Combined local regression: unit 330 PASS / 1 SKIP; integration 149 PASS / 1 SKIP; Ruff/mypy PASS. Captured 44 native Qt screenshots using isolated fixture; individual visual inspection and populated-state/DPI acceptance still pending. Croli not launched again per owner instruction. N08 not started, no release.

@@ -129,3 +129,6 @@
 
 ## N07A–N07D — новые референсы (проектирование)
 [Интерактивная галерея](docs/design-reference/index.html) и [спецификация 11 экранов](docs/design-reference/README.md) — проектное предложение для согласования, не текущая GUI. Сохранить нативный PyQt6, реальные API и существующие ограничения. Группировка боковой навигации, компактный list/detail, плоские категории настроек, фильтры и контекстные действия. Реальные метрики/каталог/SFTP/расширенные политики остаются N08–N11. Удаление остаточной автоматизации — отдельный этап N07A; TaskManager, аудит, BackupManager и signed updater остаются. Не добавлять новые функции бэкапа. Реализация только после разрешения владельца.
+
+## N07C/D implementation
+Native Qt capture evidence: [screenshots/n07cd](docs/screenshots/n07cd/README.md). Settings uses seven categories with compact selector; connection state/recovery and provider/history groups; home quick access; selected redacted log line; compact management tables with selected-item summaries and full-column toggle. Reference layout adapted to existing capabilities; N08-N11 future features not simulated in runtime. No backend or dependency changes.

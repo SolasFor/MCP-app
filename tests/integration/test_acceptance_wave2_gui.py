@@ -143,7 +143,10 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
             for page, tab_specs in cases:
                 tabs = page.detail_tabs
                 self.assertEqual(tabs.count(), len(tab_specs))
-                self.assertIsInstance(tabs.parentWidget(), QSplitter)
+                host = tabs.parentWidget()
+                self.assertIsNotNone(host)
+                self.assertIsInstance(host.parentWidget(), QSplitter)
+                self.assertTrue(host.isAncestorOf(page.selection_summary))
                 w._stack.setCurrentWidget(page)
                 for index, (widget, key) in enumerate(tab_specs):
                     self.assertEqual(tabs.tabText(index), tr(key))

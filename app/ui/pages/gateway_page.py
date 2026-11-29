@@ -31,7 +31,9 @@ from app.paths import user_data_dir
 from app.ui import tokens
 from app.ui.components.cards import EmptyState, SectionHeader
 from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, make_toolbar_menu_button
-from app.ui.components.management_layout import ManagementTabs, management_list, management_split, management_toolbar
+from app.ui.components.management_layout import (
+    ManagementTabs, SelectionSummary, management_list, management_split, management_toolbar, selection_inspector,
+)
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.safe_spin import SafeDoubleSpinBox
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
@@ -379,7 +381,10 @@ class GatewayPage(PageScaffold):
 
         self.detail_tabs = ManagementTabs()
         self._build_detail_tabs()
-        self.content.addWidget(management_split(list_panel, self.detail_tabs), 1)
+        self.selection_summary = SelectionSummary(self.server_table, 0, (1, 2, 3, 4), (0, 2, 3, 6))
+        self.content.addWidget(management_split(
+            list_panel, selection_inspector(self.selection_summary, self.detail_tabs),
+        ), 1)
 
         self.retranslate()
         self.apply_theme()

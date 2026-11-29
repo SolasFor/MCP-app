@@ -347,6 +347,59 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         self.assertNotIn("fixture-secret", viewer.detail_text.toPlainText())
         w.set_language(LANG_RU)
 
+    def test_n07d_summary_compact_columns_and_selection(self) -> None:
+        from PyQt6.QtWidgets import QTableWidgetItem
+        from app.ui.components.management_layout import SelectionSummary
+        from app.ui.components.table import DataTable
+        from app.ui.i18n import tr
+
+        table = DataTable(["Name", "Status", "Other", ""])
+        summary = SelectionSummary(table, 0, (1, 2), (0, 1, 3))
+        table.setRowCount(2)
+        for i, name in enumerate(("first", "<b>second</b>")):
+            for col, val in enumerate((name, "ready", f"details {i}")):
+                table.setItem(i, col, QTableWidgetItem(val))
+        table.selectRow(1)
+        self.app.processEvents()
+        self.assertEqual(summary.title.text(), "<b>second</b>")
+        self.assertIn("details 1", summary.meta.text())
+        self.assertTrue(table.isColumnHidden(2))
+        summary.all_columns.click()
+        self.assertFalse(table.isColumnHidden(2))
+        summary.all_columns.click()
+        self.assertTrue(table.isColumnHidden(2))
+        table.filter_rows("first")
+        self.app.processEvents()
+        self.assertEqual(summary.title.text(), tr("management.select_item"))
+        self.assertEqual(summary.meta.text(), "")
+        w = self.window
+        w.show()
+        for pid in ("clients", "devices", "workspaces", "gateway", "extensions", "tasks", "security"):
+            w.show_page(pid)
+            self.app.processEvents()
+            self.assertIsInstance(w._pages_by_id[pid].selection_summary, SelectionSummary)
+        ext = w.extensions_page
+        w.show_page("extensions")
+        ext.collection_tabs.setCurrentIndex(1)
+        self.app.processEvents()
+        self.assertTrue(ext.catalog_summary.isVisible())
+        self.assertFalse(ext.detail_tabs.isVisible())
+        ext.collection_tabs.setCurrentIndex(0)
+        self.app.processEvents()
+        self.assertTrue(ext.selection_summary.isVisible())
+        self.assertTrue(ext.detail_tabs.isVisible())
+        ws = w.workspaces_page
+        w.show_page("workspaces")
+        ws.collection_tabs.setCurrentIndex(1)
+        self.app.processEvents()
+        self.assertTrue(ws.unlinked_summary.isVisible())
+        self.assertFalse(ws.selection_summary.isVisible())
+        self.assertEqual(ws.detail_tabs.currentIndex(), 4)
+        ws.collection_tabs.setCurrentIndex(0)
+        self.app.processEvents()
+        self.assertTrue(ws.selection_summary.isVisible())
+        self.assertEqual(ws.detail_tabs.currentIndex(), 0)
+
     def test_themes_i18n_responsive_sizes_and_no_nested_cards(self) -> None:
         self.window.show()
         for width, height in ((800, 540), (1366, 768)):

@@ -26,7 +26,9 @@ from app.paths import user_data_dir
 from app.ui import tokens
 from app.ui.components.cards import EmptyState, SectionHeader
 from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, make_toolbar_menu_button
-from app.ui.components.management_layout import ManagementTabs, management_list, management_split, management_toolbar
+from app.ui.components.management_layout import (
+    ManagementTabs, SelectionSummary, management_list, management_split, management_toolbar, selection_inspector,
+)
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.silent_dialog import SilentMessageBox
 from app.ui.components.table import DataTable
@@ -80,7 +82,10 @@ class TasksPage(PageScaffold):
         list_panel = self._build_collection_tabs()
         self.detail_tabs = ManagementTabs()
         self._build_detail_tabs()
-        self.content.addWidget(management_split(list_panel, self.detail_tabs), 1)
+        self.selection_summary = SelectionSummary(self.table, 1, (2, 3, 5, 6), (1, 3, 6, 8))
+        self.content.addWidget(management_split(
+            list_panel, selection_inspector(self.selection_summary, self.detail_tabs),
+        ), 1)
 
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(1500)

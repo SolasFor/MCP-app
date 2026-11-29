@@ -40,7 +40,9 @@ from app.paths import user_data_dir
 from app.ui import tokens
 from app.ui.components.cards import EmptyState, SectionHeader
 from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, make_toolbar_menu_button
-from app.ui.components.management_layout import ManagementTabs, management_list, management_split, management_toolbar
+from app.ui.components.management_layout import (
+    ManagementTabs, SelectionSummary, management_list, management_split, management_toolbar, selection_inspector,
+)
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
 from app.ui.components.table import DataTable
@@ -659,7 +661,15 @@ class WorkspacesPage(PageScaffold):
         list_panel = self._build_collection_tabs()
         self.detail_tabs = ManagementTabs()
         self._build_detail_tabs()
-        self.content.addWidget(management_split(list_panel, self.detail_tabs), 1)
+        self.selection_summary = SelectionSummary(self.table, 0, (1, 3, 4), (0, 1, 3, 6))
+        self.unlinked_summary = SelectionSummary(self.unlinked_table, 0, (1, 3, 4), (0, 3, 8))
+        detail_host = selection_inspector(self.selection_summary, self.detail_tabs)
+        detail_layout = detail_host.layout()
+        if isinstance(detail_layout, QVBoxLayout):
+            detail_layout.insertWidget(1, self.unlinked_summary)
+        self.unlinked_summary.hide()
+        self.collection_tabs.currentChanged.connect(self._sync_collection_inspector)
+        self.content.addWidget(management_split(list_panel, detail_host), 1)
 
     def _build_collection_tabs(self) -> ManagementTabs:
         self.collection_tabs = ManagementTabs()
@@ -834,6 +844,8 @@ class WorkspacesPage(PageScaffold):
         self._populate_workspaces_table()
         self._populate_unlinked_servers_table()
         self._on_selected()
+        if self.collection_tabs.currentIndex() == 1:
+            self._on_unlinked_server_selected()
 
     def _load_state_safely(self) -> None:
         try:
@@ -971,16 +983,31 @@ class WorkspacesPage(PageScaffold):
         return any(name not in already for name in self._server_profiles)
 
     def _on_ws_server_selected(self) -> None:
+        if self.collection_tabs.currentIndex() == 1:
+            return
         name, is_missing = self._server_row_info(self.ws_servers_table, self.ws_servers_table.currentRow())
         if name and not is_missing:
             self._active_server_name = name
             self._refresh_server_details()
 
+    def _sync_collection_inspector(self, index: int) -> None:
+        self.selection_summary.setVisible(index == 0)
+        self.unlinked_summary.setVisible(index == 1)
+        if index == 1:
+            self._on_unlinked_server_selected()
+            self.detail_tabs.setCurrentIndex(4)
+        elif self.detail_tabs.currentIndex() >= 3:
+            self.detail_tabs.setCurrentIndex(0)
+
     def _on_unlinked_server_selected(self) -> None:
-        name, _ = self._server_row_info(self.unlinked_table, self.unlinked_table.currentRow())
-        if name:
-            self._active_server_name = name
-            self._refresh_server_details()
+        if self.collection_tabs.currentIndex() != 1:
+            return
+        row = self.unlinked_table.currentRow()
+        name, missing = self._server_row_info(self.unlinked_table, row)
+        if row < 0 or self.unlinked_table.isRowHidden(row) or missing:
+            name = None
+        self._active_server_name = name
+        self._refresh_server_details()
 
     def select_workspace(self, wid: str) -> bool:
         for row in range(self.table.rowCount()):

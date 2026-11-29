@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
 
 from app.ui.components.cards import EmptyState
 from app.ui.components.context_menu import MenuActionSpec
+from app.ui.components.management_layout import SelectionSummary, management_list, management_split, selection_inspector
 from app.ui.components.silent_dialog import SilentMessageBox
 from app.ui.components.table import DataTable, TableCellCombo
 from app.ui.i18n import tr
@@ -85,10 +86,26 @@ class ClientsPage(PageScaffold):
         self.table = DataTable(["", "", "", "", ""])
         self.table.set_row_menu_provider(self._build_row_menu)
         tbl_lay.addWidget(self.table, 1)
-        self.content.addWidget(self.table_card, 1)
-
         self.empty_state = EmptyState("clients")
-        self.content.addWidget(self.empty_state, 1)
+        self.selection_summary = SelectionSummary(self.table, 0, (1, 3), (0, 1, 2, 4))
+        client_actions = QWidget()
+        action_layout = QVBoxLayout(client_actions)
+        action_layout.setContentsMargins(4, 4, 4, 4)
+        self.selected_details_btn = QPushButton()
+        self.selected_details_btn.clicked.connect(self._show_selected_details)
+        self.selected_permissions_btn = QPushButton()
+        self.selected_permissions_btn.clicked.connect(self._edit_selected_permissions)
+        action_layout.addWidget(self.selected_details_btn)
+        action_layout.addWidget(self.selected_permissions_btn)
+        action_layout.addStretch(1)
+        self.table.itemSelectionChanged.connect(self._sync_selected_actions)
+        self.table.rows_filtered.connect(self._sync_selected_actions)
+        self.clients_updated.connect(lambda _rows: self._sync_selected_actions())
+        self.content.addWidget(management_split(
+            management_list(self.table_card, self.empty_state),
+            selection_inspector(self.selection_summary, client_actions),
+        ), 1)
+        self._sync_selected_actions()
 
         self.refresh_hint = QLabel()
         self.refresh_hint.setObjectName("Hint")
@@ -125,6 +142,32 @@ class ClientsPage(PageScaffold):
         if 0 <= row < len(self._entries):
             return self._entries[row]
         return None
+
+    def _selected_entry(self) -> dict | None:
+        row = self.table.currentRow()
+        selection = self.table.selectionModel()
+        if row < 0 or selection is None or not selection.hasSelection() or self.table.isRowHidden(row):
+            return None
+        item = self.table.item(row, 0)
+        entry = self._entry_at_row(row)
+        if item is None or entry is None or item.data(Qt.ItemDataRole.UserRole) != entry.get("client_id"):
+            return None
+        return entry
+
+    def _sync_selected_actions(self) -> None:
+        entry = self._selected_entry()
+        self.selected_details_btn.setEnabled(entry is not None)
+        self.selected_permissions_btn.setEnabled(bool(entry and entry.get("approved_at")))
+
+    def _show_selected_details(self) -> None:
+        entry = self._selected_entry()
+        if entry is not None:
+            self._show_client_details(entry)
+
+    def _edit_selected_permissions(self) -> None:
+        entry = self._selected_entry()
+        if entry is not None and entry.get("approved_at"):
+            self._open_client_permissions(entry)
 
     def _build_row_menu(self, row: int) -> list[MenuActionSpec]:
         entry = self._entry_at_row(row)
@@ -563,6 +606,9 @@ class ClientsPage(PageScaffold):
 
     def retranslate(self) -> None:
         self.set_header(tr("clients.title"), tr("clients.lead"))
+        self.selected_details_btn.setText(tr("clients.menu.details"))
+        self.selected_permissions_btn.setText(tr("clients.menu.permissions"))
+        self.selection_summary.refresh()
         self.search_edit.setPlaceholderText(tr("clients.search"))
         self.refresh_button.setText(tr("clients.refresh"))
         self.allowlist_button.setText(tr("home.access.allowlist_btn"))

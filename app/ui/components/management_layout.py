@@ -4,15 +4,17 @@ from __future__ import annotations
 from collections.abc import Sequence
 from html import escape
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QResizeEvent
 from PyQt6.QtWidgets import (
     QFrame,
+    QHeaderView,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPushButton,
     QSplitter,
+    QSizePolicy,
     QTabWidget,
     QTextBrowser,
     QVBoxLayout,
@@ -21,6 +23,7 @@ from PyQt6.QtWidgets import (
 
 from app.ui.components.cards import FlowLayout, SectionHeader
 from app.ui.components.silent_dialog import SilentDialog
+from app.ui.components.table import DataTable
 from app.ui.i18n import tr
 
 
@@ -158,6 +161,96 @@ class ManagementTabs(QTabWidget):
         for index, key in enumerate(self._translation_keys):
             self.setTabText(index, tr(key))
             self._hide_duplicate_header(*self._section_headers[index])
+
+
+class SelectionSummary(QWidget):
+    """Compact selected-row context from the displayed model, not raw stored records."""
+
+    def __init__(self, table: DataTable, title_column: int, fields: tuple[int, ...],
+                 compact_columns: tuple[int, ...]) -> None:
+        super().__init__()
+        self.table = table
+        self.title_column = title_column
+        self.fields = fields
+        self.compact_columns = compact_columns
+        root = QVBoxLayout(self)
+        root.setContentsMargins(4, 2, 4, 2)
+        root.setSpacing(4)
+        row = QHBoxLayout()
+        self.title = QLabel()
+        self.title.setObjectName("SectionTitle")
+        self.title.setTextFormat(Qt.TextFormat.PlainText)
+        self.title.setWordWrap(True)
+        self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.all_columns = QPushButton()
+        self.all_columns.setCheckable(True)
+        self.all_columns.setObjectName("ManagementAction")
+        self.all_columns.toggled.connect(self._apply_columns)
+        row.addWidget(self.title, 1)
+        row.addWidget(self.all_columns)
+        root.addLayout(row)
+        self.meta = QLabel()
+        self.meta.setObjectName("Hint")
+        self.meta.setTextFormat(Qt.TextFormat.PlainText)
+        self.meta.setWordWrap(True)
+        self.meta.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        root.addWidget(self.meta)
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.setInterval(0)
+        self._refresh_timer.timeout.connect(self.refresh)
+        table.itemSelectionChanged.connect(self._schedule_refresh)
+        table.itemChanged.connect(self._schedule_refresh)
+        table.rows_filtered.connect(self._schedule_refresh)
+        model = table.model()
+        if model is not None:
+            model.rowsInserted.connect(self._schedule_refresh)
+            model.rowsRemoved.connect(self._schedule_refresh)
+            model.headerDataChanged.connect(self._schedule_refresh)
+        self._apply_columns(False)
+        self.refresh()
+
+    def _schedule_refresh(self, *_args: object) -> None:
+        self._refresh_timer.start()
+
+    def _apply_columns(self, expanded: bool) -> None:
+        for col in range(self.table.columnCount()):
+            self.table.setColumnHidden(col, not expanded and col not in self.compact_columns)
+        self.table.horizontalHeader().setSectionResizeMode(self.title_column, QHeaderView.ResizeMode.Stretch)
+
+    def _value(self, row: int, col: int) -> str:
+        item = self.table.item(row, col)
+        return item.text() if item is not None else ""
+
+    def refresh(self) -> None:
+        self.all_columns.setText(tr("management.all_columns"))
+        row = self.table.currentRow()
+        selection = self.table.selectionModel()
+        if (row < 0 or row >= self.table.rowCount() or self.table.isRowHidden(row)
+                or selection is None or not selection.hasSelection()):
+            self.title.setText(tr("management.select_item"))
+            self.meta.clear()
+            return
+        name = self._value(row, self.title_column)
+        self.title.setText(name[:160] or tr("management.select_item"))
+        values = []
+        for col in self.fields:
+            header = self.table.horizontalHeaderItem(col)
+            value = self._value(row, col)
+            if header is not None and value:
+                values.append(f"{header.text()}: {value[:100]}")
+        self.meta.setText("  |  ".join(values))
+
+
+def selection_inspector(summary: SelectionSummary, detail: QWidget) -> QWidget:
+    """Keep selected context above an existing inspector without recreating its controls."""
+    host = QWidget()
+    layout = QVBoxLayout(host)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(6)
+    layout.addWidget(summary)
+    layout.addWidget(detail, 1)
+    return host
 
 
 class AdaptiveManagementSplit(QSplitter):

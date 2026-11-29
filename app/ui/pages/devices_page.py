@@ -27,7 +27,7 @@ from app.paths import user_data_dir
 from app.ui.components.cards import EmptyState, SectionHeader
 from app.ui.components.context_menu import MenuActionSpec
 from app.ui.components.management_layout import (
-    ManagementPanel, management_guide_button, management_split, management_toolbar,
+    ManagementPanel, SelectionSummary, management_guide_button, management_split, management_toolbar, selection_inspector,
 )
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.safe_spin import SafeSpinBox
@@ -319,7 +319,10 @@ class DevicesPage(PageScaffold):
         self.output_view.setObjectName("ConsoleLog")
         self.output_view.setReadOnly(True)
         bottom_lay.addWidget(self.output_view, 1)
-        self.content.addWidget(management_split(top_pane, bottom_pane), 1)
+        self.selection_summary = SelectionSummary(self.table, 1, (2, 4, 5), (1, 2, 6))
+        self.content.addWidget(management_split(
+            top_pane, selection_inspector(self.selection_summary, bottom_pane),
+        ), 1)
         self.refresh_all()
 
     def apply_theme(self) -> None:
@@ -421,8 +424,7 @@ class DevicesPage(PageScaffold):
             self.output_view.setPlainText("")
             return
         logs = self.manager.get_logs(dev_id)
-        if logs:
-            self.output_view.setPlainText("\n".join(logs))
+        self.output_view.setPlainText("\n".join(logs))
 
     def add_device(self) -> None:
         wiz = SSHDeviceWizardDialog(self.store, redactor=self._redactor, parent=self)

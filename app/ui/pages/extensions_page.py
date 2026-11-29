@@ -28,7 +28,7 @@ from app.paths import user_data_dir
 from app.ui import theme
 from app.ui.components.cards import EmptyState, SectionHeader
 from app.ui.components.management_layout import (
-    ManagementPanel, ManagementTabs, management_guide_button, management_split, management_toolbar,
+    ManagementPanel, ManagementTabs, SelectionSummary, management_guide_button, management_split, management_toolbar, selection_inspector,
 )
 from app.ui.components.context_menu import MenuActionSpec
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
@@ -247,7 +247,15 @@ class ExtensionsPage(PageScaffold):
         self.collection_tabs.currentChanged.connect(self._sync_catalog_action)
         self.detail_tabs.add_section(ui_panel, "extensions.details.ui", self._ui_hdr)
         self.detail_tabs.add_section(logs_panel, "extensions.details.logs", self._logs_hdr)
-        self.content.addWidget(management_split(self.collection_tabs, self.detail_tabs), 1)
+        self.selection_summary = SelectionSummary(self.installed_table, 1, (2, 3, 4, 5), (1, 2, 3, 6))
+        self.catalog_summary = SelectionSummary(self.catalog_table, 1, (2, 3, 4), (1, 2, 5))
+        host = selection_inspector(self.selection_summary, self.detail_tabs)
+        layout = host.layout()
+        if isinstance(layout, QVBoxLayout):
+            layout.insertWidget(1, self.catalog_summary)
+        self.catalog_summary.hide()
+        self.collection_tabs.currentChanged.connect(self._sync_collection_inspector)
+        self.content.addWidget(management_split(self.collection_tabs, host), 1)
         self.refresh_all()
 
     def apply_theme(self) -> None:
@@ -391,6 +399,11 @@ class ExtensionsPage(PageScaffold):
                 icon_name="copy",
             ),
         ]
+
+    def _sync_collection_inspector(self, index: int) -> None:
+        self.selection_summary.setVisible(index == 0)
+        self.catalog_summary.setVisible(index == 1)
+        self.detail_tabs.setVisible(index == 0)
 
     def _on_installed_selected(self) -> None:
         item = self._selected_installed()

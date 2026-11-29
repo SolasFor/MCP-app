@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Callable
 
-from PyQt6.QtCore import QEvent, QPoint, Qt
+from PyQt6.QtCore import QEvent, QPoint, Qt, pyqtSignal
 from PyQt6.QtGui import QWheelEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -90,6 +90,8 @@ class TableCellCombo(QWidget):
 
 class DataTable(QTableWidget):
     """Read-only row-selectable table with clean headers, filtering, and row context menus."""
+
+    rows_filtered = pyqtSignal()
 
     def __init__(self, headers: list[str], parent: QWidget | None = None) -> None:
         super().__init__(0, len(headers), parent)
@@ -236,4 +238,5 @@ class DataTable(QTableWidget):
             self.setRowHidden(row, not match)
             if match:
                 visible += 1
+        self.rows_filtered.emit()
         return visible

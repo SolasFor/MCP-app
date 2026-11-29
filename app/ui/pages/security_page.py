@@ -30,6 +30,8 @@ from app.ui.components.context_menu import MenuActionSpec
 from app.ui.components.management_layout import (
     ManagementPanel,
     ManagementTabs,
+    SelectionSummary,
+    selection_inspector,
     compact_management_button,
     management_split,
     management_toolbar,
@@ -324,7 +326,10 @@ class SecurityPage(PageScaffold):
         self.tools_table = DataTable(["", "", "", ""])
         inspector.body.addWidget(self.tools_table, 1)
 
-        lay.addWidget(management_split(self.clients_table, inspector), 1)
+        self.selection_summary = SelectionSummary(self.clients_table, 0, (1, 2, 3), (0, 1, 4))
+        lay.addWidget(management_split(
+            self.clients_table, selection_inspector(self.selection_summary, inspector),
+        ), 1)
         self.tabs.add_section(container, "security.tab.clients")
 
     def _build_desktop_tab(self) -> None:

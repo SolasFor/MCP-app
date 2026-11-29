@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app.core.connection_history import ConnectionHistory
-from app.core.health import canonical_public_origin
+from app.core.health import canonical_public_origin, loopback_http_url
 from app.core.network_watch import NetworkChangeTracker, network_interface_fingerprint
 from app.core.reconnect import BackoffPolicy, RecoveryBudget
 from app.core.redaction import SecretRedactor
@@ -55,6 +55,26 @@ class N07RecoveryTests(unittest.TestCase):
                     "https://example.com\\@evil.test", "https://example.com./mcp"):
             with self.subTest(raw=raw):
                 self.assertEqual(canonical_public_origin(raw), "")
+
+    def test_loopback_http_construction_rejects_public_destinations_and_paths(self) -> None:
+        self.assertEqual(loopback_http_url("localhost", 8000, "/health"), "http://127.0.0.1:8000/health")
+        self.assertEqual(loopback_http_url("::1", 8000, "/health"), "http://[::1]:8000/health")
+        for host, port, path in (("example.com", 8000, "/health"), ("0.0.0.0", 8000, "/health"),
+                                 ("127.0.0.1", 0, "/health"), ("127.0.0.1", 8000, "//evil"),
+                                 ("127.0.0.1", 8000, "/health?token=canary")):
+            with self.assertRaises(ValueError):
+                loopback_http_url(host, port, path)
+
+    def test_frozen_smoke_cli_cannot_escape_isolated_paths(self) -> None:
+        from tools.smoke_n07_frozen import isolated_smoke_paths
+        root = Path(__file__).resolve().parents[2]
+        exe = root / "build/n07-isolated/dist/MCPApp/MCPApp.exe"
+        report = root / "build/n07-frozen-smoke.json"
+        self.assertEqual(isolated_smoke_paths(exe, report), (exe, report))
+        with self.assertRaises(ValueError):
+            isolated_smoke_paths(root / "dist/MCPApp/MCPApp.exe", report)
+        with self.assertRaises(ValueError):
+            isolated_smoke_paths(exe, root / "../token.json")
 
     def test_history_is_bounded_redacted_and_refresh_read_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

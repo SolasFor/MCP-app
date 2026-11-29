@@ -15,12 +15,25 @@ import urllib.request
 from pathlib import Path
 
 
+def isolated_smoke_paths(exe_argument: Path, report_argument: Path) -> tuple[Path, Path]:
+    """CLI input must not select a working install, real profile, or arbitrary output file."""
+    root = Path(__file__).resolve().parents[1]
+    exe = root / "build" / "n07-isolated" / "dist" / "MCPApp" / "MCPApp.exe"
+    report = root / "build" / "n07-frozen-smoke.json"
+    if exe_argument.resolve() != exe or exe.resolve() != exe:
+        raise ValueError("Only build/n07-isolated/dist/MCPApp/MCPApp.exe may be executed")
+    if report_argument.resolve() != report or report.resolve() != report:
+        raise ValueError("Report must be build/n07-frozen-smoke.json without symlinks")
+    # Return the fixed trusted paths, not strings derived from CLI arguments.
+    return exe, report
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
-    exe = args.exe.resolve()
+    exe, output_report = isolated_smoke_paths(args.exe, args.report)
     results: dict = {"exe": str(exe), "sha256": hashlib.sha256(exe.read_bytes()).hexdigest()}
     with tempfile.TemporaryDirectory(prefix="n07-frozen-") as tmp:
         root = Path(tmp)
@@ -70,8 +83,8 @@ def main() -> None:
                 proc.kill()  # this exact child handle, never a PID discovered elsewhere
                 proc.wait(timeout=5)
         results.update(health=200, unauthenticated_mcp=401, owner_token_preserved=True)
-    args.report.parent.mkdir(parents=True, exist_ok=True)
-    args.report.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+    output_report.parent.mkdir(parents=True, exist_ok=True)
+    output_report.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps({key: value for key, value in results.items() if key != "selftest"}))
 
 

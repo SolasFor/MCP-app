@@ -4,7 +4,7 @@ from __future__ import annotations
 import ipaddress
 import time
 from dataclasses import dataclass
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from PyQt6.QtCore import QObject, QTimer, QUrl, pyqtSignal
 from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkCookieJar, QNetworkProxy, QNetworkReply, QNetworkRequest
@@ -13,6 +13,16 @@ PROBE_TIMEOUT_MS = 1500
 PUBLIC_TIMEOUT_MS = 5000
 MAX_RESPONSE_BYTES = 64 * 1024
 HEALTH_USER_AGENT = "MCPApp-HealthCheck"
+
+
+def loopback_http_url(host: str, port: int, path: str = "") -> str:
+    """Plain HTTP is permitted only for a numeric loopback target, never a public origin."""
+    if host not in ("127.0.0.1", "localhost", "::1") or not 1 <= port <= 65535:
+        raise ValueError("Expected a loopback host and valid port")
+    if path and (not path.startswith("/") or path.startswith("//") or any(c in path for c in ("?", "#", "\\"))):
+        raise ValueError("Expected a literal local endpoint path")
+    numeric_host = "[::1]" if host == "::1" else "127.0.0.1"
+    return urlunsplit(("http", f"{numeric_host}:{port}", path, "", ""))
 
 
 def canonical_public_origin(url: str) -> str:
@@ -71,11 +81,11 @@ class HealthMonitor(QObject):
         # PyQt's QObject stub narrows parent to Self; Qt accepts any QObject parent.
         super().__init__(parent)  # type: ignore[arg-type]
         # Loopback only, regardless of externally exposed bind address.
-        loopback = "[::1]" if host == "::1" else "127.0.0.1"
+        loopback = "::1" if host == "::1" else "127.0.0.1"
         path = health_path if health_path.startswith("/") else f"/{health_path}"
         if any(c in path for c in ("?", "#", "\\")) or path.startswith("//"):
             path = "/health"
-        self._health_url = QUrl(f"http://{loopback}:{port}{path}")
+        self._health_url = QUrl(loopback_http_url(loopback, port, path))
         self._ready_url = QUrl(f"http://127.0.0.1:{metrics_port}/ready")
         self._nam = QNetworkAccessManager(self)
         self._nam.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))

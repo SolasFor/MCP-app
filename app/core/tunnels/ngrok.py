@@ -94,7 +94,7 @@ def fetch_ngrok_public_url(api_base: str = DEFAULT_NGROK_API_URL, timeout: float
                 if not isinstance(upstream, dict):
                     continue
                 address = str(upstream.get("url") or upstream.get("addr") or "")
-                target = urlsplit(address if "://" in address else "http://" + address)
+                target = urlsplit(address if "://" in address else "//" + address)
                 try:
                     if target.hostname not in ("127.0.0.1", "localhost") or target.port != local_port:
                         continue

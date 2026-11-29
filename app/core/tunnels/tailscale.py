@@ -261,7 +261,7 @@ class TailscaleFunnelProvider(TunnelProvider):
         if state.get("BackendState") != "Running":
             return False, "auth_error"
         dns = self._resolve_dns_name(state)
-        from app.core.health import canonical_public_origin
+        from app.core.health import canonical_public_origin, loopback_http_url
         port = self._selected_https_port()
         netloc = dns if port == 443 else f"{dns}:{port}"
         origin = canonical_public_origin(f"https://{netloc}")
@@ -277,7 +277,7 @@ class TailscaleFunnelProvider(TunnelProvider):
             return False, conflict
         if cancel_event is not None and cancel_event.is_set():
             return False, "cancelled"
-        target = f"http://{local_host}:{local_port}{path}"
+        target = loopback_http_url(local_host, local_port, path)
         cmd = [exe, "funnel", "--bg", f"--https={port}", f"--set-path={path}", target]
         # A route mutation must finish before cancellation cleanup verifies ownership.
         rc, _out, _err = run_cli_capture(cmd, timeout=5.0)

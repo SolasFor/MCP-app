@@ -29,7 +29,7 @@ class BackoffPolicy:
     ) -> float:
         """Return delay in seconds for 1-based `attempt`."""
         n = max(1, int(attempt))
-        raw = min(self.base_seconds * (2 ** (n - 1)), self.max_seconds)
+        raw = min(self.base_seconds * (2 ** min(n - 1, 30)), self.max_seconds)
         if self.jitter_ratio <= 0.0:
             return raw
         rand_unit = rng() if rng is not None else random.random()
@@ -47,3 +47,43 @@ class BackoffPolicy:
 
     def exhausted(self, attempt: int) -> bool:
         return attempt > self.max_attempts
+
+
+class RecoveryBudget:
+    """One circuit for the selected connection, shared by backend and provider.
+
+    An exhausted circuit stays open until explicit owner Retry or sustained,
+    measured health. Network hints never reset attempts or move retry deadlines.
+    """
+
+    def __init__(self, policy: BackoffPolicy) -> None:
+        self.policy = policy
+        self.reset()
+
+    def reset(self) -> None:
+        self.attempt = 0
+        self.exhausted = False
+        self.healthy_since: float | None = None
+        self.deadline: float | None = None
+
+    def reserve(self, now: float) -> float | None:
+        if self.exhausted:
+            return None
+        self.observe_healthy(False, now)
+        if self.attempt >= self.policy.max_attempts:
+            self.exhausted = True
+            self.deadline = None
+            return None
+        self.attempt += 1
+        delay = self.policy.next_delay(self.attempt)
+        self.deadline = now + delay
+        return delay
+
+    def observe_healthy(self, healthy: bool, now: float) -> None:
+        if not healthy:
+            self.healthy_since = None
+        elif self.healthy_since is None:
+            self.healthy_since = now
+        elif self.policy.should_reset_attempts(self.healthy_since, now):
+            self.reset()
+            self.healthy_since = now

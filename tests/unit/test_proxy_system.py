@@ -342,6 +342,7 @@ class ProxySystemTests(unittest.TestCase):
                 "app.paths.user_data_dir", return_value=root
             ):
                 mgr = ServiceManager(Settings(active_provider=PROVIDER_NGROK))
+                mgr._want_running = True  # N07: provider spawn requires explicit owner intent
                 mgr.connections.configure_provider(
                     PROVIDER_NGROK,
                     {"reserved_domain": "demo.ngrok.app"},
@@ -363,10 +364,12 @@ class ProxySystemTests(unittest.TestCase):
                 ), patch(
                     "app.core.tunnels.ngrok.run_cli_capture", return_value=(0, "ngrok version 3.18.0", "")
                 ), patch.object(mgr.tunnel, "start") as start_mock:
-                    mgr._start_tunnel()
+                    spec, error = mgr._prepare_ngrok()
+                    self.assertEqual(error, "")
+                    self.assertIsNotNone(spec)
                     self.assertTrue(any("SOCKS5" in ln for ln in logged))
-                    _prog, _args = start_mock.call_args[0]
-                    env_socks = start_mock.call_args[1]["env"]
+                    start_mock.assert_not_called()  # worker prepares; only the current Qt generation may spawn
+                    env_socks = spec.env
                     self.assertNotIn("HTTPS_PROXY", env_socks)
 
                 http_proxy = px.ProxySettings(
@@ -382,8 +385,11 @@ class ProxySystemTests(unittest.TestCase):
                 ), patch(
                     "app.core.tunnels.ngrok.run_cli_capture", return_value=(0, "ngrok version 3.18.0", "")
                 ), patch.object(mgr.tunnel, "start") as start_mock:
-                    mgr._start_tunnel()
-                    env_http = start_mock.call_args[1]["env"]
+                    spec, error = mgr._prepare_ngrok()
+                    self.assertEqual(error, "")
+                    self.assertIsNotNone(spec)
+                    start_mock.assert_not_called()
+                    env_http = spec.env
                     self.assertEqual(env_http.get("HTTPS_PROXY"), "http://127.0.0.1:8080")
                     self.assertEqual(env_http.get("HTTP_PROXY"), "http://127.0.0.1:8080")
 

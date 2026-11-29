@@ -166,9 +166,14 @@ class ConnectionManagerTests(unittest.TestCase):
             self.assertEqual(url, "https://devbox.tailnet.ts.net:8443/mcp")
 
             calls.clear()
+            # N07 verifies the live route against the recorded exact target before deleting it.
+            foreign_funnel_json = json.dumps({
+                "Web": {"devbox.tailnet.ts.net:8443": {"Handlers": {"/mcp": {"Proxy": "http://127.0.0.1:8000/mcp"}}}},
+                "AllowFunnel": {"devbox.tailnet.ts.net:8443": True},
+            })
             stopped, _ = ts.stop()
             self.assertTrue(stopped)
-            funnel_calls = [cmd for cmd in calls if "funnel" in cmd]
+            funnel_calls = [cmd for cmd in calls if "funnel" in cmd and "status" not in cmd]
             self.assertEqual(len(funnel_calls), 1)
             self.assertIn("off", funnel_calls[0])
             self.assertNotIn("reset", funnel_calls[0])

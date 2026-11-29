@@ -122,12 +122,13 @@ class SecurityAndResourceHardeningTests(unittest.TestCase):
             self.assertIsNone(host._proc)
             self.assertEqual(host._pump_threads, [])
 
-    def test_tailscale_connection_identity_caches_status_probe(self) -> None:
+    def test_tailscale_connection_identity_uses_cache_without_status_probe(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             secrets = SecretStore(root / "secrets")
             ownership = RouteOwnershipStore(root / "routes.json")
             prov = TailscaleFunnelProvider(secrets, ownership)
+            prov._dns_cache = (0.0, "box.tailnet.ts.net")
             sample_status = {"BackendState": "Running", "Self": {"DNSName": "box.tailnet.ts.net."}}
             with (
                 patch("app.core.tunnels.tailscale._find_tailscale", return_value="tailscale.exe"),
@@ -137,8 +138,8 @@ class SecurityAndResourceHardeningTests(unittest.TestCase):
                 id2 = prov.connection_identity(local_host="127.0.0.1", local_port=8000, mcp_path="/mcp")
                 self.assertEqual(id1.public_url, "https://box.tailnet.ts.net/mcp")
                 self.assertEqual(id2.public_url, "https://box.tailnet.ts.net/mcp")
-                # Cached: second call must not spawn tailscale CLI again
-                self.assertEqual(status_mock.call_count, 1)
+                # N07: even the first UI/identity read must never spawn a CLI.
+                status_mock.assert_not_called()
 
     def test_silent_message_box_buttons_localize_for_ru_and_en(self) -> None:
         try:

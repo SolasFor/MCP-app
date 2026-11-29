@@ -374,6 +374,9 @@ class MainWindow(QMainWindow):
         c.copy_requested.connect(self._handle_copy_request)
         c.purge_openai_secret_requested.connect(self._on_purge_legacy_openai_secret)
         c.proxy_page.saved.connect(self._on_proxy_saved)
+        c.recovery_toggled.connect(self._on_auto_restart)
+        c.retry_requested.connect(self.manager.retry_connection)
+        c.stop_requested.connect(self.manager.stop_all)
 
         cl = self.clients_page
         cl.allowlist_requested.connect(self._open_allowlist)
@@ -425,6 +428,7 @@ class MainWindow(QMainWindow):
         m.public_url_changed.connect(self._on_public_url)
         m.token_changed.connect(self._on_token_changed)
         m.settings_changed.connect(self._refresh_mode)
+        m.recovery_changed.connect(self._refresh_connections_panel)
         self._log_view.set_redactor(self._redact)
         self._log_view.error_logged.connect(self._on_error_logged)
 
@@ -783,21 +787,11 @@ class MainWindow(QMainWindow):
     def _refresh_connections_panel(self) -> None:
         m, s = self.manager, self.settings
         pid = m.active_provider
-        try:
-            statuses = m.connections.list_statuses(
-                local_host=s.local_host(),
-                local_port=s.server_port,
-                mcp_path=s.mcp_path,
-                runtime_url=m.public_url,
-                running=m.overall == Overall.RUNNING,
-            )
-        except Exception:
-            statuses = {}
-        self.connections_page.refresh_providers(
-            active_provider=pid,
-            statuses=statuses,
-            has_domain=m.has_domain(),
-        )
+        self.connections_page.refresh_providers(active_provider=pid)
+        self.connections_page.refresh_recovery(m.recovery_snapshot)
+        self.settings_page.auto_restart.blockSignals(True)
+        self.settings_page.auto_restart.setChecked(s.auto_restart)
+        self.settings_page.auto_restart.blockSignals(False)
         migrated_from = str(getattr(m, "migrated_from_provider", "") or getattr(self.settings, "migrated_from_provider", ""))
         self.connections_page.set_legacy_openai_migration(
             migrated=bool(getattr(m, "migrated_from_openai_tunnel", False)) or migrated_from in ("openai_tunnel", "local_only"),
@@ -1295,8 +1289,7 @@ class MainWindow(QMainWindow):
         self._save_settings()
 
     def _on_auto_restart(self, enabled: bool) -> None:
-        self.settings.auto_restart = enabled
-        self._save_settings()
+        self.manager.set_recovery_enabled(enabled)
 
     def _on_logging_settings_changed(self, cfg_dict: dict) -> None:
         s = self.settings

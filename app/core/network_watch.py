@@ -1,6 +1,7 @@
 """Sleep/wake and network-interface change detection (Qt monitor + pure helpers)."""
 from __future__ import annotations
 
+import socket
 import time
 
 import psutil
@@ -27,13 +28,16 @@ def detect_sleep_gap(
     return None
 
 
-def network_interface_fingerprint() -> tuple[tuple[str, bool, tuple[str, ...]], ...]:
+NetworkFingerprint = tuple[tuple[str, bool, tuple[str, ...]], ...]
+
+
+def network_interface_fingerprint() -> NetworkFingerprint | None:
     """Deterministic snapshot of active non-loopback network interfaces and IPs."""
     try:
         addrs = psutil.net_if_addrs()
         stats = psutil.net_if_stats()
-    except psutil.Error:
-        return ()
+    except (psutil.Error, OSError):
+        return None  # enumeration failure is unknown, never evidence of offline
 
     snapshot: list[tuple[str, bool, tuple[str, ...]]] = []
     for name in sorted(addrs):
@@ -45,7 +49,8 @@ def network_interface_fingerprint() -> tuple[tuple[str, bool, tuple[str, ...]], 
             {
                 addr.address
                 for addr in addrs[name]
-                if getattr(addr, "address", None)
+                if getattr(addr, "family", None) in (socket.AF_INET, socket.AF_INET6)
+                and getattr(addr, "address", None)
                 and not str(addr.address).startswith("127.")
                 and str(addr.address) != "::1"
             }
@@ -55,11 +60,36 @@ def network_interface_fingerprint() -> tuple[tuple[str, bool, tuple[str, ...]], 
     return tuple(snapshot)
 
 
+class NetworkChangeTracker:
+    """Coalesce interface flaps; failed enumeration breaks pending evidence."""
+
+    def __init__(self, debounce_seconds: float = 5.0) -> None:
+        self.debounce_seconds = debounce_seconds
+        self.current: NetworkFingerprint | None = None
+        self.pending: NetworkFingerprint | None = None
+        self.pending_since = 0.0
+
+    def observe(self, fingerprint: NetworkFingerprint | None, now: float) -> NetworkFingerprint | None:
+        if fingerprint is None or fingerprint == self.current:
+            self.pending = None
+            return None
+        if self.current is None:
+            self.current = fingerprint
+            return None
+        if fingerprint != self.pending:
+            self.pending, self.pending_since = fingerprint, now
+        elif now - self.pending_since >= self.debounce_seconds:
+            self.current, self.pending = fingerprint, None
+            return fingerprint
+        return None
+
+
 class SystemResilienceMonitor(QObject):
     """Polls lightly in GUI loop to detect system sleep/wake and network changes."""
 
     system_resumed = pyqtSignal(float)
     network_changed = pyqtSignal(str)
+    network_state_changed = pyqtSignal(object)  # True / False / None (unknown)
 
     def __init__(self, interval_ms: int = 5000, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -70,11 +100,15 @@ class SystemResilienceMonitor(QObject):
         self._last_mono = time.monotonic()
         self._last_wall = time.time()
         self._last_net = network_interface_fingerprint()
+        self._network_tracker = NetworkChangeTracker()
+        self._network_tracker.observe(self._last_net, self._last_mono)
 
     def start(self) -> None:
         self._last_mono = time.monotonic()
         self._last_wall = time.time()
         self._last_net = network_interface_fingerprint()
+        self._network_tracker = NetworkChangeTracker()
+        self._network_tracker.observe(self._last_net, self._last_mono)
         if not self._timer.isActive():
             self._timer.start()
 
@@ -91,9 +125,12 @@ class SystemResilienceMonitor(QObject):
             self.system_resumed.emit(gap)
 
         current_net = network_interface_fingerprint()
-        if current_net != self._last_net:
-            self._last_net = current_net
-            summary = ", ".join(
-                f"{name}({'up' if up else 'down'})" for name, up, _ips in current_net
-            ) or "no-active-interfaces"
-            self.network_changed.emit(summary)
+        changed = self._network_tracker.observe(current_net, now_mono)
+        if current_net is None:
+            self.network_state_changed.emit(None)
+        if changed is not None:
+            self._last_net = changed
+            online = any(up and ips for _name, up, ips in changed)
+            self.network_state_changed.emit(online)
+            # Never put interface names or addresses in persisted connection history.
+            self.network_changed.emit("online" if online else "offline")

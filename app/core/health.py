@@ -1,114 +1,221 @@
-"""Асинхронные health-check'и — ни одна проверка не блокирует GUI-поток.
-
-* Сервер: GET http://127.0.0.1:8000/health. Жив = только HTTP 200.
-  401/404/500 означают ошибку конфигурации или обработчика.
-  Не жив = ошибка статуса или отсутствие ответа за PROBE_TIMEOUT_MS.
-  Это надёжнее голого TCP-connect: ядро Windows принимает TCP-соединение
-  из backlog даже тогда, когда сам сервер висит.
-* Туннель: cloudflared запускается с --metrics 127.0.0.1:20241, а его эндпоинт /ready
-  отвечает 200, только когда есть хотя бы одно активное соединение с сетью Cloudflare.
-  Здесь наоборот требуем именно 200 (503 = процесс жив, но не подключён).
-"""
+"""Asynchronous, generation-scoped health probes with strict destinations and hard limits."""
 from __future__ import annotations
 
+import ipaddress
+import time
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
 from PyQt6.QtCore import QObject, QTimer, QUrl, pyqtSignal
-from PyQt6.QtNetwork import (
-    QNetworkAccessManager,
-    QNetworkProxy,
-    QNetworkReply,
-    QNetworkRequest,
-)
+from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkCookieJar, QNetworkProxy, QNetworkReply, QNetworkRequest
 
 PROBE_TIMEOUT_MS = 1500
+PUBLIC_TIMEOUT_MS = 5000
+MAX_RESPONSE_BYTES = 64 * 1024
 HEALTH_USER_AGENT = "MCPApp-HealthCheck"
 
 
+def canonical_public_origin(url: str) -> str:
+    """Strict HTTPS origin from an approved resource URL; never repair ambiguous URLs."""
+    if not url or any(c.isspace() or ord(c) < 32 for c in url) or "\\" in url:
+        return ""
+    try:
+        p = urlsplit(url)
+        host = (p.hostname or "").encode("idna").decode("ascii").lower()
+        port = p.port
+        if (p.scheme != "https" or not host or p.username is not None or p.password is not None
+                or p.query or p.fragment or "?" in url or "#" in url or host.endswith(".")
+                or "*" in host or "%" in host or "." not in host or port == 0):
+            return ""
+        try:
+            ip = ipaddress.ip_address(host)
+            if not ip.is_global:
+                return ""
+        except ValueError:
+            if not all(part and all(c.isalnum() or c == "-" for c in part) for part in host.split(".")):
+                return ""
+        return "https://" + host + (f":{port}" if port and port != 443 else "")
+    except (ValueError, UnicodeError):
+        return ""
+
+
+@dataclass(frozen=True)
+class HealthObservation:
+    target: str
+    outcome: str
+    status: int | None
+    latency_ms: float | None
+    checked_at: float
+    generation: int
+
+    @property
+    def ok(self) -> bool:
+        return self.outcome == "healthy"
+
+
+class _NoCookies(QNetworkCookieJar):
+    def cookiesForUrl(self, url):  # noqa: N802
+        return []
+
+    def setCookiesFromUrl(self, cookies, url):  # noqa: N802
+        return False
+
+
 class HealthMonitor(QObject):
-    server_health = pyqtSignal(bool)
-    tunnel_health = pyqtSignal(bool)
+    server_health = pyqtSignal(bool, arguments=["healthy"])
+    tunnel_health = pyqtSignal(bool, arguments=["healthy"])
+    observed = pyqtSignal(object, arguments=["observation"])
 
     def __init__(self, host: str, port: int, metrics_port: int, health_path: str = "/health",
                  interval_ms: int = 2000, parent: QObject | None = None) -> None:
-        super().__init__(parent)
+        # PyQt's QObject stub narrows parent to Self; Qt accepts any QObject parent.
+        super().__init__(parent)  # type: ignore[arg-type]
+        # Loopback only, regardless of externally exposed bind address.
+        loopback = "[::1]" if host == "::1" else "127.0.0.1"
         path = health_path if health_path.startswith("/") else f"/{health_path}"
-        self._health_url = QUrl(f"http://{host}:{port}{path}")
+        if any(c in path for c in ("?", "#", "\\")) or path.startswith("//"):
+            path = "/health"
+        self._health_url = QUrl(f"http://{loopback}:{port}{path}")
         self._ready_url = QUrl(f"http://127.0.0.1:{metrics_port}/ready")
-
         self._nam = QNetworkAccessManager(self)
-        self._nam.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))  # localhost мимо системного прокси
-
+        self._nam.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
+        self._nam.setCookieJar(_NoCookies(self._nam))
         self._timer = QTimer(self)
         self._timer.setInterval(interval_ms)
         self._timer.timeout.connect(self.probe_now)
-
         self._active = False
-        self._server_reply: QNetworkReply | None = None
-        self._tunnel_reply: QNetworkReply | None = None
-        self.check_tunnel = False  # включает ServiceManager, когда туннель запущен
+        self._generation = 0
+        self._replies: dict[str, QNetworkReply] = {}
+        self._public_origin = ""
+        self._public_path = "/health"
+        self._auth_path = "/mcp"
+        self._next_public = 0.0
+        self.check_tunnel = False
 
     @property
     def health_path(self) -> str:
         return self._health_url.path()
 
+    def set_public_endpoint(self, resource_url: str, *, path_only: bool = False) -> None:
+        origin = canonical_public_origin(resource_url) if resource_url else ""
+        auth_path = urlsplit(resource_url).path if origin else "/mcp"
+        if not auth_path.startswith("/") or auth_path.startswith("//"):
+            origin = ""
+        public_path = auth_path if path_only else self.health_path
+        if (origin, public_path, auth_path) == (self._public_origin, self._public_path, self._auth_path):
+            return
+        # Invalidate before abort: even a synchronously delivered abort result is stale.
+        self._generation += 1
+        self._abort_replies()
+        self._public_origin, self._public_path, self._auth_path = origin, public_path, auth_path
+        self._next_public = 0.0
+
     def start(self) -> None:
         self._active = True
-        if not self._timer.isActive():
-            self._timer.start()
-            QTimer.singleShot(300, self.probe_now)  # первая проверка почти сразу
+        self._generation += 1
+        self._next_public = 0.0
+        self._timer.start()
+
+    def _abort_replies(self) -> None:
+        replies = list(self._replies.values())
+        self._replies.clear()
+        for reply in replies:
+            reply.abort()
 
     def stop(self) -> None:
-        # _active=False до abort(): отменённые запросы не должны слать ложное «упал».
         self._active = False
+        self._generation += 1
         self._timer.stop()
         self.check_tunnel = False
-        for reply in (self._server_reply, self._tunnel_reply):
-            if reply is not None:
-                reply.abort()
+        self._abort_replies()
 
     def probe_now(self) -> None:
         if not self._active:
             return
-        self._probe_server()
+        self._probe("local", self._health_url, PROBE_TIMEOUT_MS)
         if self.check_tunnel:
-            self._probe_tunnel()
+            self._probe("provider", self._ready_url, PROBE_TIMEOUT_MS)
+        if self._public_origin and time.monotonic() >= self._next_public:
+            self._next_public = time.monotonic() + 10.0
+            self._probe("public", QUrl(self._public_origin + self._public_path), PUBLIC_TIMEOUT_MS,
+                        protected=self._public_path == self._auth_path)
+            self._probe("auth", QUrl(self._public_origin + self._auth_path), PUBLIC_TIMEOUT_MS, protected=True)
 
-    # ------------------------------------------------------------------ server
-    def _probe_server(self) -> None:
-        if self._server_reply is not None:  # предыдущая проверка ещё идёт
+    def _probe(self, target: str, url: QUrl, timeout_ms: int, *, protected: bool = False) -> None:
+        if target in self._replies:
             return
-        reply = self._nam.get(self._request(self._health_url))
-        self._server_reply = reply
-
-        def on_finished() -> None:
-            status = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
-            self._server_reply = None
-            reply.deleteLater()
-            if self._active:
-                # A response code other than 200 is not a healthy backend.
-                self.server_health.emit(status == 200)
-
-        reply.finished.connect(on_finished)
-
-    # ------------------------------------------------------------------ tunnel
-    def _probe_tunnel(self) -> None:
-        if self._tunnel_reply is not None:
+        generation = self._generation
+        started = time.monotonic()
+        reply = self._nam.get(self._request(url, timeout_ms))
+        if reply is None:
             return
-        reply = self._nam.get(self._request(self._ready_url))
-        self._tunnel_reply = reply
+        self._replies[target] = reply
+        reply.setReadBufferSize(MAX_RESPONSE_BYTES + 1)
+        deadline = QTimer(reply)
+        deadline.setSingleShot(True)
+        reason = [""]
+        received = [0]
 
-        def on_finished() -> None:
+        def abort(why: str) -> None:
+            if not reply.isFinished():
+                reason[0] = why
+                reply.abort()
+
+        def read() -> None:
+            received[0] += len(bytes(reply.readAll()))
+            if received[0] > MAX_RESPONSE_BYTES:
+                abort("response_too_large")
+
+        def finished() -> None:
+            deadline.stop()
+            read()
+            if self._replies.get(target) is reply:
+                self._replies.pop(target, None)
             status = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
-            self._tunnel_reply = None
+            error = reply.error()
             reply.deleteLater()
-            if self._active:
-                self.tunnel_health.emit(status == 200)
+            if not self._active or generation != self._generation:
+                return
+            if reason[0]:
+                outcome = reason[0]
+            elif error == QNetworkReply.NetworkError.SslHandshakeFailedError:
+                outcome = "tls_error"
+            elif error == QNetworkReply.NetworkError.HostNotFoundError:
+                outcome = "dns_error"
+            elif error == QNetworkReply.NetworkError.TimeoutError:
+                outcome = "timeout"
+            elif status is not None and 300 <= int(status) < 400:
+                outcome = "redirect_refused"
+            elif protected and status == 401:
+                outcome = "healthy"  # the protected MCP entrypoint is reachable and still requires auth
+            elif status in (401, 403):
+                outcome = "auth_error"
+            elif status == 200 and not protected and error == QNetworkReply.NetworkError.NoError:
+                outcome = "healthy"
+            elif status is not None:
+                outcome = "auth_unverified" if protected and status == 200 else "http_error"
+            else:
+                outcome = "connect_error"
+            observation = HealthObservation(target, outcome, int(status) if status is not None else None,
+                                            (time.monotonic() - started) * 1000, time.monotonic(), generation)
+            self.observed.emit(observation)
+            if target == "local":
+                self.server_health.emit(observation.ok)
+            elif target == "provider":
+                self.tunnel_health.emit(observation.ok)
 
-        reply.finished.connect(on_finished)
+        reply.readyRead.connect(read)
+        reply.finished.connect(finished)
+        deadline.timeout.connect(lambda: abort("timeout"))
+        deadline.start(timeout_ms)  # includes DNS, connect, TLS, reads; transfer timeout alone is inactivity only
 
-    # ------------------------------------------------------------------ helpers
     @staticmethod
-    def _request(url: QUrl) -> QNetworkRequest:
+    def _request(url: QUrl, timeout_ms: int = PROBE_TIMEOUT_MS) -> QNetworkRequest:
         request = QNetworkRequest(url)
-        request.setTransferTimeout(PROBE_TIMEOUT_MS)
+        request.setTransferTimeout(timeout_ms)
+        request.setAttribute(QNetworkRequest.Attribute.RedirectPolicyAttribute,
+                             QNetworkRequest.RedirectPolicy.ManualRedirectPolicy)
+        request.setAttribute(QNetworkRequest.Attribute.AuthenticationReuseAttribute, QNetworkRequest.LoadControl.Manual)
         request.setRawHeader(b"User-Agent", HEALTH_USER_AGENT.encode())
+        request.setRawHeader(b"Accept", b"application/json")
         return request

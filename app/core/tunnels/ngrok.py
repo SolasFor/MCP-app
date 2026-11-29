@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import threading
+import time
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -40,35 +42,70 @@ def _candidate_ngrok_paths(configured: str = "") -> list[Path]:
     return out
 
 
-def fetch_ngrok_public_url(api_base: str = DEFAULT_NGROK_API_URL, timeout: float = 2.0) -> tuple[str, list[str]]:
-    """Query ngrok local JSON API (`/api/endpoints` v3, fallback `/api/tunnels`)."""
-    base = api_base.rstrip("/")
-    warnings: list[str] = []
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def fetch_ngrok_public_url(api_base: str = DEFAULT_NGROK_API_URL, timeout: float = 2.0, *,
+                           cancel_event: threading.Event | None = None, local_port: int | None = None) -> tuple[str, list[str]]:
+    """Bounded loopback API only; no proxies, redirects, or foreign upstream selection."""
+    from app.core.health import canonical_public_origin
+
+    try:
+        parts = urlsplit(api_base)
+        if (parts.scheme != "http" or parts.hostname not in ("127.0.0.1", "localhost")
+                or parts.username is not None or parts.password is not None or parts.query or parts.fragment
+                or parts.path not in ("", "/")):
+            return "", []
+        port = parts.port or 4040
+    except ValueError:
+        return "", []
+    base = f"http://127.0.0.1:{port}"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    deadline = time.monotonic() + timeout
     for path, key in (("/api/endpoints", "endpoints"), ("/api/tunnels", "tunnels")):
-        req = urllib.request.Request(f"{base}{path}", headers={"Accept": "application/json"})
+        if cancel_event is not None and cancel_event.is_set() or time.monotonic() >= deadline:
+            return "", []
+        req = urllib.request.Request(base + path, headers={"Accept": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
-                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+            with opener.open(req, timeout=max(0.05, min(0.5, deadline - time.monotonic()))) as resp:
+                body = bytearray()
+                while True:
+                    if cancel_event is not None and cancel_event.is_set() or time.monotonic() >= deadline:
+                        return "", []
+                    chunk = resp.read1(min(4096, 65537 - len(body)))
+                    if not chunk:
+                        break
+                    body.extend(chunk)
+                    if len(body) > 65536:
+                        return "", []
+                payload = json.loads(body)
         except (OSError, ValueError):
             continue
         entries = payload.get(key) if isinstance(payload, dict) else None
         if not isinstance(entries, list):
             continue
-        https_url = ""
         for item in entries:
             if not isinstance(item, dict):
                 continue
-            url = str(item.get("public_url") or item.get("url") or "").strip()
-            if url.startswith("https://"):
-                https_url = url.rstrip("/")
-                break
-        if https_url:
-            if ".ngrok-free." in https_url:
-                warnings.append(
-                    "ngrok free domains may return an HTTP browser warning interstitial on first request unless bypassed or using a paid/reserved domain."
-                )
-            return https_url, warnings
-    return "", warnings
+            if local_port is not None:
+                upstream = item.get("upstream") or item.get("config") or {}
+                if not isinstance(upstream, dict):
+                    continue
+                address = str(upstream.get("url") or upstream.get("addr") or "")
+                target = urlsplit(address if "://" in address else "http://" + address)
+                try:
+                    if target.hostname not in ("127.0.0.1", "localhost") or target.port != local_port:
+                        continue
+                except ValueError:
+                    continue
+            url = str(item.get("public_url") or item.get("url") or "")
+            origin = canonical_public_origin(url)
+            if origin:
+                warnings = ["ngrok free domains may show an interstitial"] if ".ngrok-free." in origin else []
+                return origin, warnings
+    return "", []
 
 
 def parse_ngrok_log_line(line: str) -> str | None:
@@ -213,9 +250,10 @@ class NgrokProvider(TunnelProvider):
             ready_hint=str(self._config.get("local_api_url") or DEFAULT_NGROK_API_URL),
         )
 
-    def poll_active_endpoint(self) -> tuple[str, list[str]]:
+    def poll_active_endpoint(self, *, cancel_event: threading.Event | None = None,
+                             local_port: int | None = None) -> tuple[str, list[str]]:
         api_url = str(self._config.get("local_api_url") or DEFAULT_NGROK_API_URL).strip()
-        return fetch_ngrok_public_url(api_url)
+        return fetch_ngrok_public_url(api_url, cancel_event=cancel_event, local_port=local_port)
 
     def status(
         self,

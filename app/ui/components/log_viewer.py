@@ -10,6 +10,7 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QButtonGroup,
     QFrame,
+    QBoxLayout,
     QFileDialog,
     QAbstractItemView,
     QHeaderView,
@@ -124,10 +125,11 @@ class LogViewerWidget(QWidget):
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(14)
+        root.setSpacing(12)
 
         # One compact toolbar with distinct filter and action groups.
         toolbar = QFrame()
+        self.toolbar = toolbar
         toolbar.setObjectName("ReferenceToolbar")
         toolbar_layout = QVBoxLayout(toolbar)
         toolbar_layout.setContentsMargins(0, 0, 0, 0)
@@ -286,9 +288,9 @@ class LogViewerWidget(QWidget):
         self.event_table.setWordWrap(False)
         self.event_table.setShowGrid(False)
         self.event_table.verticalHeader().hide()
-        self.event_table.verticalHeader().setDefaultSectionSize(39)
+        self.event_table.verticalHeader().setDefaultSectionSize(30)
         header = self.event_table.horizontalHeader()
-        header.setFixedHeight(37)
+        header.setFixedHeight(34)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
@@ -301,6 +303,7 @@ class LogViewerWidget(QWidget):
         table_layout.setContentsMargins(1, 1, 1, 1)
         table_layout.setSpacing(0)
         table_layout.addWidget(self.event_table, 1)
+        table_layout.addWidget(self.log_view, 1)
         # Match the reference table footer. Less frequent actions are preserved
         # in the source overflow menu, not another full-width toolbar.
         badges.removeWidget(self.count_badge)
@@ -313,15 +316,15 @@ class LogViewerWidget(QWidget):
         badges.setContentsMargins(11, 4, 11, 4)
         self.log_footer.setLayout(badges)
         table_layout.addWidget(self.log_footer)
-        root.addWidget(self.table_panel, 1)
-        root.addWidget(self.log_view, 1)
-        self.log_view.hide()
+        self.event_table.hide()
         self.text_mode = QPushButton()
         self.text_mode.setObjectName("LogAction")
         self.text_mode.setCheckable(True)
         self.text_mode.toggled.connect(self._toggle_text_mode)
-        actions.addWidget(self.text_mode)
-        self._overflow_actions = (self.open_folder_btn, self.copy_btn, self.load_more_btn, self.text_mode)
+        self.text_mode.setObjectName("ReferenceFilterButton")
+        self.text_mode.setFixedHeight(34)
+        top.addWidget(self.text_mode)
+        self._overflow_actions = (self.open_folder_btn, self.copy_btn, self.load_more_btn)
         for button in self._overflow_actions:
             actions.removeWidget(button)
             button.setParent(self)
@@ -334,6 +337,8 @@ class LogViewerWidget(QWidget):
 
         self.detail_title = QLabel()
         self.detail_title.setObjectName("SectionTitle")
+        self.detail_title.setWordWrap(True)
+        self.detail_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.detail_copy = QPushButton()
         self.detail_copy.setObjectName("LogAction")
         self.detail_copy.clicked.connect(
@@ -351,14 +356,23 @@ class LogViewerWidget(QWidget):
         self.detail_text = QPlainTextEdit()
         self.detail_text.setReadOnly(True)
         self.detail_text.setUndoRedoEnabled(False)
-        self.detail_text.setFixedHeight(48)
+        self.detail_text.setMinimumHeight(68)
+        self.detail_text.setMaximumHeight(180)
         self.detail_text.setObjectName("ReferenceLogDetail")
-        detail_layout.addWidget(self.detail_text)
+        detail_layout.addWidget(self.detail_text, 1)
         self.detail_note = QLabel()
         self.detail_note.setObjectName("Hint")
         self.detail_note.setWordWrap(True)
         detail_layout.addWidget(self.detail_note)
-        root.addWidget(detail_panel)
+        self.detail_panel = detail_panel
+        self.log_columns = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.log_columns.setSpacing(14)
+        self.log_columns.addWidget(self.table_panel, 65)
+        self.log_columns.addWidget(detail_panel, 35)
+        root.addLayout(self.log_columns)
+        root.addStretch(1)
+        self.text_mode.setChecked(True)
+        self._fit_log_columns()
         self.log_view.cursorPositionChanged.connect(self._sync_selected_line)
         self.log_view.textChanged.connect(self._sync_selected_line)
         self._sync_selected_line()
@@ -411,8 +425,26 @@ class LogViewerWidget(QWidget):
         menu.exec(self.more_sources.mapToGlobal(self.more_sources.rect().bottomLeft()))
         menu.deleteLater()
 
+    def _fit_log_columns(self) -> None:
+        compact = self.width() < 850
+        terminal = self.text_mode.isChecked()
+        side_by_side = terminal and self.width() >= 600
+        self.log_columns.setDirection(QBoxLayout.Direction.LeftToRight if side_by_side else QBoxLayout.Direction.TopToBottom)
+        available = max(130, self.height() - self.toolbar.sizeHint().height() - 24)
+        if side_by_side:
+            height = min(available, 235 if compact else 345)
+            self.table_panel.setFixedHeight(height)
+            self.detail_panel.setFixedHeight(height)
+        else:
+            detail_height = 126 if compact else 144
+            table_height = min(235 if compact else 345, max(100, available - detail_height - self.log_columns.spacing()))
+            self.table_panel.setFixedHeight(table_height)
+            self.detail_panel.setFixedHeight(detail_height)
+
     def resizeEvent(self, event) -> None:  # noqa: N802, ANN001
         super().resizeEvent(event)
+        if hasattr(self, "log_columns"):
+            self._fit_log_columns()
         if hasattr(self, "event_table"):
             width = self.event_table.viewport().width()
             for column, fraction in enumerate((.14, .12, .21)):
@@ -420,8 +452,10 @@ class LogViewerWidget(QWidget):
 
     def _toggle_text_mode(self, text_mode: bool) -> None:
         self.log_view.setVisible(text_mode)
-        self.table_panel.setVisible(not text_mode)
         self.event_table.setVisible(not text_mode)
+        if hasattr(self, "log_columns"):
+            self._fit_log_columns()
+        self.text_mode.setText(tr("logs.reference.table_mode" if text_mode else "logs.reference.text_mode"))
         if text_mode:
             self._sync_selected_line()
         else:
@@ -555,7 +589,7 @@ class LogViewerWidget(QWidget):
         self._sync_pause(self.auto_scroll_check.isChecked())
         for key, button in self.source_buttons.items():
             button.setText(tr(f"logs.reference.source.{key}"))
-        self.text_mode.setText(tr("logs.reference.text_mode"))
+        self.text_mode.setText(tr("logs.reference.table_mode" if self.text_mode.isChecked() else "logs.reference.text_mode"))
         self.event_model.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, 3)
         self.detail_copy.setText(tr("common.copy"))
         self.detail_text.setPlaceholderText(tr("logs.select_event"))

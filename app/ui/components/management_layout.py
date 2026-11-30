@@ -239,13 +239,18 @@ class ManagementTabs(QTabWidget):
         super().__init__(parent)
         self._translation_keys: list[str] = []
         self._section_headers: list[tuple[SectionHeader | None, bool]] = []
-        self.setUsesScrollButtons(True)
+        self.setUsesScrollButtons(False)
+        self.setElideMode(Qt.TextElideMode.ElideRight)
+        self.tabBar().setExpanding(False)
+        self.tabBar().setDocumentMode(True)
+        self.tabBar().setDrawBase(False)
 
     def insert_section(self, index: int, pane: QWidget, title_key: str, header: SectionHeader | None = None, *, controls: bool = False) -> None:
         self._translation_keys.insert(index, title_key)
         self._section_headers.insert(index, (header, controls))
         self._hide_duplicate_header(header, controls)
-        self.insertTab(index, pane, tr(title_key))
+        self.insertTab(index, pane, self._tab_label(title_key))
+        self.setTabToolTip(index, tr(title_key))
 
     def add_section(
         self,
@@ -258,7 +263,20 @@ class ManagementTabs(QTabWidget):
         self._section_headers.append((header, controls))
         self._hide_duplicate_header(header, controls)
         self._translation_keys.append(title_key)
-        self.addTab(pane, tr(title_key))
+        index = self.addTab(pane, self._tab_label(title_key))
+        self.setTabToolTip(index, tr(title_key))
+
+    @staticmethod
+    def _tab_label(key: str) -> str:
+        short = {
+            "extensions.installed.title": "reference.tab.installed",
+            "extensions.catalog.title": "reference.tab.catalog",
+            "extensions.details.ui": "reference.tab.ui",
+            "extensions.details.logs": "reference.tab.logs",
+            "workspaces.details.server_logs_title": "reference.tab.logs",
+            "workspaces.details.server_info_title": "reference.tab.health",
+        }
+        return tr(short.get(key, key))
 
     @staticmethod
     def _hide_duplicate_header(header: SectionHeader | None, controls: bool) -> None:
@@ -271,7 +289,8 @@ class ManagementTabs(QTabWidget):
 
     def retranslate(self) -> None:
         for index, key in enumerate(self._translation_keys):
-            self.setTabText(index, tr(key))
+            self.setTabText(index, self._tab_label(key))
+            self.setTabToolTip(index, tr(key))
             self._hide_duplicate_header(*self._section_headers[index])
 
 
@@ -410,6 +429,7 @@ class SelectionSummary(QWidget):
         row.addWidget(self.menu_button)
         root.addLayout(row)
         self.field_panel = QWidget()
+        self.field_panel.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.field_layout = QVBoxLayout(self.field_panel)
         self.field_layout.setContentsMargins(0, 0, 0, 0)
         self.field_layout.setSpacing(0)
@@ -425,6 +445,8 @@ class SelectionSummary(QWidget):
             key = QLabel()
             key.setObjectName("Hint")
             key.setTextFormat(Qt.TextFormat.PlainText)
+            key.setWordWrap(True)
+            key.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             val = QLabel()
             val.setObjectName("ReferenceValue")
             val.setTextFormat(Qt.TextFormat.PlainText)
@@ -445,12 +467,14 @@ class SelectionSummary(QWidget):
         self.extra_text = QLabel()
         self.extra_text.setObjectName("ReferenceDetailCode" if icon in ("tasks", "workspaces") else "ReferenceDetailText")
         self.extra_text.setWordWrap(True)
+        self.extra_text.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.extra_text.setTextFormat(Qt.TextFormat.PlainText)
         self.extra_note = QLabel()
         self.extra_note.setObjectName("ReferenceCallout")
         self.extra_note.setWordWrap(True)
+        self.extra_note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.extra_note.setTextFormat(Qt.TextFormat.PlainText)
-        extra.addSpacing(14)
+        extra.addSpacing(6)
         extra.addWidget(self.extra_heading)
         extra.addWidget(self.extra_text)
         extra.addSpacing(4)
@@ -686,10 +710,11 @@ def selection_inspector(summary: SelectionSummary, detail: QWidget, *,
         overview = QScrollArea()
         overview.setObjectName("ReferenceOverview")
         overview.setWidgetResizable(True)
+        overview.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         overview.setFrameShape(QFrame.Shape.NoFrame)
         content = QWidget()
         content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(0, 12, 0, 0)
+        content_layout.setContentsMargins(0, 8, 0, 0)
         content_layout.addWidget(summary.field_panel)
         content_layout.addStretch(1)
         overview.setWidget(content)

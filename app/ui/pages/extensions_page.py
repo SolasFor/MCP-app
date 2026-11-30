@@ -250,6 +250,14 @@ class ExtensionsPage(PageScaffold):
         logs_col.addWidget(self.logs_view, 1)
 
         self.collection_tabs.currentChanged.connect(self._sync_catalog_action)
+        self.reference_tools = QPlainTextEdit()
+        self.reference_tools.setObjectName("ConsoleLog")
+        self.reference_tools.setReadOnly(True)
+        self.reference_permissions = QPlainTextEdit()
+        self.reference_permissions.setObjectName("ConsoleLog")
+        self.reference_permissions.setReadOnly(True)
+        self.detail_tabs.add_section(self.reference_tools, "reference.tab.tools")
+        self.detail_tabs.add_section(self.reference_permissions, "management.reference.permissions")
         self.detail_tabs.add_section(ui_panel, "extensions.details.ui", self._ui_hdr)
         self.detail_tabs.add_section(logs_panel, "extensions.details.logs", self._logs_hdr)
         self.selection_summary = SelectionSummary(self.installed_table, 1, (2, 3, 4, 5), (1, 3, 6), icon="extensions")
@@ -430,11 +438,26 @@ class ExtensionsPage(PageScaffold):
 
     def _refresh_details(self) -> None:
         item = self._selected_installed()
+        self.reference_tools.clear()
+        self.reference_permissions.clear()
         if not item:
             self.ui_preview.setPlainText("—")
             self.logs_view.setPlainText("")
             return
         ext_id = item["id"]
+        approved = set(item.get("approved_tools") or [])
+        granted = set(item.get("granted_permissions") or [])
+        requested = set(item.get("requested_permissions") or [])
+        tools = []
+        for tool in item.get("tools") or []:
+            name = str(tool.get("name") or "")
+            if name:
+                tools.append(f"{name}  ·  {tr('reference.extension.approved' if name in approved else 'reference.extension.not_approved')}")
+        self.reference_tools.setPlainText(chr(10).join(tools) or tr("reference.extension.no_tools"))
+        permissions = [f"{name}  ·  {tr('reference.extension.granted' if name in granted else 'reference.extension.not_granted')}" for name in sorted(requested | granted)]
+        permissions.append("")
+        permissions.append(tr("reference.extension.policy_note"))
+        self.reference_permissions.setPlainText(chr(10).join(permissions))
         try:
             ui = self.manager.get_ui(ext_id)
             self.ui_preview.setPlainText(json.dumps(ui, indent=2, ensure_ascii=False))

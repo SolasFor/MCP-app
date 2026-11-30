@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from PyQt6.QtCore import QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QAction, QGuiApplication, QResizeEvent
+from PyQt6.QtGui import QAction, QGuiApplication, QKeyEvent, QMouseEvent, QResizeEvent
 from PyQt6.QtWidgets import (
     QBoxLayout,
     QFrame,
@@ -49,6 +49,41 @@ _PROVIDER_SPEC = (
     (PROVIDER_NGROK, "ngrok"),
     (PROVIDER_TAILSCALE, "tailscale"),
 )
+
+
+class ProviderChoiceRow(QFrame):
+    """Select exactly one provider through the existing confirmation handler."""
+
+    selected = pyqtSignal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("ProviderRow")
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.setProperty("selected", False)
+
+    def mouseReleaseEvent(self, event: QMouseEvent | None) -> None:  # noqa: N802
+        if event is not None and event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            if not self.property("selected"):
+                self.selected.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent | None) -> None:  # noqa: N802
+        if event is not None and event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if not self.property("selected"):
+                self.selected.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def set_selected(self, selected: bool) -> None:
+        if bool(self.property("selected")) != selected:
+            self.setProperty("selected", selected)
+            self.style().unpolish(self)
+            self.style().polish(self)
 
 
 class ConnectionsPage(PageScaffold):
@@ -155,18 +190,19 @@ class ConnectionsPage(PageScaffold):
         list_col.setContentsMargins(0, 2, 0, 0)
         list_col.setSpacing(0)
         self._providers_layout = list_col
-        self._provider_widgets: dict[str, QFrame] = {}
+        self._provider_widgets: dict[str, ProviderChoiceRow] = {}
         self._provider_descriptions: dict[str, QLabel] = {}
         for pid, key in _PROVIDER_SPEC:
-            row_w = QFrame()
-            row_w.setObjectName("ProviderRow")
+            row_w = ProviderChoiceRow()
+            row_w.selected.connect(lambda p=pid: self.provider_selected.emit(p))
             row_w.setMinimumHeight(58)
             row = QHBoxLayout(row_w)
-            row.setContentsMargins(0, 8, 0, 8)
+            row.setContentsMargins(7, 7, 7, 7)
             row.setSpacing(11)
 
             name = QLabel()
             name.setObjectName("ProviderName")
+            name.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             active_badge = Badge("", variant="ok")
             active_badge.setObjectName("Hint")
@@ -210,6 +246,7 @@ class ConnectionsPage(PageScaffold):
             labels.addWidget(name)
             desc = QLabel()
             desc.setObjectName("Hint")
+            desc.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             desc.setWordWrap(True)
             self._provider_descriptions[pid] = desc
             labels.addWidget(desc)
@@ -419,6 +456,7 @@ class ConnectionsPage(PageScaffold):
                 active_badge.set_variant("neutral")
             select_btn.setChecked(is_active)
             select_btn.setEnabled(not is_active)
+            self._provider_widgets[pid].set_selected(is_active)
 
     def refresh_recovery(self, snapshot: dict) -> None:
         self._snapshot = snapshot
@@ -538,6 +576,7 @@ class ConnectionsPage(PageScaffold):
             active_badge.setText(tr("conn.badge.active"))
             select_btn.setToolTip(tr("conn.btn.select") + ": " + text)
             select_btn.setAccessibleName(tr("conn.btn.select") + ": " + text)
+            self._provider_widgets[_pid].setAccessibleName(tr("conn.btn.select") + ": " + text)
             menu_btn.setToolTip(tr("conn.btn.more"))
             menu_btn.setAccessibleName(f"{text}: {tr('conn.btn.more')}")
             configure, diagnose, _, guide = menu.actions()

@@ -420,6 +420,8 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         self.assertEqual(viewer.event_model.rowCount(), 2)
         self.assertEqual(viewer.event_model.data(viewer.event_model.index(0, 3)), "first [REDACTED]")
         self.assertEqual(viewer.event_model.data(viewer.event_model.index(1, 1)), "ERROR")
+        self.assertTrue(viewer.text_mode.isChecked())
+        viewer.text_mode.setChecked(False)
         viewer.event_table.selectRow(0)
         self.assertIn("first [REDACTED]", viewer.detail_text.toPlainText())
         viewer.search_edit.setText("second")
@@ -577,6 +579,66 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         w._refresh_mode()
         self.assertEqual(w.home_page.local_addr_lbl.text(), tr("conn.provider.none"))
         self.assertEqual(w.connections_page.endpoint.text(), "")
+
+    def test_reference_tabs_provider_rows_and_compact_logs(self) -> None:
+        from PyQt6.QtCore import QPoint, Qt
+        from PyQt6.QtTest import QSignalSpy, QTest
+        from PyQt6.QtWidgets import QToolButton
+        from app.config import PROVIDER_CF_NAMED, PROVIDER_CF_QUICK
+        from app.ui.components.management_layout import ManagementTabs
+
+        w = self.window
+        w.show()
+        for width, height in ((800, 540), (1366, 768)):
+            w.resize(width, height)
+            for lang in (LANG_RU, LANG_EN):
+                w.set_language(lang)
+                for pid in ("clients", "devices", "workspaces", "gateway", "extensions", "tasks", "security"):
+                    w.show_page(pid)
+                    self.app.processEvents()
+                    for tabs in w._pages_by_id[pid].findChildren(ManagementTabs):
+                        bar = tabs.tabBar()
+                        if not bar.isVisible():
+                            continue
+                        self.assertFalse(tabs.usesScrollButtons())
+                        self.assertFalse(any(b.isVisible() for b in bar.findChildren(QToolButton)))
+                        for idx in range(tabs.count()):
+                            rect = bar.tabRect(idx)
+                            self.assertGreater(rect.width(), 0)
+                            self.assertLess(rect.right(), bar.width(), (pid, lang, idx))
+                            self.assertTrue(tabs.tabToolTip(idx))
+                w.show_page("logs")
+                viewer = w.logs_page.viewer
+                for terminal in (True, False):
+                    viewer.text_mode.setChecked(terminal)
+                    self.app.processEvents()
+                    a = viewer.table_panel.geometry()
+                    b = viewer.detail_panel.geometry()
+                    self.assertFalse(a.intersects(b), (width, height, terminal, a, b))
+                    self.assertLessEqual(max(a.bottom(), b.bottom()), viewer.height())
+                    self.assertEqual(viewer.log_view.isHidden(), not terminal)
+                    self.assertEqual(viewer.event_table.isHidden(), terminal)
+                    self.assertTrue(viewer.auto_scroll_check.isVisible())
+        w.show_page("connections")
+        page = w.connections_page
+        # Isolate the UI signal from the production provider-switch handler.
+        page.provider_selected.disconnect(w._on_provider_selected)
+        spy = QSignalSpy(page.provider_selected)
+        page.refresh_providers(active_provider=PROVIDER_CF_NAMED)
+        self.app.processEvents()
+        active = page._provider_widgets[PROVIDER_CF_NAMED]
+        target = page._provider_widgets[PROVIDER_CF_QUICK]
+        self.assertTrue(active.property("selected"))
+        self.assertFalse(target.property("selected"))
+        QTest.mouseClick(active, Qt.MouseButton.LeftButton, pos=QPoint(40, 15))
+        self.assertEqual(len(spy), 0)
+        QTest.mouseClick(target, Qt.MouseButton.LeftButton, pos=QPoint(40, 15))
+        self.assertEqual(spy[0][0], PROVIDER_CF_QUICK)
+        QTest.keyClick(target, Qt.Key.Key_Space)
+        self.assertEqual(len(spy), 2)
+        self.assertTrue(active.property("selected"))
+        self.assertFalse(target.property("selected"))
+        self.assertEqual(self.manager.active_provider, self.settings.active_provider)
 
     def test_themes_i18n_responsive_sizes_and_no_nested_cards(self) -> None:
         self.window.show()

@@ -685,8 +685,8 @@ class WorkspacesPage(PageScaffold):
         self.table.set_row_menu_provider(self._build_row_menu)
         table_lay.addWidget(self.table, 1)
         self.empty_state = EmptyState("workspaces")
-        self.collection_tabs.addTab(
-            management_list(self.table_card, self.empty_state), tr("workspaces.tab.projects")
+        self.collection_tabs.add_section(
+            management_list(self.table_card, self.empty_state), "workspaces.tab.projects"
         )
 
         self.unlinked_table_card = QWidget()
@@ -699,9 +699,9 @@ class WorkspacesPage(PageScaffold):
         self.unlinked_table.set_row_menu_provider(self._build_unlinked_server_menu)
         unlinked_lay.addWidget(self.unlinked_table, 1)
         self.unlinked_empty_state = EmptyState("servers")
-        self.collection_tabs.addTab(
+        self.collection_tabs.add_section(
             management_list(self.unlinked_table_card, self.unlinked_empty_state),
-            tr("workspaces.tab.unlinked"),
+            "workspaces.tab.unlinked",
         )
         return self.collection_tabs
 
@@ -1780,8 +1780,7 @@ class WorkspacesPage(PageScaffold):
         self.ws_tpl_server_btn.setText(tr("workspaces.btn.template_server"))
         self.ws_link_server_btn.setText(tr("workspaces.btn.link_server"))
 
-        self.collection_tabs.setTabText(0, tr("workspaces.tab.projects"))
-        self.collection_tabs.setTabText(1, tr("workspaces.tab.unlinked"))
+        self.collection_tabs.retranslate()
         self.table.setHorizontalHeaderLabels(
             [
                 tr("workspaces.col.name"),

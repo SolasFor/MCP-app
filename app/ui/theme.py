@@ -363,7 +363,7 @@ QLabel#ReferenceDetailText { font-size: 11.5px; color: $TEXT_MUTED; }
 QLabel#ReferenceDetailCode { background: $INPUT; border: 1px solid $HAIRLINE; border-radius: 6px; padding: 12px; font-family: Consolas; font-size: 11.5px; color: $TEXT_MUTED; min-height: 70px; }
 QLabel#ReferenceCallout { font-size: 11px; color: $TEXT_MUTED; border: 1px solid $BORDER; border-left: 3px solid $WARN; border-radius: 5px; padding: 10px 12px; }
 QLabel#ReferenceRecordCount { font-size: 11px; color: $TEXT_MUTED; padding: 0 2px; }
-QFrame#ReferenceInspector QTabBar::tab { padding: 8px 0; margin-right: 18px; font-size: 12px; font-weight: 400; }
+QFrame#ReferenceInspector QTabBar::tab { padding: 8px 4px; margin-right: 8px; font-size: 12px; font-weight: 400; min-width: 0; }
 QFrame#ReferenceInspector QTabBar::tab:selected { font-weight: 600; }
 QScrollArea#ReferenceOverview, QScrollArea#ReferenceOverview > QWidget, QScrollArea#ReferenceOverview > QWidget > QWidget { background: $SURFACE; border: none; }
 QTableWidget[referenceCompact="true"] QHeaderView::section { background: $INPUT; font-weight: 400; }
@@ -433,7 +433,10 @@ QFrame#LogToolbar {
     border: 1px solid $HAIRLINE;
     border-radius: 8px;
 }
-QFrame#ProviderRow { background: transparent; border: none; border-bottom: 1px solid $HAIRLINE; }
+QFrame#ProviderRow { background: transparent; border: 1px solid transparent; border-bottom: 1px solid $HAIRLINE; border-radius: 5px; }
+QFrame#ProviderRow:hover { background: $CONTROL; }
+QFrame#ProviderRow[selected="true"] { background: $ACTIVE; border: 1px solid $BORDER; }
+QFrame#ProviderRow:focus { border: 1px solid $TEXT_MUTED; }
 QLabel#ProviderName { color: $TEXT_STRONG; font-size: 13px; font-weight: 600; }
 QLabel#ReferenceCallout { border: 1px solid $BORDER; border-left: 3px solid $WARN; border-radius: 5px; padding: 10px 12px; color: $TEXT_MUTED; font-size: 12px; }
 QLabel#ProviderStatus { background: transparent; border: none; color: $OK; font-size: 11px; padding: 0; }
@@ -694,6 +697,10 @@ QPushButton#Ghost:disabled {
     background: transparent;
 }
 
+QPushButton#SidebarCollapse { background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 0; min-height: 0; min-width: 0; }
+QPushButton#SidebarCollapse:hover { background: $CONTROL; border-color: $HAIRLINE; }
+QPushButton#SidebarCollapse:pressed { background: $CONTROL_PRESSED; }
+QPushButton#SidebarCollapse:focus { border-color: $TEXT_MUTED; }
 QPushButton#IconBtn {
     background: transparent;
     border: 1px solid transparent;
@@ -951,7 +958,7 @@ QSplitter::handle:hover {
 
 /* ---------- tables & lists ---------- */
 QTabWidget#ReferenceLogTabs::pane, QTabWidget#ReferenceHiddenCollectionTabs::pane { border: none; padding: 0; margin: 0; }
-QTabWidget#ReferenceCollectionTabs QTabBar::tab { padding: 10px 0; margin-right: 18px; font-size: 12px; font-weight: 400; }
+QTabWidget#ReferenceCollectionTabs QTabBar::tab { padding: 10px 3px; margin-right: 8px; font-size: 12px; font-weight: 400; min-width: 0; }
 QTabWidget#ReferenceCollectionTabs QTabBar::tab:selected { font-weight: 600; }
 QFrame#ReferenceLogPanel { background: $SURFACE; border: 1px solid $BORDER; border-radius: 8px; }
 QWidget#ReferenceLogFooter { background: $INPUT; border-top: 1px solid $HAIRLINE; border-bottom-left-radius: 7px; border-bottom-right-radius: 7px; }

@@ -118,6 +118,8 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
             (
                 w.extensions_page,
                 (
+                    (w.extensions_page.reference_tools, "reference.tab.tools"),
+                    (w.extensions_page.reference_permissions, "management.reference.permissions"),
                     (w.extensions_page.ui_preview, "extensions.details.ui"),
                     (w.extensions_page.logs_view, "extensions.details.logs"),
                 ),
@@ -151,9 +153,9 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
                 self.assertTrue(host.isAncestorOf(page.selection_summary))
                 w._stack.setCurrentWidget(page)
                 for widget, key in tab_specs:
-                    index = next(i for i in range(tabs.count()) if tabs.tabText(i) == tr(key))
-                    self.assertEqual(tabs.tabText(index), tr(key))
-                    self.assertTrue(tabs.widget(index).isAncestorOf(widget))
+                    index = next(i for i in range(tabs.count()) if tabs.tabToolTip(i) == tr(key))
+                    self.assertEqual(tabs.tabText(index), tabs._tab_label(key))
+                    self.assertTrue(tabs.widget(index) is widget or tabs.widget(index).isAncestorOf(widget))
                     tabs.setCurrentIndex(index)
                     self.app.processEvents()
                     self.assertGreater(tabs.currentWidget().width(), 0)
@@ -173,7 +175,8 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
                 "workspaces.details.server_info_title",
             )
             for idx, key in enumerate(ws_keys):
-                self.assertEqual(ws.detail_tabs.tabText(idx), tr(key))
+                self.assertEqual(ws.detail_tabs.tabText(idx), ws.detail_tabs._tab_label(key))
+                self.assertEqual(ws.detail_tabs.tabToolTip(idx), tr(key))
             self.assertTrue(ws.search_edit.isClearButtonEnabled())
             self.assertTrue(ws.logs_header.title_label.isHidden())
             self.assertTrue(w.tasks_page.logs_header.title_label.isHidden())

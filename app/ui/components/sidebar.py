@@ -80,9 +80,9 @@ class Sidebar(QFrame):
         brand.addStretch(1)
 
         self._collapse_btn = QPushButton("")
-        self._collapse_btn.setObjectName("IconBtn")
-        self._collapse_btn.setFixedSize(24, 24)
-        self._collapse_btn.setIconSize(QSize(14, 14))
+        self._collapse_btn.setObjectName("SidebarCollapse")
+        self._collapse_btn.setFixedSize(30, 24)
+        self._collapse_btn.setIconSize(QSize(17, 17))
         self._collapse_btn.clicked.connect(lambda: self.set_collapsed(not self._collapsed, emit=True))
         brand.addWidget(self._collapse_btn)
         root.addLayout(brand)
@@ -168,7 +168,8 @@ class Sidebar(QFrame):
         self.setFixedWidth(self.COLLAPSED_WIDTH if collapsed else self.EXPANDED_WIDTH)
         self.layout().setContentsMargins(*( (5, 8, 5, 8) if collapsed else (9, 12, 9, 8)))
         self._brand_layout.setContentsMargins(*( (0, 3, 0, 9) if collapsed else (7, 7, 2, 13)))
-        self._brand_layout.setAlignment(self._collapse_btn, Qt.AlignmentFlag.AlignCenter if collapsed else Qt.AlignmentFlag(0))
+        self._brand_layout.setAlignment(self._collapse_btn, Qt.AlignmentFlag.AlignCenter if collapsed else Qt.AlignmentFlag.AlignVCenter)
+        self._collapse_btn.setFixedWidth(34 if collapsed else 26)
         self._brand_layout.setStretch(2, 0 if collapsed else 1)
         self._nav_layout.setContentsMargins(0, 2, 0, 0 if collapsed else 2)
         self._chip.layout().setContentsMargins(*( (0, 9, 0, 0) if collapsed else (7, 12, 4, 2)))
@@ -218,6 +219,6 @@ class Sidebar(QFrame):
             btn.setToolTip(f"{title} ({spec.shortcut})" if spec.shortcut else title)
 
     def apply_theme(self) -> None:
-        self._collapse_btn.setIcon(icons.vector_icon("sidebar", theme.TEXT_MUTED, 14))
+        self._collapse_btn.setIcon(icons.vector_icon("sidebar", theme.TEXT_MUTED, 17))
         for btn in self._buttons.values():
             btn.refresh_theme()

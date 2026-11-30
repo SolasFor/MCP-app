@@ -97,3 +97,5 @@ Owner approved GPL-3.0-only, merge of PR #47/#48 after green CI, and public v1.2
 2026-11-30: PR #49 merged e6d0525 after 4/4 checks; technical distribution review is recorded in docs/releases/v1.2.0-compliance.md. Authorized v1.2.0 publication only via successful gated Build workflow. N08 remains TODO, no unsigned auto-install.
 
 2026-11-30: owner authorized v1.2.1 updater status hotfix and release only after green CI and technical compliance review. Keep production trust and rollback requirements unchanged; release metadata is informational and cannot authorize staging. N08 remains TODO. No Croli.
+
+2026-11-30: PR #50 merged cac0daf after all four checks; v1.2.1 technical distribution review VERIFIED. Publish only via gated release workflow. N08 remains TODO; no unsigned auto-install.

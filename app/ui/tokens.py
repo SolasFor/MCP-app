@@ -30,7 +30,7 @@ WINDOW_MIN_H = 540
 
 SIDEBAR_WIDTH = 184
 SIDEBAR_COLLAPSED_WIDTH = 52
-NAV_ITEM_HEIGHT = 32
+NAV_ITEM_HEIGHT = 34
 CONTROL_HEIGHT = 32
 SETTING_ROW_HEIGHT = 38
 TABLE_ROW_HEIGHT = 34
@@ -112,7 +112,7 @@ DARK_TOKENS = ThemeTokens(
     btn_emphasis_border="#4C5058",
     btn_emphasis_text="#F0F0F2",
     link="#69B78B",
-    ok="#69B78B",
+    ok="#7FC5A1",
     ok_soft_bg="#1B2B22",
     ok_soft_border="#2D4D3B",
     warn="#D9A65C",

@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from PyQt6.QtCore import QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QAction, QGuiApplication, QResizeEvent
+from PyQt6.QtGui import QAction, QGuiApplication, QKeyEvent, QMouseEvent, QResizeEvent
 from PyQt6.QtWidgets import (
     QBoxLayout,
     QFrame,
@@ -23,10 +23,11 @@ from app.config import (
     PROVIDER_CF_NAMED,
     PROVIDER_CF_QUICK,
     PROVIDER_NGROK,
+    PROVIDER_LOCAL,
     PROVIDER_TAILSCALE,
 )
 from app.ui import icons, theme
-from app.ui.components.cards import Badge, Divider, ErrorBanner, FlowLayout, Section
+from app.ui.components.cards import Badge, Divider, ErrorBanner, FlowLayout, Section, SettingRow
 from app.ui.components.toggle_switch import ToggleSwitch
 from app.ui.i18n import tr
 from app.ui.pages.base import PageScaffold
@@ -50,6 +51,41 @@ _PROVIDER_SPEC = (
 )
 
 
+class ProviderChoiceRow(QFrame):
+    """Select exactly one provider through the existing confirmation handler."""
+
+    selected = pyqtSignal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("ProviderRow")
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.setProperty("selected", False)
+
+    def mouseReleaseEvent(self, event: QMouseEvent | None) -> None:  # noqa: N802
+        if event is not None and event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            if not self.property("selected"):
+                self.selected.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent | None) -> None:  # noqa: N802
+        if event is not None and event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if not self.property("selected"):
+                self.selected.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def set_selected(self, selected: bool) -> None:
+        if bool(self.property("selected")) != selected:
+            self.setProperty("selected", selected)
+            self.style().unpolish(self)
+            self.style().polish(self)
+
+
 class ConnectionsPage(PageScaffold):
     """Transport provider selector/diagnostics, owner Bearer token editor, and proxy settings."""
 
@@ -65,21 +101,19 @@ class ConnectionsPage(PageScaffold):
     recovery_toggled = pyqtSignal(bool)
     retry_requested = pyqtSignal()
     stop_requested = pyqtSignal()
+    diagnostics_requested = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(scroll=True, parent=parent)
         self._migration_source = ""
         # The complete connection form lives in a single, softly outlined surface.
         outer_content = self.content
-        header_item = outer_content.takeAt(0)
         self.connection_panel = QFrame()
         self.connection_panel.setObjectName("ConnectionPanel")
         self.content = QVBoxLayout(self.connection_panel)
-        self.canvas_layout.setContentsMargins(12, 0, 12, 0)
-        self.content.setContentsMargins(6, 12, 6, 12)
-        self.content.setSpacing(14)
-        if header_item is not None:
-            self.content.addItem(header_item)
+        self.canvas_layout.setContentsMargins(24, 0, 24, 0)
+        self.content.setContentsMargins(0, 0, 0, 0)
+        self.content.setSpacing(18)
         outer_content.addWidget(self.connection_panel)
         outer_content.addStretch(1)
 
@@ -90,6 +124,12 @@ class ConnectionsPage(PageScaffold):
         self.migration_banner.hide()
         self.content.addWidget(self.migration_banner)
 
+        self.diagnostics_button = _button("", "ManagementAction")
+        self.diagnostics_button.clicked.connect(self.diagnostics_requested.emit)
+        self.header_actions.addWidget(self.diagnostics_button)
+        self.header_stop = _button("", "Danger")
+        self.header_stop.clicked.connect(self.stop_requested.emit)
+        self.header_actions.addWidget(self.header_stop)
         self._snapshot: dict = {}
         self.active_section = Section(spacing=6)
         self.active_title = self.active_section.header
@@ -105,7 +145,27 @@ class ConnectionsPage(PageScaffold):
         self.copy_endpoint.clicked.connect(lambda: self.copy_requested.emit("url", self.copy_endpoint))
         endpoint_row.addWidget(self.endpoint, 1)
         endpoint_row.addWidget(self.copy_endpoint)
+        self.endpoint_label = QLabel()
+        self.endpoint_label.setObjectName("Hint")
+        self.active_section.body.addWidget(self.endpoint_label)
         self.active_section.body.addLayout(endpoint_row)
+        self.connection_fields: dict[str, tuple[QLabel, QLabel]] = {}
+        for field in ("local", "tunnel", "public", "auth", "latency"):
+            row = QWidget()
+            row.setObjectName("ReferenceKV")
+            row.setMinimumHeight(38)
+            layout = QHBoxLayout(row)
+            layout.setContentsMargins(0, 7, 0, 7)
+            key, val = QLabel(), QLabel()
+            key.setObjectName("Hint")
+            val.setObjectName("ReferenceValue")
+            val.setTextFormat(Qt.TextFormat.PlainText)
+            val.setWordWrap(True)
+            val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            layout.addWidget(key, 2)
+            layout.addWidget(val, 3)
+            self.active_section.body.addWidget(row)
+            self.connection_fields[field] = key, val
         self.measurements = QLabel()
         self.measurements.setObjectName("Hint")
         self.measurements.setWordWrap(True)
@@ -128,19 +188,21 @@ class ConnectionsPage(PageScaffold):
         ] = {}
         list_col = QVBoxLayout()
         list_col.setContentsMargins(0, 2, 0, 0)
-        list_col.setSpacing(8)
+        list_col.setSpacing(0)
         self._providers_layout = list_col
-        self._provider_widgets: dict[str, QFrame] = {}
+        self._provider_widgets: dict[str, ProviderChoiceRow] = {}
+        self._provider_descriptions: dict[str, QLabel] = {}
         for pid, key in _PROVIDER_SPEC:
-            row_w = QFrame()
-            row_w.setObjectName("ProviderRow")
-            row_w.setMinimumHeight(38)
+            row_w = ProviderChoiceRow()
+            row_w.selected.connect(lambda p=pid: self.provider_selected.emit(p))
+            row_w.setMinimumHeight(58)
             row = QHBoxLayout(row_w)
-            row.setContentsMargins(7, 4, 5, 4)
-            row.setSpacing(8)
+            row.setContentsMargins(7, 7, 7, 7)
+            row.setSpacing(11)
 
             name = QLabel()
             name.setObjectName("ProviderName")
+            name.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             active_badge = Badge("", variant="ok")
             active_badge.setObjectName("Hint")
@@ -153,8 +215,8 @@ class ConnectionsPage(PageScaffold):
             badge_layout.addWidget(active_badge)
 
             select_btn = _button("", "ProviderSelect")
-            select_btn.setMinimumWidth(58)
-            select_btn.setFixedHeight(25)
+            select_btn.setCheckable(True)
+            select_btn.setFixedSize(15, 15)
             select_btn.clicked.connect(lambda _c=False, p=pid: self.provider_selected.emit(p))
             menu_btn = _button("", "ProviderMenu")
             menu_btn.setFixedSize(24, 25)
@@ -178,14 +240,32 @@ class ConnectionsPage(PageScaffold):
                 lambda pos, w=row_w, m=menu: m.popup(w.mapToGlobal(pos))
             )
 
-            row.addWidget(name, 1)
-            row.addWidget(badge_slot, 0)
             row.addWidget(select_btn, 0)
+            labels = QVBoxLayout()
+            labels.setSpacing(1)
+            labels.addWidget(name)
+            desc = QLabel()
+            desc.setObjectName("Hint")
+            desc.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            desc.setWordWrap(True)
+            self._provider_descriptions[pid] = desc
+            labels.addWidget(desc)
+            row.addLayout(labels, 1)
+            # The selection radio is the visible status; retain the state label for accessibility.
+            badge_slot.setParent(row_w)
+            badge_slot.hide()
             row.addWidget(menu_btn, 0)
             list_col.addWidget(row_w)
             self._provider_widgets[pid] = row_w
             self.provider_rows[pid] = (key, name, active_badge, select_btn, menu_btn, menu)
+        # Reference order is Named, Quick, ngrok, Tailscale (the selected entry never moves).
+        list_col.removeWidget(self._provider_widgets[PROVIDER_CF_NAMED])
+        list_col.insertWidget(0, self._provider_widgets[PROVIDER_CF_NAMED])
         self.providers_section.body.addLayout(list_col)
+        self.provider_note = QLabel()
+        self.provider_note.setObjectName("ReferenceCallout")
+        self.provider_note.setWordWrap(True)
+        self.providers_section.body.addWidget(self.provider_note)
 
         self.recovery_section = Section(spacing=8)
         recovery_actions = FlowLayout(spacing=8)
@@ -195,9 +275,27 @@ class ConnectionsPage(PageScaffold):
         self.retry_button.clicked.connect(self.retry_requested.emit)
         self.stop_button = _button()
         self.stop_button.clicked.connect(self.stop_requested.emit)
-        for button in (self.recovery_toggle, self.retry_button, self.stop_button):
+        self.recovery_row = SettingRow("", self.recovery_toggle)
+        self.recovery_row.setMinimumHeight(68)
+        self.recovery_section.body.addWidget(self.recovery_row)
+        for button in (self.retry_button, self.stop_button):
             recovery_actions.addWidget(button)
-        self.recovery_section.body.addLayout(recovery_actions)
+        self.active_section.body.addLayout(recovery_actions)
+        self.recovery_fields: dict[str, tuple[QLabel, QLabel]] = {}
+        for field in ("state", "attempt", "next"):
+            row = QWidget()
+            row.setObjectName("ReferenceKV")
+            row.setMinimumHeight(38)
+            layout = QHBoxLayout(row)
+            layout.setContentsMargins(0, 7, 0, 7)
+            key, val = QLabel(), QLabel()
+            key.setObjectName("Hint")
+            val.setObjectName("ReferenceValue")
+            val.setTextFormat(Qt.TextFormat.PlainText)
+            layout.addWidget(key, 1)
+            layout.addWidget(val)
+            self.recovery_section.body.addWidget(row)
+            self.recovery_fields[field] = key, val
         self.recovery_detail = QLabel()
         self.recovery_detail.setObjectName("Hint")
         self.recovery_detail.setWordWrap(True)
@@ -207,24 +305,29 @@ class ConnectionsPage(PageScaffold):
         self.history.setReadOnly(True)
         self.history.setObjectName("Log")
         self.history.setMaximumBlockCount(200)
-        self.history.setFixedHeight(100)
+        self.history.setFixedHeight(130)
         self.history_section.body.addWidget(self.history)
         self.connection_columns = QBoxLayout(QBoxLayout.Direction.TopToBottom)
         self.connection_columns.setSpacing(18)
         status_column = QVBoxLayout()
-        status_column.setSpacing(12)
+        status_column.setSpacing(16)
         status_column.addWidget(self.active_section)
-        status_column.addWidget(Divider())
         status_column.addWidget(self.recovery_section)
         status_column.addStretch(1)
         provider_column = QVBoxLayout()
-        provider_column.setSpacing(12)
+        provider_column.setSpacing(16)
         provider_column.addWidget(self.providers_section)
-        provider_column.addWidget(Divider())
         provider_column.addWidget(self.history_section)
         provider_column.addStretch(1)
-        self.connection_columns.addLayout(status_column, 1)
-        self.connection_columns.addLayout(provider_column, 1)
+        self.connection_columns.addLayout(status_column, 140)
+        self.connection_columns.addLayout(provider_column, 100)
+        for panel in (self.active_section, self.providers_section, self.recovery_section, self.history_section):
+            panel.setObjectName("ReferenceSection")
+            panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            panel.body.setContentsMargins(16, 16, 16, 16)
+            panel.body.setSpacing(0)
+        self.active_section.setMinimumHeight(380)
+        self.providers_section.setMinimumHeight(380)
         self.content.addLayout(self.connection_columns)
         self.content.addWidget(Divider())
 
@@ -303,7 +406,7 @@ class ConnectionsPage(PageScaffold):
     def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802
         super().resizeEvent(event)
         if hasattr(self, "connection_columns"):
-            direction = (QBoxLayout.Direction.LeftToRight if self.width() >= 1050
+            direction = (QBoxLayout.Direction.LeftToRight if self.width() >= 650
                          else QBoxLayout.Direction.TopToBottom)
             if self.connection_columns.direction() != direction:
                 self.connection_columns.setDirection(direction)
@@ -351,7 +454,9 @@ class ConnectionsPage(PageScaffold):
             if is_active:
                 active_badge.setText(tr("conn.badge.active"))
                 active_badge.set_variant("neutral")
+            select_btn.setChecked(is_active)
             select_btn.setEnabled(not is_active)
+            self._provider_widgets[pid].set_selected(is_active)
 
     def refresh_recovery(self, snapshot: dict) -> None:
         self._snapshot = snapshot
@@ -359,11 +464,13 @@ class ConnectionsPage(PageScaffold):
         provider = snapshot.get("provider", "")
         names = dict(_PROVIDER_SPEC)
         provider_name = tr(f"conn.provider.{names[provider]}") if provider in names else tr("conn.provider.none")
-        self.active_title.set_texts(provider_name)
+        self.active_title.set_texts(tr("conn.reference.active"))
+        self.endpoint_label.setText(tr("conn.reference.local_endpoint" if provider == PROVIDER_LOCAL else "conn.reference.endpoint"))
         self.connection_state.setText(tr(f"conn.recovery.state.{state}"))
         self.connection_state.set_variant("ok" if state == "healthy" else "err" if state in ("blocked", "exhausted")
                                           else "neutral" if state == "stopped" else "warn")
-        url = snapshot.get("url", "")
+        url = snapshot.get("url", "") or (snapshot.get("local_url", "") if provider == PROVIDER_LOCAL else "")
+        self.endpoint.setPlaceholderText(tr("conn.reference.waiting_endpoint"))
         self.endpoint.setText(url)
         self.endpoint.setToolTip(url)
         self.copy_endpoint.setEnabled(bool(url))
@@ -371,7 +478,11 @@ class ConnectionsPage(PageScaffold):
         self.recovery_toggle.setChecked(bool(snapshot.get("enabled")))
         self.recovery_toggle.blockSignals(False)
         self.retry_button.setVisible(state in ("blocked", "exhausted", "degraded", "offline", "unknown", "backoff"))
-        self.stop_button.setVisible(bool(snapshot.get("wanted")))
+        self.stop_button.setVisible(True)
+        self.stop_button.setEnabled(bool(snapshot.get("wanted")))
+        self.header_stop.setEnabled(bool(snapshot.get("wanted")))
+        self.retry_button.setVisible(True)
+        self.retry_button.setEnabled(state in ("blocked", "exhausted", "degraded", "offline", "unknown", "backoff"))
         delay = snapshot.get("next_delay")
         reason = snapshot.get("reason")
         reason_text = tr(f"conn.recovery.reason.{reason}") if reason else tr("conn.recovery.no_error")
@@ -385,11 +496,29 @@ class ConnectionsPage(PageScaffold):
                                     latency=f"{latency:.0f} ms" if latency is not None else unknown,
                                     failures=str(failures) if failures is not None else unknown)
                                   + (" · " + tr("conn.recovery.stale") if snapshot.get("stale") else ""))
+        observations = snapshot.get("observations") or {}
+        def observed(target: str) -> str:
+            result = observations.get(target)
+            if result == "healthy":
+                return tr("conn.recovery.state.healthy")
+            if result == "stale":
+                return tr("conn.recovery.stale")
+            return tr(f"conn.recovery.reason.{result}") if result else unknown
+        local_url = str(snapshot.get("local_url") or "")
+        local_detail = observed("local") + (" · " + local_url if local_url else "")
+        values = {"local": local_detail, "tunnel": provider_name, "public": observed("public"),
+                  "auth": observed("auth"), "latency": f"{latency:.0f} ms / {uptime:.0f} s" if latency is not None and uptime is not None else unknown}
+        for field, (key, val) in self.connection_fields.items():
+            key.setText(tr(f"conn.reference.{field}"))
+            val.setText(values[field])
+        for field, (key, val) in self.recovery_fields.items():
+            key.setText(tr(f"conn.reference.{field}"))
+            val.setText({"state": tr(f"conn.recovery.state.{state}"), "attempt": f"{snapshot.get('attempt', 0)} / {snapshot.get('max_attempts', 5)}", "next": f"{delay:.1f} s" if delay is not None else "—"}[field])
         self.url_warning.setVisible(bool(snapshot.get("url_changed")))
         self.url_warning.setText(tr("conn.recovery.url_changed"))
         self.url_warning.setStyleSheet(f"color: {theme.WARN};")
         self.recovery_section.header.set_texts(tr("conn.recovery.title"))
-        self.recovery_toggle.setText(tr("conn.recovery.enabled"))
+        self.recovery_row.set_texts(tr("conn.recovery.enabled"), tr("conn.reference.recovery_hint"))
         self.retry_button.setText(tr("conn.recovery.retry"))
         self.stop_button.setText(tr("home.btn.stop"))
         self.copy_endpoint.setText(tr("conn.recovery.copy"))
@@ -402,10 +531,6 @@ class ConnectionsPage(PageScaffold):
         if self.history.toPlainText() != text:
             self.history.setPlainText(text)
         self.history.setToolTip(tr("conn.recovery.history_unavailable") if snapshot.get("history_error") else "")
-        if provider in self._provider_widgets:
-            widget = self._provider_widgets[provider]
-            self._providers_layout.removeWidget(widget)
-            self._providers_layout.insertWidget(0, widget)
 
     def refresh_transport_status(self, *, is_quick: bool, has_domain: bool) -> None:
         self.refresh_providers(
@@ -431,7 +556,7 @@ class ConnectionsPage(PageScaffold):
         self.migration_banner.message_label.setText(tr(banner_key))
 
     def retranslate(self) -> None:
-        self.set_header(tr("conn.title"), "")
+        self.set_header(tr("conn.title"), tr("conn.reference.lead"))
         banner_key = (
             "conn.local_removed.banner"
             if self._migration_source == "local_only"
@@ -439,13 +564,19 @@ class ConnectionsPage(PageScaffold):
         )
         self.migration_banner.message_label.setText(tr(banner_key))
         self.purge_openai_secret_btn.setText(tr("conn.openai_removed.purge_btn"))
-        self.providers_header.set_texts(tr("conn.providers.title"))
+        self.providers_header.set_texts(tr("conn.reference.method"))
+        self.provider_note.setText(tr("conn.reference.provider_note"))
+        self.diagnostics_button.setText(tr("conn.reference.diagnostics"))
+        self.header_stop.setText(tr("home.btn.stop"))
         for _pid, (key, name, active_badge, select_btn, menu_btn, menu) in self.provider_rows.items():
             text = tr(f"conn.provider.{key}")
-            name.setText(text)
+            name.setText({"cf_named":"Cloudflare Named Tunnel", "cf_quick":"Cloudflare Quick Tunnel", "ngrok":"ngrok", "tailscale":"Tailscale Funnel"}[key])
             name.setToolTip(text)
+            self._provider_descriptions[_pid].setText(tr(f"conn.reference.provider.{key}"))
             active_badge.setText(tr("conn.badge.active"))
-            select_btn.setText(tr("conn.btn.select"))
+            select_btn.setToolTip(tr("conn.btn.select") + ": " + text)
+            select_btn.setAccessibleName(tr("conn.btn.select") + ": " + text)
+            self._provider_widgets[_pid].setAccessibleName(tr("conn.btn.select") + ": " + text)
             menu_btn.setToolTip(tr("conn.btn.more"))
             menu_btn.setAccessibleName(f"{text}: {tr('conn.btn.more')}")
             configure, diagnose, _, guide = menu.actions()

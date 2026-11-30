@@ -9,8 +9,11 @@ from pathlib import Path
 from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QPointF, QRectF, Qt
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 
+from PyQt6.QtSvg import QSvgRenderer
+
 from app.paths import resource_dir
 from app.ui import theme
+from app.ui.reference_icons import ALIASES, PATHS
 
 _APP_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 _TRAY_SIZES = (16, 20, 24, 32, 40, 48, 64)
@@ -367,7 +370,14 @@ def vector_icon(name: str, color: str, size: int = 16) -> QIcon:
         pen = QPen(qcolor, 1.5 * scale)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        _draw_vector_glyph(p, name, float(px), pen, qcolor)
+        path = PATHS.get(ALIASES.get(name, name))
+        if path is not None:
+            svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+                   f'<path d="{path}" stroke="{qcolor.name()}" fill="none" stroke-width="1.65" '
+                   'stroke-linecap="round" stroke-linejoin="round"/></svg>')
+            QSvgRenderer(QByteArray(svg.encode("ascii"))).render(p, QRectF(0, 0, px, px))
+        else:
+            _draw_vector_glyph(p, name, float(px), pen, qcolor)
         p.end()
         pm.setDevicePixelRatio(float(scale))
         icon.addPixmap(pm)

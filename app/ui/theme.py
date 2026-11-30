@@ -48,6 +48,7 @@ BTN_EMPHASIS_PRESSED = tok.DARK_TOKENS.btn_emphasis_pressed
 BTN_EMPHASIS_BORDER = tok.DARK_TOKENS.btn_emphasis_border
 BTN_EMPHASIS_TEXT = tok.DARK_TOKENS.btn_emphasis_text
 LINK = tok.DARK_TOKENS.link
+REFERENCE_BLUE = "#98B5D9"
 OK = tok.DARK_TOKENS.ok
 OK_SOFT_BG = tok.DARK_TOKENS.ok_soft_bg
 OK_SOFT_BORDER = tok.DARK_TOKENS.ok_soft_border
@@ -83,7 +84,7 @@ def _sync_globals(active: tok.ThemeTokens) -> None:
     global BTN_EMPHASIS, BTN_EMPHASIS_HOVER, BTN_EMPHASIS_PRESSED, BTN_EMPHASIS_BORDER, BTN_EMPHASIS_TEXT
     global LINK, OK, OK_SOFT_BG, OK_SOFT_BORDER, WARN, WARN_SOFT_BG, WARN_SOFT_BORDER
     global ERR, ERR_SOFT_BG, ERR_SOFT_BORDER, IDLE, SUCCESS, WARNING, ERROR
-    global OVERALL, SERVICE, LOG_SOURCES
+    global OVERALL, SERVICE, LOG_SOURCES, REFERENCE_BLUE
 
     BG = active.bg
     SIDEBAR = active.sidebar
@@ -114,6 +115,7 @@ def _sync_globals(active: tok.ThemeTokens) -> None:
     BTN_EMPHASIS_BORDER = active.btn_emphasis_border
     BTN_EMPHASIS_TEXT = active.btn_emphasis_text
     LINK = active.link
+    REFERENCE_BLUE = "#98B5D9" if active.name == "dark" else "#315C91"
     OK = active.ok
     OK_SOFT_BG = active.ok_soft_bg
     OK_SOFT_BORDER = active.ok_soft_border
@@ -261,20 +263,31 @@ QFrame#Sidebar {
     border-right: 1px solid $HAIRLINE;
 }
 QFrame#TopBar {
-    background: $BG;
+    background: $SIDEBAR;
     border: none;
+    border-bottom: 1px solid $HAIRLINE;
 }
+QFrame#ReferenceFooter { background: $SIDEBAR; border-top: 1px solid $HAIRLINE; }
+QFrame#ReferenceFooter QLabel { color: $TEXT_MUTED; font-size: 10px; }
+QLabel#TopBarBrand { color: $TEXT_STRONG; font-size: 12px; }
+QLabel#ReferenceBrandMark { background: transparent; border: none; }
+QPushButton#DesktopIndicator { background: transparent; border: 1px solid transparent; border-radius: 5px; padding: 3px 7px; min-height: 0; color: $TEXT_MUTED; font-size: 11px; }
+QPushButton#DesktopIndicator[desktopState="active"], QPushButton#DesktopIndicator[desktopState="blocked"] { color: $ERR; border-color: $ERR; }
+QPushButton#DesktopIndicator[desktopState="control"] { color: $WARN; }
+QPushButton#DesktopIndicator[desktopState="view"] { color: $OK; }
+QPushButton#DesktopIndicator:hover { background: $CONTROL; border-color: $BORDER; }
+QWidget#ReferenceCategories { border-right: 1px solid $HAIRLINE; }
 QLabel#Wordmark {
     color: $TEXT_STRONG;
-    font-size: 14px;
+    font-size: 13px;
     font-weight: 600;
 }
 QPushButton#Nav {
     background: transparent;
     border: none;
     border-radius: 6px;
-    padding: 5px 10px;
-    min-height: 22px;
+    padding: 0 9px;
+    min-height: 34px;
     text-align: left;
     color: $TEXT_MUTED;
     font-weight: 500;
@@ -293,10 +306,11 @@ QPushButton#Nav:focus {
 QPushButton#Nav:checked {
     background: $ACTIVE;
     color: $TEXT_STRONG;
-    font-weight: 500;
+    font-weight: 600;
 }
 QPushButton#Nav[collapsed="true"] {
-    padding: 5px 4px;
+    padding: 0;
+    min-height: 34px;
     text-align: center;
 }
 QFrame#SidebarFooter {
@@ -314,24 +328,71 @@ QPushButton#SettingsCategory {
 QPushButton#SettingsCategory:checked { background: $ACTIVE; color: $TEXT_STRONG; font-weight: 600; }
 QPushButton#SettingsCategory:hover { background: $CONTROL_HOVER; }
 QPushButton#SettingsCategory:focus { border-color: $BORDER_STRONG; }
-QLabel#NavGroup { color: $TEXT_MUTED; font-size: 10px; font-weight: 600; }
+QLabel#NavGroup { color: $TEXT_MUTED; font-size: 10px; font-weight: 400; }
 QLabel#SidebarStatus {
     color: $TEXT_MUTED;
     font-size: 12px;
     font-weight: 400;
 }
 
+/* Reference layout surfaces: actual native widgets, not embedded HTML. */
+QWidget#ReferencePageHeader { border-bottom: 1px solid $HAIRLINE; }
+QFrame#ReferenceInspector, QWidget#ReferenceSection {
+    background: $SURFACE; border: 1px solid $BORDER; border-radius: 8px;
+}
+QFrame#ReferenceToolbar, QFrame#ConnectionPanel { background: transparent; border: none; }
+QPushButton#ReferenceQuickLink {
+    background: transparent; border: none; border-bottom: 1px solid $HAIRLINE;
+    color: $TEXT; text-align: left; padding: 10px 0; border-radius: 0;
+}
+QPushButton#ReferenceQuickLink:hover { background: $CONTROL; }
+QPushButton#ReferenceQuickLink:focus { border: 1px solid $BORDER_STRONG; }
+QLabel#ReferenceHeroIcon { background: $ACTIVE; border-radius: 17px; }
+QLabel#ReferenceMetricValue { font-size: 25px; font-weight: 600; color: $TEXT_STRONG; }
+QLabel#ReferenceEmptyChart { color: $TEXT_MUTED; border-top: 1px solid $HAIRLINE; border-bottom: 1px solid $HAIRLINE; }
+QPushButton#ReferenceFilterButton { background: $CONTROL; border: 1px solid $BORDER; border-radius: 6px; padding: 0 10px; color: $TEXT_MUTED; font-size: 11px; }
+QWidget#ReferenceFilterStrip { border-bottom: 1px solid $HAIRLINE; }
+QPushButton#ReferenceFilterTab { background: transparent; border: none; border-bottom: 2px solid transparent; border-radius: 0; padding: 8px 0; color: $TEXT_MUTED; font-size: 12px; }
+QPushButton#ReferenceFilterTab:checked { border-bottom-color: $TEXT_STRONG; color: $TEXT_STRONG; font-weight: 600; }
+QPushButton#ReferenceFilterTab:focus { border: 1px solid $BORDER_STRONG; }
+QLabel#ReferenceAvatar { background: $ACTIVE; border-radius: 7px; }
+QPushButton#ReferenceInspectorMenu { border: none; background: transparent; padding: 0; }
+QPushButton#ReferenceInspectorMenu:focus { border: 1px solid $BORDER_STRONG; }
+QLabel#ReferenceInspectorTitle { font-size: 16px; font-weight: 600; color: $TEXT_STRONG; }
+QLabel#ReferenceValue { font-size: 12.5px; color: $TEXT; }
+QWidget#ReferenceKV { border-bottom: 1px solid $HAIRLINE; }
+QFrame#ReferenceInspector QTabWidget::pane { padding-top: 8px; }
+QDialog#ReferenceConfirmation, QDialog#ReferenceModal { background: $SURFACE; }
+QDialog#ReferenceModal QPushButton { border-radius: 5px; }
+QDialog#ReferenceModal QGroupBox { margin-top: 12px; padding: 10px 8px 8px; }
+QLabel#ReferenceDialogIcon { background: $ACTIVE; border-radius: 8px; }
+QLabel#ReferenceDialogHeadline { font-size: 16px; font-weight: 600; color: $TEXT_STRONG; }
+QLabel#ReferenceDialogMessage { font-size: 13px; color: $TEXT; }
+QLabel#ReferenceCompactHeading { font-size: 12px; font-weight: 600; color: $TEXT_STRONG; border-top: 1px solid $HAIRLINE; padding-top: 4px; }
+QLabel#ReferenceCompactCallout { font-size: 11px; color: $TEXT_MUTED; border: 1px solid $BORDER; border-left: 3px solid $WARN; border-radius: 5px; padding: 5px 8px; }
+QLabel#ReferenceDetailHeading { font-size: 13px; font-weight: 600; color: $TEXT_STRONG; border-top: 1px solid $HAIRLINE; padding-top: 15px; }
+QLabel#ReferenceToolName { font-family: Consolas; font-size: 12px; color: $TEXT_MUTED; }
+QLabel#ReferenceDetailText { font-size: 11.5px; color: $TEXT_MUTED; }
+QLabel#ReferenceWorkspaceCode { background: $INPUT; border: 1px solid $HAIRLINE; border-radius: 6px; padding: 12px; font-family: Consolas; font-size: 11.5px; color: $TEXT_MUTED; min-height: 38px; }
+QLabel#ReferenceDetailCode { background: $INPUT; border: 1px solid $HAIRLINE; border-radius: 6px; padding: 12px; font-family: Consolas; font-size: 11.5px; color: $TEXT_MUTED; min-height: 70px; }
+QLabel#ReferenceCallout { font-size: 11px; color: $TEXT_MUTED; border: 1px solid $BORDER; border-left: 3px solid $WARN; border-radius: 5px; padding: 10px 12px; }
+QLabel#ReferenceRecordCount { font-size: 11px; color: $TEXT_MUTED; padding: 0 2px; }
+QFrame#ReferenceInspector QTabBar::tab { padding: 8px 4px; margin-right: 8px; font-size: 12px; font-weight: 400; min-width: 0; }
+QFrame#ReferenceInspector QTabBar::tab:selected { font-weight: 600; }
+QScrollArea#ReferenceOverview, QScrollArea#ReferenceOverview > QWidget, QScrollArea#ReferenceOverview > QWidget > QWidget { background: $SURFACE; border: none; }
+QTableWidget[referenceCompact="true"] QHeaderView::section { background: $INPUT; font-weight: 400; }
+QPushButton#SettingsCategory { min-height: 22px; }
 /* ---------- typography ---------- */
 QLabel#PageTitle {
     color: $TEXT_STRONG;
-    font-size: 22px;
-    font-weight: 700;
+    font-size: 23px;
+    font-weight: 600;
 }
-QLabel#PageLead { color: $TEXT_MUTED; font-size: 13px; }
+QLabel#PageLead { color: $TEXT_MUTED; font-size: 12px; }
 QLabel#SectionTitle { color: $TEXT_STRONG; font-size: 14px; font-weight: 600; }
-QLabel#HeroStatusTitle { color: $TEXT_STRONG; font-size: 15px; font-weight: 600; }
+QLabel#HeroStatusTitle { color: $TEXT_STRONG; font-size: 19px; font-weight: 600; }
 QLabel#FieldLabel { color: $TEXT; font-size: 12px; font-weight: 600; }
-QLabel#SettingTitle { color: $TEXT; font-size: 13px; font-weight: 500; }
+QLabel#SettingTitle { color: $TEXT; font-size: 13px; font-weight: 600; }
 QLabel#Hint { color: $TEXT_MUTED; font-size: 12px; }
 QLabel#Caption { color: $TEXT_FAINT; font-size: 11px; }
 QLabel#Error { color: $ERR; font-size: 12px; font-weight: 500; }
@@ -381,17 +442,17 @@ QLabel#Pill[variant="err"] {
 }
 
 /* ---------- surfaces, cards, copy field & banners ---------- */
-QFrame#ConnectionPanel, QFrame#LogToolbar {
+QFrame#LogToolbar {
     background: $SURFACE;
     border: 1px solid $HAIRLINE;
     border-radius: 8px;
 }
-QFrame#ProviderRow {
-    background: $SURFACE;
-    border: 1px solid $BORDER;
-    border-radius: 6px;
-}
-QLabel#ProviderName { color: $TEXT; font-size: 12px; font-weight: 400; }
+QFrame#ProviderRow { background: transparent; border: 1px solid transparent; border-bottom: 1px solid $HAIRLINE; border-radius: 5px; }
+QFrame#ProviderRow:hover { background: $CONTROL; }
+QFrame#ProviderRow[selected="true"] { background: $ACTIVE; border: 1px solid $BORDER; }
+QFrame#ProviderRow:focus { border: 1px solid $TEXT_MUTED; }
+QLabel#ProviderName { color: $TEXT_STRONG; font-size: 13px; font-weight: 600; }
+QLabel#ReferenceCallout { border: 1px solid $BORDER; border-left: 3px solid $WARN; border-radius: 5px; padding: 10px 12px; color: $TEXT_MUTED; font-size: 12px; }
 QLabel#ProviderStatus { background: transparent; border: none; color: $OK; font-size: 11px; padding: 0; }
 QLabel#LogCount { background: transparent; border: none; color: $TEXT_MUTED; font-size: 12px; padding: 0; }
 QLabel#LogCount[variant="err"] { color: $ERR; }
@@ -429,26 +490,18 @@ QPushButton#ManagementAction, QPushButton#ManagementPrimary {
     border: 1px solid $BORDER;
     border-radius: 5px;
     color: $TEXT;
-    font-size: 12px;
-    padding: 2px 8px;
+    font-size: 13px;
+    padding: 7px 11px;
     min-height: 0;
     min-width: 0;
 }
-QPushButton#ManagementPrimary { color: $ACCENT; border-color: $ACCENT_SOFT_BORDER; background: $ACCENT_SOFT_BG; }
+QPushButton#ManagementPrimary { color: $TEXT_STRONG; border-color: $BORDER; background: $CONTROL; font-weight: 600; }
 QPushButton#ManagementAction:hover, QPushButton#ManagementPrimary:hover { background: $CONTROL_HOVER; border-color: $BORDER_STRONG; }
 QPushButton#ManagementAction:focus, QPushButton#ManagementPrimary:focus { border-color: $TEXT_MUTED; }
 QPushButton#ManagementAction:disabled, QPushButton#ManagementPrimary:disabled { color: $TEXT_FAINT; border-color: $HAIRLINE; background: transparent; }
-QPushButton#ProviderSelect {
-    background: $CONTROL;
-    border: 1px solid $BORDER;
-    border-radius: 6px;
-    min-height: 0px;
-    min-width: 0px;
-    font-size: 12px;
-    padding: 2px 4px;
-}
-QPushButton#ProviderSelect:hover { background: $CONTROL_HOVER; }
-QPushButton#ProviderSelect:disabled { color: $TEXT_FAINT; background: transparent; border-color: $HAIRLINE; }
+QPushButton#ProviderSelect { background: transparent; border: 1px solid $TEXT_MUTED; border-radius: 7px; padding: 0; min-width: 0; min-height: 0; }
+QPushButton#ProviderSelect:checked { background: $TEXT_STRONG; border: 4px solid $CONTROL; }
+QPushButton#ProviderSelect:focus { border-color: $TEXT_STRONG; }
 QPushButton#ProviderMenu {
     background: transparent;
     border: 1px solid transparent;
@@ -658,6 +711,10 @@ QPushButton#Ghost:disabled {
     background: transparent;
 }
 
+QPushButton#SidebarCollapse { background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 0; min-height: 0; min-width: 0; }
+QPushButton#SidebarCollapse:hover { background: $CONTROL; border-color: $HAIRLINE; }
+QPushButton#SidebarCollapse:pressed { background: $CONTROL_PRESSED; }
+QPushButton#SidebarCollapse:focus { border-color: $TEXT_MUTED; }
 QPushButton#IconBtn {
     background: transparent;
     border: 1px solid transparent;
@@ -787,6 +844,7 @@ QTextEdit[readOnly="true"]:focus, QPlainTextEdit[readOnly="true"]:focus {
 QPlainTextEdit#Log:hover, QTextEdit#Log:hover {
     border-color: $HAIRLINE;
 }
+QPlainTextEdit#GatewayImportPreview { font-family: $FONT_MONO; font-size: 12px; color: $TEXT_MUTED; min-height: 96px; }
 QPlainTextEdit#ConsoleLog {
     font-family: $FONT_MONO;
     font-size: 12px;
@@ -901,19 +959,30 @@ QTabBar::tab:hover {
 QTabBar::tab:selected {
     color: $TEXT_STRONG;
     font-weight: 600;
-    border-bottom: 2px solid $ACCENT;
+    border-bottom: 2px solid $TEXT_STRONG;
 }
 QTabBar::tab:focus {
     color: $TEXT_STRONG;
 }
 QSplitter::handle {
-    background: $HAIRLINE;
+    background: transparent;
 }
 QSplitter::handle:hover {
     background: $BORDER_STRONG;
 }
 
 /* ---------- tables & lists ---------- */
+QTabWidget#ReferenceLogTabs::pane, QTabWidget#ReferenceHiddenCollectionTabs::pane { border: none; padding: 0; margin: 0; }
+QTabWidget#ReferenceCollectionTabs QTabBar::tab { padding: 10px 3px; margin-right: 8px; font-size: 12px; font-weight: 400; min-width: 0; }
+QTabWidget#ReferenceCollectionTabs QTabBar::tab:selected { font-weight: 600; }
+QFrame#ReferenceLogPanel { background: $SURFACE; border: 1px solid $BORDER; border-radius: 8px; }
+QWidget#ReferenceLogFooter { background: $INPUT; border-top: 1px solid $HAIRLINE; border-bottom-left-radius: 7px; border-bottom-right-radius: 7px; }
+QPlainTextEdit#ReferenceLogDetail { background: transparent; border: none; padding: 0; font-family: Consolas; font-size: 11.5px; }
+QTableView#ReferenceLogTable {
+    background: $SURFACE; border: none; border-radius: 0;
+    color: $TEXT; selection-background-color: $ACTIVE; selection-color: $TEXT_STRONG;
+}
+QTableView#ReferenceLogTable::item { padding: 6px 12px; border-bottom: 1px solid $HAIRLINE; }
 QTableWidget {
     background: $SURFACE;
     color: $TEXT;

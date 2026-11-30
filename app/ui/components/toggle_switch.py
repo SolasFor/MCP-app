@@ -7,7 +7,7 @@ from PyQt6.QtWidgets import QAbstractButton, QSizePolicy, QWidget
 
 from app.ui import theme
 
-_TRACK_W = 34
+_TRACK_W = 32
 _TRACK_H = 18
 _GAP = 10
 
@@ -75,7 +75,7 @@ class ToggleSwitch(QAbstractButton):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        enabled = self.isEnabled()
+        enabled = self.isEnabled() or bool(self.property("referenceReadOnly"))
         checked = self.isChecked()
         t = self._thumb_pos if self._anim.state() == QVariantAnimation.State.Running else (1.0 if checked else 0.0)
 
@@ -84,14 +84,14 @@ class ToggleSwitch(QAbstractButton):
         radius = _TRACK_H / 2.0
 
         if enabled:
-            off_color = QColor(theme.BORDER_STRONG)
-            on_color = QColor(theme.ACCENT_STRONG)
+            off_color = QColor(theme.CONTROL)
+            on_color = QColor(theme.OK)
             track_color = QColor(
                 round(off_color.red() + (on_color.red() - off_color.red()) * t),
                 round(off_color.green() + (on_color.green() - off_color.green()) * t),
                 round(off_color.blue() + (on_color.blue() - off_color.blue()) * t),
             )
-            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setPen(QPen(QColor(theme.OK if checked else theme.BORDER), 1.0))
             painter.setBrush(track_color)
             painter.drawRoundedRect(track_rect, radius, radius)
         else:
@@ -111,7 +111,7 @@ class ToggleSwitch(QAbstractButton):
         knob_y = y + 2.0
         painter.setPen(Qt.PenStyle.NoPen)
         if enabled:
-            knob_color = QColor("#FFFFFF" if checked else theme.ELEVATED)
+            knob_color = QColor(theme.BG if checked else theme.TEXT_MUTED)
         elif checked:
             knob_color = QColor(theme.TEXT_FAINT)
         else:

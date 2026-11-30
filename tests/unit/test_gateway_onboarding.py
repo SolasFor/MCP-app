@@ -87,6 +87,29 @@ class GatewayOnboardingTests(unittest.TestCase):
                 self.assertEqual(codex_src.config_path, codex_toml)
                 self.assertTrue(codex_src.exists)
 
+    def test_antigravity_sources_are_detected_and_import_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shared = root / ".gemini" / "config" / "mcp_config.json"
+            legacy = root / ".gemini" / "antigravity" / "mcp_config.json"
+            project = root / ".agents" / "mcp_config.json"
+            fixture = {"mcpServers": {"remote_docs": {"serverUrl": "https://docs.example.com/mcp"},
+                                     "local_docs": {"command": "uvx", "args": ["example-mcp"]}}}
+            for path in (shared, legacy, project):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(fixture), encoding="utf-8")
+            with patch("backend.gateway.client_configs.Path.home", return_value=root):
+                sources = {src.client_key: src for src in detect_ai_client_configs(cwd=root)}
+            for key, path in (("antigravity", shared), ("antigravity_legacy", legacy), ("antigravity_project", project)):
+                src = sources[key]
+                self.assertTrue(src.exists)
+                self.assertEqual(src.config_path, path)
+                candidates = parse_config_file(path)
+                self.assertEqual(len(candidates), 2)
+                self.assertTrue(all(not c.profile.enabled and not c.profile.autostart for c in candidates))
+                self.assertEqual(candidates[0].profile.url, "https://docs.example.com/mcp")
+                self.assertEqual(candidates[1].profile.command, "uvx")
+
     def test_stdio_validation_does_not_execute_command(self) -> None:
         res_ok = inspect_stdio_runtime(sys.executable, ["-V"])
         self.assertTrue(res_ok.ok)

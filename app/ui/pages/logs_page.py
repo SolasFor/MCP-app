@@ -46,14 +46,19 @@ class LogsPage(PageScaffold):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(scroll=False, parent=parent)
-        self.content.setContentsMargins(0, 4, 0, 14)
+        self.content.setContentsMargins(0, 20, 0, 18)
         self.content.setSpacing(10)
         self._config_root = Path(config_root) if config_root else user_data_dir()
         self._redactor = redactor or SecretRedactor()
         self.tabs = ManagementTabs()
+        self.tabs.setObjectName("ReferenceLogTabs")
         self.viewer = LogViewerWidget()
+        self.header_actions.addWidget(self.viewer.clear_btn)
+        self.viewer.clear_btn.setFixedHeight(34)
+        self.viewer.audit_requested.connect(lambda: self.tabs.setCurrentIndex(1))
         self.tabs.add_section(self.viewer, "logs.tab.live")
         self.tabs.add_section(self._build_audit_tab(), "logs.tab.audit")
+        self.tabs.tabBar().hide()
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self.content.addWidget(self.tabs, 1)
 
@@ -69,6 +74,9 @@ class LogsPage(PageScaffold):
 
         controls = QHBoxLayout()
         controls.setSpacing(8)
+        self.back_to_logs_btn = QPushButton()
+        self.back_to_logs_btn.clicked.connect(lambda: self.tabs.setCurrentIndex(0))
+        controls.addWidget(self.back_to_logs_btn)
         self.audit_filter_input = QLineEdit()
         self.audit_filter_input.setObjectName("UiInput")
         self.audit_filter_input.setClearButtonEnabled(True)
@@ -95,6 +103,7 @@ class LogsPage(PageScaffold):
         return page
 
     def _on_tab_changed(self, idx: int) -> None:
+        self.viewer.clear_btn.setVisible(idx == 0)
         if idx == 1:
             self.refresh_audit()
 
@@ -128,9 +137,10 @@ class LogsPage(PageScaffold):
 
 
     def retranslate(self) -> None:
-        self.set_header(tr("logs.title"), "")
+        self.set_header(tr("logs.title"), tr("logs.reference.lead"))
         self.viewer.retranslate()
         self.tabs.retranslate()
+        self.back_to_logs_btn.setText(tr("logs.tab.live"))
         self.audit_filter_input.setPlaceholderText(tr("automation.mon.audit_filter"))
         self.mon_refresh_btn.setText(tr("automation.mon.refresh"))
         self._audit_hdr.set_texts(tr("automation.mon.audit_title"))

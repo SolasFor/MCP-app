@@ -155,7 +155,11 @@ class MainWindow(QMainWindow):
 
         root = QWidget()
         root.setObjectName("Canvas")
-        shell = QHBoxLayout(root)
+        window_layout = QVBoxLayout(root)
+        window_layout.setContentsMargins(0, 0, 0, 0)
+        window_layout.setSpacing(0)
+        body = QWidget()
+        shell = QHBoxLayout(body)
         shell.setContentsMargins(0, 0, 0, 0)
         shell.setSpacing(0)
 
@@ -172,7 +176,19 @@ class MainWindow(QMainWindow):
         right_box.setSpacing(0)
 
         self._topbar = self._build_topbar()
-        right_box.addWidget(self._topbar)
+        window_layout.addWidget(self._topbar)
+        window_layout.addWidget(body, 1)
+        self._reference_footer = QFrame()
+        self._reference_footer.setObjectName("ReferenceFooter")
+        self._reference_footer.setFixedHeight(26)
+        footer_row = QHBoxLayout(self._reference_footer)
+        footer_row.setContentsMargins(12, 0, 12, 0)
+        footer_row.addWidget(QLabel("MCP App"))
+        footer_row.addStretch(1)
+        self._footer_configuration = QLabel()
+        self._footer_configuration.setObjectName("FooterConfiguration")
+        footer_row.addWidget(self._footer_configuration)
+        window_layout.addWidget(self._reference_footer)
 
         self._stack = QStackedWidget()
         self.home_page = HomePage()
@@ -317,22 +333,22 @@ class MainWindow(QMainWindow):
     def _build_topbar(self) -> QFrame:
         bar = QFrame()
         bar.setObjectName("TopBar")
-        bar.setFixedHeight(36)
+        bar.setFixedHeight(37)
         row = QHBoxLayout(bar)
-        row.setContentsMargins(20, 4, 20, 0)
+        row.setContentsMargins(12, 0, 12, 0)
         row.setSpacing(8)
 
         # Kept hidden so page headers never duplicate in the top chrome
         self._topbar_title = QLabel()
         self._topbar_title.setObjectName("TopBarTitle")
         self._topbar_title.hide()
-
         self._desktop_indicator_btn = QPushButton("")
-        self._desktop_indicator_btn.setObjectName("Danger")
+        self._desktop_indicator_btn.setObjectName("DesktopIndicator")
+        self._desktop_indicator_btn.setFixedHeight(26)
         self._desktop_indicator_btn.clicked.connect(lambda: self.show_page("security"))
         self._desktop_indicator_btn.hide()
-        row.addWidget(self._desktop_indicator_btn)
         row.addStretch(1)
+        row.addWidget(self._desktop_indicator_btn)
 
         self._palette_top_btn = QPushButton("")
         self._palette_top_btn.setObjectName("IconBtn")
@@ -363,7 +379,10 @@ class MainWindow(QMainWindow):
         h.connection_diagnostics_requested.connect(self._open_connection_diagnostics)
         h.copy_requested.connect(self._handle_copy_request)
 
+        self.clients_page.connect_requested.connect(lambda: self.show_page("connections"))
+
         c = self.connections_page
+        c.diagnostics_requested.connect(self._open_connection_diagnostics)
         c.provider_selected.connect(self._on_provider_selected)
         c.provider_configure_requested.connect(self._open_provider_config)
         c.provider_diagnose_requested.connect(self._open_provider_diagnose)
@@ -410,7 +429,6 @@ class MainWindow(QMainWindow):
         st = self.settings_page
         st.theme_mode_selected.connect(self.set_theme_mode)
         st.language_selected.connect(self.set_language)
-        st.sidebar_compact_toggled.connect(lambda checked: self.sidebar.set_collapsed(checked, emit=True))
         st.autostart_toggled.connect(self._on_autostart)
         st.start_on_launch_toggled.connect(self._on_start_on_launch)
         st.minimize_toggled.connect(self._on_minimize_toggled)
@@ -470,7 +488,6 @@ class MainWindow(QMainWindow):
         if page_id == "logs":
             self._unseen_errors = 0
             self.sidebar.set_badge("logs", 0)
-            self.logs_page.viewer.reload_from_disk()
             if self.logs_page.tabs.currentIndex() == 1:
                 self.logs_page.refresh_audit()
             return
@@ -492,8 +509,14 @@ class MainWindow(QMainWindow):
         page = self._pages_by_id.get(page_id)
         if page is None:
             return
-        if theme.manager().apply_to_widget(page) and hasattr(page, "apply_theme"):
-            page.apply_theme()  # type: ignore[attr-defined]
+        if theme.manager().apply_to_widget(page):
+            if hasattr(page, "apply_theme"):
+                page.apply_theme()  # type: ignore[attr-defined]
+            from app.ui.components.management_layout import ReferenceToolbar, SelectionSummary
+            for toolbar in page.findChildren(ReferenceToolbar):
+                toolbar.apply_theme()
+            for summary in page.findChildren(SelectionSummary):
+                summary.refresh()
 
     def build_palette_actions(self) -> list[PaletteAction]:
         actions: list[PaletteAction] = []
@@ -607,6 +630,12 @@ class MainWindow(QMainWindow):
             self._theme_combo.setCurrentIndex(target_idx)
         self._theme_combo.setToolTip(tr("topbar.theme.tooltip"))
         self._theme_combo.blockSignals(False)
+        language = i18n.language.upper()
+        selected = tr(f"settings.theme.{mode}")
+        if mode == theme.THEME_SYSTEM:
+            selected += " (" + tr(f"settings.theme.{theme.manager().resolved}") + ")"
+        self._footer_configuration.setText(f"{language} · {selected}")
+        self._footer_configuration.setToolTip(tr("footer.configuration"))
 
     def set_language(self, lang: str) -> None:
         chosen = i18n.set_language(lang)
@@ -627,6 +656,7 @@ class MainWindow(QMainWindow):
         tm = theme.manager()
         tm.apply_to_widget(self.sidebar)
         tm.apply_to_widget(self._topbar)
+        tm.apply_to_widget(self._reference_footer)
         tm.apply_to_widget(self.toasts._container)
         self.sidebar.apply_theme()
         self._ensure_page_themed(self._current_page_id)
@@ -649,6 +679,9 @@ class MainWindow(QMainWindow):
         for page in self._pages_by_id.values():
             if hasattr(page, "retranslate"):
                 page.retranslate()  # type: ignore[attr-defined]
+            from app.ui.components.management_layout import ReferenceToolbar
+            for toolbar in page.findChildren(ReferenceToolbar):
+                toolbar.retranslate()
         self._refresh_mode()
         self._refresh_desktop_indicator()
         self._on_overall(self.manager.overall)
@@ -750,8 +783,16 @@ class MainWindow(QMainWindow):
         else:
             self.home_page.oauth_row.set_state(tr("home.oauth.stopped"), theme.IDLE)
 
-        local_addr = f"MCP {s.local_host()}:{s.server_port}"
-        self.home_page.server_row.set_detail(f"{s.local_host()}:{s.server_port}")
+        ident = m.connection_identity
+        if ident.public_url:
+            display_endpoint = ident.public_url
+        elif pid == PROVIDER_LOCAL:
+            display_endpoint = ident.local_url
+        elif pid == PROVIDER_NONE:
+            display_endpoint = tr("conn.provider.none")
+        else:
+            display_endpoint = tr("home.url.placeholder_quick" if quick else "home.url.placeholder_named") if pid in (PROVIDER_CF_QUICK, PROVIDER_CF_NAMED) else tr("conn.reference.waiting_endpoint")
+        self.home_page.server_row.set_detail(ident.local_url)
         host = urlsplit(m.public_url).hostname if m.public_url else ""
         if pid in (PROVIDER_LOCAL, PROVIDER_NONE):
             detail = (
@@ -776,7 +817,7 @@ class MainWindow(QMainWindow):
             title=hero_title,
             dot_color=dot_color,
             pending=overall_state.value in theme.PENDING,
-            local_addr=local_addr,
+            local_addr=display_endpoint,
             tunnel_line=tunnel_line,
             running=m.is_active,
         )
@@ -788,7 +829,10 @@ class MainWindow(QMainWindow):
         m, s = self.manager, self.settings
         pid = m.active_provider
         self.connections_page.refresh_providers(active_provider=pid)
-        self.connections_page.refresh_recovery(m.recovery_snapshot)
+        snapshot = dict(m.recovery_snapshot)
+        snapshot["local_url"] = m.connection_identity.local_url
+        self.connections_page.refresh_recovery(snapshot)
+        self.home_page.set_recovery_snapshot(snapshot)
         self.settings_page.auto_restart.blockSignals(True)
         self.settings_page.auto_restart.setChecked(s.auto_restart)
         self.settings_page.auto_restart.blockSignals(False)
@@ -1166,28 +1210,29 @@ class MainWindow(QMainWindow):
         self._refresh_desktop_indicator()
 
     def _refresh_desktop_indicator(self) -> None:
+        state = "off"
         try:
             pol = self.security_page._desktop_store.load()
             act = self.security_page._desktop_store.read_activity()
-            if act.get("active"):
-                self._desktop_indicator_btn.setText(tr("topbar.desktop_active"))
-                self._desktop_indicator_btn.setObjectName("Danger")
-                repolish(self._desktop_indicator_btn)
-                self._desktop_indicator_btn.show()
-            elif pol.enabled and not pol.emergency_stop and pol.allow_input_control:
-                self._desktop_indicator_btn.setText(tr("topbar.desktop_control"))
-                self._desktop_indicator_btn.setObjectName("Danger")
-                repolish(self._desktop_indicator_btn)
-                self._desktop_indicator_btn.show()
-            elif pol.enabled and not pol.emergency_stop and pol.allow_screen_capture:
-                self._desktop_indicator_btn.setText(tr("topbar.desktop_view"))
-                self._desktop_indicator_btn.setObjectName("Secondary")
-                repolish(self._desktop_indicator_btn)
-                self._desktop_indicator_btn.show()
-            else:
-                self._desktop_indicator_btn.hide()
+            if pol.emergency_stop:
+                state = "blocked"
+            elif act.get("active"):
+                state = "active"
+            elif pol.enabled and pol.allow_input_control:
+                state = "control"
+            elif pol.enabled and pol.allow_screen_capture:
+                state = "view"
         except Exception:
-            self._desktop_indicator_btn.hide()
+            state = "unknown"
+        button = self._desktop_indicator_btn
+        color = theme.ERR if state in ("active", "blocked") else theme.WARN if state == "control" else theme.OK if state == "view" else theme.TEXT_MUTED
+        button.setText(tr(f"topbar.desktop_{state}"))
+        button.setToolTip(tr(f"topbar.desktop_{state}_hint"))
+        button.setIcon(icons.vector_icon("shield", color, 15))
+        if button.property("desktopState") != state:
+            button.setProperty("desktopState", state)
+            repolish(button)
+        button.show()
 
     def _on_proxy_saved(self, settings: object) -> None:
         self.manager.apply_proxy_settings(settings)
@@ -1277,8 +1322,6 @@ class MainWindow(QMainWindow):
             self.settings_page.autostart.setChecked(not enabled)
             self.settings_page.autostart.blockSignals(False)
             return
-        if enabled and not self.settings_page.start_on_launch.isChecked():
-            self.settings_page.start_on_launch.setChecked(True)
 
     def _on_start_on_launch(self, enabled: bool) -> None:
         self.settings.start_services_on_launch = enabled
@@ -1321,7 +1364,8 @@ class MainWindow(QMainWindow):
     # ================================================================== utilities & window geometry
     def _handle_copy_request(self, kind: str, button: object) -> None:
         if kind == "url":
-            text = self.manager.public_url or self.home_page.copy_field.full_text()
+            ident = self.manager.connection_identity
+            text = ident.public_url or (ident.local_url if ident.provider_id == PROVIDER_LOCAL else "")
         else:
             text = self.manager.token
         if isinstance(button, QPushButton):
@@ -1409,7 +1453,7 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         if hasattr(self, "sidebar"):
             # Automatic compact layout never writes the saved user preference.
-            collapsed = self.settings.sidebar_collapsed or event.size().width() <= 900
+            collapsed = self.settings.sidebar_collapsed or event.size().width() <= 1000
             if self.sidebar.is_collapsed != collapsed:
                 self.sidebar.set_collapsed(collapsed, emit=False)
         self.toasts.reposition()

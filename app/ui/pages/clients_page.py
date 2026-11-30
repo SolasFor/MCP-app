@@ -7,9 +7,8 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QGuiApplication
+from PyQt6.QtGui import QGuiApplication, QResizeEvent
 from PyQt6.QtWidgets import (
-    QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
@@ -22,6 +21,7 @@ from PyQt6.QtWidgets import (
 
 from app.ui.components.cards import EmptyState
 from app.ui.components.context_menu import MenuActionSpec
+from app.ui.components.management_layout import SelectionSummary, ManagementTabs, ReferenceFilterStrip, management_toolbar, management_list, collection_with_toolbar, management_split, selection_inspector
 from app.ui.components.silent_dialog import SilentMessageBox
 from app.ui.components.table import DataTable, TableCellCombo
 from app.ui.i18n import tr
@@ -39,6 +39,8 @@ class ClientsPage(PageScaffold):
     clients_updated = pyqtSignal(list)
     clients_mutated = pyqtSignal()
     status_message = pyqtSignal(str, str)
+
+    connect_requested = pyqtSignal()
 
     def __init__(
         self,
@@ -61,42 +63,75 @@ class ClientsPage(PageScaffold):
         self._execution: ExecutionApprovals | None = None
         self._entries: list[dict] = []
 
-        top_row = QHBoxLayout()
-        top_row.setSpacing(6)
         self.search_edit = QLineEdit()
         self.search_edit.setObjectName("UiInput")
         self.search_edit.setMinimumWidth(160)
         self.search_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.search_edit.textChanged.connect(lambda q: self.table.filter_rows(q))
-        top_row.addWidget(self.search_edit, 1)
 
         self.allowlist_button = QPushButton()
         self.allowlist_button.clicked.connect(self.allowlist_requested.emit)
         self.refresh_button = QPushButton()
         self.refresh_button.setObjectName("Ghost")
         self.refresh_button.clicked.connect(self.reload)
-        top_row.addWidget(self.allowlist_button)
-        top_row.addWidget(self.refresh_button)
-        self.content.addLayout(top_row)
+        self.connect_button = QPushButton()
+        self.connect_button.setObjectName("ManagementPrimary")
+        self.connect_button.clicked.connect(self.connect_requested.emit)
+        self.header_actions.addWidget(self.connect_button)
+        self.collection_toolbar = management_toolbar(self.search_edit, (self.refresh_button, self.allowlist_button), reference=True)
 
         self.table_card = QWidget()
         tbl_lay = QVBoxLayout(self.table_card)
         tbl_lay.setContentsMargins(0, 0, 0, 0)
         self.table = DataTable(["", "", "", "", ""])
         self.table.set_row_menu_provider(self._build_row_menu)
+        self.filter_strip = ReferenceFilterStrip((("all", "management.reference.all"), ("approved", "management.reference.authorized"), ("pending", "management.reference.unauthorized")), self._set_reference_filter)
+        self.collection_toolbar.body.addWidget(self.filter_strip)
         tbl_lay.addWidget(self.table, 1)
-        self.content.addWidget(self.table_card, 1)
-
         self.empty_state = EmptyState("clients")
-        self.content.addWidget(self.empty_state, 1)
-
+        self.selection_summary = SelectionSummary(self.table, 0, (1, 2, 3), (0, 1, 4), icon="clients")
+        self.selection_summary.set_reference_fields(self._reference_client_fields)
+        self.selection_summary.set_overview_extra("management.reference.client", "management.reference.client_desc", "management.reference.client_note", None)
+        self.detail_tabs = ManagementTabs()
+        client_actions = QWidget()
+        action_layout = QVBoxLayout(client_actions)
+        action_layout.setContentsMargins(4, 4, 4, 4)
+        self.selected_details_btn = QPushButton()
+        self.selected_details_btn.clicked.connect(self._show_selected_details)
+        self.selected_permissions_btn = QPushButton()
+        self.selected_permissions_btn.clicked.connect(self._edit_selected_permissions)
+        action_layout.addWidget(self.selected_details_btn)
+        action_layout.addWidget(self.selected_permissions_btn)
         self.refresh_hint = QLabel()
         self.refresh_hint.setObjectName("Hint")
         self.refresh_hint.setWordWrap(True)
-        self.content.addWidget(self.refresh_hint)
+        action_layout.addWidget(self.refresh_hint)
+        action_layout.addStretch(1)
+        self.detail_tabs.add_section(client_actions, "management.reference.permissions")
+        activity = QWidget()
+        activity_layout = QVBoxLayout(activity)
+        self.activity_label = QLabel()
+        self.activity_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.activity_label.setWordWrap(True)
+        activity_layout.addWidget(self.activity_label)
+        activity_layout.addStretch(1)
+        self.detail_tabs.add_section(activity, "management.reference.activity")
+        self.table.itemSelectionChanged.connect(self._sync_selected_actions)
+        self.table.rows_filtered.connect(self._sync_selected_actions)
+        self.clients_updated.connect(lambda _rows: self._sync_selected_actions())
+        self.content.addWidget(management_split(
+            collection_with_toolbar(self.collection_toolbar, management_list(self.table_card, self.empty_state)),
+            selection_inspector(self.selection_summary, self.detail_tabs, overview_index=0, actions=("permissions", "revoke")),
+        ), 1)
+        self._sync_selected_actions()
 
         self.retranslate()
         self.reload()
+
+    def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if self.window().width() <= 1000:
+            self.content.setContentsMargins(0, 14, 0, 6)
 
     def set_public_url(self, public_url: str) -> None:
         self._public_url = public_url.strip()
@@ -121,10 +156,61 @@ class ClientsPage(PageScaffold):
             out.append((entry["client_name"], status, rights))
         return out
 
+    def _reference_client_fields(self, row: int) -> list[tuple[str, str]]:
+        entry = self._entry_at_row(row)
+        if entry is None:
+            return []
+        approved = bool(entry.get("approved_at"))
+        mode = self.selection_summary._value(row, 2)
+        try:
+            public_host = urlsplit(self._public_url).hostname or "—"
+        except ValueError:
+            public_host = "—"
+        return [(tr("reference.access_mode"), mode),
+                (tr("reference.authorization"), tr("clients.status.approved" if approved else "clients.status.registered")),
+                (tr("reference.public_address"), public_host),
+                (tr("reference.last_activity"), "—"),
+                ("Computer Use", "—")]
+
     def _entry_at_row(self, row: int) -> dict | None:
         if 0 <= row < len(self._entries):
             return self._entries[row]
         return None
+
+    def _selected_entry(self) -> dict | None:
+        row = self.table.currentRow()
+        selection = self.table.selectionModel()
+        if row < 0 or selection is None or not selection.hasSelection() or self.table.isRowHidden(row):
+            return None
+        item = self.table.item(row, 0)
+        entry = self._entry_at_row(row)
+        if item is None or entry is None or item.data(Qt.ItemDataRole.UserRole) != entry.get("client_id"):
+            return None
+        return entry
+
+    def _set_reference_filter(self, mode: str) -> None:
+        self.table.set_reference_predicate(lambda row: mode == "all" or bool(self._entry_at_row(row) and self._entry_at_row(row).get("approved_at")) == (mode == "approved"))
+        self.table.filter_rows(self.search_edit.text())
+
+    def _sync_selected_actions(self) -> None:
+        entry = self._selected_entry()
+        self.selected_details_btn.setEnabled(entry is not None)
+        self.selected_permissions_btn.setEnabled(bool(entry and entry.get("approved_at")))
+        if entry is not None:
+            registered = entry.get("registered_at")
+            self.activity_label.setText(tr("management.reference.registered") + ": " + (datetime.fromtimestamp(registered).strftime("%d.%m.%Y %H:%M") if registered else "—"))
+        else:
+            self.activity_label.setText(tr("management.select_item"))
+
+    def _show_selected_details(self) -> None:
+        entry = self._selected_entry()
+        if entry is not None:
+            self._show_client_details(entry)
+
+    def _edit_selected_permissions(self) -> None:
+        entry = self._selected_entry()
+        if entry is not None and entry.get("approved_at"):
+            self._open_client_permissions(entry)
 
     def _build_row_menu(self, row: int) -> list[MenuActionSpec]:
         entry = self._entry_at_row(row)
@@ -260,6 +346,7 @@ class ClientsPage(PageScaffold):
                 1,
                 QTableWidgetItem(tr("clients.status.approved" if approved else "clients.status.registered")),
             )
+            self.table.item(idx, 1).setData(Qt.ItemDataRole.UserRole + 42, "ok" if approved else "idle")
             self.table.setItem(idx, 2, QTableWidgetItem(""))
             if approved and self._execution is not None:
                 selector = TableCellCombo()
@@ -563,6 +650,12 @@ class ClientsPage(PageScaffold):
 
     def retranslate(self) -> None:
         self.set_header(tr("clients.title"), tr("clients.lead"))
+        self.connect_button.setText(tr("management.reference.connect_client"))
+        self.filter_strip.retranslate()
+        self.detail_tabs.retranslate()
+        self.selected_details_btn.setText(tr("clients.menu.details"))
+        self.selected_permissions_btn.setText(tr("clients.menu.permissions"))
+        self.selection_summary.refresh()
         self.search_edit.setPlaceholderText(tr("clients.search"))
         self.refresh_button.setText(tr("clients.refresh"))
         self.allowlist_button.setText(tr("home.access.allowlist_btn"))

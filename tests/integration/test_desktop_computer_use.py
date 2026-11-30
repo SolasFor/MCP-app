@@ -75,7 +75,8 @@ class DesktopComputerUseIntegrationTests(unittest.TestCase):
         self.assertFalse(sec.desktop_screen_sw.isEnabled())
         self.assertFalse(sec.desktop_control_sw.isEnabled())
         self.assertFalse(sec.desktop_secrets_sw.isEnabled())
-        self.assertTrue(self.window._desktop_indicator_btn.isHidden())
+        self.assertFalse(self.window._desktop_indicator_btn.isHidden())
+        self.assertEqual(self.window._desktop_indicator_btn.property("desktopState"), "off")
 
         # Enable view-only opt-in via ToggleSwitch immediate auto-save (no Save button)
         sec.desktop_clients_edit.setText("c-view")
@@ -106,7 +107,8 @@ class DesktopComputerUseIntegrationTests(unittest.TestCase):
         self.assertTrue(sec.desktop_screen_sw.isChecked())
         self.assertTrue(sec.desktop_control_sw.isChecked())
         self.assertTrue(sec.desktop_secrets_sw.isChecked())
-        self.assertTrue(self.window._desktop_indicator_btn.isHidden())
+        self.assertFalse(self.window._desktop_indicator_btn.isHidden())
+        self.assertEqual(self.window._desktop_indicator_btn.property("desktopState"), "off")
         pol_off = sec._desktop_store.load()
         self.assertFalse(pol_off.enabled)
         self.assertTrue(pol_off.allow_screen_capture)
@@ -132,7 +134,8 @@ class DesktopComputerUseIntegrationTests(unittest.TestCase):
         loaded = sec._desktop_store.load()
         self.assertTrue(loaded.emergency_stop)
         self.assertFalse(loaded.enabled)
-        self.assertTrue(self.window._desktop_indicator_btn.isHidden())
+        self.assertFalse(self.window._desktop_indicator_btn.isHidden())
+        self.assertEqual(self.window._desktop_indicator_btn.property("desktopState"), "blocked")
         self.assertFalse(sec.desktop_clear_stop_btn.isHidden())
 
     def test_mcp_desktop_tools_pipeline_and_image_content(self) -> None:

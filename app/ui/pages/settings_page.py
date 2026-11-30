@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable
 
-from PyQt6.QtCore import QSignalBlocker, Qt, QUrl, pyqtSignal
+from PyQt6.QtCore import QSize, QSignalBlocker, Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QResizeEvent
 from PyQt6.QtWidgets import (
     QButtonGroup,
@@ -27,7 +27,7 @@ from app.core import autostart
 from app.core.logging_manager import get_logging_manager
 from app.core.redaction import SecretRedactor
 from app.paths import automation_dir_path, user_data_dir
-from app.ui import theme, tokens
+from app.ui import icons, theme, tokens
 from app.ui.components.cards import Divider, FlowLayout, Section, SettingRow
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.safe_spin import SafeSpinBox
@@ -44,7 +44,6 @@ from backend.automation.backup_updater import BackupManager
 class SettingsPage(PageScaffold):
     theme_mode_selected = pyqtSignal(str)
     language_selected = pyqtSignal(str)
-    sidebar_compact_toggled = pyqtSignal(bool)
     autostart_toggled = pyqtSignal(bool)
     start_on_launch_toggled = pyqtSignal(bool)
     minimize_toggled = pyqtSignal(bool)
@@ -96,13 +95,17 @@ class SettingsPage(PageScaffold):
         self._category_group = QButtonGroup(self)
         self._category_group.setExclusive(True)
         self.category_nav = QWidget()
+        self.category_nav.setObjectName("ReferenceCategories")
+        self.category_nav.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         nav = QVBoxLayout(self.category_nav)
-        nav.setContentsMargins(0, 0, 0, 0)
+        nav.setContentsMargins(0, 0, 12, 0)
         nav.setSpacing(3)
+        self.category_nav.setFixedWidth(205)
         self.category_combo = SafeComboBox()
         self.category_combo.hide()
         self.content.addWidget(self.category_combo)
         forms = QVBoxLayout()
+        forms.setContentsMargins(0, 0, 0, 0)
         forms.setSpacing(8)
         for key, (_, section) in self.categories.items():
             button = QPushButton()
@@ -110,6 +113,8 @@ class SettingsPage(PageScaffold):
             button.setCheckable(True)
             button.clicked.connect(lambda _checked=False, k=key: self.show_category(k))
             self._category_group.addButton(button)
+            button.setFixedHeight(37)
+            button.setIconSize(QSize(17, 17))
             self.category_buttons[key] = button
             self.category_combo.addItem("", key)
             nav.addWidget(button)
@@ -117,9 +122,14 @@ class SettingsPage(PageScaffold):
         nav.addStretch(1)
         forms.addStretch(1)
         host = QHBoxLayout()
-        host.setSpacing(20)
+        host.setSpacing(24)
         host.addWidget(self.category_nav)
-        host.addLayout(forms, 1)
+        settings_surface = QWidget()
+        settings_surface.setMaximumWidth(760)
+        settings_surface.setLayout(forms)
+        host.addWidget(settings_surface, 1)
+        host.addStretch(1)
+        self._category_layout = host
         self.content.addLayout(host, 1)
         self.current_category = "general"
         self.show_category("general")
@@ -155,9 +165,13 @@ class SettingsPage(PageScaffold):
     def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802
         super().resizeEvent(event)
         if hasattr(self, "category_nav"):
-            compact = self.width() < 1000
-            self.category_nav.setVisible(not compact)
-            self.category_combo.setVisible(compact)
+            compact = self.window().width() <= 1000
+            self.category_nav.setFixedWidth(164 if compact else 205)
+            self._category_layout.setSpacing(16 if compact else 24)
+            narrow = self.width() < 650
+            self.category_nav.setVisible(not narrow)
+            self.category_combo.setVisible(narrow)
+            self._category_layout.setStretch(2, 1 if narrow else 0)
 
     def _build_about_section(self) -> Section:
         section = Section(spacing=8)
@@ -219,16 +233,13 @@ class SettingsPage(PageScaffold):
         app_sec.body.addWidget(self._lang_row)
         app_sec.body.addWidget(Divider())
 
-        self.compact_check = ToggleSwitch()
-        self.compact_check.setChecked(self.settings.sidebar_collapsed)
-        self.compact_check.toggled.connect(self.sidebar_compact_toggled.emit)
-        self._compact_row = SettingRow("", self.compact_check)
-        app_sec.body.addWidget(self._compact_row)
         return app_sec
 
     def _build_startup_section(self, tray_available: bool) -> Section:
         start_sec = Section(spacing=4)
         self.startup_title = start_sec.header.title_label
+        self.startup_subtitle = start_sec.header.subtitle_label
+        start_sec.body.addWidget(Divider())
 
         self.autostart = ToggleSwitch()
         self.autostart.setEnabled(autostart.is_supported())
@@ -260,6 +271,7 @@ class SettingsPage(PageScaffold):
         )):
             if idx > 0:
                 start_sec.body.addWidget(Divider())
+            r.setMinimumHeight(68)
             start_sec.body.addWidget(r)
         return start_sec
 
@@ -384,6 +396,7 @@ class SettingsPage(PageScaffold):
 
         log_form = QFormLayout()
         log_form.setSpacing(8)
+        log_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.logging_level_combo = SafeComboBox()
         for lvl in LOG_LEVEL_NAMES:
             self.logging_level_combo.addItem(lvl, lvl)
@@ -420,6 +433,7 @@ class SettingsPage(PageScaffold):
         ):
             if isinstance(lbl, QLabel):
                 lbl.setObjectName("FieldLabel")
+                lbl.setWordWrap(True)
         log_sec.body.addLayout(log_form)
 
         log_dir = str(get_logging_manager().base_dir)
@@ -672,9 +686,6 @@ class SettingsPage(PageScaffold):
             self.theme_buttons[theme_mode].setChecked(True)
         if language in self.lang_buttons:
             self.lang_buttons[language].setChecked(True)
-        self.compact_check.blockSignals(True)
-        self.compact_check.setChecked(sidebar_collapsed)
-        self.compact_check.blockSignals(False)
 
     def shutdown(self) -> None:
         """Detach UI callbacks and shut down owned update controller safely on exit."""
@@ -710,13 +721,14 @@ class SettingsPage(PageScaffold):
         self.lang_label.setText(tr("settings.lang.label"))
         self.lang_buttons[LANG_RU].setText(tr("settings.lang.ru"))
         self.lang_buttons[LANG_EN].setText(tr("settings.lang.en"))
-        self._compact_row.set_texts(tr("settings.sidebar_compact"))
 
-        self.startup_title.setText(tr("settings.startup.title"))
-        self._autostart_row.set_texts(tr("settings.autostart"))
-        self._start_launch_row.set_texts(tr("settings.start_on_launch"))
-        self._minimize_row.set_texts(tr("settings.minimize"))
-        self._auto_restart_row.set_texts(tr("settings.auto_restart"))
+        self.startup_title.setText(tr("settings.category.general"))
+        self.startup_subtitle.setText(tr("settings.startup.title"))
+        self.startup_subtitle.show()
+        self._autostart_row.set_texts(tr("settings.autostart"), tr("settings.reference.autostart"))
+        self._start_launch_row.set_texts(tr("settings.start_on_launch"), tr("settings.reference.start"))
+        self._minimize_row.set_texts(tr("settings.minimize"), tr("settings.reference.minimize"))
+        self._auto_restart_row.set_texts(tr("settings.auto_restart"), tr("settings.reference.restart"))
 
         self._updater_hdr.set_texts(
             tr("settings.updates.title"),
@@ -763,8 +775,10 @@ class SettingsPage(PageScaffold):
         self.open_folder_btn.setText(tr("settings.open_folder"))
 
     def apply_theme(self) -> None:
+        for key, glyph in (("general", "settings"), ("appearance", "sun"), ("components", "gateway"),
+                           ("logging", "logs"), ("backups", "archive"), ("updates", "download"), ("about", "info")):
+            self.category_buttons[key].setIcon(icons.vector_icon(glyph, theme.TEXT_MUTED, 17))
         for sw in (
-            self.compact_check,
             self.autostart,
             self.start_on_launch,
             self.minimize,

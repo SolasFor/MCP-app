@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Callable
 
-from PyQt6.QtCore import QEvent, QPoint, Qt
+from PyQt6.QtCore import QEvent, QPoint, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QWheelEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -91,9 +91,12 @@ class TableCellCombo(QWidget):
 class DataTable(QTableWidget):
     """Read-only row-selectable table with clean headers, filtering, and row context menus."""
 
+    rows_filtered = pyqtSignal()
+
     def __init__(self, headers: list[str], parent: QWidget | None = None) -> None:
         super().__init__(0, len(headers), parent)
         self.setHorizontalHeaderLabels(headers)
+        self._reference_predicate: Callable[[int], bool] | None = None
         self._row_menu_provider: Callable[[int], list[MenuActionSpec] | tuple[MenuActionSpec, ...]] | None = None
         self.verticalHeader().setVisible(False)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -115,11 +118,17 @@ class DataTable(QTableWidget):
                 header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         self._sync_metrics()
 
+    def sizeHint(self) -> QSize:  # noqa: N802
+        size = super().sizeHint()
+        if self.property("referenceCompact"):
+            size.setHeight(self.maximumHeight())
+        return size
+
     def _sync_metrics(self) -> None:
         fm_h = self.fontMetrics().height()
         self.verticalHeader().setMinimumSectionSize(max(32, fm_h + 16))
         self.verticalHeader().setDefaultSectionSize(max(38, fm_h + 22))
-        self.horizontalHeader().setFixedHeight(max(30, fm_h + 14))
+        self.horizontalHeader().setFixedHeight(max(34 if self.property("referenceCompact") else 30, fm_h + 14))
 
     def changeEvent(self, event: QEvent | None) -> None:  # noqa: N802
         super().changeEvent(event)
@@ -141,6 +150,11 @@ class DataTable(QTableWidget):
         except (TypeError, RuntimeError):
             pass
         self.customContextMenuRequested.connect(self._on_context_menu_requested)
+
+    def row_menu_specs(self, row: int) -> list[MenuActionSpec] | tuple[MenuActionSpec, ...]:
+        if self._row_menu_provider is None or not 0 <= row < self.rowCount() or self.isRowHidden(row):
+            return ()
+        return self._row_menu_provider(row)
 
     def _on_context_menu_requested(self, pos: QPoint) -> None:
         if self._row_menu_provider is None:
@@ -220,10 +234,16 @@ class DataTable(QTableWidget):
         self.setCellWidget(row, col, host)
         return btn
 
+    def set_reference_predicate(self, predicate: Callable[[int], bool] | None) -> None:
+        self._reference_predicate = predicate
+
     def filter_rows(self, query: str) -> int:
         needle = query.strip().lower()
         visible = 0
         for row in range(self.rowCount()):
+            if self._reference_predicate is not None and not self._reference_predicate(row):
+                self.setRowHidden(row, True)
+                continue
             if not needle:
                 self.setRowHidden(row, False)
                 visible += 1
@@ -236,4 +256,5 @@ class DataTable(QTableWidget):
             self.setRowHidden(row, not match)
             if match:
                 visible += 1
+        self.rows_filtered.emit()
         return visible

@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -27,7 +27,7 @@ from app.paths import user_data_dir
 from app.ui.components.cards import EmptyState, SectionHeader
 from app.ui.components.context_menu import MenuActionSpec
 from app.ui.components.management_layout import (
-    ManagementPanel, management_guide_button, management_split, management_toolbar,
+    compact_management_button, ManagementPanel, ManagementTabs, ReferenceFilterStrip, SelectionSummary, management_guide_button, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
 )
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.safe_spin import SafeSpinBox
@@ -255,8 +255,9 @@ class DevicesPage(PageScaffold):
         self.store = DeviceStore(config_path or (user_data_dir() / "remote" / "devices.json"), secret_store=sec_store)
         self.manager = RemoteManager(self.store, redactor=self._redactor)
         self._devices: list[dict[str, Any]] = []
+        self._device_scope = "all"
 
-        self.set_header(tr("devices.title"), "")
+        self.set_header(tr("devices.title"), tr("devices.lead"))
 
         self.guide_btn = management_guide_button("devices", self)
         self.header_actions.addWidget(self.guide_btn)
@@ -281,11 +282,13 @@ class DevicesPage(PageScaffold):
         self.refresh_btn = QPushButton(tr("devices.btn.refresh"))
         self.refresh_btn.setObjectName("Ghost")
         self.refresh_btn.clicked.connect(self.refresh_all)
-        self.content.addWidget(management_toolbar(
-            self.search_input,
-            (self.add_btn, self.manual_add_btn, self.import_btn, self.setup_guide_btn, self.refresh_btn),
-            compact=True,
-        ))
+        compact_management_button(self.add_btn, primary=True)
+        self.header_actions.addWidget(self.add_btn)
+        self.collection_toolbar = management_toolbar(
+            self.search_input, (self.manual_add_btn, self.import_btn, self.setup_guide_btn, self.refresh_btn), compact=True, reference=True,
+        )
+        self.filter_strip = ReferenceFilterStrip((("all", "management.reference.all"), ("local", "reference.local"), ("remote", "reference.remote")), self._set_device_scope)
+        self.collection_toolbar.body.addWidget(self.filter_strip)
         self.corrupt_banner = QLabel(tr("devices.corrupt_banner"))
         self.corrupt_banner.setObjectName("Hint")
         self.corrupt_banner.setWordWrap(True)
@@ -293,9 +296,12 @@ class DevicesPage(PageScaffold):
         self.content.addWidget(self.corrupt_banner)
 
         top_pane = ManagementPanel()
+        top_pane.setObjectName("ReferenceToolbar")
+        top_pane.body.setContentsMargins(0, 0, 0, 0)
         top_lay = top_pane.body
         self._table_hdr = SectionHeader(tr("devices.table.title"))
         top_lay.addWidget(self._table_hdr)
+        self._table_hdr.hide()
         self.table = DataTable([
             tr("devices.col.id"),
             tr("devices.col.name"),
@@ -303,6 +309,7 @@ class DevicesPage(PageScaffold):
             tr("devices.col.group"),
             tr("devices.col.auth"),
             tr("devices.col.perms"),
+            tr("reference.status"),
             "",
         ])
         self.table.setMinimumHeight(130)
@@ -311,6 +318,7 @@ class DevicesPage(PageScaffold):
         top_lay.addWidget(self.table, 1)
         self.empty_state = EmptyState("devices", tr("devices.empty.title"), tr("devices.empty.desc"))
         top_lay.addWidget(self.empty_state)
+        top_lay.addStretch(1)
         bottom_pane = ManagementPanel()
         bottom_lay = bottom_pane.body
         self._output_hdr = SectionHeader(tr("devices.details.output"))
@@ -319,7 +327,21 @@ class DevicesPage(PageScaffold):
         self.output_view.setObjectName("ConsoleLog")
         self.output_view.setReadOnly(True)
         bottom_lay.addWidget(self.output_view, 1)
-        self.content.addWidget(management_split(top_pane, bottom_pane), 1)
+        self.selection_summary = SelectionSummary(self.table, 1, (2, 3, 4, 5), (1, 6, 7), icon="devices")
+        self.selection_summary.set_reference_fields(self._reference_device_fields)
+        self.selection_summary.set_overview_extra("management.reference.device", "management.reference.device_desc", "management.reference.device_note", None)
+        self.detail_tabs = ManagementTabs()
+        self.detail_tabs.add_section(bottom_pane, "management.reference.connection", self._output_hdr)
+        capability_pane = QWidget()
+        capability_layout = QVBoxLayout(capability_pane)
+        self.capability_info = QPlainTextEdit()
+        self.capability_info.setObjectName("ConsoleLog")
+        self.capability_info.setReadOnly(True)
+        capability_layout.addWidget(self.capability_info, 1)
+        self.detail_tabs.add_section(capability_pane, "reference.capabilities")
+        self.content.addWidget(management_split(
+            collection_with_toolbar(self.collection_toolbar, top_pane), selection_inspector(self.selection_summary, self.detail_tabs, overview_index=0, actions=("health", "edit")),
+        ), 1)
         self.refresh_all()
 
     def apply_theme(self) -> None:
@@ -332,6 +354,10 @@ class DevicesPage(PageScaffold):
         haystack = (dev["device_id"], dev["name"], dev["host"], dev["group"])
         return any(query in field.lower() for field in haystack)
 
+    def _set_device_scope(self, scope: str) -> None:
+        self._device_scope = scope
+        self.refresh_all()
+
     def refresh_all(self) -> None:
         q = self.search_input.text().strip().lower()
         try:
@@ -340,7 +366,11 @@ class DevicesPage(PageScaffold):
         except ValueError:
             all_rows = []
             self.corrupt_banner.show()
-        self._devices = [d for d in all_rows if self._matches_device_filter(d, q)]
+        self._devices = [d for d in all_rows if self._device_scope != "local" and self._matches_device_filter(d, q)]
+        if self._device_scope == "local":
+            self.empty_state.set_content(tr("reference.local"), tr("reference.local_devices_note"))
+        else:
+            self.empty_state.set_content(tr("devices.empty.title"), tr("devices.empty.desc"))
         has_rows = bool(self._devices)
         self.table.setVisible(has_rows)
         self.empty_state.setVisible(not has_rows)
@@ -351,9 +381,23 @@ class DevicesPage(PageScaffold):
             cells = [dev["device_id"], dev["name"], endpoint, dev["group"], dev["auth_method"], ", ".join(enabled_perms) or "read-only"]
             for col, val in enumerate(cells):
                 self.table.setItem(row, col, QTableWidgetItem(val))
-            self.table.set_row_actions_cell(row, 6, tooltip=tr("common.actions"))
+            status = QTableWidgetItem(tr("reference.enabled") if dev.get("enabled") else tr("reference.disabled"))
+            status.setData(Qt.ItemDataRole.UserRole + 42, "info" if dev.get("enabled") else "idle")
+            self.table.setItem(row, 6, status)
+            self.table.set_row_actions_cell(row, 7, tooltip=tr("common.actions"))
         self.table.resizeColumnsToContents()
         self._refresh_details()
+
+    def _reference_device_fields(self, row: int) -> list[tuple[str, str]]:
+        if not 0 <= row < len(self._devices):
+            return []
+        dev = self._devices[row]
+        trust = tr("reference.host_key_pinned") if dev.get("pinned_host_key_sha256") else "—"
+        return [(tr("reference.os"), str(dev.get("detected_os") or "—")),
+                (tr("reference.address"), str(dev.get("host") or "—")),
+                (tr("reference.port"), str(dev.get("port") or "—")),
+                (tr("reference.host_key"), trust),
+                (tr("reference.status"), tr("reference.enabled") if dev.get("enabled") else tr("reference.disabled"))]
 
     def _row_id(self, row: int) -> str | None:
         if 0 <= row < len(self._devices):
@@ -419,10 +463,18 @@ class DevicesPage(PageScaffold):
         dev_id = self._selected_id()
         if not dev_id:
             self.output_view.setPlainText("")
+            self.capability_info.clear()
             return
+        row = self.table.currentRow()
+        device = self._devices[row] if 0 <= row < len(self._devices) else {}
+        detected = device.get("detected_capabilities") or []
+        permissions = device.get("permissions") or {}
+        lines = [tr("reference.detected_capabilities") + ": " + (", ".join(map(str, detected)) or "—"),
+                 tr("reference.configured_permissions") + ":"]
+        lines.extend(f"{key}: {tr('reference.enabled' if value else 'reference.disabled')}" for key, value in permissions.items())
+        self.capability_info.setPlainText(self._redactor.redact_text(chr(10).join(lines)))
         logs = self.manager.get_logs(dev_id)
-        if logs:
-            self.output_view.setPlainText("\n".join(logs))
+        self.output_view.setPlainText("\n".join(logs))
 
     def add_device(self) -> None:
         wiz = SSHDeviceWizardDialog(self.store, redactor=self._redactor, parent=self)
@@ -532,7 +584,7 @@ class DevicesPage(PageScaffold):
         self.manager.close()
 
     def retranslate(self) -> None:
-        self.set_header(tr("devices.title"), "")
+        self.set_header(tr("devices.title"), tr("devices.lead"))
         self.guide_btn.setText(tr("management.guide.open"))
         self.search_input.setPlaceholderText(tr("devices.search"))
         self.add_btn.setText(tr("devices.btn.add"))
@@ -551,6 +603,9 @@ class DevicesPage(PageScaffold):
             tr("devices.col.group"),
             tr("devices.col.auth"),
             tr("devices.col.perms"),
+            tr("reference.status"),
             "",
         ])
+        self.filter_strip.retranslate()
+        self.detail_tabs.retranslate()
         self.refresh_all()

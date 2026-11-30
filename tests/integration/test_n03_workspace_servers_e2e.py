@@ -229,9 +229,9 @@ class N03WorkspaceServersE2ETests(unittest.TestCase):
             page.show()
             self.app.processEvents()
 
-            # 5 detail tabs + 2 collection tabs
+            # 6 detail tabs + 2 collection tabs
             self.assertEqual(page.collection_tabs.count(), 2)
-            self.assertEqual(page.detail_tabs.count(), 5)
+            self.assertEqual(page.detail_tabs.count(), 6)
 
             # Unlinked tab shows unlinked_srv
             self.assertEqual(page.unlinked_table.rowCount(), 1)

@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import (
     QButtonGroup,
     QFileDialog,
     QHeaderView,
+    QHBoxLayout,
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
@@ -26,7 +27,9 @@ from app.paths import user_data_dir
 from app.ui import tokens
 from app.ui.components.cards import EmptyState, SectionHeader
 from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, make_toolbar_menu_button
-from app.ui.components.management_layout import ManagementTabs, management_list, management_split, management_toolbar
+from app.ui.components.management_layout import (
+    ManagementTabs, SelectionSummary, management_list, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
+)
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.silent_dialog import SilentMessageBox
 from app.ui.components.table import DataTable
@@ -80,7 +83,12 @@ class TasksPage(PageScaffold):
         list_panel = self._build_collection_tabs()
         self.detail_tabs = ManagementTabs()
         self._build_detail_tabs()
-        self.content.addWidget(management_split(list_panel, self.detail_tabs), 1)
+        self.selection_summary = SelectionSummary(self.table, 1, (2, 3, 5, 6), (1, 3, 8), icon="tasks")
+        self.selection_summary.set_reference_fields(self._reference_task_fields)
+        self.selection_summary.set_overview_extra("management.reference.task", "management.reference.task_desc", "management.reference.task_note", lambda: chr(10).join(self.logs_view.toPlainText().splitlines()[-4:])[-640:])
+        self.content.addWidget(management_split(
+            collection_with_toolbar(self.collection_toolbar, list_panel), selection_inspector(self.selection_summary, self.detail_tabs, overview_index=0, actions=("stop", "delete")),
+        ), 1)
 
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(1500)
@@ -118,22 +126,30 @@ class TasksPage(PageScaffold):
         self.refresh_btn = self._make_action_btn(self.reload, obj="Ghost")
         self.list_menu_btn = make_toolbar_menu_button(parent=self)
         self.list_menu_btn.clicked.connect(self._open_list_menu)
-        self.content.addWidget(
-            management_toolbar(
-                self.search_edit,
-                (
-                    self.scope_all_btn,
-                    self.scope_active_btn,
-                    self.scope_history_btn,
-                    self.refresh_btn,
-                    self.list_menu_btn,
-                ),
-                filters=(self.status_combo,),
-            )
+        self.clear_completed_btn = self._make_action_btn(lambda: self.purge_old_tasks(older_than_days=None), obj="ManagementAction")
+        self.clear_completed_btn.setFixedHeight(34)
+        self.header_actions.addWidget(self.clear_completed_btn)
+        self.header_actions.addWidget(self.list_menu_btn)
+        self.collection_toolbar = management_toolbar(
+            self.search_edit, (self.refresh_btn,),
+            filters=(self.status_combo,), reference=True,
         )
 
     def _build_collection_tabs(self) -> ManagementTabs:
         self.collection_tabs = ManagementTabs()
+        scope = QWidget()
+        scope.setObjectName("ReferenceFilterStrip")
+        scope.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        row = QHBoxLayout(scope)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(18)
+        for button in (self.scope_all_btn, self.scope_active_btn, self.scope_history_btn):
+            button.setObjectName("ReferenceFilterTab")
+            row.addWidget(button)
+        row.addStretch(1)
+        self.collection_toolbar.body.addWidget(scope)
+        self.collection_tabs.setObjectName("ReferenceHiddenCollectionTabs")
+        self.collection_tabs.tabBar().hide()
 
         self.table_card = QWidget()
         table_lay = QVBoxLayout(self.table_card)
@@ -234,6 +250,18 @@ class TasksPage(PageScaffold):
             return None
         val = item.data(Qt.ItemDataRole.UserRole)
         return str(val) if val else None
+
+    def _reference_task_fields(self, row: int) -> list[tuple[str, str]]:
+        rec = self._record_at_row(row)
+        if rec is None:
+            return []
+        device = tr("reference.local_pc") if rec.kind == "windows" else "—"
+        start = datetime.fromtimestamp(rec.started_at).strftime("%H:%M:%S") if rec.started_at else "—"
+        seconds = int(rec.elapsed_seconds())
+        elapsed = f"{seconds // 60:02d}:{seconds % 60:02d}"
+        return [(tr("reference.client"), rec.owner_client_id[:100]), (tr("reference.device"), device),
+                (tr("reference.status"), tr(f"tasks.status.{rec.status}")),
+                (tr("reference.started"), start), (tr("reference.duration"), elapsed)]
 
     def _record_at_row(self, row: int) -> TaskRecord | None:
         if 0 <= row < len(self._row_task_ids):
@@ -425,6 +453,7 @@ class TasksPage(PageScaffold):
             self.table.setItem(idx, 1, QTableWidgetItem(title_clean))
             self.table.setItem(idx, 2, QTableWidgetItem(rec.owner_client_id[:14]))
             self.table.setItem(idx, 3, QTableWidgetItem(status_text))
+            self.table.item(idx, 3).setData(Qt.ItemDataRole.UserRole + 42, {STATUS_SUCCEEDED: "ok", STATUS_FAILED: "err", STATUS_RUNNING: "info"}.get(rec.status, "idle"))
             self.table.setItem(idx, 4, QTableWidgetItem(str(rec.priority)))
             self.table.setItem(idx, 5, QTableWidgetItem(progress_text))
             self.table.setItem(idx, 6, QTableWidgetItem(elapsed_text))
@@ -632,7 +661,7 @@ class TasksPage(PageScaffold):
             return None
         count = store.count_purgeable_inactive(older_than_days=older_than_days)
         if count == 0:
-            SilentMessageBox.information(self, tr("tasks.purge.menu"), tr("tasks.purge.none"))
+            self.status_message.emit(tr("tasks.purge.none"), "info")
             return {"deleted_count": 0, "deleted_task_ids": [], "cleaned_dirs": 0}
         if confirm:
             scope_txt = (
@@ -675,6 +704,7 @@ class TasksPage(PageScaffold):
         self._poll_timer.stop()
 
     def retranslate(self) -> None:
+        self.clear_completed_btn.setText(tr("management.reference.clear_completed"))
         self.set_header(tr("tasks.title"), tr("tasks.lead"))
         self.scope_all_btn.setText(tr("tasks.scope.all"))
         self.scope_active_btn.setText(tr("tasks.scope.active"))

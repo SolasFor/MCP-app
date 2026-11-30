@@ -92,7 +92,8 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
                 ("extensions", w.extensions_page, (w.extensions_page.install_zip_btn,
                  w.extensions_page.install_official_btn, w.extensions_page.refresh_btn), "extensions.isolation_notice"),
             ):
-                self.assertTrue(page.lead_label.isHidden())
+                self.assertFalse(page.lead_label.isHidden())
+                self.assertEqual(page.lead_label.text(), tr(f"{topic}.lead"))
                 self.assertEqual(page.guide_btn.text(), tr("management.guide.open"))
                 self.assertTrue(page.search_input.isClearButtonEnabled())
                 self.assertEqual(page.search_input.minimumHeight(), 36)
@@ -117,6 +118,8 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
             (
                 w.extensions_page,
                 (
+                    (w.extensions_page.reference_tools, "reference.tab.tools"),
+                    (w.extensions_page.reference_permissions, "management.reference.permissions"),
                     (w.extensions_page.ui_preview, "extensions.details.ui"),
                     (w.extensions_page.logs_view, "extensions.details.logs"),
                 ),
@@ -142,12 +145,17 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
             w.set_language(lang)
             for page, tab_specs in cases:
                 tabs = page.detail_tabs
-                self.assertEqual(tabs.count(), len(tab_specs))
-                self.assertIsInstance(tabs.parentWidget(), QSplitter)
+                self.assertEqual(tabs.count(), len(tab_specs) + 1)
+                self.assertIn(tr("management.reference.overview"), [tabs.tabText(i) for i in range(tabs.count())])
+                host = tabs.parentWidget()
+                self.assertIsNotNone(host)
+                self.assertIsInstance(host.parentWidget().parentWidget(), QSplitter)
+                self.assertTrue(host.isAncestorOf(page.selection_summary))
                 w._stack.setCurrentWidget(page)
-                for index, (widget, key) in enumerate(tab_specs):
-                    self.assertEqual(tabs.tabText(index), tr(key))
-                    self.assertTrue(tabs.widget(index).isAncestorOf(widget))
+                for widget, key in tab_specs:
+                    index = next(i for i in range(tabs.count()) if tabs.tabToolTip(i) == tr(key))
+                    self.assertEqual(tabs.tabText(index), tabs._tab_label(key))
+                    self.assertTrue(tabs.widget(index) is widget or tabs.widget(index).isAncestorOf(widget))
                     tabs.setCurrentIndex(index)
                     self.app.processEvents()
                     self.assertGreater(tabs.currentWidget().width(), 0)
@@ -157,16 +165,18 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
             self.assertEqual(w.tasks_page.collection_tabs.count(), 1)
             ws = w.workspaces_page
             self.assertEqual(ws.collection_tabs.count(), 2)
-            self.assertEqual(ws.detail_tabs.count(), 5)
+            self.assertEqual(ws.detail_tabs.count(), 6)
             ws_keys = (
+                "management.reference.overview",
+                "workspaces.details.servers_title",
                 "workspaces.details.tree_title",
                 "workspaces.details.git_title",
-                "workspaces.details.servers_title",
                 "workspaces.details.server_logs_title",
                 "workspaces.details.server_info_title",
             )
             for idx, key in enumerate(ws_keys):
-                self.assertEqual(ws.detail_tabs.tabText(idx), tr(key))
+                self.assertEqual(ws.detail_tabs.tabText(idx), ws.detail_tabs._tab_label(key))
+                self.assertEqual(ws.detail_tabs.tabToolTip(idx), tr(key))
             self.assertTrue(ws.search_edit.isClearButtonEnabled())
             self.assertTrue(ws.logs_header.title_label.isHidden())
             self.assertTrue(w.tasks_page.logs_header.title_label.isHidden())
@@ -245,7 +255,7 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
         self.assertEqual(page.token_eye.toolTip(), "Показать")
         viewer = self.window.logs_page.viewer
         for control in (viewer.search_edit, viewer.component_combo, viewer.level_combo):
-            self.assertEqual(control.minimumHeight(), 36)
+            self.assertEqual(control.minimumHeight(), 34)
         self.assertEqual(viewer.errors_badge.objectName(), "LogCount")
         self.assertFalse(viewer._search_icon.icon().isNull())
 
@@ -283,7 +293,8 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
             self.assertEqual(dialog._open_folder.isHidden(), pid != PROVIDER_CF_NAMED)
         self.window.show_provider_guide(PROVIDER_NGROK)
         self.assertFalse(hasattr(self.window.connections_page, "guide_btn"))
-        self.assertTrue(self.window.connections_page.lead_label.isHidden())
+        self.assertFalse(self.window.connections_page.lead_label.isHidden())
+        self.assertTrue(self.window.connections_page.lead_label.text())
         self.assertTrue(self.window.connections_page.providers_header.subtitle_label.isHidden())
         self.window.connections_page.provider_rows[PROVIDER_CF_NAMED][-1].actions()[-1].trigger()
         assert self.window._domain_guide is not None
@@ -436,8 +447,8 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
         self.assertNotIn("logs.lead", keys_for(LANG_EN))
         self.assertNotIn("Экспорт диагностики", _STRINGS[LANG_RU]["logs.export"])
         self.assertNotIn("Export Diagnostics", _STRINGS[LANG_EN]["logs.export"])
-        self.assertEqual(self.window.logs_page.lead_label.text(), "")
-        self.assertTrue(self.window.logs_page.lead_label.isHidden())
+        self.assertEqual(self.window.logs_page.lead_label.text(), tr("logs.reference.lead"))
+        self.assertFalse(self.window.logs_page.lead_label.isHidden())
 
         # Protected security audit must survive log clearing
         audit_file = self.logs_dir / "mcp_execution_audit.jsonl"
@@ -452,8 +463,11 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
         # The Logs toolbar no longer offers export; filtering and copy remain.
         self.assertFalse(hasattr(viewer, "export_btn"))
         self.assertTrue(viewer.search_edit.isClearButtonEnabled())
-        self.assertEqual(viewer.source_label.text(), tr("logs.filter.source"))
-        self.assertEqual(viewer.level_label.text(), tr("logs.filter.level"))
+        self.assertEqual(viewer.component_combo.itemText(0), tr("logs.session.all_sources"))
+        self.assertEqual(viewer.level_combo.itemText(0), tr("logs.session.all"))
+        self.assertEqual(viewer.level_combo.count(), 3)
+        self.assertFalse(hasattr(viewer, "export_redacted_btn"))
+        self.assertFalse(hasattr(viewer, "pause_button"))
         viewer.search_edit.setText("Redacted sample")
         self.assertIn("Redacted sample", viewer.log_view.plain_text())
 
@@ -465,6 +479,8 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
             self.assertNotIn("super-secret-xyz", zf.read("logs/oauth.log").decode("utf-8"))
 
         viewer.clear_logs()
+        self.assertEqual(viewer.log_view.records_count(), (0, 0))
+        self.assertIn("Redacted sample", (self.logs_dir / "oauth.log").read_text(encoding="utf-8"))
         self.assertEqual(audit_file.read_text(encoding="utf-8"), '{"event":"keep_me"}\n')
 
     def test_proxy_page_wave2_modes_and_save(self) -> None:

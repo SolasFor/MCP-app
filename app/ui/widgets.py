@@ -10,6 +10,7 @@ from PyQt6.QtCore import QPointF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QTextOption
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QSizePolicy, QWidget
 
+from app.core.logging_manager import parse_log_line
 from app.ui import icons, theme
 from app.ui.i18n import tr
 
@@ -124,8 +125,8 @@ class NavButton(QPushButton):
         self.setObjectName("Nav")
         self.setCheckable(True)
         self.setAutoExclusive(True)
-        self.setFixedHeight(32)
-        self.setIconSize(QSize(16, 16))
+        self.setFixedHeight(34)
+        self.setIconSize(QSize(17, 17))
         self.setAccessibleName(text)
 
         self._badge = QLabel(self)
@@ -153,6 +154,7 @@ class NavButton(QPushButton):
         self.setText("" if collapsed else self._full_text)
         self._tag.setVisible(bool(self._tag_text) and not collapsed)
         repolish(self)
+        self.setFixedHeight(34)
         self._place_decorations()
 
     def set_badge(self, count: int) -> None:
@@ -165,11 +167,12 @@ class NavButton(QPushButton):
 
     def refresh_theme(self) -> None:
         color = theme.TEXT_STRONG if self.isChecked() else theme.TEXT_MUTED
-        self.setIcon(icons.vector_icon(self._icon_name, color, 16))
+        self.setIcon(icons.vector_icon(self._icon_name, color, 17))
         if self._tag_text and not self._collapsed:
             self.setStyleSheet("QPushButton#Nav { padding-right: 54px; }")
         else:
             self.setStyleSheet("")
+        self.setFixedHeight(34)
 
     def showEvent(self, event) -> None:  # noqa: ANN001
         super().showEvent(event)
@@ -269,6 +272,15 @@ class LogView(QPlainTextEdit):
         if self._redact is not None:
             line = self._redact(line)
         norm_source = "backend" if source == "server" else source
+        if norm_source == "backend":
+            parsed = parse_log_line(line, fallback_component=norm_source)
+            if parsed.get("pid"):
+                norm_source = parsed["component"]
+                level = level or parsed["level"]
+                timestamp = parsed.get("timestamp", "")
+                if len(timestamp) >= 19:
+                    stamp = stamp or timestamp[11:19]
+                line = parsed["message"]
         lvl = self._infer_level(line, level)
         record = (stamp or datetime.now().strftime("%H:%M:%S"), norm_source, lvl, line)
         self._records.append(record)
@@ -311,6 +323,10 @@ class LogView(QPlainTextEdit):
 
     def error_count(self) -> int:
         return sum(1 for _st, _sr, lvl, _ln in self._records if lvl in ("ERROR", "CRITICAL"))
+
+    def visible_records(self) -> list[tuple[str, str, str, str]]:
+        """Filtered, already-redacted records for the structured viewer."""
+        return [record for record in self._records if self._matches(record)]
 
     def records_count(self) -> tuple[int, int]:
         shown = sum(1 for r in self._records if self._matches(r))
@@ -380,8 +396,6 @@ class LogView(QPlainTextEdit):
             color = theme.TEXT_FAINT
         elif line.startswith("✔"):
             color = theme.OK
-        elif source in ("app", "backend"):
-            color = theme.TEXT
         else:
             color = theme.TEXT_MUTED
         pad = "&nbsp;" * max(1, 9 - len(label))

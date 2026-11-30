@@ -10,8 +10,10 @@ from urllib.parse import urlsplit
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QFormLayout,
+    QBoxLayout,
     QFrame,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QPushButton,
@@ -30,6 +32,8 @@ from app.ui.components.context_menu import MenuActionSpec
 from app.ui.components.management_layout import (
     ManagementPanel,
     ManagementTabs,
+    SelectionSummary,
+    selection_inspector,
     compact_management_button,
     management_split,
     management_toolbar,
@@ -135,7 +139,12 @@ class SecurityPage(PageScaffold):
         self.retranslate()
 
     def _build_header_bar(self) -> None:
-        bar = FlowLayout(spacing=8)
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        self.reference_center_title = QLabel()
+        self.reference_center_title.setObjectName("SectionTitle")
+        bar.addWidget(self.reference_center_title)
+        bar.addStretch(1)
         self.posture_badge = Badge("", variant="neutral")
         self.refresh_btn = _button("", "Ghost")
         compact_management_button(self.refresh_btn)
@@ -151,9 +160,10 @@ class SecurityPage(PageScaffold):
         self.resume_access_btn.hide()
 
         bar.addWidget(self.posture_badge)
-        bar.addWidget(self.refresh_btn)
-        bar.addWidget(self.stop_access_btn)
-        bar.addWidget(self.resume_access_btn)
+        self.posture_badge.hide()
+        self.header_actions.addWidget(self.refresh_btn)
+        self.header_actions.addWidget(self.stop_access_btn)
+        self.header_actions.addWidget(self.resume_access_btn)
         self.content.addLayout(bar)
 
     def _make_kpi_card(self) -> tuple[ManagementPanel, QLabel, QLabel]:
@@ -173,7 +183,7 @@ class SecurityPage(PageScaffold):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         host = QWidget()
         lay = QVBoxLayout(host)
-        lay.setContentsMargins(2, 6, 6, 6)
+        lay.setContentsMargins(0, 0, 0, 6)
         lay.setSpacing(10)
 
         kpi_row = QHBoxLayout()
@@ -184,7 +194,6 @@ class SecurityPage(PageScaffold):
         self._kpi_denials_card, self.kpi_denials_val, self.kpi_denials_lbl = self._make_kpi_card()
         for card in (self._kpi_clients_card, self._kpi_full_card, self._kpi_grants_card, self._kpi_denials_card):
             kpi_row.addWidget(card, 1)
-        lay.addLayout(kpi_row)
 
         self.warnings_section = Section(spacing=6)
         self.warnings_header = self.warnings_section.header
@@ -192,18 +201,16 @@ class SecurityPage(PageScaffold):
         self.warnings_container.setContentsMargins(0, 0, 0, 0)
         self.warnings_container.setSpacing(4)
         self.warnings_section.body.addLayout(self.warnings_container)
-        lay.addWidget(self.warnings_section)
-        lay.addWidget(Divider())
 
         # Execution Access Policy (existing controls preserved verbatim)
         self.policy_section = Section(spacing=8)
         self.policy_header = self.policy_section.header
         self.mode_badge = Badge("safe", variant="ok")
         self.policy_header.right_box.addWidget(self.mode_badge)
+        self.mode_badge.hide()
 
         self.access_label = QLabel()
         self.access_label.setObjectName("FieldLabel")
-        self.policy_section.body.addWidget(self.access_label)
 
         self.access_profile = SafeComboBox()
         self.access_profile.addItem("", "safe")
@@ -211,11 +218,30 @@ class SecurityPage(PageScaffold):
         self.access_profile.addItem("", "full")
         self.access_profile.setCurrentIndex(1)
         self.access_profile.currentIndexChanged.connect(self.access_profile_changed.emit)
-        self.policy_section.body.addWidget(self.access_profile)
+        policy_row = QHBoxLayout()
+        policy_row.addWidget(self.access_label, 1)
+        policy_row.addWidget(self.access_profile)
+        self.policy_section.body.addLayout(policy_row)
+        self.policy_summary: dict[str, tuple[QLabel, QLabel]] = {}
+        for name in ("oauth", "emergency", "restrictions"):
+            line = QWidget()
+            line.setObjectName("ReferenceKV")
+            line.setMinimumHeight(38)
+            row = QHBoxLayout(line)
+            row.setContentsMargins(0, 7, 0, 7)
+            key, value = QLabel(), QLabel()
+            key.setObjectName("Hint")
+            value.setTextFormat(Qt.TextFormat.PlainText)
+            value.setWordWrap(True)
+            row.addWidget(key, 1)
+            row.addWidget(value)
+            self.policy_section.body.addWidget(line)
+            self.policy_summary[name] = key, value
 
         self.access_profile_hint = QLabel()
         self.access_profile_hint.setObjectName("Hint")
         self.access_profile_hint.setWordWrap(True)
+        self.access_profile_hint.setObjectName("ReferenceCallout")
         self.policy_section.body.addWidget(self.access_profile_hint)
 
         self.allowlist_rules_lbl = QLabel()
@@ -231,8 +257,6 @@ class SecurityPage(PageScaffold):
         p_row.addWidget(self.allowlist_btn)
         p_row.addWidget(self.clients_btn)
         self.policy_section.body.addLayout(p_row)
-        lay.addWidget(self.policy_section)
-        lay.addWidget(Divider())
 
         self.secret_section = Section(spacing=6)
         self.secret_header = self.secret_section.header
@@ -240,15 +264,105 @@ class SecurityPage(PageScaffold):
         self.secret_desc.setObjectName("Hint")
         self.secret_desc.setWordWrap(True)
         self.secret_section.body.addWidget(self.secret_desc)
+        self.reference_policy_columns = QBoxLayout(QBoxLayout.Direction.TopToBottom)
+        self.reference_policy_columns.setSpacing(18)
+        left = QVBoxLayout()
+        left.setSpacing(12)
+        left.addWidget(self.policy_section)
+        left.addStretch(1)
+        self.reference_right = Section(spacing=10)
+        self.reference_right.setObjectName("ReferenceSection")
+        self.reference_right.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.reference_right.body.setContentsMargins(16, 16, 16, 16)
+        profile_row = QHBoxLayout()
+        self.reference_mode_label = QLabel()
+        self.reference_mode_label.setObjectName("Hint")
+        profile_row.addWidget(self.reference_mode_label, 1)
+        self.reference_client = QLabel()
+        self.reference_client.setTextFormat(Qt.TextFormat.PlainText)
+        self.reference_client.setWordWrap(True)
+        self.reference_client.setObjectName("ReferenceValue")
+        profile_row.addWidget(self.reference_client)
+        self.reference_right.body.addLayout(profile_row)
+        self.reference_access_table = DataTable(["", "", ""])
+        self.reference_access_table.setFixedHeight(196)
+        self.reference_access_table.verticalHeader().setDefaultSectionSize(37)
+        self.reference_right.body.addWidget(self.reference_access_table)
+        self.reference_policy_note = QLabel()
+        self.reference_policy_note.setObjectName("ReferenceCallout")
+        self.reference_policy_note.setWordWrap(True)
+        self.reference_right.body.addWidget(self.reference_policy_note)
+        self.reference_client_btn = _button("", "Secondary")
+        self.reference_client_btn.clicked.connect(self._edit_selected_client_permissions)
+        self.reference_right.body.addWidget(self.reference_client_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        right = QVBoxLayout()
+        right.setSpacing(12)
+        right.addWidget(self.reference_right)
+        right.addStretch(1)
+        for panel in (self.policy_section, self.warnings_section, self.secret_section):
+            panel.setObjectName("ReferenceSection")
+            panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            panel.body.setContentsMargins(16, 16, 16, 16)
+        self.reference_policy_columns.addLayout(left, 140)
+        self.reference_policy_columns.addLayout(right, 100)
+        lay.addLayout(self.reference_policy_columns)
+        lay.addLayout(kpi_row)
+        lay.addWidget(self.warnings_section)
         lay.addWidget(self.secret_section)
         lay.addStretch(1)
 
         scroll.setWidget(host)
         self.tabs.add_section(scroll, "security.tab.overview")
 
+    def resizeEvent(self, event) -> None:  # noqa: N802, ANN001
+        super().resizeEvent(event)
+        if hasattr(self, "reference_policy_columns"):
+            direction = QBoxLayout.Direction.LeftToRight if self.width() >= 1000 else QBoxLayout.Direction.TopToBottom
+            if self.reference_policy_columns.direction() != direction:
+                self.reference_policy_columns.setDirection(direction)
+
+    def _render_reference_permissions(self, cli: dict[str, Any] | None) -> None:
+        self.reference_access_table.setRowCount(0)
+        self.reference_client_btn.setEnabled(bool(cli and cli.get("approved")))
+        if cli is None:
+            self.reference_right.set_texts(tr("security.reference.permissions_short"))
+            self.reference_client.setText(tr("security.clients.select_hint"))
+            return
+        profile = tr(f"clients.role.{cli.get('effective_profile', 'safe')}")
+        self.reference_right.set_texts(tr("security.reference.permissions_short") + " · " + str(cli.get("client_name") or cli.get("client_id") or ""))
+        self.reference_client.setText(profile)
+        groups = (
+            ("files", {"workspace_tree", "workspace_read_file", "workspace_write_file", "workspace_search", "workspace_apply_patch", "workspace_move_file", "workspace_delete_file", "sftp_list", "sftp_download", "sftp_upload"}),
+            ("commands", {"oauth_windows_command", "oauth_ssh_command", "oauth_managed_server", "task_start", "workspace_run_task", "ssh_execute", "ssh_task_start"}),
+            ("network", {"oauth_ssh_command", "ssh_execute", "ssh_task_start", "sftp_list", "sftp_download", "sftp_upload"}),
+        )
+        tools = cli.get("tools") or []
+        rows = []
+        for key, names in groups:
+            matches = [t for t in tools if not t.get("is_gateway") and t.get("name") in names]
+            available = sum(t.get("status") in ("allowed", "conditional") for t in matches)
+            conditional = any(t.get("status") == "conditional" for t in matches)
+            policy = tr("security.clients.tools_status.conditional") if conditional else profile
+            value = f"{available}/{len(matches)}" if matches else "—"
+            rows.append((tr(f"security.reference.{key}"), policy, value))
+        desktop = (cli.get("computer_use") or {}).get("effective")
+        desktop_value = tr(f"security.reference.desktop_{desktop}") if desktop in ("disabled", "view", "control") else "—"
+        desktop_tools = [t for t in tools if not t.get("is_gateway") and t.get("category") == "desktop"]
+        desktop_available = sum(t.get("status") in ("allowed", "conditional") for t in desktop_tools)
+        rows.append(("Computer Use", desktop_value, f"{desktop_available}/{len(desktop_tools)}" if desktop_tools else "—"))
+        self.reference_access_table.setRowCount(len(rows))
+        for row, values in enumerate(rows):
+            for col, text in enumerate(values):
+                self.reference_access_table.setItem(row, col, QTableWidgetItem(text))
+
     def _build_clients_tab(self) -> None:
-        container = QWidget()
-        lay = QVBoxLayout(container)
+        container = QScrollArea()
+        container.setWidgetResizable(True)
+        container.setFrameShape(QFrame.Shape.NoFrame)
+        container.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        client_body = QWidget()
+        container.setWidget(client_body)
+        lay = QVBoxLayout(client_body)
         lay.setContentsMargins(0, 6, 0, 0)
         lay.setSpacing(8)
 
@@ -268,63 +382,105 @@ class SecurityPage(PageScaffold):
         self.client_open_clients_btn.clicked.connect(self.clients_requested.emit)
         self.client_revoke_btn.clicked.connect(self._revoke_selected_client)
 
-        toolbar = management_toolbar(
+        self.client_toolbar = management_toolbar(
             self.clients_search_edit,
-            [
-                self.grant_temp_btn,
-                self.client_perms_btn,
-                self.client_reset_btn,
-                self.client_open_clients_btn,
-                self.client_revoke_btn,
-            ],
-            compact=True,
+            [self.grant_temp_btn, self.client_reset_btn, self.client_open_clients_btn, self.client_revoke_btn],
+            reference=True,
         )
-        lay.addWidget(toolbar)
+        compact_management_button(self.client_perms_btn, primary=True)
+        first_row = self.client_toolbar.body.itemAt(0).layout()
+        if first_row is not None:
+            first_row.addWidget(self.client_perms_btn)
+        lay.addWidget(self.client_toolbar)
 
         self.clients_table = DataTable(["", "", "", "", ""])
         self.clients_table.itemSelectionChanged.connect(self._on_client_selected)
         self.clients_table.set_row_menu_provider(self._client_row_menu)
 
-        inspector = ManagementPanel()
+        self.client_detail_tabs = ManagementTabs()
+        overview = QScrollArea()
+        overview.setWidgetResizable(True)
+        overview.setFrameShape(QFrame.Shape.NoFrame)
+        overview.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        overview_body = QWidget()
+        overview_layout = QVBoxLayout(overview_body)
+        overview_layout.setContentsMargins(4, 8, 8, 4)
+        overview_layout.setSpacing(10)
         self.client_meta_lbl = QLabel()
-        self.client_meta_lbl.setWordWrap(True)
         self.client_activity_lbl = QLabel()
-        self.client_activity_lbl.setObjectName("Hint")
-        self.client_activity_lbl.setWordWrap(True)
         self.client_resources_lbl = QLabel()
-        self.client_resources_lbl.setObjectName("Hint")
-        self.client_resources_lbl.setWordWrap(True)
-        inspector.body.addWidget(self.client_meta_lbl)
-        inspector.body.addWidget(self.client_activity_lbl)
-        inspector.body.addWidget(self.client_resources_lbl)
+        self.client_section_labels = []
+        for key, value in (("security.client_section.access", self.client_meta_lbl),
+                           ("security.client_section.activity", self.client_activity_lbl),
+                           ("security.client_section.resources", self.client_resources_lbl)):
+            heading = QLabel(tr(key))
+            heading.setObjectName("SectionTitle")
+            self.client_section_labels.append((heading, key))
+            value.setWordWrap(True)
+            value.setTextFormat(Qt.TextFormat.PlainText)
+            value.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            overview_layout.addWidget(heading)
+            overview_layout.addWidget(value)
+            overview_layout.addWidget(Divider())
+        overview_layout.addStretch(1)
+        overview.setWidget(overview_body)
+        self.client_detail_tabs.add_section(overview, "management.reference.overview")
 
+        grants_page = QScrollArea()
+        grants_page.setWidgetResizable(True)
+        grants_page.setFrameShape(QFrame.Shape.NoFrame)
+        grants_body = QWidget()
+        grants_outer = QVBoxLayout(grants_body)
+        grants_outer.setContentsMargins(4, 8, 8, 4)
         self.grants_layout = QVBoxLayout()
         self.grants_layout.setContentsMargins(0, 0, 0, 0)
-        self.grants_layout.setSpacing(4)
-        inspector.body.addLayout(self.grants_layout)
+        self.grants_layout.setSpacing(8)
+        grants_outer.addLayout(self.grants_layout)
+        grants_outer.addStretch(1)
+        grants_page.setWidget(grants_body)
+        self.client_detail_tabs.add_section(grants_page, "security.client_section.grants")
 
-        filter_row = QHBoxLayout()
-        filter_row.setSpacing(6)
+        tools_page = QWidget()
+        tools_layout = QVBoxLayout(tools_page)
+        tools_layout.setContentsMargins(0, 8, 0, 0)
+        tools_layout.setSpacing(8)
         self.tools_search_edit = QLineEdit()
         self.tools_search_edit.setObjectName("UiInput")
         self.tools_search_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.tools_search_edit.textChanged.connect(self._filter_tools_table)
-
+        tools_layout.addWidget(self.tools_search_edit)
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(6)
         self.tools_category_combo = SafeComboBox()
         self.tools_category_combo.currentIndexChanged.connect(self._filter_tools_table)
         self.tools_status_combo = SafeComboBox()
         for key in ("all", "allowed", "conditional", "denied"):
             self.tools_status_combo.addItem("", key)
         self.tools_status_combo.currentIndexChanged.connect(self._filter_tools_table)
-        filter_row.addWidget(self.tools_search_edit, 1)
-        filter_row.addWidget(self.tools_category_combo)
-        filter_row.addWidget(self.tools_status_combo)
-        inspector.body.addLayout(filter_row)
-
+        for combo in (self.tools_category_combo, self.tools_status_combo):
+            combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            filter_row.addWidget(combo, 1)
+        tools_layout.addLayout(filter_row)
         self.tools_table = DataTable(["", "", "", ""])
-        inspector.body.addWidget(self.tools_table, 1)
-
-        lay.addWidget(management_split(self.clients_table, inspector), 1)
+        self.tools_table.setWordWrap(True)
+        header = self.tools_table.horizontalHeader()
+        for col in range(4):
+            header.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
+        self.tools_table.hideColumn(1)  # Category remains available in the filter and row tooltip.
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.tools_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        tools_layout.addWidget(self.tools_table, 1)
+        self.client_detail_tabs.insert_section(1, tools_page, "reference.tab.tools")
+        list_host = QWidget()
+        list_layout = QVBoxLayout(list_host)
+        list_layout.setContentsMargins(0, 0, 0, 0)
+        list_layout.setSpacing(4)
+        list_layout.addWidget(self.clients_table, 1)
+        self.selection_summary = SelectionSummary(self.clients_table, 0, (1,), (0, 4), icon="security")
+        self.selection_summary.field_panel.hide()
+        split = management_split(list_host, selection_inspector(self.selection_summary, self.client_detail_tabs))
+        split.setMinimumHeight(400)
+        lay.addWidget(split, 1)
         self.tabs.add_section(container, "security.tab.clients")
 
     def _build_desktop_tab(self) -> None:
@@ -568,6 +724,8 @@ class SecurityPage(PageScaffold):
         self.mode_badge.setText(tr(f"clients.role.{self._active_mode}"))
         self.mode_badge.set_variant(variant)
         self.access_profile_hint.setText(tr(f"home.access.hint.{self._active_mode}"))
+        if hasattr(self, "policy_summary"):
+            self._refresh_policy_summary()
 
     def _current_event_filters(self, *, offset: int = 0) -> dict[str, Any]:
         return {
@@ -659,8 +817,10 @@ class SecurityPage(PageScaffold):
             self.posture_badge.setText(tr("security.mode.offline"))
             self.posture_badge.set_variant("neutral")
 
+        self.posture_badge.setVisible(mode == "corrupt")
         emg_active = bool((ov.get("emergency_stop") or {}).get("active"))
         self.resume_access_btn.setVisible(emg_active)
+        self._refresh_policy_summary()
 
         counts = ov.get("counts") or {}
         self.kpi_clients_val.setText(f"{counts.get('clients_approved', 0)}/{counts.get('clients_total', 0)}")
@@ -716,7 +876,9 @@ class SecurityPage(PageScaffold):
         dt_eff = str((cli.get("computer_use") or {}).get("effective") or "off")
         act_txt = format_client_activity(cli.get("activity") or {}, approved=bool(cli.get("approved")))
         self.clients_table.setItem(row_i, 0, item0)
-        self.clients_table.setItem(row_i, 1, QTableWidgetItem(prof_txt))
+        profile_item = QTableWidgetItem(prof_txt)
+        profile_item.setToolTip(prof_txt)
+        self.clients_table.setItem(row_i, 1, profile_item)
         self.clients_table.setItem(row_i, 2, QTableWidgetItem(dt_eff))
         self.clients_table.setItem(row_i, 3, QTableWidgetItem(act_txt))
         self.clients_table.set_row_actions_cell(row_i, 4, tooltip=tr("common.actions"))
@@ -762,6 +924,7 @@ class SecurityPage(PageScaffold):
         ]
 
     def _populate_client_inspector(self, cli: dict[str, Any] | None) -> None:
+        self._render_reference_permissions(cli)
         while self.grants_layout.count():
             it = self.grants_layout.takeAt(0)
             if it is not None and it.widget() is not None:
@@ -851,6 +1014,11 @@ class SecurityPage(PageScaffold):
             self.tools_table.setItem(r, 1, QTableWidgetItem(cat))
             self.tools_table.setItem(r, 2, QTableWidgetItem(tr(f"security.clients.tools_status.{status}")))
             self.tools_table.setItem(r, 3, QTableWidgetItem(format_tool_reasons(tool.get("reasons") or ())))
+        for row in range(self.tools_table.rowCount()):
+            for col in range(self.tools_table.columnCount()):
+                item = self.tools_table.item(row, col)
+                if item is not None:
+                    item.setToolTip(item.text() + "\n" + str(tools[row].get("category") or ""))
         self._filter_tools_table()
 
     def _filter_tools_table(self, *_args: object) -> None:
@@ -1087,13 +1255,24 @@ class SecurityPage(PageScaffold):
         self.refresh_snapshot_sync()
         self.security_mutated.emit()
 
+    def _refresh_policy_summary(self) -> None:
+        overview = self._snapshot.get("overview") or {}
+        emergency = overview.get("emergency_stop") or {}
+        self.policy_summary["oauth"][1].setText(tr("security.reference.oauth_required"))
+        self.policy_summary["emergency"][1].setText(tr("security.reference.emergency_on" if emergency.get("active") else "security.reference.emergency_off") if self._snapshot else "—")
+        self.policy_summary["restrictions"][1].setText(tr(f"clients.role.{self._active_mode}"))
+
     def _retranslate_overview(self) -> None:
+        self.reference_center_title.setText(tr("security.reference.center"))
+        for field, (key, _) in self.policy_summary.items():
+            key.setText(tr(f"security.reference.{field}"))
+        self._refresh_policy_summary()
         self.kpi_clients_lbl.setText(tr("security.kpi.clients"))
         self.kpi_full_lbl.setText(tr("security.kpi.full_access"))
         self.kpi_grants_lbl.setText(tr("security.kpi.temp_grants"))
         self.kpi_denials_lbl.setText(tr("security.kpi.denials"))
         self.warnings_header.set_texts(tr("security.overview.warnings_title"), "")
-        self.policy_header.set_texts(tr("security.policy.title"), tr("home.access.desc"))
+        self.policy_header.set_texts(tr("security.tab.overview"))
         self.access_label.setText(tr("home.access.label"))
         self.access_profile.blockSignals(True)
         for idx, key in enumerate(("safe", "allowlist", "full")):
@@ -1147,7 +1326,19 @@ class SecurityPage(PageScaffold):
         self.stop_access_btn.setText(tr("security.btn.emergency_stop"))
         self.resume_access_btn.setText(tr("security.btn.emergency_resume"))
         self.tabs.retranslate()
+        self.client_detail_tabs.retranslate()
+        self.client_toolbar.retranslate()
+        for label, key in self.client_section_labels:
+            label.setText(tr(key))
         self._retranslate_overview()
+        self.reference_right.set_texts(tr("security.reference.permissions"))
+        self.reference_access_table.setHorizontalHeaderLabels([
+            tr("security.reference.category"), tr("security.reference.policy"), tr("security.reference.access"),
+        ])
+        self.reference_mode_label.setText(tr("reference.access_mode"))
+        self.reference_policy_note.setText(tr("security.reference.summary_note"))
+        self.reference_client_btn.setText(tr("security.clients.btn.perms"))
+        self._render_reference_permissions(self._selected_client())
         self._retranslate_clients_and_events()
 
         self.desktop_header.set_texts(tr("security.desktop.title"), tr("security.desktop.desc"))

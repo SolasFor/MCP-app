@@ -91,7 +91,7 @@ class MinimalistUiRedesignTests(unittest.TestCase):
                 self.assertGreater(self.window._stack.width(), 300)
                 if pid == "home":
                     self.assertTrue(self.window.home_page.toggle_btn.isVisible())
-                    self.assertGreater(self.window.home_page.copy_field.width(), 200)
+                    self.assertTrue(self.window.home_page.url_panel.isHidden())
 
     def test_break_ui_oauth_clients_empty_one_hundred_and_long_name(self) -> None:
         public_url = "https://mcp.example.com/mcp"
@@ -185,7 +185,7 @@ class MinimalistUiRedesignTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(hp.copy_field.full_text(), long_url)
         self.assertTrue(hp.copy_field.copy_button.isEnabled())
-        self.assertLessEqual(hp.copy_field.width(), self.window._stack.width())
+        self.assertTrue(hp.url_panel.isHidden())
 
         # 220-char path fits elided in DataTable
         long_path = "C:\\Workspaces\\" + ("nested_directory_name\\" * 10) + "repo"

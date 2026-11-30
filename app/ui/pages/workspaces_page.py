@@ -40,7 +40,9 @@ from app.paths import user_data_dir
 from app.ui import tokens
 from app.ui.components.cards import EmptyState, SectionHeader
 from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, make_toolbar_menu_button
-from app.ui.components.management_layout import ManagementTabs, management_list, management_split, management_toolbar
+from app.ui.components.management_layout import (
+    ManagementTabs, SelectionSummary, management_list, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
+)
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
 from app.ui.components.table import DataTable
@@ -643,11 +645,9 @@ class WorkspacesPage(PageScaffold):
         self.refresh_btn = self._make_btn(self.reload)
         self.list_menu_btn = make_toolbar_menu_button(tr("common.actions"), parent=self)
         self.list_menu_btn.clicked.connect(self._open_list_menu)
-        self.content.addWidget(
-            management_toolbar(
-                self.search_edit,
-                (self.add_btn, self.add_server_btn, self.refresh_btn, self.list_menu_btn),
-            )
+        self.header_actions.addWidget(self.add_btn)
+        self.collection_toolbar = management_toolbar(
+            self.search_edit, (self.add_server_btn, self.refresh_btn, self.list_menu_btn), reference=True,
         )
 
         self.corrupt_banner = QLabel()
@@ -659,10 +659,21 @@ class WorkspacesPage(PageScaffold):
         list_panel = self._build_collection_tabs()
         self.detail_tabs = ManagementTabs()
         self._build_detail_tabs()
-        self.content.addWidget(management_split(list_panel, self.detail_tabs), 1)
+        self.selection_summary = SelectionSummary(self.table, 0, (1, 2, 3, 4), (0, 3, 6), icon="workspaces")
+        self.selection_summary.set_reference_fields(self._reference_workspace_fields)
+        self.selection_summary.set_overview_extra("management.reference.workspace", "management.reference.workspace_desc", "management.reference.workspace_note", self._reference_linked_servers)
+        self.unlinked_summary = SelectionSummary(self.unlinked_table, 0, (1, 3, 4), (0, 3, 8), icon="workspaces")
+        detail_host = selection_inspector(self.selection_summary, self.detail_tabs, overview_index=0, actions=("edit",))
+        detail_layout = detail_host.layout()
+        if isinstance(detail_layout, QVBoxLayout):
+            detail_layout.insertWidget(1, self.unlinked_summary)
+        self.unlinked_summary.hide()
+        self.collection_tabs.currentChanged.connect(self._sync_collection_inspector)
+        self.content.addWidget(management_split(collection_with_toolbar(self.collection_toolbar, list_panel), detail_host), 1)
 
     def _build_collection_tabs(self) -> ManagementTabs:
         self.collection_tabs = ManagementTabs()
+        self.collection_tabs.setObjectName("ReferenceCollectionTabs")
 
         self.table_card = QWidget()
         table_lay = QVBoxLayout(self.table_card)
@@ -674,8 +685,8 @@ class WorkspacesPage(PageScaffold):
         self.table.set_row_menu_provider(self._build_row_menu)
         table_lay.addWidget(self.table, 1)
         self.empty_state = EmptyState("workspaces")
-        self.collection_tabs.addTab(
-            management_list(self.table_card, self.empty_state), tr("workspaces.tab.projects")
+        self.collection_tabs.add_section(
+            management_list(self.table_card, self.empty_state), "workspaces.tab.projects"
         )
 
         self.unlinked_table_card = QWidget()
@@ -688,9 +699,9 @@ class WorkspacesPage(PageScaffold):
         self.unlinked_table.set_row_menu_provider(self._build_unlinked_server_menu)
         unlinked_lay.addWidget(self.unlinked_table, 1)
         self.unlinked_empty_state = EmptyState("servers")
-        self.collection_tabs.addTab(
+        self.collection_tabs.add_section(
             management_list(self.unlinked_table_card, self.unlinked_empty_state),
-            tr("workspaces.tab.unlinked"),
+            "workspaces.tab.unlinked",
         )
         return self.collection_tabs
 
@@ -761,7 +772,7 @@ class WorkspacesPage(PageScaffold):
         ws_card_lay.addWidget(self.ws_servers_table, 1)
         self.ws_servers_empty = EmptyState("servers")
         ws_srv_lay.addWidget(management_list(self.ws_servers_card, self.ws_servers_empty), 1)
-        self.detail_tabs.add_section(ws_srv_pane, "workspaces.details.servers_title", self.servers_header, controls=True)
+        self.detail_tabs.insert_section(0, ws_srv_pane, "workspaces.details.servers_title", self.servers_header, controls=True)
 
         logs_pane = QWidget()
         logs_lay = QVBoxLayout(logs_pane)
@@ -834,6 +845,8 @@ class WorkspacesPage(PageScaffold):
         self._populate_workspaces_table()
         self._populate_unlinked_servers_table()
         self._on_selected()
+        if self.collection_tabs.currentIndex() == 1:
+            self._on_unlinked_server_selected()
 
     def _load_state_safely(self) -> None:
         try:
@@ -947,6 +960,22 @@ class WorkspacesPage(PageScaffold):
                 if chosen and not is_missing:
                     self._active_server_name = chosen
 
+    def _reference_workspace_fields(self, row: int) -> list[tuple[str, str]]:
+        prof = self._profiles.get(self._row_id(row) or "")
+        if prof is None:
+            return []
+        git = self.table.item(row, 3)
+        return [(tr("reference.path"), prof.root_path), (tr("reference.device"), tr("reference.local_pc")),
+                ("Git", git.text() if git is not None else "—"),
+                (tr("reference.linked_servers"), str(len(prof.linked_servers))),
+                (tr("reference.processes"), "—")]
+
+    def _reference_linked_servers(self) -> str:
+        prof = self._profiles.get(self._selected_id() or "")
+        if prof is None or not prof.linked_servers:
+            return tr("management.reference.workspace_desc")
+        return chr(10).join(str(name) for name in prof.linked_servers[:8])
+
     def _on_selected(self) -> None:
         wid = self._selected_id()
         prof = self._profiles.get(wid or "")
@@ -971,16 +1000,31 @@ class WorkspacesPage(PageScaffold):
         return any(name not in already for name in self._server_profiles)
 
     def _on_ws_server_selected(self) -> None:
+        if self.collection_tabs.currentIndex() == 1:
+            return
         name, is_missing = self._server_row_info(self.ws_servers_table, self.ws_servers_table.currentRow())
         if name and not is_missing:
             self._active_server_name = name
             self._refresh_server_details()
 
+    def _sync_collection_inspector(self, index: int) -> None:
+        self.selection_summary.setVisible(index == 0)
+        self.unlinked_summary.setVisible(index == 1)
+        if index == 1:
+            self._on_unlinked_server_selected()
+            self.detail_tabs.setCurrentIndex(self.detail_tabs.count() - 1)
+        elif self.detail_tabs.currentIndex() >= 4:
+            self.detail_tabs.setCurrentIndex(0)
+
     def _on_unlinked_server_selected(self) -> None:
-        name, _ = self._server_row_info(self.unlinked_table, self.unlinked_table.currentRow())
-        if name:
-            self._active_server_name = name
-            self._refresh_server_details()
+        if self.collection_tabs.currentIndex() != 1:
+            return
+        row = self.unlinked_table.currentRow()
+        name, missing = self._server_row_info(self.unlinked_table, row)
+        if row < 0 or self.unlinked_table.isRowHidden(row) or missing:
+            name = None
+        self._active_server_name = name
+        self._refresh_server_details()
 
     def select_workspace(self, wid: str) -> bool:
         for row in range(self.table.rowCount()):
@@ -1736,8 +1780,7 @@ class WorkspacesPage(PageScaffold):
         self.ws_tpl_server_btn.setText(tr("workspaces.btn.template_server"))
         self.ws_link_server_btn.setText(tr("workspaces.btn.link_server"))
 
-        self.collection_tabs.setTabText(0, tr("workspaces.tab.projects"))
-        self.collection_tabs.setTabText(1, tr("workspaces.tab.unlinked"))
+        self.collection_tabs.retranslate()
         self.table.setHorizontalHeaderLabels(
             [
                 tr("workspaces.col.name"),

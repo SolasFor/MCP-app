@@ -28,7 +28,7 @@ from app.paths import user_data_dir
 from app.ui import theme
 from app.ui.components.cards import EmptyState, SectionHeader
 from app.ui.components.management_layout import (
-    ManagementPanel, ManagementTabs, management_guide_button, management_split, management_toolbar,
+    compact_management_button, ManagementPanel, ManagementTabs, SelectionSummary, management_guide_button, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
 )
 from app.ui.components.context_menu import MenuActionSpec
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
@@ -156,7 +156,7 @@ class ExtensionsPage(PageScaffold):
         self._catalog_cache: list[dict[str, Any]] = []
         self._selected_id: str | None = None
 
-        self.set_header(tr("extensions.title"), "")
+        self.set_header(tr("extensions.title"), tr("extensions.lead"))
 
         self.guide_btn = management_guide_button("extensions", self)
         self.header_actions.addWidget(self.guide_btn)
@@ -176,14 +176,19 @@ class ExtensionsPage(PageScaffold):
         self.refresh_btn = QPushButton(tr("extensions.btn.refresh"))
         self.refresh_btn.setObjectName("Ghost")
         self.refresh_btn.clicked.connect(self.refresh_all)
-        self.content.addWidget(management_toolbar(
-            self.search_input, (self.install_zip_btn, self.install_official_btn, self.refresh_btn), compact=True
-        ))
+        compact_management_button(self.install_zip_btn, primary=True)
+        self.header_actions.addWidget(self.install_zip_btn)
+        self.collection_toolbar = management_toolbar(
+            self.search_input, (self.install_official_btn, self.refresh_btn), compact=True, reference=True,
+        )
 
         self.collection_tabs = ManagementTabs()
+        self.collection_tabs.setObjectName("ReferenceCollectionTabs")
         self.detail_tabs = ManagementTabs()
 
         top_widget = ManagementPanel()
+        top_widget.setObjectName("ReferenceToolbar")
+        top_widget.body.setContentsMargins(0, 0, 0, 0)
         top_lay = top_widget.body
 
         self._installed_hdr = SectionHeader(tr("extensions.installed.title"))
@@ -245,9 +250,27 @@ class ExtensionsPage(PageScaffold):
         logs_col.addWidget(self.logs_view, 1)
 
         self.collection_tabs.currentChanged.connect(self._sync_catalog_action)
+        self.reference_tools = QPlainTextEdit()
+        self.reference_tools.setObjectName("ConsoleLog")
+        self.reference_tools.setReadOnly(True)
+        self.reference_permissions = QPlainTextEdit()
+        self.reference_permissions.setObjectName("ConsoleLog")
+        self.reference_permissions.setReadOnly(True)
+        self.detail_tabs.add_section(self.reference_tools, "reference.tab.tools")
+        self.detail_tabs.add_section(self.reference_permissions, "management.reference.permissions")
         self.detail_tabs.add_section(ui_panel, "extensions.details.ui", self._ui_hdr)
         self.detail_tabs.add_section(logs_panel, "extensions.details.logs", self._logs_hdr)
-        self.content.addWidget(management_split(self.collection_tabs, self.detail_tabs), 1)
+        self.selection_summary = SelectionSummary(self.installed_table, 1, (2, 3, 4, 5), (1, 3, 6), icon="extensions")
+        self.selection_summary.set_reference_fields(self._reference_extension_fields)
+        self.selection_summary.set_overview_extra("management.reference.extension", "reference.extension.short_desc", "reference.extension.short_note", None)
+        self.catalog_summary = SelectionSummary(self.catalog_table, 1, (2, 3, 4), (1, 2, 5), icon="extensions")
+        host = selection_inspector(self.selection_summary, self.detail_tabs, overview_index=0, actions=("perms", "toggle"))
+        layout = host.layout()
+        if isinstance(layout, QVBoxLayout):
+            layout.insertWidget(1, self.catalog_summary)
+        self.catalog_summary.hide()
+        self.collection_tabs.currentChanged.connect(self._sync_collection_inspector)
+        self.content.addWidget(management_split(collection_with_toolbar(self.collection_toolbar, self.collection_tabs), host), 1)
         self.refresh_all()
 
     def apply_theme(self) -> None:
@@ -278,6 +301,7 @@ class ExtensionsPage(PageScaffold):
                 if col == 3:
                     color = theme.OK if st == "running" else (theme.ERR if st == "crashed" else theme.IDLE)
                     cell.setData(Qt.ItemDataRole.UserRole, color)
+                    cell.setData(Qt.ItemDataRole.UserRole + 42, "ok" if st == "running" else ("err" if st == "crashed" else "idle"))
                 self.installed_table.setItem(row, col, cell)
             self.installed_table.set_row_actions_cell(row, 6, tooltip=tr("common.actions"))
         self.installed_table.resizeColumnsToContents()
@@ -298,6 +322,16 @@ class ExtensionsPage(PageScaffold):
         self.catalog_table.resizeColumnsToContents()
         self._sync_catalog_action()
         self._refresh_details()
+
+    def _reference_extension_fields(self, row: int) -> list[tuple[str, str]]:
+        item = self._installed_at(row)
+        if item is None:
+            return []
+        return [(tr("reference.version"), str(item.get("version") or "—")),
+                (tr("reference.source"), str(item.get("source") or "—")),
+                (tr("reference.status"), tr(f"extensions.status.{item['runtime']['state']}")),
+                (tr("reference.trust"), str(item.get("verified_by") or "—")),
+                (tr("reference.execution"), tr("reference.process_isolation"))]
 
     def _installed_at(self, row: int) -> dict[str, Any] | None:
         if 0 <= row < len(self._installed_cache):
@@ -392,6 +426,11 @@ class ExtensionsPage(PageScaffold):
             ),
         ]
 
+    def _sync_collection_inspector(self, index: int) -> None:
+        self.selection_summary.setVisible(index == 0)
+        self.catalog_summary.setVisible(index == 1)
+        self.detail_tabs.setVisible(index == 0)
+
     def _on_installed_selected(self) -> None:
         item = self._selected_installed()
         self._selected_id = item["id"] if item else None
@@ -399,11 +438,28 @@ class ExtensionsPage(PageScaffold):
 
     def _refresh_details(self) -> None:
         item = self._selected_installed()
+        self.reference_tools.clear()
+        self.reference_permissions.clear()
         if not item:
             self.ui_preview.setPlainText("—")
             self.logs_view.setPlainText("")
             return
         ext_id = item["id"]
+        approved = set(item.get("approved_tools") or [])
+        granted = set(item.get("granted_permissions") or [])
+        requested = set(item.get("requested_permissions") or [])
+        tools = []
+        for tool in item.get("tools") or []:
+            name = str(tool.get("name") or "")
+            if name:
+                tools.append(f"{name}  ·  {tr('reference.extension.approved' if name in approved else 'reference.extension.not_approved')}")
+        self.reference_tools.setPlainText(chr(10).join(tools) or tr("reference.extension.no_tools"))
+        permissions = [f"{name}  ·  {tr('reference.extension.granted' if name in granted else 'reference.extension.not_granted')}" for name in sorted(requested | granted)]
+        permissions.append("")
+        permissions.append(tr("management.reference.extension_desc"))
+        permissions.append(tr("management.reference.extension_note"))
+        permissions.append(tr("reference.extension.policy_note"))
+        self.reference_permissions.setPlainText(chr(10).join(permissions))
         try:
             ui = self.manager.get_ui(ext_id)
             self.ui_preview.setPlainText(json.dumps(ui, indent=2, ensure_ascii=False))
@@ -530,7 +586,7 @@ class ExtensionsPage(PageScaffold):
         self.manager.shutdown_all()
 
     def retranslate(self) -> None:
-        self.set_header(tr("extensions.title"), "")
+        self.set_header(tr("extensions.title"), tr("extensions.lead"))
         self.guide_btn.setText(tr("management.guide.open"))
         self.search_input.setPlaceholderText(tr("extensions.search"))
         self.install_zip_btn.setText(tr("extensions.btn.install_zip"))

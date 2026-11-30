@@ -129,3 +129,21 @@
 
 ## N07A–N07D — новые референсы (проектирование)
 [Интерактивная галерея](docs/design-reference/index.html) и [спецификация 11 экранов](docs/design-reference/README.md) — проектное предложение для согласования, не текущая GUI. Сохранить нативный PyQt6, реальные API и существующие ограничения. Группировка боковой навигации, компактный list/detail, плоские категории настроек, фильтры и контекстные действия. Реальные метрики/каталог/SFTP/расширенные политики остаются N08–N11. Удаление остаточной автоматизации — отдельный этап N07A; TaskManager, аудит, BackupManager и signed updater остаются. Не добавлять новые функции бэкапа. Реализация только после разрешения владельца.
+
+## N07C/D implementation
+Native Qt capture evidence: [screenshots/n07cd](docs/screenshots/n07cd/README.md). Settings uses seven categories with compact selector; connection state/recovery and provider/history groups; home component status (quick access removed at owner request); selected redacted log line; compact management tables with selected-item summaries and full-column toggle. Reference layout adapted to existing capabilities; N08-N11 future features not simulated in runtime. No backend or dependency changes.
+
+### N07C/D reference fidelity correction
+Original `docs/design-reference` is immutable. The 19 SVG paths are verified against `reference.js`. Native Qt uses reference header, navigation, split, inspector, rows and switch geometry; actual capabilities remain authoritative. Home quick navigation is removed at the owner request. Normal-log export is limited to redacted displayed text and blocks protected storage destinations; retired diagnostics export is not restored. Gateway tool switches visualize existing global policy, without introducing new grants or N09 features. Pixel-identical visual acceptance is still open.
+
+### Inspector and journal follow-up
+Management tabs use full readable short labels, no scroll arrows; complete labels remain accessible as tooltips. Overview actions are pinned below the scrollable content. Extension tools and permissions use existing manifest/stored grants; UI/status and logs remain available. Terminal journal is the default at the owner-requested compact layout; event table is an alternative with the same data and separate audit. Provider rows are clickable exclusive choices with the original confirmation handler; not independent toggles. The original reference files are unchanged.
+
+### Owner refinement: terminal-only journal and confirmations
+Supersedes the earlier alternate-table journal: terminal only, no duplicate inspector. Audit remains a separate read-only view. The duplicate Home URL panel is hidden; Connections remains authoritative. Compact sidebar toggle uses the same footprint as navigation items. Extension summary is compact; full trust and sandbox notes remain in Permissions. Shared confirmation dialogs use existing theme tokens and a safe default; irreversible operations and security boundary changes retain explicit consent. Non-actionable information uses toasts when possible.
+
+### Owner refinement: settings and access
+Use existing green application emblem in all app branding. Sidebar compact preference changes via sidebar only. Windows launch and service startup are independent. Computer Use indicator reports actual state with distinct active/blocked warnings. Client rights inspector separates overview/tools/grants and editor keeps save/cancel visible. Antigravity setup copies a current URL-only JSON example; no credential export or automatic external config mutation.
+
+### Owner refinement: chrome and journal
+Keep the green app icon and name in the native window title only; internal toolbar and sidebar do not repeat the identity. Home start/stop uses text only. Security omits redundant status/profile badges while retaining corruption and full-access warnings. Gateway client import supports Antigravity configuration discovery; AI Clients remains an OAuth-client manager. The live terminal is session-only and chronologically ordered; search/source/severity are the only filters, clear affects the display only, and historical files/audit remain separate. Common modal shells use compact spacing and existing policy-safe confirmation semantics.

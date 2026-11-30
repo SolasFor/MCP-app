@@ -170,6 +170,9 @@ class V101UiAndMenuTests(unittest.TestCase):
                 self.assertEqual(page.table.columnCount(), 5)
                 self.assertEqual(page.table.rowCount(), 2)
 
+                self.assertTrue(page.table.isColumnHidden(2))
+                page.selection_summary.all_columns.setChecked(True)
+                self.assertFalse(page.table.isColumnHidden(2))
                 # Combo fits cleanly centered inside its row across languages & larger DPI fonts
                 for lang in (LANG_RU, LANG_EN):
                     i18n.set_language(lang)

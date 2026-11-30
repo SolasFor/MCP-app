@@ -19,6 +19,9 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLineEdit,
+    QLabel,
+    QScrollArea,
+    QFrame,
     QPlainTextEdit,
     QPushButton,
     QTableWidgetItem,
@@ -28,14 +31,17 @@ from PyQt6.QtWidgets import (
 
 from app.core.redaction import SecretRedactor
 from app.paths import user_data_dir
-from app.ui import tokens
+from app.ui import icons, theme, tokens
 from app.ui.components.cards import EmptyState, SectionHeader
 from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, make_toolbar_menu_button
-from app.ui.components.management_layout import ManagementTabs, management_list, management_split, management_toolbar
+from app.ui.components.management_layout import (
+    ManagementTabs, ReferenceFilterStrip, SelectionSummary, management_list, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
+)
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.safe_spin import SafeDoubleSpinBox
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
 from app.ui.components.table import DataTable
+from app.ui.components.toggle_switch import ToggleSwitch
 from app.ui.gateway_add_wizard import AddMcpServerWizard
 from app.ui.i18n import tr
 from app.ui.pages.base import PageScaffold
@@ -361,7 +367,8 @@ class GatewayPage(PageScaffold):
         self.refresh_btn = self._make_btn(lambda: self.refresh_servers_sync(), obj="Ghost")
         self.list_menu_btn = make_toolbar_menu_button(parent=self)
         self.list_menu_btn.clicked.connect(self._open_list_menu)
-        self.content.addWidget(management_toolbar(self.search_edit, (self.add_btn, self.refresh_btn, self.list_menu_btn)))
+        self.header_actions.addWidget(self.add_btn)
+        self.collection_toolbar = management_toolbar(self.search_edit, (self.refresh_btn, self.list_menu_btn), reference=True)
 
         self.table_card = QWidget()
         table_lay = QVBoxLayout(self.table_card)
@@ -370,6 +377,8 @@ class GatewayPage(PageScaffold):
         self.server_table = DataTable(["", "", "", "", "", "", ""])
         self.server_table.setMinimumHeight(130)
         self.server_table.set_row_menu_provider(self._build_row_menu)
+        self.filter_strip = ReferenceFilterStrip((("all", "management.reference.all"), ("connected", "management.reference.connected"), ("disconnected", "management.reference.disconnected")), self._set_reference_filter)
+        self.collection_toolbar.body.addWidget(self.filter_strip)
         self.server_table.itemSelectionChanged.connect(self._on_server_selected)
         table_lay.addWidget(self.server_table, 1)
 
@@ -379,26 +388,89 @@ class GatewayPage(PageScaffold):
 
         self.detail_tabs = ManagementTabs()
         self._build_detail_tabs()
-        self.content.addWidget(management_split(list_panel, self.detail_tabs), 1)
+        self.selection_summary = SelectionSummary(self.server_table, 0, (1, 2, 3, 4), (0, 2, 6), icon="gateway")
+        self.content.addWidget(management_split(
+            collection_with_toolbar(self.collection_toolbar, list_panel), selection_inspector(self.selection_summary, self.detail_tabs, overview_index=1, actions=("edit", "discover")),
+        ), 1)
 
         self.retranslate()
         self.apply_theme()
         self.reload()
 
+    def _set_reference_filter(self, mode: str) -> None:
+        def matches(row: int) -> bool:
+            if mode == "all":
+                return True
+            if not 0 <= row < len(self._row_server_ids):
+                return False
+            sid = self._row_server_ids[row]
+            profile = self.store.get(sid)
+            status = self._statuses.get(sid)
+            connected = bool(profile and profile.enabled and profile.approved_by_owner and status and status.health == "healthy")
+            return connected == (mode == "connected")
+        self.server_table.set_reference_predicate(matches)
+        self.server_table.filter_rows(self.search_edit.text())
+
     def _build_detail_tabs(self) -> None:
         tools_pane = QWidget()
         tools_lay = QVBoxLayout(tools_pane)
-        tools_lay.setContentsMargins(10, 10, 10, 10)
-        tools_lay.setSpacing(6)
+        tools_lay.setContentsMargins(0, 0, 0, 0)
+        tools_lay.setSpacing(10)
         self.tools_header = SectionHeader()
-        tools_lay.addWidget(self.tools_header)
+        self.tools_header.title_label.setObjectName("ReferenceDetailHeading")
+        self.tool_count = QLabel()
+        self.tool_count.setObjectName("Hint")
+        tool_heading = QHBoxLayout()
+        self.tool_list_title = QLabel()
+        self.tool_list_title.setObjectName("SectionTitle")
+        tool_heading.addWidget(self.tool_list_title, 1)
+        tool_heading.addWidget(self.tool_count)
+        tools_lay.addLayout(tool_heading)
+        self.tool_search = QLineEdit()
+        self.tool_search.setObjectName("UiInput")
+        self.tool_search.setFixedHeight(34)
+        self.tool_search.setClearButtonEnabled(True)
+        self.tool_search_icon = self.tool_search.addAction(icons.vector_icon("search", theme.TEXT_MUTED, 15), QLineEdit.ActionPosition.LeadingPosition)
+        self.tool_search.textChanged.connect(lambda _text: self._render_reference_tools())
+        tools_lay.addWidget(self.tool_search)
+        self.reference_tool_scroll = QScrollArea()
+        self.reference_tool_scroll.setWidgetResizable(True)
+        self.reference_tool_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.reference_tool_scroll.setObjectName("ReferenceOverview")
+        self.reference_tool_host = QWidget()
+        self.reference_tool_rows = QVBoxLayout(self.reference_tool_host)
+        self.reference_tool_rows.setContentsMargins(0, 0, 0, 0)
+        self.reference_tool_rows.setSpacing(0)
+        self.reference_tool_scroll.setWidget(self.reference_tool_host)
+        tools_lay.addWidget(self.reference_tool_scroll, 1)
+        self.tool_policy_note = QLabel()
+        self.tool_policy_note.setObjectName("ReferenceCallout")
+        self.tool_policy_note.setWordWrap(True)
+        self.tool_policy_note.setTextFormat(Qt.TextFormat.PlainText)
+        tools_lay.addWidget(self.tool_policy_note)
+        tool_actions = QHBoxLayout()
+        self.configure_tools_btn = QPushButton()
+        self.configure_tools_btn.clicked.connect(lambda: self._edit_server(sid) if (sid := self._selected_server_id()) else None)
+        self.rediscover_tools_btn = QPushButton()
+        self.rediscover_tools_btn.clicked.connect(lambda: self.refresh_servers_sync(sid) if (sid := self._selected_server_id()) else None)
+        self.schema_toggle_btn = QPushButton()
+        self.schema_toggle_btn.setCheckable(True)
+        tool_actions.addWidget(self.configure_tools_btn)
+        tool_actions.addWidget(self.rediscover_tools_btn)
+        tool_actions.addWidget(self.schema_toggle_btn)
+        tool_actions.addStretch(1)
+        tools_lay.addLayout(tool_actions)
+        self.tools_header.hide()
         self.tools_table = DataTable(["", "", ""])
         self.tools_table.itemSelectionChanged.connect(self._on_tool_selected)
         self.schema_view = QPlainTextEdit()
         self.schema_view.setObjectName("ConsoleLog")
         self.schema_view.setReadOnly(True)
         self.schema_view.setMinimumHeight(64)
-        tools_lay.addWidget(management_split(self.tools_table, self.schema_view), 1)
+        self.schema_panel = management_split(self.tools_table, self.schema_view)
+        self.schema_panel.hide()
+        tools_lay.addWidget(self.schema_panel, 1)
+        self.schema_toggle_btn.toggled.connect(self._toggle_schema_view)
         self.detail_tabs.add_section(tools_pane, "gateway.details.tools_title", self.tools_header)
 
         logs_pane = QWidget()
@@ -552,6 +624,8 @@ class GatewayPage(PageScaffold):
             self.server_table.setItem(row, 0, name_item)
             self.server_table.setItem(row, 1, QTableWidgetItem(prof.transport))
             self.server_table.setItem(row, 2, QTableWidgetItem(status_text))
+            tone = {"healthy": "ok", "degraded": "warn", "error": "err"}.get(st.health, "idle") if st is not None and prof.enabled and prof.approved_by_owner else "idle"
+            self.server_table.item(row, 2).setData(Qt.ItemDataRole.UserRole + 42, tone)
             self.server_table.setItem(row, 3, QTableWidgetItem(str(tools_count)))
             self.server_table.setItem(row, 4, QTableWidgetItem(tr(f"clients.role.{prof.min_profile}")))
             self.server_table.setItem(
@@ -570,8 +644,59 @@ class GatewayPage(PageScaffold):
             self.server_table.selectRow(restore_row)
         self._on_server_selected()
 
+    def _toggle_schema_view(self, visible: bool) -> None:
+        self.schema_panel.setVisible(visible)
+        self.reference_tool_scroll.setVisible(not visible)
+        self.tool_search.setVisible(not visible)
+
+    def _render_reference_tools(self) -> None:
+        # Read-only presentation of the existing global server policy. A switch
+        # does not grant effective client rights; changes still use the old dialog.
+        while self.reference_tool_rows.count():
+            item = self.reference_tool_rows.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.hide()
+                widget.setParent(None)
+                widget.deleteLater()
+        sid = self._selected_server_id()
+        profile = self.store.get(sid) if sid else None
+        entries = self._catalog_by_server.get(sid, []) if sid else []
+        query = self.tool_search.text().strip().casefold()
+        matched = [entry for entry in entries if query in entry.raw_name.casefold()]
+        self.tool_count.setText(tr("management.reference.count", count=len(matched)))
+        self.configure_tools_btn.setEnabled(profile is not None)
+        self.rediscover_tools_btn.setEnabled(profile is not None)
+        for entry in matched[:250]:
+            row = QWidget()
+            row.setObjectName("ReferenceKV")
+            row.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            row.setMinimumHeight(38)
+            layout = QHBoxLayout(row)
+            layout.setContentsMargins(0, 4, 0, 4)
+            name = QLabel(entry.raw_name)
+            name.setTextFormat(Qt.TextFormat.PlainText)
+            name.setObjectName("ReferenceToolName")
+            name.setWordWrap(True)
+            allowed = bool(profile and profile.enabled and profile.approved_by_owner and entry.raw_name not in profile.denied_tools and (not profile.allowed_tools or entry.raw_name in profile.allowed_tools))
+            indicator = ToggleSwitch()
+            indicator.setChecked(allowed)
+            indicator.setEnabled(False)
+            indicator.setProperty("referenceReadOnly", True)
+            indicator.setToolTip(tr("gateway.reference.readonly"))
+            indicator.setAccessibleName(entry.raw_name + ": " + tr("gateway.reference.readonly"))
+            layout.addWidget(name, 1)
+            layout.addWidget(indicator)
+            self.reference_tool_rows.addWidget(row)
+        if len(matched) > 250:
+            more = QLabel(tr("gateway.reference.narrow_search", count=len(matched)))
+            more.setWordWrap(True)
+            self.reference_tool_rows.addWidget(more)
+        self.reference_tool_rows.addStretch(1)
+
     def _on_server_selected(self) -> None:
         sid = self._selected_server_id()
+        self._render_reference_tools()
         if not sid:
             self.tools_table.setRowCount(0)
             self.schema_view.setPlainText(tr("gateway.details.schema_placeholder"))
@@ -696,7 +821,7 @@ class GatewayPage(PageScaffold):
         """Parse standard MCP JSON, require owner confirmation, and persist."""
         items = self.store.preview_standard_mcp_json(raw_json)
         if not items:
-            SilentMessageBox.information(self, tr("gateway.import.title"), tr("gateway.import.no_servers"))
+            self.status_message.emit(tr("gateway.import.no_servers"), "info")
             return []
         preview = GatewayImportPreviewDialog(items, parent=self)
         if preview.exec() != QDialog.DialogCode.Accepted or not preview.approve_chk.isChecked():
@@ -792,6 +917,7 @@ class GatewayPage(PageScaffold):
         return statuses
 
     def retranslate(self) -> None:
+        self.filter_strip.retranslate()
         self.set_header(tr("gateway.title"), tr("gateway.lead"))
         self.search_edit.setPlaceholderText(tr("gateway.search"))
         self.add_btn.setText(tr("gateway.btn.add"))
@@ -812,6 +938,12 @@ class GatewayPage(PageScaffold):
             tr("gateway.empty.desc"),
             tr("gateway.btn.add"),
         )
+        self.tool_list_title.setText(tr("gateway.reference.tools"))
+        self.tool_search.setPlaceholderText(tr("gateway.reference.search"))
+        self.tool_policy_note.setText(tr("gateway.reference.readonly"))
+        self.configure_tools_btn.setText(tr("gateway.btn.edit"))
+        self.rediscover_tools_btn.setText(tr("gateway.menu.discover"))
+        self.schema_toggle_btn.setText(tr("gateway.reference.schema"))
         self.tools_header.set_texts(tr("gateway.details.tools_title"))
         self.logs_header.set_texts(tr("gateway.details.logs_title"))
         self.tools_table.setHorizontalHeaderLabels(
@@ -825,6 +957,7 @@ class GatewayPage(PageScaffold):
         self.reload()
 
     def apply_theme(self) -> None:
+        self.tool_search_icon.setIcon(icons.vector_icon("search", theme.TEXT_MUTED, 15))
         self.empty_state.apply_theme()
         mono = tokens.FONT_MONO
         for view in (self.schema_view, self.logs_view):

@@ -14,7 +14,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from app import APP_NAME
+from app import APP_NAME, __version__
 from app.ui import icons, theme, tokens
 from app.ui.components.cards import Divider
 from app.ui.i18n import tr
@@ -61,15 +61,19 @@ class Sidebar(QFrame):
 
         self.setFixedWidth(self.EXPANDED_WIDTH)
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 12, 10, 12)
-        root.setSpacing(8)
+        root.setContentsMargins(9, 12, 9, 8)
+        root.setSpacing(0)
 
         # Brand + collapse toggle
         brand = QHBoxLayout()
-        brand.setContentsMargins(6, 0, 2, 4)
+        brand.setContentsMargins(7, 7, 2, 13)
+        self._brand_layout = brand
         brand.setSpacing(8)
         self._logo = QLabel()
-        self._logo.setPixmap(icons.app_icon().pixmap(20, 20))
+        self._logo.setPixmap(icons.app_icon().pixmap(24, 24))
+        self._logo.setObjectName("ReferenceBrandMark")
+        self._logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._logo.setFixedSize(24, 24)
         brand.addWidget(self._logo)
         self._wordmark = QLabel(APP_NAME)
         self._wordmark.setObjectName("Wordmark")
@@ -77,9 +81,9 @@ class Sidebar(QFrame):
         brand.addStretch(1)
 
         self._collapse_btn = QPushButton("")
-        self._collapse_btn.setObjectName("IconBtn")
-        self._collapse_btn.setFixedSize(24, 24)
-        self._collapse_btn.setIconSize(QSize(14, 14))
+        self._collapse_btn.setObjectName("SidebarCollapse")
+        self._collapse_btn.setFixedSize(30, 24)
+        self._collapse_btn.setIconSize(QSize(17, 17))
         self._collapse_btn.clicked.connect(lambda: self.set_collapsed(not self._collapsed, emit=True))
         brand.addWidget(self._collapse_btn)
         root.addLayout(brand)
@@ -92,6 +96,7 @@ class Sidebar(QFrame):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         nav_host = QWidget()
         nav_col = QVBoxLayout(nav_host)
+        self._nav_layout = nav_col
         nav_col.setContentsMargins(0, 2, 0, 2)
         nav_col.setSpacing(2)
 
@@ -102,7 +107,7 @@ class Sidebar(QFrame):
                 continue
             label = QLabel(tr(key))
             label.setObjectName("NavGroup")
-            label.setContentsMargins(8, 7, 0, 1)
+            label.setContentsMargins(10, 13, 0, 5)
             self._group_labels[key] = label
             nav_col.addWidget(label)
             for spec in members:
@@ -121,7 +126,7 @@ class Sidebar(QFrame):
         self._chip = QFrame()
         self._chip.setObjectName("SidebarFooter")
         chip_row = QHBoxLayout(self._chip)
-        chip_row.setContentsMargins(6, 6, 4, 2)
+        chip_row.setContentsMargins(7, 12, 4, 2)
         chip_row.setSpacing(8)
         self._chip_dot = StatusDot(diameter=8)
         chip_row.addWidget(self._chip_dot, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -129,6 +134,10 @@ class Sidebar(QFrame):
         self._chip_text.setObjectName("SidebarStatus")
         chip_row.addWidget(self._chip_text, 1)
         root.addWidget(self._chip)
+        self._version_label = QLabel(f"v{__version__}")
+        self._version_label.setObjectName("SidebarStatus")
+        self._version_label.setContentsMargins(20, 5, 0, 0)
+        root.addWidget(self._version_label)
 
         self.retranslate()
         self.apply_theme()
@@ -158,11 +167,20 @@ class Sidebar(QFrame):
     def set_collapsed(self, collapsed: bool, *, emit: bool = False) -> None:
         self._collapsed = collapsed
         self.setFixedWidth(self.COLLAPSED_WIDTH if collapsed else self.EXPANDED_WIDTH)
-        self._wordmark.setVisible(not collapsed)
-        self._logo.setVisible(not collapsed)
+        self.layout().setContentsMargins(*( (5, 8, 5, 8) if collapsed else (9, 12, 9, 8)))
+        self._brand_layout.setContentsMargins(*( (0, 0, 0, 2) if collapsed else (7, 7, 2, 13)))
+        self._brand_layout.setAlignment(self._collapse_btn, Qt.AlignmentFlag.AlignCenter if collapsed else Qt.AlignmentFlag.AlignVCenter)
+        self._collapse_btn.setFixedSize(self.COLLAPSED_WIDTH - 11 if collapsed else 26, 34 if collapsed else 24)
+        self._brand_layout.setStretch(2, 0 if collapsed else 1)
+        self._nav_layout.setContentsMargins(0, 2, 0, 0 if collapsed else 2)
+        self._chip.layout().setContentsMargins(*( (0, 9, 0, 0) if collapsed else (7, 12, 4, 2)))
+        self._chip.layout().setAlignment(Qt.AlignmentFlag.AlignCenter if collapsed else Qt.AlignmentFlag(0))
+        self._wordmark.hide()
+        self._logo.hide()
         for label in self._group_labels.values():
             label.setVisible(not collapsed)
         self._chip_text.setVisible(not collapsed)
+        self._version_label.setVisible(not collapsed)
         tip = tr("sidebar.expand" if collapsed else "sidebar.collapse")
         self._collapse_btn.setToolTip(tip)
         self._collapse_btn.setAccessibleName(tip)
@@ -202,6 +220,6 @@ class Sidebar(QFrame):
             btn.setToolTip(f"{title} ({spec.shortcut})" if spec.shortcut else title)
 
     def apply_theme(self) -> None:
-        self._collapse_btn.setIcon(icons.vector_icon("sidebar", theme.TEXT_MUTED, 14))
+        self._collapse_btn.setIcon(icons.vector_icon("sidebar", theme.TEXT_MUTED, 17))
         for btn in self._buttons.values():
             btn.refresh_theme()

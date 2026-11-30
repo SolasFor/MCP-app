@@ -400,6 +400,53 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         self.assertTrue(ws.selection_summary.isVisible())
         self.assertEqual(ws.detail_tabs.currentIndex(), 0)
 
+    def test_reference_structured_logs_and_compact_list(self) -> None:
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtWidgets import QTableWidgetItem
+        from app.ui.components.management_layout import SelectionSummary, ReferenceRowDelegate
+        from app.ui.components.table import DataTable
+
+        w = self.window
+        w.show()
+        w.show_page("logs")
+        viewer = w.logs_page.viewer
+        view = viewer.log_view
+        view.clear_log()
+        view.set_redactor(lambda text: text.replace("canary-secret", "[REDACTED]"))
+        view.append_line("backend", "first canary-secret", level="INFO", stamp="12:00:00")
+        view.append_line("oauth", "second message", level="ERROR", stamp="12:00:01")
+        view.flush_now()
+        self.assertEqual(viewer.event_model.rowCount(), 2)
+        self.assertEqual(viewer.event_model.data(viewer.event_model.index(0, 3)), "first [REDACTED]")
+        self.assertEqual(viewer.event_model.data(viewer.event_model.index(1, 1)), "ERROR")
+        viewer.event_table.selectRow(0)
+        self.assertIn("first [REDACTED]", viewer.detail_text.toPlainText())
+        viewer.search_edit.setText("second")
+        self.assertEqual(viewer.event_model.rowCount(), 1)
+        self.assertIn("second message", viewer.detail_text.toPlainText())
+        self.assertNotIn("canary-secret", viewer.detail_text.toPlainText())
+        viewer.text_mode.setChecked(True)
+        self.assertFalse(view.isHidden())
+        self.assertTrue(viewer.event_table.isHidden())
+        viewer.text_mode.setChecked(False)
+        self.assertFalse(viewer.event_table.isHidden())
+
+        table = DataTable(["Name", "Status", "Details", ""])
+        summary = SelectionSummary(table, 0, (1, 2), (0, 1, 3))
+        table.setRowCount(1)
+        for i, text in enumerate(("Fixture", "Ready", "Metadata")):
+            table.setItem(0, i, QTableWidgetItem(text))
+        table.selectRow(0)
+        self.app.processEvents()
+        self.assertIsInstance(table.itemDelegateForColumn(0), ReferenceRowDelegate)
+        self.assertGreaterEqual(table.rowHeight(0), 60)
+        self.assertTrue(table.isColumnHidden(2))
+        self.assertEqual(summary.value_rows[1][2].text(), "Metadata")
+        self.assertEqual(summary.title.textFormat(), Qt.TextFormat.PlainText)
+        summary.all_columns.click()
+        self.assertFalse(table.isColumnHidden(2))
+        self.assertEqual(table.item(0, 2).text(), "Metadata")
+
     def test_themes_i18n_responsive_sizes_and_no_nested_cards(self) -> None:
         self.window.show()
         for width, height in ((800, 540), (1366, 768)):

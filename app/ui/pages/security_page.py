@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QFormLayout,
+    QBoxLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -154,8 +155,8 @@ class SecurityPage(PageScaffold):
 
         bar.addWidget(self.posture_badge)
         bar.addWidget(self.refresh_btn)
-        bar.addWidget(self.stop_access_btn)
-        bar.addWidget(self.resume_access_btn)
+        self.header_actions.addWidget(self.stop_access_btn)
+        self.header_actions.addWidget(self.resume_access_btn)
         self.content.addLayout(bar)
 
     def _make_kpi_card(self) -> tuple[ManagementPanel, QLabel, QLabel]:
@@ -194,8 +195,6 @@ class SecurityPage(PageScaffold):
         self.warnings_container.setContentsMargins(0, 0, 0, 0)
         self.warnings_container.setSpacing(4)
         self.warnings_section.body.addLayout(self.warnings_container)
-        lay.addWidget(self.warnings_section)
-        lay.addWidget(Divider())
 
         # Execution Access Policy (existing controls preserved verbatim)
         self.policy_section = Section(spacing=8)
@@ -233,8 +232,6 @@ class SecurityPage(PageScaffold):
         p_row.addWidget(self.allowlist_btn)
         p_row.addWidget(self.clients_btn)
         self.policy_section.body.addLayout(p_row)
-        lay.addWidget(self.policy_section)
-        lay.addWidget(Divider())
 
         self.secret_section = Section(spacing=6)
         self.secret_header = self.secret_section.header
@@ -242,11 +239,66 @@ class SecurityPage(PageScaffold):
         self.secret_desc.setObjectName("Hint")
         self.secret_desc.setWordWrap(True)
         self.secret_section.body.addWidget(self.secret_desc)
-        lay.addWidget(self.secret_section)
+        self.reference_policy_columns = QBoxLayout(QBoxLayout.Direction.TopToBottom)
+        self.reference_policy_columns.setSpacing(18)
+        left = QVBoxLayout()
+        left.setSpacing(12)
+        left.addWidget(self.policy_section)
+        left.addWidget(self.warnings_section)
+        left.addStretch(1)
+        self.reference_right = Section(spacing=10)
+        self.reference_right.setObjectName("ReferenceSection")
+        self.reference_right.body.setContentsMargins(16, 16, 16, 16)
+        self.reference_client = QLabel()
+        self.reference_client.setTextFormat(Qt.TextFormat.PlainText)
+        self.reference_client.setWordWrap(True)
+        self.reference_client.setObjectName("Hint")
+        self.reference_right.body.addWidget(self.reference_client)
+        self.reference_access_table = DataTable(["", "", ""])
+        self.reference_access_table.setMinimumHeight(200)
+        self.reference_right.body.addWidget(self.reference_access_table)
+        self.reference_client_btn = _button("", "Secondary")
+        self.reference_client_btn.clicked.connect(lambda: self.tabs.setCurrentIndex(1))
+        self.reference_right.body.addWidget(self.reference_client_btn)
+        right = QVBoxLayout()
+        right.setSpacing(12)
+        right.addWidget(self.reference_right)
+        right.addWidget(self.secret_section)
+        right.addStretch(1)
+        for panel in (self.policy_section, self.warnings_section, self.secret_section):
+            panel.setObjectName("ReferenceSection")
+            panel.body.setContentsMargins(16, 16, 16, 16)
+        self.reference_policy_columns.addLayout(left, 140)
+        self.reference_policy_columns.addLayout(right, 100)
+        lay.addLayout(self.reference_policy_columns)
         lay.addStretch(1)
 
         scroll.setWidget(host)
         self.tabs.add_section(scroll, "security.tab.overview")
+
+    def resizeEvent(self, event) -> None:  # noqa: N802, ANN001
+        super().resizeEvent(event)
+        if hasattr(self, "reference_policy_columns"):
+            direction = QBoxLayout.Direction.LeftToRight if self.width() >= 1000 else QBoxLayout.Direction.TopToBottom
+            if self.reference_policy_columns.direction() != direction:
+                self.reference_policy_columns.setDirection(direction)
+
+    def _render_reference_permissions(self, cli: dict[str, Any] | None) -> None:
+        self.reference_access_table.setRowCount(0)
+        self.reference_client_btn.setEnabled(cli is not None)
+        if cli is None:
+            self.reference_client.setText(tr("security.clients.select_hint"))
+            return
+        profile = tr(f"clients.role.{cli.get('effective_profile', 'safe')}")
+        self.reference_client.setText(f"{cli.get('client_name') or cli.get('client_id') or ''}  |  {profile}")
+        resources = cli.get("resource_access") or {}
+        keys = ("workspaces", "servers", "devices", "extensions", "gateway")
+        self.reference_access_table.setRowCount(len(keys))
+        for row, key in enumerate(keys):
+            resource = resources.get(key)
+            value = "?" if not isinstance(resource, dict) or resource.get("corrupt") else f"{resource.get('accessible', 0)}/{resource.get('total', 0)}"
+            for col, text in enumerate((tr(f"nav.{key}"), profile, value)):
+                self.reference_access_table.setItem(row, col, QTableWidgetItem(text))
 
     def _build_clients_tab(self) -> None:
         container = QWidget()
@@ -767,6 +819,7 @@ class SecurityPage(PageScaffold):
         ]
 
     def _populate_client_inspector(self, cli: dict[str, Any] | None) -> None:
+        self._render_reference_permissions(cli)
         while self.grants_layout.count():
             it = self.grants_layout.takeAt(0)
             if it is not None and it.widget() is not None:
@@ -1153,6 +1206,12 @@ class SecurityPage(PageScaffold):
         self.resume_access_btn.setText(tr("security.btn.emergency_resume"))
         self.tabs.retranslate()
         self._retranslate_overview()
+        self.reference_right.set_texts(tr("security.reference.permissions"))
+        self.reference_access_table.setHorizontalHeaderLabels([
+            tr("security.reference.category"), tr("security.reference.policy"), tr("security.reference.access"),
+        ])
+        self.reference_client_btn.setText(tr("security.tab.clients"))
+        self._render_reference_permissions(self._selected_client())
         self._retranslate_clients_and_events()
 
         self.desktop_header.set_texts(tr("security.desktop.title"), tr("security.desktop.desc"))

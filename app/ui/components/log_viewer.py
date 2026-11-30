@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import threading
 
-from PyQt6.QtCore import QUrl, pyqtSignal
-from PyQt6.QtGui import QAction, QDesktopServices
+from PyQt6.QtCore import QAbstractTableModel, QModelIndex, Qt, QUrl, pyqtSignal
+from PyQt6.QtGui import QAction, QColor, QDesktopServices
 from PyQt6.QtWidgets import (
     QCheckBox,
     QFrame,
+    QAbstractItemView,
+    QHeaderView,
+    QTableView,
     QLabel,
     QHBoxLayout,
     QLineEdit,
@@ -24,6 +27,47 @@ from app.ui.components.cards import Badge, FlowLayout
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.i18n import tr
 from app.ui.widgets import LogView
+
+
+_ROOT_INDEX = QModelIndex()
+
+
+class LogEventModel(QAbstractTableModel):
+    """Read-only structured view of the existing filtered and redacted log records."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.records: list[tuple[str, str, str, str]] = []
+
+    def rowCount(self, parent: QModelIndex = _ROOT_INDEX) -> int:  # noqa: N802
+        return 0 if parent.isValid() else len(self.records)
+
+    def columnCount(self, parent: QModelIndex = _ROOT_INDEX) -> int:  # noqa: N802
+        return 0 if parent.isValid() else 4
+
+    def data(self, index: QModelIndex, role: int = int(Qt.ItemDataRole.DisplayRole)) -> object:
+        if not index.isValid() or not 0 <= index.row() < len(self.records):
+            return None
+        stamp, source, level, message = self.records[index.row()]
+        if role == Qt.ItemDataRole.DisplayRole:
+            return (stamp, level, source, message)[index.column()]
+        if role == Qt.ItemDataRole.ToolTipRole:
+            return message
+        if role == Qt.ItemDataRole.ForegroundRole and index.column() == 1:
+            return QColor(theme.ERR if level in ("ERROR", "CRITICAL") else theme.WARN if level == "WARNING" else theme.TEXT_MUTED)
+        return None
+
+    def headerData(self, section: int, orientation: Qt.Orientation, role: int = int(Qt.ItemDataRole.DisplayRole)) -> object:  # noqa: N802
+        if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal and 0 <= section < 4:
+            return tr(("logs.reference.time", "logs.reference.level", "logs.reference.source", "logs.reference.message")[section])
+        return None
+
+    def update_records(self, records: list[tuple[str, str, str, str]]) -> None:
+        if self.records == records:
+            return
+        self.beginResetModel()
+        self.records = records
+        self.endResetModel()
 
 
 class LogViewerWidget(QWidget):
@@ -46,7 +90,7 @@ class LogViewerWidget(QWidget):
         toolbar = QFrame()
         toolbar.setObjectName("LogToolbar")
         toolbar_layout = QVBoxLayout(toolbar)
-        toolbar_layout.setContentsMargins(10, 9, 10, 9)
+        toolbar_layout.setContentsMargins(0, 0, 0, 0)
         toolbar_layout.setSpacing(9)
         root.addWidget(toolbar)
         top = QHBoxLayout()
@@ -105,7 +149,7 @@ class LogViewerWidget(QWidget):
         level_group.addWidget(self.level_combo)
         top.addLayout(level_group, 1)
         toolbar_layout.addLayout(top)
-        toolbar_layout.addSpacing(15)
+        toolbar_layout.addSpacing(4)
 
         # Compact actions + counts row (wraps cleanly at 800px)
         actions_bar = QHBoxLayout()
@@ -160,7 +204,32 @@ class LogViewerWidget(QWidget):
 
         self.log_view = LogView()
         self.log_view.counts_changed.connect(self._update_count)
+        self.event_model = LogEventModel(self)
+        self.event_table = QTableView()
+        self.event_table.setObjectName("ReferenceLogTable")
+        self.event_table.setModel(self.event_model)
+        self.event_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.event_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.event_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.event_table.setWordWrap(False)
+        self.event_table.setShowGrid(False)
+        self.event_table.verticalHeader().hide()
+        self.event_table.verticalHeader().setDefaultSectionSize(39)
+        header = self.event_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.event_table.selectionModel().currentChanged.connect(self._select_event)
+        root.addWidget(self.event_table, 1)
         root.addWidget(self.log_view, 1)
+        self.log_view.hide()
+        self.text_mode = QPushButton()
+        self.text_mode.setObjectName("LogAction")
+        self.text_mode.setCheckable(True)
+        self.text_mode.toggled.connect(self._toggle_text_mode)
+        actions.addWidget(self.text_mode)
+        self.log_view.counts_changed.connect(self._refresh_event_table)
 
         self.detail_title = QLabel()
         self.detail_title.setObjectName("SectionTitle")
@@ -188,6 +257,45 @@ class LogViewerWidget(QWidget):
         self.retranslate()
         self._update_count(0, 0)
         self.apply_theme()
+
+    def _toggle_text_mode(self, text_mode: bool) -> None:
+        self.log_view.setVisible(text_mode)
+        self.event_table.setVisible(not text_mode)
+        if text_mode:
+            self._sync_selected_line()
+        else:
+            self._select_event(self.event_table.currentIndex(), QModelIndex())
+
+    def _refresh_event_table(self, _shown: int, _total: int) -> None:
+        old = self.event_table.currentIndex().row()
+        old_record = self.event_model.records[old] if 0 <= old < len(self.event_model.records) else None
+        records = self.log_view.visible_records()
+        self.event_model.update_records(records)
+        if not records:
+            if not self.text_mode.isChecked():
+                self.detail_text.clear()
+                self.detail_copy.setEnabled(False)
+            return
+        if old_record in records:
+            row = records.index(old_record)
+        else:
+            row = len(records) - 1 if self.auto_scroll_check.isChecked() else 0
+        self.event_table.selectRow(row)
+        self._select_event(self.event_model.index(row, 0), QModelIndex())
+        if self.auto_scroll_check.isChecked() and old_record is None:
+            self.event_table.scrollToBottom()
+
+    def _select_event(self, current: QModelIndex, _previous: QModelIndex) -> None:
+        if self.text_mode.isChecked():
+            return
+        row = current.row()
+        if 0 <= row < len(self.event_model.records):
+            stamp, source, level, message = self.event_model.records[row]
+            self.detail_text.setPlainText(f"{stamp}  {level}  {source}" + chr(10) + message)
+            self.detail_copy.setEnabled(True)
+        else:
+            self.detail_text.clear()
+            self.detail_copy.setEnabled(False)
 
     def _sync_selected_line(self) -> None:
         line = self.log_view.textCursor().block().text()
@@ -272,6 +380,8 @@ class LogViewerWidget(QWidget):
 
     def retranslate(self) -> None:
         self.detail_title.setText(tr("logs.selected_event"))
+        self.text_mode.setText(tr("logs.reference.text_mode"))
+        self.event_model.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, 3)
         self.detail_copy.setText(tr("common.copy"))
         self.detail_text.setPlaceholderText(tr("logs.select_event"))
         self.search_label.setText(tr("logs.filter.search"))

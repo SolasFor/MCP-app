@@ -75,9 +75,9 @@ class ConnectionsPage(PageScaffold):
         self.connection_panel = QFrame()
         self.connection_panel.setObjectName("ConnectionPanel")
         self.content = QVBoxLayout(self.connection_panel)
-        self.canvas_layout.setContentsMargins(12, 0, 12, 0)
-        self.content.setContentsMargins(6, 12, 6, 12)
-        self.content.setSpacing(14)
+        self.canvas_layout.setContentsMargins(24, 0, 24, 0)
+        self.content.setContentsMargins(0, 18, 0, 24)
+        self.content.setSpacing(18)
         if header_item is not None:
             self.content.addItem(header_item)
         outer_content.addWidget(self.connection_panel)
@@ -214,17 +214,19 @@ class ConnectionsPage(PageScaffold):
         status_column = QVBoxLayout()
         status_column.setSpacing(12)
         status_column.addWidget(self.active_section)
-        status_column.addWidget(Divider())
         status_column.addWidget(self.recovery_section)
         status_column.addStretch(1)
         provider_column = QVBoxLayout()
         provider_column.setSpacing(12)
         provider_column.addWidget(self.providers_section)
-        provider_column.addWidget(Divider())
         provider_column.addWidget(self.history_section)
         provider_column.addStretch(1)
-        self.connection_columns.addLayout(status_column, 1)
-        self.connection_columns.addLayout(provider_column, 1)
+        self.connection_columns.addLayout(status_column, 140)
+        self.connection_columns.addLayout(provider_column, 100)
+        for panel in (self.active_section, self.providers_section, self.recovery_section, self.history_section):
+            panel.setObjectName("ReferenceSection")
+            panel.body.setContentsMargins(16, 16, 16, 16)
+            panel.body.setSpacing(12)
         self.content.addLayout(self.connection_columns)
         self.content.addWidget(Divider())
 
@@ -359,7 +361,7 @@ class ConnectionsPage(PageScaffold):
         provider = snapshot.get("provider", "")
         names = dict(_PROVIDER_SPEC)
         provider_name = tr(f"conn.provider.{names[provider]}") if provider in names else tr("conn.provider.none")
-        self.active_title.set_texts(provider_name)
+        self.active_title.set_texts(tr("conn.reference.active"), provider_name)
         self.connection_state.setText(tr(f"conn.recovery.state.{state}"))
         self.connection_state.set_variant("ok" if state == "healthy" else "err" if state in ("blocked", "exhausted")
                                           else "neutral" if state == "stopped" else "warn")
@@ -431,7 +433,7 @@ class ConnectionsPage(PageScaffold):
         self.migration_banner.message_label.setText(tr(banner_key))
 
     def retranslate(self) -> None:
-        self.set_header(tr("conn.title"), "")
+        self.set_header(tr("conn.title"), tr("conn.reference.lead"))
         banner_key = (
             "conn.local_removed.banner"
             if self._migration_source == "local_only"

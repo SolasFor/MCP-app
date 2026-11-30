@@ -27,7 +27,7 @@ from app.paths import user_data_dir
 from app.ui.components.cards import EmptyState, SectionHeader
 from app.ui.components.context_menu import MenuActionSpec
 from app.ui.components.management_layout import (
-    ManagementPanel, SelectionSummary, management_guide_button, management_split, management_toolbar, selection_inspector,
+    compact_management_button, ManagementPanel, SelectionSummary, management_guide_button, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
 )
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.safe_spin import SafeSpinBox
@@ -256,7 +256,7 @@ class DevicesPage(PageScaffold):
         self.manager = RemoteManager(self.store, redactor=self._redactor)
         self._devices: list[dict[str, Any]] = []
 
-        self.set_header(tr("devices.title"), "")
+        self.set_header(tr("devices.title"), tr("devices.lead"))
 
         self.guide_btn = management_guide_button("devices", self)
         self.header_actions.addWidget(self.guide_btn)
@@ -281,11 +281,11 @@ class DevicesPage(PageScaffold):
         self.refresh_btn = QPushButton(tr("devices.btn.refresh"))
         self.refresh_btn.setObjectName("Ghost")
         self.refresh_btn.clicked.connect(self.refresh_all)
-        self.content.addWidget(management_toolbar(
-            self.search_input,
-            (self.add_btn, self.manual_add_btn, self.import_btn, self.setup_guide_btn, self.refresh_btn),
-            compact=True,
-        ))
+        compact_management_button(self.add_btn, primary=True)
+        self.header_actions.addWidget(self.add_btn)
+        self.collection_toolbar = management_toolbar(
+            self.search_input, (self.manual_add_btn, self.import_btn, self.setup_guide_btn, self.refresh_btn), compact=True,
+        )
         self.corrupt_banner = QLabel(tr("devices.corrupt_banner"))
         self.corrupt_banner.setObjectName("Hint")
         self.corrupt_banner.setWordWrap(True)
@@ -321,7 +321,7 @@ class DevicesPage(PageScaffold):
         bottom_lay.addWidget(self.output_view, 1)
         self.selection_summary = SelectionSummary(self.table, 1, (2, 4, 5), (1, 2, 6))
         self.content.addWidget(management_split(
-            top_pane, selection_inspector(self.selection_summary, bottom_pane),
+            collection_with_toolbar(self.collection_toolbar, top_pane), selection_inspector(self.selection_summary, bottom_pane),
         ), 1)
         self.refresh_all()
 
@@ -534,7 +534,7 @@ class DevicesPage(PageScaffold):
         self.manager.close()
 
     def retranslate(self) -> None:
-        self.set_header(tr("devices.title"), "")
+        self.set_header(tr("devices.title"), tr("devices.lead"))
         self.guide_btn.setText(tr("management.guide.open"))
         self.search_input.setPlaceholderText(tr("devices.search"))
         self.add_btn.setText(tr("devices.btn.add"))

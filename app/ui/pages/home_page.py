@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import QSize, Qt, pyqtSignal
-from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PyQt6.QtGui import QResizeEvent
+from PyQt6.QtWidgets import QBoxLayout, QGridLayout, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from app.ui import icons, theme
-from app.ui.components.cards import Card, CopyField, Divider, ErrorBanner, FlowLayout
+from app.ui.components.cards import Card, CopyField, Divider, ErrorBanner, Section
 from app.ui.i18n import tr
 from app.ui.pages.base import PageScaffold
 from app.ui.widgets import StatusDot, StatusRow
@@ -33,6 +34,10 @@ class HomePage(PageScaffold):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(scroll=True, parent=parent)
         self._is_running = False
+        self.open_connection_btn = _button("", "ManagementAction")
+        self.open_connection_btn.setFixedHeight(34)
+        self.open_connection_btn.clicked.connect(lambda: self.open_page_requested.emit("connections"))
+        self.header_actions.addWidget(self.open_connection_btn)
 
         # --- Hero Server Status Card (single card on Home)
         self.hero_card = Card(margins=(16, 14, 16, 14), spacing=0)
@@ -88,6 +93,32 @@ class HomePage(PageScaffold):
         self.error_banner.hide()
         self.content.addWidget(self.error_banner)
 
+        self.metrics_title = QLabel()
+        self.metrics_title.setObjectName("SectionTitle")
+        self.content.addWidget(self.metrics_title)
+        self.metrics_grid = QGridLayout()
+        self.metrics_grid.setSpacing(12)
+        self.metric_panels: list[Section] = []
+        self.metric_values: dict[str, QLabel] = {}
+        self.metric_hints: dict[str, QLabel] = {}
+        for index, key in enumerate(("cpu", "ram", "uptime", "requests")):
+            panel = Section(spacing=6)
+            panel.setObjectName("ReferenceSection")
+            panel.body.setContentsMargins(16, 12, 16, 12)
+            panel.setMinimumHeight(105)
+            value = QLabel("—")
+            value.setObjectName("PageTitle")
+            hint = QLabel()
+            hint.setObjectName("Caption")
+            hint.setWordWrap(True)
+            panel.body.addWidget(value)
+            panel.body.addWidget(hint)
+            self.metrics_grid.addWidget(panel, 0, index)
+            self.metric_panels.append(panel)
+            self.metric_values[key] = value
+            self.metric_hints[key] = hint
+        self.content.addLayout(self.metrics_grid)
+
         # --- Connection URL section (flat, cardless)
         url_block = QVBoxLayout()
         url_block.setContentsMargins(0, 4, 0, 0)
@@ -103,7 +134,11 @@ class HomePage(PageScaffold):
         # Backwards-compatible button aliases used by MainWindow / tests
         self.ov_copy = self.copy_field.copy_button
         self.url_copy = self.copy_field.copy_button
-        self.content.addLayout(url_block)
+        self.url_panel = Section(spacing=6)
+        self.url_panel.header.hide()
+        self.url_panel.setObjectName("ReferenceSection")
+        self.url_panel.body.setContentsMargins(16, 12, 16, 12)
+        self.url_panel.body.addLayout(url_block)
 
         # --- Component Status flat list (hairline rows, no outer card)
         comp_block = QVBoxLayout()
@@ -122,7 +157,11 @@ class HomePage(PageScaffold):
         comp_block.addWidget(self.tunnel_row)
         comp_block.addWidget(Divider())
         comp_block.addWidget(self.oauth_row)
-        self.content.addLayout(comp_block)
+        self.component_panel = Section(spacing=6)
+        self.component_panel.header.hide()
+        self.component_panel.setObjectName("ReferenceSection")
+        self.component_panel.body.setContentsMargins(16, 16, 16, 16)
+        self.component_panel.body.addLayout(comp_block)
 
         # --- Footer actions: secondary diagnostics link + conditional emergency stop
         footer_row = QHBoxLayout()
@@ -139,23 +178,52 @@ class HomePage(PageScaffold):
         self.emergency_btn.clicked.connect(self.emergency_stop_requested.emit)
         self.emergency_btn.hide()
         footer_row.addWidget(self.emergency_btn, 0, Qt.AlignmentFlag.AlignRight)
-        self.content.addLayout(footer_row)
-
-        self.content.addWidget(Divider())
+        self.component_panel.body.addLayout(footer_row)
+        self.component_panel.body.addStretch(1)
         self.quick_links_title = QLabel()
         self.quick_links_title.setObjectName("SectionTitle")
-        self.content.addWidget(self.quick_links_title)
+        self.quick_panel = Section(spacing=4)
+        self.quick_panel.header.hide()
+        self.quick_panel.setObjectName("ReferenceSection")
+        self.quick_panel.body.setContentsMargins(16, 16, 16, 16)
+        self.quick_panel.body.addWidget(self.quick_links_title)
         self.quick_links: dict[str, QPushButton] = {}
-        links = FlowLayout(spacing=8)
+        links = QVBoxLayout()
+        links.setSpacing(0)
         for page in ("clients", "devices", "gateway", "tasks", "logs"):
             button = _button("", "ManagementAction")
             button.clicked.connect(lambda _checked=False, target=page: self.open_page_requested.emit(target))
             self.quick_links[page] = button
+            button.setObjectName("ReferenceQuickLink")
+            button.setMinimumHeight(42)
             links.addWidget(button)
-        self.content.addLayout(links)
+        self.quick_panel.body.addLayout(links)
+        self.dashboard_columns = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.dashboard_columns.setSpacing(18)
+        self.dashboard_columns.addWidget(self.component_panel, 115)
+        self.dashboard_columns.addWidget(self.quick_panel, 100)
+        self.content.addLayout(self.dashboard_columns)
+        self.content.addWidget(self.url_panel)
         self.content.addStretch(1)
         self.retranslate()
         self.apply_theme()
+
+    def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if not hasattr(self, "dashboard_columns"):
+            return
+        narrow = self.width() < 800
+        self.dashboard_columns.setDirection(QBoxLayout.Direction.TopToBottom if narrow else QBoxLayout.Direction.LeftToRight)
+        for i, panel in enumerate(self.metric_panels):
+            self.metrics_grid.addWidget(panel, i // 2 if narrow else 0, i % 2 if narrow else i)
+
+    def set_recovery_snapshot(self, snapshot: dict) -> None:
+        uptime = snapshot.get("uptime")
+        if isinstance(uptime, (int, float)) and uptime >= 0:
+            minutes = int(uptime) // 60
+            self.metric_values["uptime"].setText(f"{minutes // 60}h {minutes % 60:02d}m")
+        else:
+            self.metric_values["uptime"].setText("—")
 
     def set_hero_status(
         self,
@@ -184,6 +252,11 @@ class HomePage(PageScaffold):
     def retranslate(self) -> None:
         self.set_header(tr("home.title"), tr("home.lead"))
         self.quick_links_title.setText(tr("home.quick_links"))
+        self.open_connection_btn.setText(tr("home.reference.connection"))
+        self.metrics_title.setText(tr("home.reference.system"))
+        for panel, key in zip(self.metric_panels, self.metric_values, strict=True):
+            panel.set_texts(tr(f"home.reference.{key}"))
+            self.metric_hints[key].setText(tr("home.reference.uptime_hint" if key == "uptime" else "home.reference.unavailable"))
         for page, button in self.quick_links.items():
             button.setText(tr(f"nav.{page}"))
         self.url_section_lbl.setText(tr("home.url.section"))

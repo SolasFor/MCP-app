@@ -92,7 +92,8 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
                 ("extensions", w.extensions_page, (w.extensions_page.install_zip_btn,
                  w.extensions_page.install_official_btn, w.extensions_page.refresh_btn), "extensions.isolation_notice"),
             ):
-                self.assertTrue(page.lead_label.isHidden())
+                self.assertFalse(page.lead_label.isHidden())
+                self.assertEqual(page.lead_label.text(), tr(f"{topic}.lead"))
                 self.assertEqual(page.guide_btn.text(), tr("management.guide.open"))
                 self.assertTrue(page.search_input.isClearButtonEnabled())
                 self.assertEqual(page.search_input.minimumHeight(), 36)
@@ -286,7 +287,8 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
             self.assertEqual(dialog._open_folder.isHidden(), pid != PROVIDER_CF_NAMED)
         self.window.show_provider_guide(PROVIDER_NGROK)
         self.assertFalse(hasattr(self.window.connections_page, "guide_btn"))
-        self.assertTrue(self.window.connections_page.lead_label.isHidden())
+        self.assertFalse(self.window.connections_page.lead_label.isHidden())
+        self.assertTrue(self.window.connections_page.lead_label.text())
         self.assertTrue(self.window.connections_page.providers_header.subtitle_label.isHidden())
         self.window.connections_page.provider_rows[PROVIDER_CF_NAMED][-1].actions()[-1].trigger()
         assert self.window._domain_guide is not None
@@ -439,8 +441,8 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
         self.assertNotIn("logs.lead", keys_for(LANG_EN))
         self.assertNotIn("Экспорт диагностики", _STRINGS[LANG_RU]["logs.export"])
         self.assertNotIn("Export Diagnostics", _STRINGS[LANG_EN]["logs.export"])
-        self.assertEqual(self.window.logs_page.lead_label.text(), "")
-        self.assertTrue(self.window.logs_page.lead_label.isHidden())
+        self.assertEqual(self.window.logs_page.lead_label.text(), tr("logs.reference.lead"))
+        self.assertFalse(self.window.logs_page.lead_label.isHidden())
 
         # Protected security audit must survive log clearing
         audit_file = self.logs_dir / "mcp_execution_audit.jsonl"

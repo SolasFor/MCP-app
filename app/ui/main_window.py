@@ -789,6 +789,7 @@ class MainWindow(QMainWindow):
         pid = m.active_provider
         self.connections_page.refresh_providers(active_provider=pid)
         self.connections_page.refresh_recovery(m.recovery_snapshot)
+        self.home_page.set_recovery_snapshot(m.recovery_snapshot)
         self.settings_page.auto_restart.blockSignals(True)
         self.settings_page.auto_restart.setChecked(s.auto_restart)
         self.settings_page.auto_restart.blockSignals(False)

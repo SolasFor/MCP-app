@@ -4,8 +4,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from html import escape
 
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QResizeEvent
+from PyQt6.QtCore import QModelIndex, QRect, QSize, Qt, QTimer
+from PyQt6.QtGui import QColor, QFont, QPainter, QResizeEvent
 from PyQt6.QtWidgets import (
     QFrame,
     QHeaderView,
@@ -16,11 +16,15 @@ from PyQt6.QtWidgets import (
     QSplitter,
     QSizePolicy,
     QTabWidget,
+    QStyledItemDelegate,
+    QStyle,
+    QStyleOptionViewItem,
     QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
 
+from app.ui import theme
 from app.ui.components.cards import FlowLayout, SectionHeader
 from app.ui.components.silent_dialog import SilentDialog
 from app.ui.components.table import DataTable
@@ -47,6 +51,8 @@ def management_toolbar(
 ) -> ManagementPanel:
     """Separate searching/filtering from actions; wrap actions on narrow windows."""
     panel = ManagementPanel()
+    panel.setObjectName("ReferenceToolbar")
+    panel.body.setContentsMargins(0, 0, 0, 0)
     fields = QHBoxLayout()
     fields.setSpacing(8)
     search.setClearButtonEnabled(True)
@@ -121,6 +127,8 @@ def management_guide_button(topic: str, parent: QWidget) -> QPushButton:
 def management_list(table: QWidget, empty: QWidget) -> ManagementPanel:
     """Keep the table and its existing empty state in one resizable surface."""
     panel = ManagementPanel()
+    panel.setObjectName("ReferenceToolbar")
+    panel.body.setContentsMargins(0, 0, 0, 0)
     panel.body.addWidget(table, 1)
     panel.body.addWidget(empty, 1)
     return panel
@@ -163,6 +171,57 @@ class ManagementTabs(QTabWidget):
             self._hide_duplicate_header(*self._section_headers[index])
 
 
+class ReferenceRowDelegate(QStyledItemDelegate):
+    """Draw the reference two-line list without replacing the table or its actions."""
+
+    def __init__(self, table: DataTable, title_column: int, fields: tuple[int, ...]) -> None:
+        super().__init__(table)
+        self.table = table
+        self.title_column = title_column
+        self.fields = fields
+
+    def paint(self, painter: QPainter | None, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        if painter is None:
+            return
+        if not self.table.property("referenceCompact") or index.column() != self.title_column:
+            super().paint(painter, option, index)
+            return
+        painter.save()
+        rect = option.rect
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        painter.fillRect(rect, QColor(theme.ACTIVE if selected else theme.SURFACE))
+        painter.setPen(QColor(theme.HAIRLINE))
+        painter.drawLine(rect.bottomLeft(), rect.bottomRight())
+        title_font = QFont(option.font)
+        title_font.setPixelSize(13)
+        title_font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(title_font)
+        painter.setPen(QColor(theme.TEXT_STRONG))
+        width = max(0, rect.width() - 24)
+        value = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        fm = painter.fontMetrics()
+        painter.drawText(QRect(rect.x() + 12, rect.y() + 9, width, 20),
+                         Qt.AlignmentFlag.AlignVCenter, fm.elidedText(value, Qt.TextElideMode.ElideRight, width))
+        sub = []
+        for col in self.fields:
+            item = self.table.item(index.row(), col)
+            if item is not None and item.text():
+                sub.append(item.text())
+        caption_font = QFont(option.font)
+        caption_font.setPixelSize(11)
+        painter.setFont(caption_font)
+        painter.setPen(QColor(theme.TEXT_MUTED))
+        caption = painter.fontMetrics().elidedText("  ·  ".join(sub), Qt.TextElideMode.ElideRight, width)
+        painter.drawText(QRect(rect.x() + 12, rect.y() + 30, width, 20), Qt.AlignmentFlag.AlignVCenter, caption)
+        painter.restore()
+
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:  # noqa: N802
+        size = super().sizeHint(option, index)
+        if self.table.property("referenceCompact"):
+            size.setHeight(max(60, size.height()))
+        return size
+
+
 class SelectionSummary(QWidget):
     """Compact selected-row context from the displayed model, not raw stored records."""
 
@@ -174,11 +233,11 @@ class SelectionSummary(QWidget):
         self.fields = fields
         self.compact_columns = compact_columns
         root = QVBoxLayout(self)
-        root.setContentsMargins(4, 2, 4, 2)
+        root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(4)
         row = QHBoxLayout()
         self.title = QLabel()
-        self.title.setObjectName("SectionTitle")
+        self.title.setObjectName("ReferenceInspectorTitle")
         self.title.setTextFormat(Qt.TextFormat.PlainText)
         self.title.setWordWrap(True)
         self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -195,6 +254,30 @@ class SelectionSummary(QWidget):
         self.meta.setWordWrap(True)
         self.meta.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         root.addWidget(self.meta)
+        self.meta.hide()
+        self.value_rows: list[tuple[QWidget, QLabel, QLabel]] = []
+        for _ in fields:
+            field = QWidget()
+            field.setObjectName("ReferenceKV")
+            line = QHBoxLayout(field)
+            line.setContentsMargins(0, 7, 0, 7)
+            line.setSpacing(10)
+            key = QLabel()
+            key.setObjectName("Hint")
+            key.setTextFormat(Qt.TextFormat.PlainText)
+            val = QLabel()
+            val.setObjectName("ReferenceValue")
+            val.setTextFormat(Qt.TextFormat.PlainText)
+            val.setWordWrap(True)
+            val.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            field.setMinimumHeight(38)
+            line.addWidget(key, 1)
+            line.addWidget(val, 1)
+            root.addWidget(field)
+            self.value_rows.append((field, key, val))
+        self.row_delegate = ReferenceRowDelegate(table, title_column, fields)
+        table.setItemDelegateForColumn(title_column, self.row_delegate)
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setSingleShot(True)
         self._refresh_timer.setInterval(0)
@@ -214,9 +297,21 @@ class SelectionSummary(QWidget):
         self._refresh_timer.start()
 
     def _apply_columns(self, expanded: bool) -> None:
+        self.table.setProperty("referenceCompact", not expanded)
+        self._apply_row_height()
         for col in range(self.table.columnCount()):
             self.table.setColumnHidden(col, not expanded and col not in self.compact_columns)
         self.table.horizontalHeader().setSectionResizeMode(self.title_column, QHeaderView.ResizeMode.Stretch)
+
+    def _apply_row_height(self) -> None:
+        if not self.table.property("referenceCompact"):
+            self.table._sync_metrics()
+            height = self.table.verticalHeader().defaultSectionSize()
+        else:
+            height = max(60, self.table.fontMetrics().height() * 2 + 18)
+            self.table.verticalHeader().setDefaultSectionSize(height)
+        for row in range(self.table.rowCount()):
+            self.table.setRowHeight(row, height)
 
     def _value(self, row: int, col: int) -> str:
         item = self.table.item(row, col)
@@ -224,12 +319,15 @@ class SelectionSummary(QWidget):
 
     def refresh(self) -> None:
         self.all_columns.setText(tr("management.all_columns"))
+        self._apply_row_height()
         row = self.table.currentRow()
         selection = self.table.selectionModel()
         if (row < 0 or row >= self.table.rowCount() or self.table.isRowHidden(row)
                 or selection is None or not selection.hasSelection()):
             self.title.setText(tr("management.select_item"))
             self.meta.clear()
+            for field, _, _ in self.value_rows:
+                field.hide()
             return
         name = self._value(row, self.title_column)
         self.title.setText(name[:160] or tr("management.select_item"))
@@ -240,14 +338,31 @@ class SelectionSummary(QWidget):
             if header is not None and value:
                 values.append(f"{header.text()}: {value[:100]}")
         self.meta.setText("  |  ".join(values))
+        for col, (field, key, val) in zip(self.fields, self.value_rows, strict=True):
+            header = self.table.horizontalHeaderItem(col)
+            value = self._value(row, col)
+            field.setVisible(bool(header is not None and value))
+            key.setText(header.text() if header is not None else "")
+            val.setText(value[:300])
+
+
+def collection_with_toolbar(toolbar: QWidget, collection: QWidget) -> QWidget:
+    host = QWidget()
+    layout = QVBoxLayout(host)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(12)
+    layout.addWidget(toolbar)
+    layout.addWidget(collection, 1)
+    return host
 
 
 def selection_inspector(summary: SelectionSummary, detail: QWidget) -> QWidget:
     """Keep selected context above an existing inspector without recreating its controls."""
-    host = QWidget()
+    host = QFrame()
+    host.setObjectName("ReferenceInspector")
     layout = QVBoxLayout(host)
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.setSpacing(6)
+    layout.setContentsMargins(16, 16, 16, 16)
+    layout.setSpacing(12)
     layout.addWidget(summary)
     layout.addWidget(detail, 1)
     return host
@@ -259,7 +374,7 @@ class AdaptiveManagementSplit(QSplitter):
     def __init__(self, primary: QWidget, inspector: QWidget) -> None:
         super().__init__(Qt.Orientation.Vertical)
         self.setChildrenCollapsible(False)
-        self.setHandleWidth(8)
+        self.setHandleWidth(18)
         self.addWidget(primary)
         self.addWidget(inspector)
         self.setStretchFactor(0, 3)

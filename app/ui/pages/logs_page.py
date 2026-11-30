@@ -128,7 +128,7 @@ class LogsPage(PageScaffold):
 
 
     def retranslate(self) -> None:
-        self.set_header(tr("logs.title"), "")
+        self.set_header(tr("logs.title"), tr("logs.reference.lead"))
         self.viewer.retranslate()
         self.tabs.retranslate()
         self.audit_filter_input.setPlaceholderText(tr("automation.mon.audit_filter"))

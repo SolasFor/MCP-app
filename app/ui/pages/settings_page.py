@@ -99,6 +99,7 @@ class SettingsPage(PageScaffold):
         nav = QVBoxLayout(self.category_nav)
         nav.setContentsMargins(0, 0, 0, 0)
         nav.setSpacing(3)
+        self.category_nav.setFixedWidth(205)
         self.category_combo = SafeComboBox()
         self.category_combo.hide()
         self.content.addWidget(self.category_combo)
@@ -110,6 +111,7 @@ class SettingsPage(PageScaffold):
             button.setCheckable(True)
             button.clicked.connect(lambda _checked=False, k=key: self.show_category(k))
             self._category_group.addButton(button)
+            button.setFixedHeight(37)
             self.category_buttons[key] = button
             self.category_combo.addItem("", key)
             nav.addWidget(button)
@@ -117,9 +119,13 @@ class SettingsPage(PageScaffold):
         nav.addStretch(1)
         forms.addStretch(1)
         host = QHBoxLayout()
-        host.setSpacing(20)
+        host.setSpacing(24)
         host.addWidget(self.category_nav)
-        host.addLayout(forms, 1)
+        settings_surface = QWidget()
+        settings_surface.setMaximumWidth(760)
+        settings_surface.setLayout(forms)
+        host.addWidget(settings_surface, 1)
+        host.addStretch(1)
         self.content.addLayout(host, 1)
         self.current_category = "general"
         self.show_category("general")
@@ -260,6 +266,7 @@ class SettingsPage(PageScaffold):
         )):
             if idx > 0:
                 start_sec.body.addWidget(Divider())
+            r.setMinimumHeight(68)
             start_sec.body.addWidget(r)
         return start_sec
 
@@ -713,10 +720,10 @@ class SettingsPage(PageScaffold):
         self._compact_row.set_texts(tr("settings.sidebar_compact"))
 
         self.startup_title.setText(tr("settings.startup.title"))
-        self._autostart_row.set_texts(tr("settings.autostart"))
-        self._start_launch_row.set_texts(tr("settings.start_on_launch"))
-        self._minimize_row.set_texts(tr("settings.minimize"))
-        self._auto_restart_row.set_texts(tr("settings.auto_restart"))
+        self._autostart_row.set_texts(tr("settings.autostart"), tr("settings.reference.autostart"))
+        self._start_launch_row.set_texts(tr("settings.start_on_launch"), tr("settings.reference.start"))
+        self._minimize_row.set_texts(tr("settings.minimize"), tr("settings.reference.minimize"))
+        self._auto_restart_row.set_texts(tr("settings.auto_restart"), tr("settings.reference.restart"))
 
         self._updater_hdr.set_texts(
             tr("settings.updates.title"),

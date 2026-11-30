@@ -27,7 +27,7 @@ from app.ui import tokens
 from app.ui.components.cards import EmptyState, SectionHeader
 from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, make_toolbar_menu_button
 from app.ui.components.management_layout import (
-    ManagementTabs, SelectionSummary, management_list, management_split, management_toolbar, selection_inspector,
+    ManagementTabs, SelectionSummary, management_list, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
 )
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.silent_dialog import SilentMessageBox
@@ -84,7 +84,7 @@ class TasksPage(PageScaffold):
         self._build_detail_tabs()
         self.selection_summary = SelectionSummary(self.table, 1, (2, 3, 5, 6), (1, 3, 6, 8))
         self.content.addWidget(management_split(
-            list_panel, selection_inspector(self.selection_summary, self.detail_tabs),
+            collection_with_toolbar(self.collection_toolbar, list_panel), selection_inspector(self.selection_summary, self.detail_tabs),
         ), 1)
 
         self._poll_timer = QTimer(self)
@@ -123,18 +123,10 @@ class TasksPage(PageScaffold):
         self.refresh_btn = self._make_action_btn(self.reload, obj="Ghost")
         self.list_menu_btn = make_toolbar_menu_button(parent=self)
         self.list_menu_btn.clicked.connect(self._open_list_menu)
-        self.content.addWidget(
-            management_toolbar(
-                self.search_edit,
-                (
-                    self.scope_all_btn,
-                    self.scope_active_btn,
-                    self.scope_history_btn,
-                    self.refresh_btn,
-                    self.list_menu_btn,
-                ),
-                filters=(self.status_combo,),
-            )
+        self.header_actions.addWidget(self.list_menu_btn)
+        self.collection_toolbar = management_toolbar(
+            self.search_edit, (self.scope_all_btn, self.scope_active_btn, self.scope_history_btn, self.refresh_btn),
+            filters=(self.status_combo,),
         )
 
     def _build_collection_tabs(self) -> ManagementTabs:

@@ -312,6 +312,10 @@ class LogView(QPlainTextEdit):
     def error_count(self) -> int:
         return sum(1 for _st, _sr, lvl, _ln in self._records if lvl in ("ERROR", "CRITICAL"))
 
+    def visible_records(self) -> list[tuple[str, str, str, str]]:
+        """Filtered, already-redacted records for the structured viewer."""
+        return [record for record in self._records if self._matches(record)]
+
     def records_count(self) -> tuple[int, int]:
         shown = sum(1 for r in self._records if self._matches(r))
         return shown, len(self._records)

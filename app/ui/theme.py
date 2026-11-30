@@ -321,15 +321,33 @@ QLabel#SidebarStatus {
     font-weight: 400;
 }
 
+/* Reference layout surfaces: actual native widgets, not embedded HTML. */
+QWidget#ReferencePageHeader { border-bottom: 1px solid $HAIRLINE; }
+QFrame#ReferenceInspector, QWidget#ReferenceSection {
+    background: $SURFACE; border: 1px solid $BORDER; border-radius: 8px;
+}
+QFrame#ReferenceToolbar, QFrame#ConnectionPanel { background: transparent; border: none; }
+QPushButton#ReferenceQuickLink {
+    background: transparent; border: none; border-bottom: 1px solid $HAIRLINE;
+    color: $TEXT; text-align: left; padding: 10px 0; border-radius: 0;
+}
+QPushButton#ReferenceQuickLink:hover { background: $CONTROL; }
+QPushButton#ReferenceQuickLink:focus { border: 1px solid $BORDER_STRONG; }
+QLabel#ReferenceInspectorTitle { font-size: 16px; font-weight: 600; color: $TEXT_STRONG; }
+QLabel#ReferenceValue { font-size: 12px; color: $TEXT; }
+QWidget#ReferenceKV { border-bottom: 1px solid $HAIRLINE; }
+QFrame#ReferenceInspector QTabWidget::pane { padding-top: 8px; }
+QTableWidget[referenceCompact="true"] QHeaderView::section { background: $INPUT; font-weight: 400; }
+QPushButton#SettingsCategory { min-height: 22px; }
 /* ---------- typography ---------- */
 QLabel#PageTitle {
     color: $TEXT_STRONG;
-    font-size: 22px;
-    font-weight: 700;
+    font-size: 23px;
+    font-weight: 600;
 }
-QLabel#PageLead { color: $TEXT_MUTED; font-size: 13px; }
+QLabel#PageLead { color: $TEXT_MUTED; font-size: 12px; }
 QLabel#SectionTitle { color: $TEXT_STRONG; font-size: 14px; font-weight: 600; }
-QLabel#HeroStatusTitle { color: $TEXT_STRONG; font-size: 15px; font-weight: 600; }
+QLabel#HeroStatusTitle { color: $TEXT_STRONG; font-size: 19px; font-weight: 600; }
 QLabel#FieldLabel { color: $TEXT; font-size: 12px; font-weight: 600; }
 QLabel#SettingTitle { color: $TEXT; font-size: 13px; font-weight: 500; }
 QLabel#Hint { color: $TEXT_MUTED; font-size: 12px; }
@@ -381,7 +399,7 @@ QLabel#Pill[variant="err"] {
 }
 
 /* ---------- surfaces, cards, copy field & banners ---------- */
-QFrame#ConnectionPanel, QFrame#LogToolbar {
+QFrame#LogToolbar {
     background: $SURFACE;
     border: 1px solid $HAIRLINE;
     border-radius: 8px;
@@ -901,19 +919,24 @@ QTabBar::tab:hover {
 QTabBar::tab:selected {
     color: $TEXT_STRONG;
     font-weight: 600;
-    border-bottom: 2px solid $ACCENT;
+    border-bottom: 2px solid $TEXT_STRONG;
 }
 QTabBar::tab:focus {
     color: $TEXT_STRONG;
 }
 QSplitter::handle {
-    background: $HAIRLINE;
+    background: transparent;
 }
 QSplitter::handle:hover {
     background: $BORDER_STRONG;
 }
 
 /* ---------- tables & lists ---------- */
+QTableView#ReferenceLogTable {
+    background: $SURFACE; border: 1px solid $BORDER; border-radius: 8px;
+    color: $TEXT; selection-background-color: $ACTIVE; selection-color: $TEXT_STRONG;
+}
+QTableView#ReferenceLogTable::item { padding: 6px 12px; border-bottom: 1px solid $HAIRLINE; }
 QTableWidget {
     background: $SURFACE;
     color: $TEXT;

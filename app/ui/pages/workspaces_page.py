@@ -41,7 +41,7 @@ from app.ui import tokens
 from app.ui.components.cards import EmptyState, SectionHeader
 from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, make_toolbar_menu_button
 from app.ui.components.management_layout import (
-    ManagementTabs, SelectionSummary, management_list, management_split, management_toolbar, selection_inspector,
+    ManagementTabs, SelectionSummary, management_list, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
 )
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
@@ -645,11 +645,9 @@ class WorkspacesPage(PageScaffold):
         self.refresh_btn = self._make_btn(self.reload)
         self.list_menu_btn = make_toolbar_menu_button(tr("common.actions"), parent=self)
         self.list_menu_btn.clicked.connect(self._open_list_menu)
-        self.content.addWidget(
-            management_toolbar(
-                self.search_edit,
-                (self.add_btn, self.add_server_btn, self.refresh_btn, self.list_menu_btn),
-            )
+        self.header_actions.addWidget(self.add_btn)
+        self.collection_toolbar = management_toolbar(
+            self.search_edit, (self.add_server_btn, self.refresh_btn, self.list_menu_btn),
         )
 
         self.corrupt_banner = QLabel()
@@ -669,7 +667,7 @@ class WorkspacesPage(PageScaffold):
             detail_layout.insertWidget(1, self.unlinked_summary)
         self.unlinked_summary.hide()
         self.collection_tabs.currentChanged.connect(self._sync_collection_inspector)
-        self.content.addWidget(management_split(list_panel, detail_host), 1)
+        self.content.addWidget(management_split(collection_with_toolbar(self.collection_toolbar, list_panel), detail_host), 1)
 
     def _build_collection_tabs(self) -> ManagementTabs:
         self.collection_tabs = ManagementTabs()

@@ -32,7 +32,7 @@ from app.ui import tokens
 from app.ui.components.cards import EmptyState, SectionHeader
 from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, make_toolbar_menu_button
 from app.ui.components.management_layout import (
-    ManagementTabs, SelectionSummary, management_list, management_split, management_toolbar, selection_inspector,
+    ManagementTabs, SelectionSummary, management_list, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
 )
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.safe_spin import SafeDoubleSpinBox
@@ -363,7 +363,8 @@ class GatewayPage(PageScaffold):
         self.refresh_btn = self._make_btn(lambda: self.refresh_servers_sync(), obj="Ghost")
         self.list_menu_btn = make_toolbar_menu_button(parent=self)
         self.list_menu_btn.clicked.connect(self._open_list_menu)
-        self.content.addWidget(management_toolbar(self.search_edit, (self.add_btn, self.refresh_btn, self.list_menu_btn)))
+        self.header_actions.addWidget(self.add_btn)
+        self.collection_toolbar = management_toolbar(self.search_edit, (self.refresh_btn, self.list_menu_btn))
 
         self.table_card = QWidget()
         table_lay = QVBoxLayout(self.table_card)
@@ -383,7 +384,7 @@ class GatewayPage(PageScaffold):
         self._build_detail_tabs()
         self.selection_summary = SelectionSummary(self.server_table, 0, (1, 2, 3, 4), (0, 2, 3, 6))
         self.content.addWidget(management_split(
-            list_panel, selection_inspector(self.selection_summary, self.detail_tabs),
+            collection_with_toolbar(self.collection_toolbar, list_panel), selection_inspector(self.selection_summary, self.detail_tabs),
         ), 1)
 
         self.retranslate()

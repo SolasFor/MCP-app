@@ -22,7 +22,7 @@ from PyQt6.QtWidgets import (
 
 from app.ui.components.cards import EmptyState
 from app.ui.components.context_menu import MenuActionSpec
-from app.ui.components.management_layout import SelectionSummary, management_list, management_split, selection_inspector
+from app.ui.components.management_layout import SelectionSummary, management_list, collection_with_toolbar, management_split, selection_inspector
 from app.ui.components.silent_dialog import SilentMessageBox
 from app.ui.components.table import DataTable, TableCellCombo
 from app.ui.i18n import tr
@@ -76,9 +76,11 @@ class ClientsPage(PageScaffold):
         self.refresh_button = QPushButton()
         self.refresh_button.setObjectName("Ghost")
         self.refresh_button.clicked.connect(self.reload)
-        top_row.addWidget(self.allowlist_button)
+        self.header_actions.addWidget(self.allowlist_button)
         top_row.addWidget(self.refresh_button)
-        self.content.addLayout(top_row)
+        self.collection_toolbar = QWidget()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        self.collection_toolbar.setLayout(top_row)
 
         self.table_card = QWidget()
         tbl_lay = QVBoxLayout(self.table_card)
@@ -102,7 +104,7 @@ class ClientsPage(PageScaffold):
         self.table.rows_filtered.connect(self._sync_selected_actions)
         self.clients_updated.connect(lambda _rows: self._sync_selected_actions())
         self.content.addWidget(management_split(
-            management_list(self.table_card, self.empty_state),
+            collection_with_toolbar(self.collection_toolbar, management_list(self.table_card, self.empty_state)),
             selection_inspector(self.selection_summary, client_actions),
         ), 1)
         self._sync_selected_actions()

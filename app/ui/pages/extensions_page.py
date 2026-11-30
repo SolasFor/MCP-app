@@ -28,7 +28,7 @@ from app.paths import user_data_dir
 from app.ui import theme
 from app.ui.components.cards import EmptyState, SectionHeader
 from app.ui.components.management_layout import (
-    ManagementPanel, ManagementTabs, SelectionSummary, management_guide_button, management_split, management_toolbar, selection_inspector,
+    compact_management_button, ManagementPanel, ManagementTabs, SelectionSummary, management_guide_button, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
 )
 from app.ui.components.context_menu import MenuActionSpec
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
@@ -156,7 +156,7 @@ class ExtensionsPage(PageScaffold):
         self._catalog_cache: list[dict[str, Any]] = []
         self._selected_id: str | None = None
 
-        self.set_header(tr("extensions.title"), "")
+        self.set_header(tr("extensions.title"), tr("extensions.lead"))
 
         self.guide_btn = management_guide_button("extensions", self)
         self.header_actions.addWidget(self.guide_btn)
@@ -176,9 +176,11 @@ class ExtensionsPage(PageScaffold):
         self.refresh_btn = QPushButton(tr("extensions.btn.refresh"))
         self.refresh_btn.setObjectName("Ghost")
         self.refresh_btn.clicked.connect(self.refresh_all)
-        self.content.addWidget(management_toolbar(
-            self.search_input, (self.install_zip_btn, self.install_official_btn, self.refresh_btn), compact=True
-        ))
+        compact_management_button(self.install_zip_btn, primary=True)
+        self.header_actions.addWidget(self.install_zip_btn)
+        self.collection_toolbar = management_toolbar(
+            self.search_input, (self.install_official_btn, self.refresh_btn), compact=True,
+        )
 
         self.collection_tabs = ManagementTabs()
         self.detail_tabs = ManagementTabs()
@@ -255,7 +257,7 @@ class ExtensionsPage(PageScaffold):
             layout.insertWidget(1, self.catalog_summary)
         self.catalog_summary.hide()
         self.collection_tabs.currentChanged.connect(self._sync_collection_inspector)
-        self.content.addWidget(management_split(self.collection_tabs, host), 1)
+        self.content.addWidget(management_split(collection_with_toolbar(self.collection_toolbar, self.collection_tabs), host), 1)
         self.refresh_all()
 
     def apply_theme(self) -> None:
@@ -543,7 +545,7 @@ class ExtensionsPage(PageScaffold):
         self.manager.shutdown_all()
 
     def retranslate(self) -> None:
-        self.set_header(tr("extensions.title"), "")
+        self.set_header(tr("extensions.title"), tr("extensions.lead"))
         self.guide_btn.setText(tr("management.guide.open"))
         self.search_input.setPlaceholderText(tr("extensions.search"))
         self.install_zip_btn.setText(tr("extensions.btn.install_zip"))

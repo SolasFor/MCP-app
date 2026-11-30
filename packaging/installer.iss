@@ -65,3 +65,23 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+
+[CustomMessages]
+english.VCRuntimeRequired=Install the official Microsoft Visual C++ Redistributable (x64, v14.44 or newer) before installing MCP App. Download: https://aka.ms/vc14/vc_redist.x64.exe
+russian.VCRuntimeRequired=Install the official Microsoft Visual C++ Redistributable (x64, v14.44 or newer) before installing MCP App. Download: https://aka.ms/vc14/vc_redist.x64.exe
+
+[Code]
+function InitializeSetup(): Boolean;
+var
+  Installed, Major, Minor: Cardinal;
+begin
+  Result := RegQueryDWordValue(HKLM64, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Installed', Installed) and (Installed = 1) and
+            RegQueryDWordValue(HKLM64, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Major', Major) and
+            RegQueryDWordValue(HKLM64, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Minor', Minor) and
+            ((Major > 14) or ((Major = 14) and (Minor >= 44))) and
+            FileExists(ExpandConstant('{sys}\msvcp140.dll')) and FileExists(ExpandConstant('{sys}\msvcp140_1.dll')) and
+            FileExists(ExpandConstant('{sys}\msvcp140_2.dll')) and FileExists(ExpandConstant('{sys}\vcruntime140.dll')) and
+            FileExists(ExpandConstant('{sys}\vcruntime140_1.dll'));
+  if not Result then
+    SuppressibleMsgBox(CustomMessage('VCRuntimeRequired'), mbError, MB_OK, IDOK);
+end;

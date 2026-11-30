@@ -124,10 +124,16 @@ if (Test-Path "dist\MCPApp") { Remove-Item -Recurse -Force "dist\MCPApp" }
 Check "PyInstaller"
 
 # Include legal texts in both portable and installed distributions.
+Step "Check external Microsoft runtime boundary"
+$UnexpectedCrt = Get-ChildItem (Join-Path $Root "dist\MCPApp") -Recurse -File | Where-Object { $_.Name -match '^(ucrtbase\.dll$|api-ms-win-|ext-ms-win-|msvcp140|vcruntime140|concrt140|vcomp140)' }
+if ($UnexpectedCrt) { throw "Microsoft CRT DLL unexpectedly bundled: $($UnexpectedCrt.Name -join ', ')" }
+
 Step "Distribution license notices"
 $LegalDir = Join-Path $Root "dist\MCPApp\licenses-and-source"
 & $Py tools\collect_distribution_notices.py
 Check "collect_distribution_notices.py"
+& $Py tools\native_distribution_provenance.py
+Check "native_distribution_provenance.py"
 Copy-Item -LiteralPath (Join-Path $LegalDir "LICENSE") -Destination (Join-Path $Root "dist\MCPApp\LICENSE")
 
 # ------------------------------------------------------------------ 5. selftest

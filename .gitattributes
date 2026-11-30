@@ -2,3 +2,4 @@ LICENSE -text
 packaging/licenses/*.txt -text
 packaging/licenses/cloudflared-modules/** -text
 packaging/licenses/qt-6.12.1/** -text
+packaging/licenses/native-python/** -text

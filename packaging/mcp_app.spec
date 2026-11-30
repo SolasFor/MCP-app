@@ -140,21 +140,13 @@ _DROP_BINARY_NAMES = {
     "qwbmp.dll",
     "qwebp.dll",
 }
-_ROOT_CRT_NAMES = {"msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "vcruntime140.dll", "vcruntime140_1.dll"}
-_existing_root_bins = {
-    dest.replace("\\", "/").lower()
-    for dest, _src, _kind in a.binaries
-    if "/" not in dest.replace("\\", "/")
-}
-
-
+# Windows 10/11 supplies UCRT. Use the separately installed official VC runtime,
+# rather than republishing Microsoft redistributable files under the app license.
 def _keep_binary(dest: str) -> bool:
-    norm = dest.replace("\\", "/").lower()
-    fname = norm.rsplit("/", 1)[-1]
+    fname = dest.replace("\\", "/").lower().rsplit("/", 1)[-1]
     if fname in _DROP_BINARY_NAMES:
         return False
-    # Deduplicate CRT DLLs inside PyQt6/Qt6/bin if identical filename is already at _internal root.
-    if norm.startswith("pyqt6/qt6/bin/") and fname in _ROOT_CRT_NAMES and fname in _existing_root_bins:
+    if fname == "ucrtbase.dll" or fname.startswith(("api-ms-win-", "ext-ms-win-", "msvcp140", "vcruntime140", "concrt140", "vcomp140")):
         return False
     return True
 

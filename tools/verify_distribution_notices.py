@@ -49,6 +49,24 @@ def verify(read) -> int:
             relative = PurePosixPath(notice["file"])
             if relative.is_absolute() or ".." in relative.parts or hashlib.sha256(read(qt_base + relative.as_posix())).hexdigest() != notice["sha256"]:
                 raise ValueError(f"Invalid Qt notice: {relative}")
+    native_base = base + "licenses/native-python/"
+    native = json.loads(read(native_base + "inventory.json"))
+    rust = json.loads(read(native_base + "rust/inventory.json"))
+    if len(rust["crates"]) != report["rust_source_count"]:
+        raise ValueError("Rust inventory mismatch")
+    for prefix, notices in ((native_base, native["notices"]),
+                            (native_base + "rust/", [n for item in rust["crates"] for n in item["notices"]])):
+        for notice in notices:
+            relative = PurePosixPath(notice["file"])
+            if relative.is_absolute() or ".." in relative.parts or hashlib.sha256(read(prefix + relative.as_posix())).hexdigest() != notice["sha256"]:
+                raise ValueError(f"Invalid native notice: {relative}")
+    provenance = json.loads(read(base + "NATIVE-PROVENANCE.json"))
+    if provenance["python"] != report["python"] or not provenance["records"]:
+        raise ValueError("Missing native provenance")
+    for item in provenance["records"]:
+        path = PurePosixPath(item["path"])
+        if path.is_absolute() or ".." in path.parts or not path.parts or path.parts[0] != "_internal" or hashlib.sha256(read(path.as_posix())).hexdigest() != item["sha256"]:
+            raise ValueError(f"Native binary hash mismatch: {path}")
     return len(report["distributions"])
 
 

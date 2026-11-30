@@ -99,13 +99,31 @@ def collect() -> dict:
             if relative.is_absolute() or ".." in relative.parts or hashlib.sha256((qt_dir / relative).read_bytes()).hexdigest() != notice["sha256"]:
                 raise ValueError(f"Invalid Qt notice: {relative}")
     shutil.copytree(qt_dir, output / "licenses" / qt_dir.name)
+    native_dir = ROOT / "packaging/licenses/native-python"
+    native = json.loads((native_dir / "inventory.json").read_text(encoding="utf-8"))
+    rust = json.loads((native_dir / "rust/inventory.json").read_text(encoding="utf-8"))
+    if any(not item["status"].startswith("HASH_MATCH") for item in rust["crates"]):
+        raise ValueError("Unverified Rust dependency source")
+    for item in native["sources"]:
+        if metadata.version(item["name"]) != item["version"]:
+            raise ValueError("Native notice version mismatch")
+    for notice in native["notices"]:
+        relative = Path(notice["file"])
+        if relative.is_absolute() or ".." in relative.parts or hashlib.sha256((native_dir / relative).read_bytes()).hexdigest() != notice["sha256"]:
+            raise ValueError(f"Invalid native notice: {relative}")
+    for notice in [n for item in rust["crates"] for n in item["notices"]]:
+        relative = Path(notice["file"])
+        if relative.is_absolute() or ".." in relative.parts or hashlib.sha256((native_dir / "rust" / relative).read_bytes()).hexdigest() != notice["sha256"]:
+            raise ValueError(f"Invalid Rust notice: {relative}")
+    shutil.copytree(native_dir, output / "licenses/native-python")
     py = Path(sys.base_prefix) / "LICENSE.txt"
     if not py.is_file():
         raise ValueError("CPython distribution LICENSE.txt is missing")
     shutil.copyfile(py, output / "licenses/CPython-LICENSE.txt")
     report = {"python": sys.version.split()[0], "distributions": inventory, "cloudflared": cf["version"],
               "cloudflared_go_modules": len(go["modules"]), "qt_notice_count": sum(len(m["notices"]) for m in qt),
-              "scope": "Wheel metadata, CPython, upstream cloudflared and verified Go module notices; additional native components require review."}
+              "rust_source_count": len(rust["crates"]),
+              "scope": "Wheel, CPython, cloudflared, Qt source archives and Rust lockfile notices; native provenance reviewed separately."}
     (output / "NOTICE-INVENTORY.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     shutil.copyfile(ROOT / "packaging/license-sources.json", output / "SOURCE-LOCATIONS.json")
     shutil.copyfile(ROOT / "docs/third-party-licenses.md", output / "THIRD-PARTY-LICENSES.md")

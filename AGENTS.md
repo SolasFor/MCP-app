@@ -90,3 +90,6 @@ Current stage N07B, owner authorized N07A merge and sequential N07B-D implementa
 Current owner instruction supersedes the Croli review requirement: ChatGPT performs implementation and review independently, no new Croli runs. N07B merged PR #46 with all CI green; N07C-D authorized. No N08, release or merge of subsequent PRs without owner approval.
 
 N07C/D implementation submitted as separate dependent branches. Preserve the existing backend and all security controls. N07C CI green; N07D local regression green; full visual acceptance remains. No N08 or release.
+
+## v1.2.0 release authorization (2026-11-30)
+Owner approved GPL-3.0-only, merge of PR #47/#48 after green CI, and public v1.2.0 only after mandatory distribution compliance and final validation. Both PRs merged. Active release branch release/v1.2.0. ChatGPT executes and reviews independently, no Croli. Keep unsigned auto-install blocked; no N08. Do not publish while docs/releases/v1.2.0-compliance.md has outstanding mandatory checks.

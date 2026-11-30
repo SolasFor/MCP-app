@@ -83,6 +83,15 @@ def _check_qt() -> str:
     from app.ui.update_controller import UpdateUiController  # noqa: F401
     from app.updater import UpdateManager, detect_install_environment  # noqa: F401
 
+    from app.paths import is_frozen
+
+    if os.name == "nt" and is_frozen():
+        # Windows distribution deliberately uses Schannel, not PATH-discovered OpenSSL.
+        qt_app = QtCore.QCoreApplication.instance() or QtCore.QCoreApplication([])
+        assert qt_app is not None
+        if not QtNetwork.QSslSocket.supportsSsl() or QtNetwork.QSslSocket.activeBackend() != "schannel":
+            raise RuntimeError("Packaged Qt TLS requires the Schannel backend")
+        return f"{QtCore.PYQT_VERSION_STR} (TLS: {QtNetwork.QSslSocket.activeBackend()})"
     return QtCore.PYQT_VERSION_STR
 
 

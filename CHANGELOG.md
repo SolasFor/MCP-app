@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.2.0] - Unreleased (release candidate)
+- N06/N06B: unified navigation, tasks, workspaces, updates and backups; retired legacy automation UI and schedules.
+- N07: bounded connection recovery, current endpoint display and OAuth issuer isolation.
+- N07A-D: compact reference-based PyQt6 interface, RU/EN and Dark/Light/System, redesigned management pages and permissions.
+- Session-only terminal journal; persistent logs and security audit retained. Independent Windows/application service startup preferences.
+- MCP Gateway import from Antigravity client configurations; existing review and disabled-by-default import.
+- Project license selected by owner: GPL-3.0-only. Distribution notices and corresponding-source review are part of the release gate.
+- Manual installation only until production updater trust and rollback requirements are met.
+
 ## [1.1.0] - 2026-11-28 (Workspaces and secure SSH onboarding)
 - N01: lifecycle and scheduler fixes.
 - N02: staged updater; production auto-install and boot recovery remain blocked.

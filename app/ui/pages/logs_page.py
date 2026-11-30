@@ -46,12 +46,13 @@ class LogsPage(PageScaffold):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(scroll=False, parent=parent)
-        self.content.setContentsMargins(0, 4, 0, 14)
+        self.content.setContentsMargins(0, 20, 0, 18)
         self.content.setSpacing(10)
         self._config_root = Path(config_root) if config_root else user_data_dir()
         self._redactor = redactor or SecretRedactor()
         self.tabs = ManagementTabs()
         self.viewer = LogViewerWidget()
+        self.header_actions.addWidget(self.viewer.clear_btn)
         self.tabs.add_section(self.viewer, "logs.tab.live")
         self.tabs.add_section(self._build_audit_tab(), "logs.tab.audit")
         self.tabs.currentChanged.connect(self._on_tab_changed)

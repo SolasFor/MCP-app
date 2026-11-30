@@ -32,7 +32,7 @@ from app.ui import tokens
 from app.ui.components.cards import EmptyState, SectionHeader
 from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, make_toolbar_menu_button
 from app.ui.components.management_layout import (
-    ManagementTabs, SelectionSummary, management_list, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
+    ManagementTabs, ReferenceFilterStrip, SelectionSummary, management_list, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
 )
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.safe_spin import SafeDoubleSpinBox
@@ -364,7 +364,7 @@ class GatewayPage(PageScaffold):
         self.list_menu_btn = make_toolbar_menu_button(parent=self)
         self.list_menu_btn.clicked.connect(self._open_list_menu)
         self.header_actions.addWidget(self.add_btn)
-        self.collection_toolbar = management_toolbar(self.search_edit, (self.refresh_btn, self.list_menu_btn))
+        self.collection_toolbar = management_toolbar(self.search_edit, (self.refresh_btn, self.list_menu_btn), reference=True)
 
         self.table_card = QWidget()
         table_lay = QVBoxLayout(self.table_card)
@@ -373,6 +373,8 @@ class GatewayPage(PageScaffold):
         self.server_table = DataTable(["", "", "", "", "", "", ""])
         self.server_table.setMinimumHeight(130)
         self.server_table.set_row_menu_provider(self._build_row_menu)
+        self.filter_strip = ReferenceFilterStrip((("all", "management.reference.all"), ("connected", "management.reference.connected"), ("disconnected", "management.reference.disconnected")), self._set_reference_filter)
+        self.collection_toolbar.body.addWidget(self.filter_strip)
         self.server_table.itemSelectionChanged.connect(self._on_server_selected)
         table_lay.addWidget(self.server_table, 1)
 
@@ -384,12 +386,26 @@ class GatewayPage(PageScaffold):
         self._build_detail_tabs()
         self.selection_summary = SelectionSummary(self.server_table, 0, (1, 2, 3, 4), (0, 2, 6), icon="gateway")
         self.content.addWidget(management_split(
-            collection_with_toolbar(self.collection_toolbar, list_panel), selection_inspector(self.selection_summary, self.detail_tabs),
+            collection_with_toolbar(self.collection_toolbar, list_panel), selection_inspector(self.selection_summary, self.detail_tabs, overview_index=1, actions=("edit", "discover")),
         ), 1)
 
         self.retranslate()
         self.apply_theme()
         self.reload()
+
+    def _set_reference_filter(self, mode: str) -> None:
+        def matches(row: int) -> bool:
+            if mode == "all":
+                return True
+            if not 0 <= row < len(self._row_server_ids):
+                return False
+            sid = self._row_server_ids[row]
+            profile = self.store.get(sid)
+            status = self._statuses.get(sid)
+            connected = bool(profile and profile.enabled and profile.approved_by_owner and status and status.health == "healthy")
+            return connected == (mode == "connected")
+        self.server_table.set_reference_predicate(matches)
+        self.server_table.filter_rows(self.search_edit.text())
 
     def _build_detail_tabs(self) -> None:
         tools_pane = QWidget()
@@ -798,6 +814,7 @@ class GatewayPage(PageScaffold):
         return statuses
 
     def retranslate(self) -> None:
+        self.filter_strip.retranslate()
         self.set_header(tr("gateway.title"), tr("gateway.lead"))
         self.search_edit.setPlaceholderText(tr("gateway.search"))
         self.add_btn.setText(tr("gateway.btn.add"))

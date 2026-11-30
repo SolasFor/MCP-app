@@ -27,7 +27,7 @@ from app.paths import user_data_dir
 from app.ui.components.cards import EmptyState, SectionHeader
 from app.ui.components.context_menu import MenuActionSpec
 from app.ui.components.management_layout import (
-    compact_management_button, ManagementPanel, SelectionSummary, management_guide_button, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
+    compact_management_button, ManagementPanel, ManagementTabs, SelectionSummary, management_guide_button, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
 )
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.safe_spin import SafeSpinBox
@@ -284,7 +284,7 @@ class DevicesPage(PageScaffold):
         compact_management_button(self.add_btn, primary=True)
         self.header_actions.addWidget(self.add_btn)
         self.collection_toolbar = management_toolbar(
-            self.search_input, (self.manual_add_btn, self.import_btn, self.setup_guide_btn, self.refresh_btn), compact=True,
+            self.search_input, (self.manual_add_btn, self.import_btn, self.setup_guide_btn, self.refresh_btn), compact=True, reference=True,
         )
         self.corrupt_banner = QLabel(tr("devices.corrupt_banner"))
         self.corrupt_banner.setObjectName("Hint")
@@ -320,9 +320,11 @@ class DevicesPage(PageScaffold):
         self.output_view.setObjectName("ConsoleLog")
         self.output_view.setReadOnly(True)
         bottom_lay.addWidget(self.output_view, 1)
-        self.selection_summary = SelectionSummary(self.table, 1, (2, 4, 5), (1, 2, 6), icon="devices")
+        self.selection_summary = SelectionSummary(self.table, 1, (2, 3, 4, 5), (1, 2, 6), icon="devices")
+        self.detail_tabs = ManagementTabs()
+        self.detail_tabs.add_section(bottom_pane, "management.reference.connection", self._output_hdr)
         self.content.addWidget(management_split(
-            collection_with_toolbar(self.collection_toolbar, top_pane), selection_inspector(self.selection_summary, bottom_pane),
+            collection_with_toolbar(self.collection_toolbar, top_pane), selection_inspector(self.selection_summary, self.detail_tabs, overview_index=0, actions=("health", "edit")),
         ), 1)
         self.refresh_all()
 

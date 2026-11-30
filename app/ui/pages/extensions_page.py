@@ -179,7 +179,7 @@ class ExtensionsPage(PageScaffold):
         compact_management_button(self.install_zip_btn, primary=True)
         self.header_actions.addWidget(self.install_zip_btn)
         self.collection_toolbar = management_toolbar(
-            self.search_input, (self.install_official_btn, self.refresh_btn), compact=True,
+            self.search_input, (self.install_official_btn, self.refresh_btn), compact=True, reference=True,
         )
 
         self.collection_tabs = ManagementTabs()
@@ -251,7 +251,7 @@ class ExtensionsPage(PageScaffold):
         self.detail_tabs.add_section(logs_panel, "extensions.details.logs", self._logs_hdr)
         self.selection_summary = SelectionSummary(self.installed_table, 1, (2, 3, 4, 5), (1, 3, 6), icon="extensions")
         self.catalog_summary = SelectionSummary(self.catalog_table, 1, (2, 3, 4), (1, 2, 5), icon="extensions")
-        host = selection_inspector(self.selection_summary, self.detail_tabs)
+        host = selection_inspector(self.selection_summary, self.detail_tabs, overview_index=0, actions=("perms", "toggle"))
         layout = host.layout()
         if isinstance(layout, QVBoxLayout):
             layout.insertWidget(1, self.catalog_summary)

@@ -5,12 +5,16 @@ from collections.abc import Sequence
 from html import escape
 
 from PyQt6.QtCore import QModelIndex, QRect, QSize, Qt, QTimer
-from PyQt6.QtGui import QColor, QFont, QPainter, QResizeEvent
+from PyQt6.QtGui import QAction, QColor, QFont, QPainter, QResizeEvent
 from PyQt6.QtWidgets import (
+    QButtonGroup,
+    QComboBox,
     QFrame,
+    QMenu,
     QHeaderView,
     QHBoxLayout,
     QLabel,
+    QScrollArea,
     QLineEdit,
     QPushButton,
     QSplitter,
@@ -26,6 +30,7 @@ from PyQt6.QtWidgets import (
 
 from app.ui import icons, theme
 from app.ui.components.cards import FlowLayout, SectionHeader
+from app.ui.components.context_menu import AppContextMenu
 from app.ui.components.silent_dialog import SilentDialog
 from app.ui.components.table import DataTable, TableCellCombo
 from app.ui.i18n import tr
@@ -42,14 +47,106 @@ class ManagementPanel(QFrame):
         self.body.setSpacing(8)
 
 
+class ReferenceToolbar(ManagementPanel):
+    """Reference search/filter row; existing actions remain in its real menu."""
+
+    def __init__(self, search: QLineEdit, actions: Sequence[QWidget], filters: Sequence[QWidget] = (), *, compact: bool = False) -> None:
+        super().__init__()
+        self.setObjectName("ReferenceToolbar")
+        self.body.setContentsMargins(0, 0, 0, 0)
+        self.body.setSpacing(12)
+        self._actions = tuple(actions)
+        self._filters = tuple(filters)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        search.setClearButtonEnabled(True)
+        search.setMinimumWidth(80)
+        search.setFixedHeight(36 if compact else 34)
+        self.search_action = QAction(search)
+        search.addAction(self.search_action, QLineEdit.ActionPosition.LeadingPosition)
+        row.addWidget(search, 1)
+        self.filter_button = QPushButton()
+        self.filter_button.setObjectName("ReferenceFilterButton")
+        self.filter_button.setFixedHeight(34)
+        self.filter_button.clicked.connect(self._open)
+        row.addWidget(self.filter_button)
+        self.body.addLayout(row)
+        for control in (*self._actions, *self._filters):
+            control.setParent(self)
+            control.hide()
+            if compact and isinstance(control, QPushButton):
+                compact_management_button(control, primary=control.objectName() == "Accent")
+        self.retranslate()
+        self.apply_theme()
+
+    def retranslate(self) -> None:
+        self.filter_button.setText(tr("management.reference.filter"))
+
+    def apply_theme(self) -> None:
+        self.search_action.setIcon(icons.vector_icon("search", theme.TEXT_MUTED, 15))
+
+    def _open(self) -> None:
+        menu = QMenu(self.filter_button)
+        for control in self._filters:
+            if isinstance(control, QComboBox):
+                submenu = menu.addMenu(control.currentText() or tr("management.reference.filter"))
+                for index in range(control.count()):
+                    action = submenu.addAction(control.itemText(index))
+                    action.setCheckable(True)
+                    action.setChecked(index == control.currentIndex())
+                    action.triggered.connect(lambda _checked=False, c=control, i=index: c.setCurrentIndex(i))
+        if self._filters:
+            menu.addSeparator()
+        for control in self._actions:
+            if isinstance(control, QPushButton):
+                action = menu.addAction(control.text() or control.toolTip() or tr("common.actions"))
+                action.setEnabled(control.isEnabled())
+                action.setIcon(control.icon())
+                action.triggered.connect(lambda _checked=False, c=control: c.click())
+        menu.exec(self.filter_button.mapToGlobal(self.filter_button.rect().bottomLeft()))
+        menu.deleteLater()
+
+
+class ReferenceFilterStrip(QWidget):
+    """Underline tabs that filter existing rows, not synthetic record collections."""
+
+    def __init__(self, choices: Sequence[tuple[str, str]], callback) -> None:  # noqa: ANN001
+        super().__init__()
+        self.setObjectName("ReferenceFilterStrip")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._choices = tuple(choices)
+        self._group = QButtonGroup(self)
+        self.buttons: dict[str, QPushButton] = {}
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(18)
+        for key, label in self._choices:
+            button = QPushButton(tr(label))
+            button.setObjectName("ReferenceFilterTab")
+            button.setCheckable(True)
+            button.clicked.connect(lambda _checked=False, k=key: callback(k))
+            self._group.addButton(button)
+            row.addWidget(button)
+            self.buttons[key] = button
+        row.addStretch(1)
+        next(iter(self.buttons.values())).setChecked(True)
+
+    def retranslate(self) -> None:
+        for key, label in self._choices:
+            self.buttons[key].setText(tr(label))
+
+
 def management_toolbar(
     search: QLineEdit,
     actions: Sequence[QWidget],
     *,
     filters: Sequence[QWidget] = (),
     compact: bool = False,
+    reference: bool = False,
 ) -> ManagementPanel:
     """Separate searching/filtering from actions; wrap actions on narrow windows."""
+    if reference:
+        return ReferenceToolbar(search, actions, filters, compact=compact)
     panel = ManagementPanel()
     panel.setObjectName("ReferenceToolbar")
     panel.body.setContentsMargins(0, 0, 0, 0)
@@ -143,6 +240,11 @@ class ManagementTabs(QTabWidget):
         self._section_headers: list[tuple[SectionHeader | None, bool]] = []
         self.setUsesScrollButtons(True)
 
+    def insert_section(self, index: int, pane: QWidget, title_key: str) -> None:
+        self._translation_keys.insert(index, title_key)
+        self._section_headers.insert(index, (None, False))
+        self.insertTab(index, pane, tr(title_key))
+
     def add_section(
         self,
         pane: QWidget,
@@ -199,14 +301,14 @@ class ReferenceRowDelegate(QStyledItemDelegate):
         painter.setPen(QColor(theme.TEXT_STRONG))
         tile_icon = self.table.property("referenceIcon") or ""
         left = 12
-        if tile_icon:
-            tile = QRect(rect.x() + 10, rect.y() + (rect.height() - 28) // 2, 28, 28)
+        if tile_icon and self.table.window().width() > 1000:
+            tile = QRect(rect.x() + 12, rect.y() + (rect.height() - 29) // 2, 29, 29)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(theme.CONTROL))
+            painter.setBrush(QColor(theme.ACTIVE))
             painter.drawRoundedRect(tile, 6, 6)
-            icons.vector_icon(str(tile_icon), theme.TEXT_MUTED, 16).paint(painter, tile.adjusted(6, 6, -6, -6))
+            icons.vector_icon(str(tile_icon), theme.TEXT_STRONG, 16).paint(painter, tile.adjusted(6, 6, -7, -7))
             painter.setPen(QColor(theme.TEXT_STRONG))
-            left = 48
+            left = 51
         width = max(0, rect.width() - left - 12)
         value = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
         fm = painter.fontMetrics()
@@ -245,27 +347,46 @@ class SelectionSummary(QWidget):
         table.setProperty("referenceIcon", icon)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(4)
+        root.setSpacing(8)
         row = QHBoxLayout()
+        row.setSpacing(10)
+        self.avatar = QLabel()
+        self.avatar.setObjectName("ReferenceAvatar")
+        self.avatar.setFixedSize(34, 34)
+        self.avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.avatar.setVisible(bool(icon))
+        row.addWidget(self.avatar)
+        identity = QVBoxLayout()
+        identity.setSpacing(3)
         self.title = QLabel()
         self.title.setObjectName("ReferenceInspectorTitle")
         self.title.setTextFormat(Qt.TextFormat.PlainText)
         self.title.setWordWrap(True)
         self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.all_columns = QPushButton()
+        self.all_columns = QPushButton(self)
         self.all_columns.setCheckable(True)
         self.all_columns.setObjectName("ManagementAction")
         self.all_columns.toggled.connect(self._apply_columns)
-        row.addWidget(self.title, 1)
-        row.addWidget(self.all_columns)
-        root.addLayout(row)
+        identity.addWidget(self.title)
+        self.menu_button = QPushButton()
+        self.menu_button.setObjectName("ReferenceInspectorMenu")
+        self.menu_button.setFixedSize(28, 28)
+        self.menu_button.clicked.connect(self._open_menu)
+        self.all_columns.hide()
         self.meta = QLabel()
         self.meta.setObjectName("Hint")
         self.meta.setTextFormat(Qt.TextFormat.PlainText)
         self.meta.setWordWrap(True)
         self.meta.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        root.addWidget(self.meta)
-        self.meta.hide()
+        identity.addWidget(self.meta)
+        row.addLayout(identity, 1)
+        row.addWidget(self.menu_button)
+        root.addLayout(row)
+        self.field_panel = QWidget()
+        self.field_layout = QVBoxLayout(self.field_panel)
+        self.field_layout.setContentsMargins(0, 0, 0, 0)
+        self.field_layout.setSpacing(0)
+        root.addWidget(self.field_panel)
         self.value_rows: list[tuple[QWidget, QLabel, QLabel]] = []
         for _ in fields:
             field = QWidget()
@@ -285,8 +406,11 @@ class SelectionSummary(QWidget):
             field.setMinimumHeight(38)
             line.addWidget(key, 1)
             line.addWidget(val, 1)
-            root.addWidget(field)
+            self.field_layout.addWidget(field)
             self.value_rows.append((field, key, val))
+        self.action_row = FlowLayout(spacing=8)
+        self.field_layout.addLayout(self.action_row)
+        self.action_buttons: dict[str, QPushButton] = {}
         self.row_delegate = ReferenceRowDelegate(table, title_column, fields)
         table.setItemDelegateForColumn(title_column, self.row_delegate)
         self._refresh_timer = QTimer(self)
@@ -303,6 +427,50 @@ class SelectionSummary(QWidget):
             model.headerDataChanged.connect(self._schedule_refresh)
         self._apply_columns(False)
         self.refresh()
+
+    def _open_menu(self) -> None:
+        row = self.table.currentRow()
+        selection = self.table.selectionModel()
+        specs = self.table.row_menu_specs(row) if selection is not None and selection.hasSelection() else ()
+        menu = AppContextMenu.from_specs(specs, self.menu_button)
+        first = next(iter(menu.actions()), None)
+        action = menu.addAction(tr("management.all_columns"))
+        action.setCheckable(True)
+        action.setChecked(self.all_columns.isChecked())
+        action.toggled.connect(self.all_columns.setChecked)
+        if first is not None:
+            menu.insertAction(first, action)
+            menu.insertSeparator(first)
+        menu.exec_clamped(self.menu_button.mapToGlobal(self.menu_button.rect().bottomLeft()))
+        menu.deleteLater()
+
+    def set_actions(self, keys: tuple[str, ...]) -> None:
+        for key in keys:
+            button = QPushButton()
+            button.setObjectName("ManagementAction")
+            button.clicked.connect(lambda _checked=False, k=key: self._invoke_action(k))
+            self.action_row.addWidget(button)
+            self.action_buttons[key] = button
+        self.refresh()
+
+    def _invoke_action(self, key: str) -> None:
+        row = self.table.currentRow()
+        selection = self.table.selectionModel()
+        if row < 0 or self.table.isRowHidden(row) or selection is None or not selection.hasSelection():
+            return
+        spec = next((s for s in self.table.row_menu_specs(row) if s.key == key), None)
+        if spec is not None and spec.enabled and spec.callback is not None:
+            spec.callback()
+
+    def _refresh_actions(self, row: int) -> None:
+        specs = {s.key: s for s in self.table.row_menu_specs(row)} if row >= 0 else {}
+        for key, button in self.action_buttons.items():
+            spec = specs.get(key)
+            button.setVisible(spec is not None)
+            if spec is not None:
+                button.setText(spec.label)
+                button.setEnabled(spec.enabled)
+                button.setObjectName("Danger" if spec.danger else "ManagementAction")
 
     def _schedule_refresh(self, *_args: object) -> None:
         self._refresh_timer.start()
@@ -333,6 +501,12 @@ class SelectionSummary(QWidget):
 
     def refresh(self) -> None:
         self.all_columns.setText(tr("management.all_columns"))
+        self.menu_button.setToolTip(tr("common.actions"))
+        self.menu_button.setAccessibleName(tr("common.actions"))
+        self.menu_button.setIcon(icons.vector_icon("more", theme.TEXT_MUTED, 17))
+        glyph = self.table.property("referenceIcon")
+        if glyph:
+            self.avatar.setPixmap(icons.vector_icon(str(glyph), theme.TEXT_STRONG, 19).pixmap(19, 19))
         self._apply_row_height()
         self.table.horizontalHeader().setSectionResizeMode(self.title_column, QHeaderView.ResizeMode.Stretch)
         container = self.table.parentWidget()
@@ -354,6 +528,7 @@ class SelectionSummary(QWidget):
                 or selection is None or not selection.hasSelection()):
             self.title.setText(tr("management.select_item"))
             self.meta.clear()
+            self._refresh_actions(-1)
             for field, _, _ in self.value_rows:
                 field.hide()
             return
@@ -365,7 +540,8 @@ class SelectionSummary(QWidget):
             value = self._value(row, col)
             if header is not None and value:
                 values.append(f"{header.text()}: {value[:100]}")
-        self.meta.setText("  |  ".join(values))
+        self.meta.setText("  ·  ".join(values[:2]))
+        self._refresh_actions(row)
         for col, (field, key, val) in zip(self.fields, self.value_rows, strict=True):
             header = self.table.horizontalHeaderItem(col)
             value = self._value(row, col)
@@ -384,14 +560,29 @@ def collection_with_toolbar(toolbar: QWidget, collection: QWidget) -> QWidget:
     return host
 
 
-def selection_inspector(summary: SelectionSummary, detail: QWidget) -> QWidget:
+def selection_inspector(summary: SelectionSummary, detail: QWidget, *,
+                        overview_index: int | None = None, actions: tuple[str, ...] = ()) -> QWidget:
     """Keep selected context above an existing inspector without recreating its controls."""
     host = QFrame()
     host.setObjectName("ReferenceInspector")
     layout = QVBoxLayout(host)
     layout.setContentsMargins(16, 16, 16, 16)
-    layout.setSpacing(12)
+    layout.setSpacing(10)
     layout.addWidget(summary)
+    if actions:
+        summary.set_actions(actions)
+    if isinstance(detail, ManagementTabs) and overview_index is not None:
+        overview = QScrollArea()
+        overview.setWidgetResizable(True)
+        overview.setFrameShape(QFrame.Shape.NoFrame)
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 4, 0, 0)
+        content_layout.addWidget(summary.field_panel)
+        content_layout.addStretch(1)
+        overview.setWidget(content)
+        detail.insert_section(overview_index, overview, "management.reference.overview")
+        detail.setCurrentIndex(0)
     layout.addWidget(detail, 1)
     return host
 
@@ -405,8 +596,8 @@ class AdaptiveManagementSplit(QSplitter):
         self.setHandleWidth(18)
         self.addWidget(primary)
         self.addWidget(inspector)
-        self.setStretchFactor(0, 3)
-        self.setStretchFactor(1, 2)
+        self.setStretchFactor(0, 96)
+        self.setStretchFactor(1, 145)
         self.setSizes([300, 220])
 
     def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802
@@ -415,15 +606,16 @@ class AdaptiveManagementSplit(QSplitter):
         inspector = self.widget(1)
         if primary is None or inspector is None:
             return
+        compact = self.window().width() <= 1000
+        self.setHandleWidth(12 if compact else 18)
         required = sum(max(w.minimumWidth(), w.minimumSizeHint().width())
                        for w in (primary, inspector)) + self.handleWidth()
-        wide = self.width() >= max(860, required)
+        wide = self.width() >= max(650, required)
         orientation = Qt.Orientation.Horizontal if wide else Qt.Orientation.Vertical
-        if self.orientation() == orientation:
-            return
-        self.setOrientation(orientation)
-        extent = self.width() if wide else self.height()
-        ratio = 0.40 if wide else 0.58
+        if self.orientation() != orientation:
+            self.setOrientation(orientation)
+        extent = (self.width() if wide else self.height()) - self.handleWidth()
+        ratio = (0.9 / 2.2 if compact else 0.96 / 2.41) if wide else 0.58
         self.setSizes([int(extent * ratio), int(extent * (1 - ratio))])
 
 

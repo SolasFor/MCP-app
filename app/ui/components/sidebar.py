@@ -14,7 +14,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from app import APP_NAME
+from app import APP_NAME, __version__
 from app.ui import icons, theme, tokens
 from app.ui.components.cards import Divider
 from app.ui.i18n import tr
@@ -61,15 +61,17 @@ class Sidebar(QFrame):
 
         self.setFixedWidth(self.EXPANDED_WIDTH)
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 12, 10, 12)
-        root.setSpacing(8)
+        root.setContentsMargins(9, 12, 9, 8)
+        root.setSpacing(0)
 
         # Brand + collapse toggle
         brand = QHBoxLayout()
-        brand.setContentsMargins(6, 0, 2, 4)
+        brand.setContentsMargins(7, 7, 2, 15)
         brand.setSpacing(8)
-        self._logo = QLabel()
-        self._logo.setPixmap(icons.app_icon().pixmap(20, 20))
+        self._logo = QLabel("M")
+        self._logo.setObjectName("ReferenceBrandMark")
+        self._logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._logo.setFixedSize(24, 24)
         brand.addWidget(self._logo)
         self._wordmark = QLabel(APP_NAME)
         self._wordmark.setObjectName("Wordmark")
@@ -93,7 +95,7 @@ class Sidebar(QFrame):
         nav_host = QWidget()
         nav_col = QVBoxLayout(nav_host)
         nav_col.setContentsMargins(0, 2, 0, 2)
-        nav_col.setSpacing(2)
+        nav_col.setSpacing(4)
 
         remaining = {spec.page_id: spec for spec in specs}
         for key, page_ids in NAV_GROUPS:
@@ -102,7 +104,7 @@ class Sidebar(QFrame):
                 continue
             label = QLabel(tr(key))
             label.setObjectName("NavGroup")
-            label.setContentsMargins(8, 7, 0, 1)
+            label.setContentsMargins(10, 13, 0, 5)
             self._group_labels[key] = label
             nav_col.addWidget(label)
             for spec in members:
@@ -121,7 +123,7 @@ class Sidebar(QFrame):
         self._chip = QFrame()
         self._chip.setObjectName("SidebarFooter")
         chip_row = QHBoxLayout(self._chip)
-        chip_row.setContentsMargins(6, 6, 4, 2)
+        chip_row.setContentsMargins(7, 12, 4, 2)
         chip_row.setSpacing(8)
         self._chip_dot = StatusDot(diameter=8)
         chip_row.addWidget(self._chip_dot, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -129,6 +131,10 @@ class Sidebar(QFrame):
         self._chip_text.setObjectName("SidebarStatus")
         chip_row.addWidget(self._chip_text, 1)
         root.addWidget(self._chip)
+        self._version_label = QLabel(f"v{__version__}")
+        self._version_label.setObjectName("SidebarStatus")
+        self._version_label.setContentsMargins(20, 5, 0, 0)
+        root.addWidget(self._version_label)
 
         self.retranslate()
         self.apply_theme()
@@ -163,6 +169,7 @@ class Sidebar(QFrame):
         for label in self._group_labels.values():
             label.setVisible(not collapsed)
         self._chip_text.setVisible(not collapsed)
+        self._version_label.setVisible(not collapsed)
         tip = tr("sidebar.expand" if collapsed else "sidebar.collapse")
         self._collapse_btn.setToolTip(tip)
         self._collapse_btn.setAccessibleName(tip)

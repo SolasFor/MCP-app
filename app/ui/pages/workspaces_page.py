@@ -647,7 +647,7 @@ class WorkspacesPage(PageScaffold):
         self.list_menu_btn.clicked.connect(self._open_list_menu)
         self.header_actions.addWidget(self.add_btn)
         self.collection_toolbar = management_toolbar(
-            self.search_edit, (self.add_server_btn, self.refresh_btn, self.list_menu_btn),
+            self.search_edit, (self.add_server_btn, self.refresh_btn, self.list_menu_btn), reference=True,
         )
 
         self.corrupt_banner = QLabel()
@@ -661,7 +661,7 @@ class WorkspacesPage(PageScaffold):
         self._build_detail_tabs()
         self.selection_summary = SelectionSummary(self.table, 0, (1, 2, 3, 4), (0, 3, 6), icon="workspaces")
         self.unlinked_summary = SelectionSummary(self.unlinked_table, 0, (1, 3, 4), (0, 3, 8), icon="workspaces")
-        detail_host = selection_inspector(self.selection_summary, self.detail_tabs)
+        detail_host = selection_inspector(self.selection_summary, self.detail_tabs, overview_index=0, actions=("edit",))
         detail_layout = detail_host.layout()
         if isinstance(detail_layout, QVBoxLayout):
             detail_layout.insertWidget(1, self.unlinked_summary)
@@ -993,8 +993,8 @@ class WorkspacesPage(PageScaffold):
         self.unlinked_summary.setVisible(index == 1)
         if index == 1:
             self._on_unlinked_server_selected()
-            self.detail_tabs.setCurrentIndex(4)
-        elif self.detail_tabs.currentIndex() >= 3:
+            self.detail_tabs.setCurrentIndex(self.detail_tabs.count() - 1)
+        elif self.detail_tabs.currentIndex() >= 4:
             self.detail_tabs.setCurrentIndex(0)
 
     def _on_unlinked_server_selected(self) -> None:

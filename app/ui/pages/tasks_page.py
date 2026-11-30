@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import (
     QButtonGroup,
     QFileDialog,
     QHeaderView,
+    QHBoxLayout,
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
@@ -84,7 +85,7 @@ class TasksPage(PageScaffold):
         self._build_detail_tabs()
         self.selection_summary = SelectionSummary(self.table, 1, (2, 3, 5, 6), (1, 3, 8), icon="tasks")
         self.content.addWidget(management_split(
-            collection_with_toolbar(self.collection_toolbar, list_panel), selection_inspector(self.selection_summary, self.detail_tabs),
+            collection_with_toolbar(self.collection_toolbar, list_panel), selection_inspector(self.selection_summary, self.detail_tabs, overview_index=0, actions=("stop", "delete")),
         ), 1)
 
         self._poll_timer = QTimer(self)
@@ -125,12 +126,24 @@ class TasksPage(PageScaffold):
         self.list_menu_btn.clicked.connect(self._open_list_menu)
         self.header_actions.addWidget(self.list_menu_btn)
         self.collection_toolbar = management_toolbar(
-            self.search_edit, (self.scope_all_btn, self.scope_active_btn, self.scope_history_btn, self.refresh_btn),
-            filters=(self.status_combo,),
+            self.search_edit, (self.refresh_btn,),
+            filters=(self.status_combo,), reference=True,
         )
 
     def _build_collection_tabs(self) -> ManagementTabs:
         self.collection_tabs = ManagementTabs()
+        scope = QWidget()
+        scope.setObjectName("ReferenceFilterStrip")
+        scope.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        row = QHBoxLayout(scope)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(18)
+        for button in (self.scope_all_btn, self.scope_active_btn, self.scope_history_btn):
+            button.setObjectName("ReferenceFilterTab")
+            row.addWidget(button)
+        row.addStretch(1)
+        self.collection_toolbar.body.addWidget(scope)
+        self.collection_tabs.tabBar().hide()
 
         self.table_card = QWidget()
         table_lay = QVBoxLayout(self.table_card)

@@ -96,6 +96,7 @@ class DataTable(QTableWidget):
     def __init__(self, headers: list[str], parent: QWidget | None = None) -> None:
         super().__init__(0, len(headers), parent)
         self.setHorizontalHeaderLabels(headers)
+        self._reference_predicate: Callable[[int], bool] | None = None
         self._row_menu_provider: Callable[[int], list[MenuActionSpec] | tuple[MenuActionSpec, ...]] | None = None
         self.verticalHeader().setVisible(False)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -149,6 +150,11 @@ class DataTable(QTableWidget):
         except (TypeError, RuntimeError):
             pass
         self.customContextMenuRequested.connect(self._on_context_menu_requested)
+
+    def row_menu_specs(self, row: int) -> list[MenuActionSpec] | tuple[MenuActionSpec, ...]:
+        if self._row_menu_provider is None or not 0 <= row < self.rowCount() or self.isRowHidden(row):
+            return ()
+        return self._row_menu_provider(row)
 
     def _on_context_menu_requested(self, pos: QPoint) -> None:
         if self._row_menu_provider is None:
@@ -228,10 +234,16 @@ class DataTable(QTableWidget):
         self.setCellWidget(row, col, host)
         return btn
 
+    def set_reference_predicate(self, predicate: Callable[[int], bool] | None) -> None:
+        self._reference_predicate = predicate
+
     def filter_rows(self, query: str) -> int:
         needle = query.strip().lower()
         visible = 0
         for row in range(self.rowCount()):
+            if self._reference_predicate is not None and not self._reference_predicate(row):
+                self.setRowHidden(row, True)
+                continue
             if not needle:
                 self.setRowHidden(row, False)
                 visible += 1

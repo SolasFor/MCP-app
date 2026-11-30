@@ -155,7 +155,11 @@ class MainWindow(QMainWindow):
 
         root = QWidget()
         root.setObjectName("Canvas")
-        shell = QHBoxLayout(root)
+        window_layout = QVBoxLayout(root)
+        window_layout.setContentsMargins(0, 0, 0, 0)
+        window_layout.setSpacing(0)
+        body = QWidget()
+        shell = QHBoxLayout(body)
         shell.setContentsMargins(0, 0, 0, 0)
         shell.setSpacing(0)
 
@@ -172,7 +176,17 @@ class MainWindow(QMainWindow):
         right_box.setSpacing(0)
 
         self._topbar = self._build_topbar()
-        right_box.addWidget(self._topbar)
+        window_layout.addWidget(self._topbar)
+        window_layout.addWidget(body, 1)
+        self._reference_footer = QFrame()
+        self._reference_footer.setObjectName("ReferenceFooter")
+        self._reference_footer.setFixedHeight(26)
+        footer_row = QHBoxLayout(self._reference_footer)
+        footer_row.setContentsMargins(12, 0, 12, 0)
+        footer_row.addWidget(QLabel("MCP App"))
+        footer_row.addStretch(1)
+        footer_row.addWidget(QLabel("RU / EN · Dark / Light / System"))
+        window_layout.addWidget(self._reference_footer)
 
         self._stack = QStackedWidget()
         self.home_page = HomePage()
@@ -317,15 +331,23 @@ class MainWindow(QMainWindow):
     def _build_topbar(self) -> QFrame:
         bar = QFrame()
         bar.setObjectName("TopBar")
-        bar.setFixedHeight(36)
+        bar.setFixedHeight(37)
         row = QHBoxLayout(bar)
-        row.setContentsMargins(20, 4, 20, 0)
+        row.setContentsMargins(12, 0, 12, 0)
         row.setSpacing(8)
 
         # Kept hidden so page headers never duplicate in the top chrome
         self._topbar_title = QLabel()
         self._topbar_title.setObjectName("TopBarTitle")
         self._topbar_title.hide()
+        mark = QLabel("M")
+        mark.setObjectName("ReferenceBrandMark")
+        mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        mark.setFixedSize(19, 19)
+        row.addWidget(mark)
+        brand = QLabel("MCP App")
+        brand.setObjectName("TopBarBrand")
+        row.addWidget(brand)
 
         self._desktop_indicator_btn = QPushButton("")
         self._desktop_indicator_btn.setObjectName("Danger")
@@ -363,7 +385,10 @@ class MainWindow(QMainWindow):
         h.connection_diagnostics_requested.connect(self._open_connection_diagnostics)
         h.copy_requested.connect(self._handle_copy_request)
 
+        self.clients_page.connect_requested.connect(lambda: self.show_page("connections"))
+
         c = self.connections_page
+        c.diagnostics_requested.connect(self._open_connection_diagnostics)
         c.provider_selected.connect(self._on_provider_selected)
         c.provider_configure_requested.connect(self._open_provider_config)
         c.provider_diagnose_requested.connect(self._open_provider_diagnose)
@@ -492,8 +517,14 @@ class MainWindow(QMainWindow):
         page = self._pages_by_id.get(page_id)
         if page is None:
             return
-        if theme.manager().apply_to_widget(page) and hasattr(page, "apply_theme"):
-            page.apply_theme()  # type: ignore[attr-defined]
+        if theme.manager().apply_to_widget(page):
+            if hasattr(page, "apply_theme"):
+                page.apply_theme()  # type: ignore[attr-defined]
+            from app.ui.components.management_layout import ReferenceToolbar, SelectionSummary
+            for toolbar in page.findChildren(ReferenceToolbar):
+                toolbar.apply_theme()
+            for summary in page.findChildren(SelectionSummary):
+                summary.refresh()
 
     def build_palette_actions(self) -> list[PaletteAction]:
         actions: list[PaletteAction] = []
@@ -627,6 +658,7 @@ class MainWindow(QMainWindow):
         tm = theme.manager()
         tm.apply_to_widget(self.sidebar)
         tm.apply_to_widget(self._topbar)
+        tm.apply_to_widget(self._reference_footer)
         tm.apply_to_widget(self.toasts._container)
         self.sidebar.apply_theme()
         self._ensure_page_themed(self._current_page_id)
@@ -649,6 +681,9 @@ class MainWindow(QMainWindow):
         for page in self._pages_by_id.values():
             if hasattr(page, "retranslate"):
                 page.retranslate()  # type: ignore[attr-defined]
+            from app.ui.components.management_layout import ReferenceToolbar
+            for toolbar in page.findChildren(ReferenceToolbar):
+                toolbar.retranslate()
         self._refresh_mode()
         self._refresh_desktop_indicator()
         self._on_overall(self.manager.overall)
@@ -1410,7 +1445,7 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         if hasattr(self, "sidebar"):
             # Automatic compact layout never writes the saved user preference.
-            collapsed = self.settings.sidebar_collapsed or event.size().width() <= 900
+            collapsed = self.settings.sidebar_collapsed or event.size().width() <= 1000
             if self.sidebar.is_collapsed != collapsed:
                 self.sidebar.set_collapsed(collapsed, emit=False)
         self.toasts.reposition()

@@ -7,6 +7,7 @@ from PyQt6.QtCore import QAbstractTableModel, QModelIndex, Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QDesktopServices
 from PyQt6.QtWidgets import (
     QCheckBox,
+    QButtonGroup,
     QFrame,
     QAbstractItemView,
     QHeaderView,
@@ -84,7 +85,7 @@ class LogViewerWidget(QWidget):
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(8)
+        root.setSpacing(14)
 
         # One compact toolbar with distinct filter and action groups.
         toolbar = QFrame()
@@ -109,7 +110,7 @@ class LogViewerWidget(QWidget):
         self.search_label = QLabel()
         self.search_label.setObjectName("Hint")
         self.search_label.setBuddy(self.search_edit)
-        search_group.addWidget(self.search_label)
+        self.search_label.hide()
         search_group.addWidget(self.search_edit)
         top.addLayout(search_group, 1)
 
@@ -127,9 +128,8 @@ class LogViewerWidget(QWidget):
         self.source_label = QLabel()
         self.source_label.setObjectName("Hint")
         self.source_label.setBuddy(self.component_combo)
-        source_group.addWidget(self.source_label)
-        source_group.addWidget(self.component_combo)
-        top.addLayout(source_group, 1)
+        self.source_label.hide()
+        self.component_combo.hide()
 
         self.level_combo = SafeComboBox()
         self.level_combo.setMinimumWidth(100)
@@ -145,9 +145,9 @@ class LogViewerWidget(QWidget):
         self.level_label = QLabel()
         self.level_label.setObjectName("Hint")
         self.level_label.setBuddy(self.level_combo)
-        level_group.addWidget(self.level_label)
+        self.level_label.hide()
         level_group.addWidget(self.level_combo)
-        top.addLayout(level_group, 1)
+        top.addLayout(level_group, 0)
         toolbar_layout.addLayout(top)
         toolbar_layout.addSpacing(4)
 
@@ -159,6 +159,12 @@ class LogViewerWidget(QWidget):
         self.auto_scroll_check = QCheckBox()
         self.auto_scroll_check.setChecked(True)
         self.auto_scroll_check.toggled.connect(self.log_view_auto_scroll)
+        self.pause_button = QPushButton()
+        self.pause_button.setObjectName("ReferenceFilterButton")
+        self.pause_button.setFixedHeight(34)
+        self.pause_button.clicked.connect(lambda: self.auto_scroll_check.setChecked(not self.auto_scroll_check.isChecked()))
+        self.auto_scroll_check.toggled.connect(self._sync_pause)
+        top.addWidget(self.pause_button)
 
         self.open_folder_btn = QPushButton()
         self.open_folder_btn.setObjectName("LogAction")
@@ -199,8 +205,30 @@ class LogViewerWidget(QWidget):
         badges.addStretch(1)
         badges.addWidget(self.errors_badge)
         badges.addWidget(self.count_badge)
+        self.source_strip = QWidget()
+        self.source_strip.setObjectName("ReferenceFilterStrip")
+        self.source_strip.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        source_row = QHBoxLayout(self.source_strip)
+        source_row.setContentsMargins(0, 0, 0, 0)
+        source_row.setSpacing(18)
+        self.source_buttons = {}
+        self.source_group = QButtonGroup(self)
+        for key in ("all", "backend", "tunnel", "oauth", "computer_use"):
+            button = QPushButton()
+            button.setObjectName("ReferenceFilterTab")
+            button.setCheckable(True)
+            button.clicked.connect(lambda _checked=False, k=key: self.component_combo.setCurrentIndex(self.component_combo.findData(k)))
+            self.source_group.addButton(button)
+            self.source_buttons[key] = button
+            source_row.addWidget(button)
+        self.source_buttons["all"].setChecked(True)
+        source_row.addStretch(1)
+        self.more_sources = QPushButton("...")
+        self.more_sources.setObjectName("ReferenceFilterTab")
+        self.more_sources.clicked.connect(self._open_source_menu)
+        source_row.addWidget(self.more_sources)
+        toolbar_layout.addWidget(self.source_strip)
         toolbar_layout.addLayout(actions_bar)
-        toolbar_layout.addLayout(badges)
 
         self.log_view = LogView()
         self.log_view.counts_changed.connect(self._update_count)
@@ -222,6 +250,7 @@ class LogViewerWidget(QWidget):
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.event_table.selectionModel().currentChanged.connect(self._select_event)
         root.addWidget(self.event_table, 1)
+        root.addLayout(badges)
         root.addWidget(self.log_view, 1)
         self.log_view.hide()
         self.text_mode = QPushButton()
@@ -242,13 +271,18 @@ class LogViewerWidget(QWidget):
         detail_header.addWidget(self.detail_title)
         detail_header.addStretch(1)
         detail_header.addWidget(self.detail_copy)
-        root.addLayout(detail_header)
+        detail_panel = QFrame()
+        detail_panel.setObjectName("ReferenceInspector")
+        detail_layout = QVBoxLayout(detail_panel)
+        detail_layout.setContentsMargins(15, 13, 15, 13)
+        detail_layout.addLayout(detail_header)
         self.detail_text = QPlainTextEdit()
         self.detail_text.setReadOnly(True)
         self.detail_text.setUndoRedoEnabled(False)
         self.detail_text.setFixedHeight(66)
         self.detail_text.setObjectName("Log")
-        root.addWidget(self.detail_text)
+        detail_layout.addWidget(self.detail_text)
+        root.addWidget(detail_panel)
         self.log_view.cursorPositionChanged.connect(self._sync_selected_line)
         self.log_view.textChanged.connect(self._sync_selected_line)
         self._sync_selected_line()
@@ -257,6 +291,20 @@ class LogViewerWidget(QWidget):
         self.retranslate()
         self._update_count(0, 0)
         self.apply_theme()
+
+    def _sync_pause(self, enabled: bool) -> None:
+        self.pause_button.setText(tr("logs.reference.pause" if enabled else "logs.reference.resume"))
+
+    def _open_source_menu(self) -> None:
+        from PyQt6.QtWidgets import QMenu
+        menu = QMenu(self.more_sources)
+        for i in range(self.component_combo.count()):
+            action = menu.addAction(self.component_combo.itemText(i))
+            action.setCheckable(True)
+            action.setChecked(i == self.component_combo.currentIndex())
+            action.triggered.connect(lambda _checked=False, index=i: self.component_combo.setCurrentIndex(index))
+        menu.exec(self.more_sources.mapToGlobal(self.more_sources.rect().bottomLeft()))
+        menu.deleteLater()
 
     def _toggle_text_mode(self, text_mode: bool) -> None:
         self.log_view.setVisible(text_mode)
@@ -311,6 +359,8 @@ class LogViewerWidget(QWidget):
 
     def _on_component_changed(self, _index: int) -> None:
         comp = str(self.component_combo.currentData() or "all")
+        for key, button in self.source_buttons.items():
+            button.setChecked(comp == key)
         self.log_view.set_filters(source=comp)
         self.reload_from_disk(comp)
 
@@ -383,6 +433,9 @@ class LogViewerWidget(QWidget):
 
     def retranslate(self) -> None:
         self.detail_title.setText(tr("logs.selected_event"))
+        self._sync_pause(self.auto_scroll_check.isChecked())
+        for key, button in self.source_buttons.items():
+            button.setText(tr(f"logs.reference.source.{key}"))
         self.text_mode.setText(tr("logs.reference.text_mode"))
         self.event_model.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, 3)
         self.detail_copy.setText(tr("common.copy"))
@@ -405,7 +458,7 @@ class LogViewerWidget(QWidget):
         self.log_view.re_render()
 
     def apply_theme(self) -> None:
-        self._search_icon.setIcon(icons.vector_icon("search", theme.TEXT_MUTED, 14))
+        self._search_icon.setIcon(icons.vector_icon("search", theme.TEXT_MUTED, 15))
         self.log_view.re_render()
         err_cnt = self.log_view.error_count()
         self.errors_badge.set_variant("err" if err_cnt > 0 else "neutral")

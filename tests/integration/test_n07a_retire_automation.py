@@ -128,7 +128,7 @@ class N07ARetireAutomationTests(unittest.TestCase):
                 self.assertTrue(hasattr(settings, "updater_cancel_btn"))
                 self.assertFalse(settings.settings.update_auto_install)
                 self.assertEqual(tasks.collection_tabs.count(), 1)
-                self.assertEqual(gateway.detail_tabs.count(), 2)
+                self.assertEqual(gateway.detail_tabs.count(), 3)
                 self.assertFalse(hasattr(gateway, "run_playground"))
 
                 i18n.set_language(LANG_EN)

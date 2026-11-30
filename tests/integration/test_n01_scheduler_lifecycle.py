@@ -159,7 +159,7 @@ class AutomationSchedulerLifecycleTests(unittest.TestCase):
             )
             try:
                 self.assertEqual(page.collection_tabs.count(), 1)
-                self.assertEqual(page.detail_tabs.count(), 2)
+                self.assertEqual(page.detail_tabs.count(), 3)
                 self.assertFalse(hasattr(page, "run_selected_schedule"))
                 self.assertFalse(hasattr(page, "history_view"))
                 self.assertIsNotNone(page.list_menu_btn)

@@ -143,13 +143,15 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
             w.set_language(lang)
             for page, tab_specs in cases:
                 tabs = page.detail_tabs
-                self.assertEqual(tabs.count(), len(tab_specs))
+                self.assertEqual(tabs.count(), len(tab_specs) + 1)
+                self.assertIn(tr("management.reference.overview"), [tabs.tabText(i) for i in range(tabs.count())])
                 host = tabs.parentWidget()
                 self.assertIsNotNone(host)
                 self.assertIsInstance(host.parentWidget(), QSplitter)
                 self.assertTrue(host.isAncestorOf(page.selection_summary))
                 w._stack.setCurrentWidget(page)
-                for index, (widget, key) in enumerate(tab_specs):
+                for widget, key in tab_specs:
+                    index = next(i for i in range(tabs.count()) if tabs.tabText(i) == tr(key))
                     self.assertEqual(tabs.tabText(index), tr(key))
                     self.assertTrue(tabs.widget(index).isAncestorOf(widget))
                     tabs.setCurrentIndex(index)
@@ -161,8 +163,9 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
             self.assertEqual(w.tasks_page.collection_tabs.count(), 1)
             ws = w.workspaces_page
             self.assertEqual(ws.collection_tabs.count(), 2)
-            self.assertEqual(ws.detail_tabs.count(), 5)
+            self.assertEqual(ws.detail_tabs.count(), 6)
             ws_keys = (
+                "management.reference.overview",
                 "workspaces.details.tree_title",
                 "workspaces.details.git_title",
                 "workspaces.details.servers_title",

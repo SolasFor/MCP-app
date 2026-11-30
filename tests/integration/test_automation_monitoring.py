@@ -307,11 +307,11 @@ class AutomationMonitoringIntegrationTests(unittest.TestCase):
             )
             try:
                 self.assertEqual(tasks_page.collection_tabs.count(), 1)
-                self.assertEqual(tasks_page.detail_tabs.count(), 2)
+                self.assertEqual(tasks_page.detail_tabs.count(), 3)
                 self.assertFalse(hasattr(tasks_page, "schedules_table"))
                 self.assertFalse(hasattr(tasks_page, "run_selected_schedule"))
 
-                self.assertEqual(gateway_page.detail_tabs.count(), 2)
+                self.assertEqual(gateway_page.detail_tabs.count(), 3)
                 self.assertFalse(hasattr(gateway_page, "playground_output"))
                 self.assertFalse(hasattr(gateway_page, "run_playground"))
 

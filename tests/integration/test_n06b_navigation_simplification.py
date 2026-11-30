@@ -218,13 +218,13 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         self.window.show_page("tasks")
         self.app.processEvents()
         self.assertEqual(self.window.tasks_page.collection_tabs.count(), 1)
-        self.assertEqual(self.window.tasks_page.detail_tabs.count(), 2)
+        self.assertEqual(self.window.tasks_page.detail_tabs.count(), 3)
         self.assertFalse(hasattr(self.window.tasks_page, "schedules_table"))
         self.assertFalse(hasattr(self.window.tasks_page, "create_schedule"))
 
         self.window.show_page("gateway")
         self.app.processEvents()
-        self.assertEqual(self.window.gateway_page.detail_tabs.count(), 2)
+        self.assertEqual(self.window.gateway_page.detail_tabs.count(), 3)
         self.assertFalse(hasattr(self.window.gateway_page, "playground_output"))
         self.assertFalse(hasattr(self.window.gateway_page, "run_playground"))
 
@@ -295,7 +295,7 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
             self.assertEqual((w.width(), w.height()), (800, 540))
             self.assertEqual(w.sidebar.width(), 52)
             self.assertTrue(all(label.isHidden() for label in w.sidebar._group_labels.values()))
-            self.assertEqual(pane.orientation(), Qt.Orientation.Vertical)
+            self.assertEqual(pane.orientation(), Qt.Orientation.Horizontal)
             self.assertIs(pane.widget(0), primary)
             self.assertIs(pane.widget(1), inspector)
             self.assertEqual(w.settings.sidebar_collapsed, preference)
@@ -331,12 +331,13 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
                     self.assertIs(page.update_controller, controller)
         w.show_page("connections")
         for size, expected in (((1366, 768), QBoxLayout.Direction.LeftToRight),
-                               ((800, 540), QBoxLayout.Direction.TopToBottom)):
+                               ((800, 540), QBoxLayout.Direction.LeftToRight)):
             w.resize(*size)
             self.app.processEvents()
             self.assertEqual(w.connections_page.connection_columns.direction(), expected)
         w.show_page("home")
-        w.home_page.quick_links["logs"].click()
+        self.assertFalse(hasattr(w.home_page, "quick_links"))
+        w.sidebar.button("logs").click()
         self.assertEqual(w._current_page_id, "logs")
         viewer = w.logs_page.viewer
         viewer.log_view.set_redactor(lambda text: text.replace("fixture-secret", "[redacted]"))
@@ -394,7 +395,7 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         self.app.processEvents()
         self.assertTrue(ws.unlinked_summary.isVisible())
         self.assertFalse(ws.selection_summary.isVisible())
-        self.assertEqual(ws.detail_tabs.currentIndex(), 4)
+        self.assertIs(ws.detail_tabs.currentWidget(), ws.info_view.parentWidget())
         ws.collection_tabs.setCurrentIndex(0)
         self.app.processEvents()
         self.assertTrue(ws.selection_summary.isVisible())

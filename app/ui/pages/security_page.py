@@ -138,7 +138,12 @@ class SecurityPage(PageScaffold):
         self.retranslate()
 
     def _build_header_bar(self) -> None:
-        bar = FlowLayout(spacing=8)
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        self.reference_center_title = QLabel()
+        self.reference_center_title.setObjectName("SectionTitle")
+        bar.addWidget(self.reference_center_title)
+        bar.addStretch(1)
         self.posture_badge = Badge("", variant="neutral")
         self.refresh_btn = _button("", "Ghost")
         compact_management_button(self.refresh_btn)
@@ -154,7 +159,7 @@ class SecurityPage(PageScaffold):
         self.resume_access_btn.hide()
 
         bar.addWidget(self.posture_badge)
-        bar.addWidget(self.refresh_btn)
+        self.header_actions.addWidget(self.refresh_btn)
         self.header_actions.addWidget(self.stop_access_btn)
         self.header_actions.addWidget(self.resume_access_btn)
         self.content.addLayout(bar)
@@ -187,7 +192,6 @@ class SecurityPage(PageScaffold):
         self._kpi_denials_card, self.kpi_denials_val, self.kpi_denials_lbl = self._make_kpi_card()
         for card in (self._kpi_clients_card, self._kpi_full_card, self._kpi_grants_card, self._kpi_denials_card):
             kpi_row.addWidget(card, 1)
-        lay.addLayout(kpi_row)
 
         self.warnings_section = Section(spacing=6)
         self.warnings_header = self.warnings_section.header
@@ -204,7 +208,6 @@ class SecurityPage(PageScaffold):
 
         self.access_label = QLabel()
         self.access_label.setObjectName("FieldLabel")
-        self.policy_section.body.addWidget(self.access_label)
 
         self.access_profile = SafeComboBox()
         self.access_profile.addItem("", "safe")
@@ -212,11 +215,30 @@ class SecurityPage(PageScaffold):
         self.access_profile.addItem("", "full")
         self.access_profile.setCurrentIndex(1)
         self.access_profile.currentIndexChanged.connect(self.access_profile_changed.emit)
-        self.policy_section.body.addWidget(self.access_profile)
+        policy_row = QHBoxLayout()
+        policy_row.addWidget(self.access_label, 1)
+        policy_row.addWidget(self.access_profile)
+        self.policy_section.body.addLayout(policy_row)
+        self.policy_summary: dict[str, tuple[QLabel, QLabel]] = {}
+        for name in ("oauth", "emergency", "restrictions"):
+            line = QWidget()
+            line.setObjectName("ReferenceKV")
+            line.setMinimumHeight(38)
+            row = QHBoxLayout(line)
+            row.setContentsMargins(0, 7, 0, 7)
+            key, value = QLabel(), QLabel()
+            key.setObjectName("Hint")
+            value.setTextFormat(Qt.TextFormat.PlainText)
+            value.setWordWrap(True)
+            row.addWidget(key, 1)
+            row.addWidget(value)
+            self.policy_section.body.addWidget(line)
+            self.policy_summary[name] = key, value
 
         self.access_profile_hint = QLabel()
         self.access_profile_hint.setObjectName("Hint")
         self.access_profile_hint.setWordWrap(True)
+        self.access_profile_hint.setObjectName("ReferenceCallout")
         self.policy_section.body.addWidget(self.access_profile_hint)
 
         self.allowlist_rules_lbl = QLabel()
@@ -244,7 +266,6 @@ class SecurityPage(PageScaffold):
         left = QVBoxLayout()
         left.setSpacing(12)
         left.addWidget(self.policy_section)
-        left.addWidget(self.warnings_section)
         left.addStretch(1)
         self.reference_right = Section(spacing=10)
         self.reference_right.setObjectName("ReferenceSection")
@@ -256,15 +277,14 @@ class SecurityPage(PageScaffold):
         self.reference_client.setObjectName("Hint")
         self.reference_right.body.addWidget(self.reference_client)
         self.reference_access_table = DataTable(["", "", ""])
-        self.reference_access_table.setMinimumHeight(200)
+        self.reference_access_table.setMinimumHeight(230)
         self.reference_right.body.addWidget(self.reference_access_table)
         self.reference_client_btn = _button("", "Secondary")
-        self.reference_client_btn.clicked.connect(lambda: self.tabs.setCurrentIndex(1))
+        self.reference_client_btn.clicked.connect(self._edit_selected_client_permissions)
         self.reference_right.body.addWidget(self.reference_client_btn)
         right = QVBoxLayout()
         right.setSpacing(12)
         right.addWidget(self.reference_right)
-        right.addWidget(self.secret_section)
         right.addStretch(1)
         for panel in (self.policy_section, self.warnings_section, self.secret_section):
             panel.setObjectName("ReferenceSection")
@@ -273,6 +293,9 @@ class SecurityPage(PageScaffold):
         self.reference_policy_columns.addLayout(left, 140)
         self.reference_policy_columns.addLayout(right, 100)
         lay.addLayout(self.reference_policy_columns)
+        lay.addLayout(kpi_row)
+        lay.addWidget(self.warnings_section)
+        lay.addWidget(self.secret_section)
         lay.addStretch(1)
 
         scroll.setWidget(host)
@@ -287,12 +310,13 @@ class SecurityPage(PageScaffold):
 
     def _render_reference_permissions(self, cli: dict[str, Any] | None) -> None:
         self.reference_access_table.setRowCount(0)
-        self.reference_client_btn.setEnabled(cli is not None)
+        self.reference_client_btn.setEnabled(bool(cli and cli.get("approved")))
         if cli is None:
             self.reference_client.setText(tr("security.clients.select_hint"))
             return
         profile = tr(f"clients.role.{cli.get('effective_profile', 'safe')}")
-        self.reference_client.setText(f"{cli.get('client_name') or cli.get('client_id') or ''}  |  {profile}")
+        self.reference_right.set_texts(tr("security.reference.permissions") + " · " + str(cli.get("client_name") or cli.get("client_id") or ""))
+        self.reference_client.setText(tr("security.reference.policy") + ": " + profile)
         resources = cli.get("resource_access") or {}
         keys = ("workspaces", "servers", "devices", "extensions", "gateway")
         self.reference_access_table.setRowCount(len(keys))
@@ -627,6 +651,8 @@ class SecurityPage(PageScaffold):
         self.mode_badge.setText(tr(f"clients.role.{self._active_mode}"))
         self.mode_badge.set_variant(variant)
         self.access_profile_hint.setText(tr(f"home.access.hint.{self._active_mode}"))
+        if hasattr(self, "policy_summary"):
+            self._refresh_policy_summary()
 
     def _current_event_filters(self, *, offset: int = 0) -> dict[str, Any]:
         return {
@@ -720,6 +746,7 @@ class SecurityPage(PageScaffold):
 
         emg_active = bool((ov.get("emergency_stop") or {}).get("active"))
         self.resume_access_btn.setVisible(emg_active)
+        self._refresh_policy_summary()
 
         counts = ov.get("counts") or {}
         self.kpi_clients_val.setText(f"{counts.get('clients_approved', 0)}/{counts.get('clients_total', 0)}")
@@ -1147,13 +1174,24 @@ class SecurityPage(PageScaffold):
         self.refresh_snapshot_sync()
         self.security_mutated.emit()
 
+    def _refresh_policy_summary(self) -> None:
+        overview = self._snapshot.get("overview") or {}
+        emergency = overview.get("emergency_stop") or {}
+        self.policy_summary["oauth"][1].setText(tr("security.reference.oauth_required"))
+        self.policy_summary["emergency"][1].setText(tr("security.reference.emergency_on" if emergency.get("active") else "security.reference.emergency_off") if self._snapshot else "—")
+        self.policy_summary["restrictions"][1].setText(tr(f"clients.role.{self._active_mode}"))
+
     def _retranslate_overview(self) -> None:
+        self.reference_center_title.setText(tr("security.reference.center"))
+        for field, (key, _) in self.policy_summary.items():
+            key.setText(tr(f"security.reference.{field}"))
+        self._refresh_policy_summary()
         self.kpi_clients_lbl.setText(tr("security.kpi.clients"))
         self.kpi_full_lbl.setText(tr("security.kpi.full_access"))
         self.kpi_grants_lbl.setText(tr("security.kpi.temp_grants"))
         self.kpi_denials_lbl.setText(tr("security.kpi.denials"))
         self.warnings_header.set_texts(tr("security.overview.warnings_title"), "")
-        self.policy_header.set_texts(tr("security.policy.title"), tr("home.access.desc"))
+        self.policy_header.set_texts(tr("security.tab.overview"))
         self.access_label.setText(tr("home.access.label"))
         self.access_profile.blockSignals(True)
         for idx, key in enumerate(("safe", "allowlist", "full")):
@@ -1212,7 +1250,7 @@ class SecurityPage(PageScaffold):
         self.reference_access_table.setHorizontalHeaderLabels([
             tr("security.reference.category"), tr("security.reference.policy"), tr("security.reference.access"),
         ])
-        self.reference_client_btn.setText(tr("security.tab.clients"))
+        self.reference_client_btn.setText(tr("security.clients.btn.perms"))
         self._render_reference_permissions(self._selected_client())
         self._retranslate_clients_and_events()
 

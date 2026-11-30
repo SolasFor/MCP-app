@@ -124,8 +124,8 @@ class NavButton(QPushButton):
         self.setObjectName("Nav")
         self.setCheckable(True)
         self.setAutoExclusive(True)
-        self.setFixedHeight(32)
-        self.setIconSize(QSize(16, 16))
+        self.setFixedHeight(34)
+        self.setIconSize(QSize(17, 17))
         self.setAccessibleName(text)
 
         self._badge = QLabel(self)
@@ -165,7 +165,7 @@ class NavButton(QPushButton):
 
     def refresh_theme(self) -> None:
         color = theme.TEXT_STRONG if self.isChecked() else theme.TEXT_MUTED
-        self.setIcon(icons.vector_icon(self._icon_name, color, 16))
+        self.setIcon(icons.vector_icon(self._icon_name, color, 17))
         if self._tag_text and not self._collapsed:
             self.setStyleSheet("QPushButton#Nav { padding-right: 54px; }")
         else:

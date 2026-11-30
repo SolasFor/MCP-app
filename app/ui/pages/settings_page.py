@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable
 
-from PyQt6.QtCore import QSignalBlocker, Qt, QUrl, pyqtSignal
+from PyQt6.QtCore import QSize, QSignalBlocker, Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QResizeEvent
 from PyQt6.QtWidgets import (
     QButtonGroup,
@@ -27,7 +27,7 @@ from app.core import autostart
 from app.core.logging_manager import get_logging_manager
 from app.core.redaction import SecretRedactor
 from app.paths import automation_dir_path, user_data_dir
-from app.ui import theme, tokens
+from app.ui import icons, theme, tokens
 from app.ui.components.cards import Divider, FlowLayout, Section, SettingRow
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.safe_spin import SafeSpinBox
@@ -96,8 +96,10 @@ class SettingsPage(PageScaffold):
         self._category_group = QButtonGroup(self)
         self._category_group.setExclusive(True)
         self.category_nav = QWidget()
+        self.category_nav.setObjectName("ReferenceCategories")
+        self.category_nav.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         nav = QVBoxLayout(self.category_nav)
-        nav.setContentsMargins(0, 0, 0, 0)
+        nav.setContentsMargins(0, 0, 12, 0)
         nav.setSpacing(3)
         self.category_nav.setFixedWidth(205)
         self.category_combo = SafeComboBox()
@@ -112,6 +114,7 @@ class SettingsPage(PageScaffold):
             button.clicked.connect(lambda _checked=False, k=key: self.show_category(k))
             self._category_group.addButton(button)
             button.setFixedHeight(37)
+            button.setIconSize(QSize(17, 17))
             self.category_buttons[key] = button
             self.category_combo.addItem("", key)
             nav.addWidget(button)
@@ -162,10 +165,13 @@ class SettingsPage(PageScaffold):
     def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802
         super().resizeEvent(event)
         if hasattr(self, "category_nav"):
-            compact = self.width() < 1000
-            self.category_nav.setVisible(not compact)
-            self.category_combo.setVisible(compact)
-            self._category_layout.setStretch(2, 1 if compact else 0)
+            compact = self.window().width() <= 1000
+            self.category_nav.setFixedWidth(164 if compact else 205)
+            self._category_layout.setSpacing(16 if compact else 24)
+            narrow = self.width() < 650
+            self.category_nav.setVisible(not narrow)
+            self.category_combo.setVisible(narrow)
+            self._category_layout.setStretch(2, 1 if narrow else 0)
 
     def _build_about_section(self) -> Section:
         section = Section(spacing=8)
@@ -774,6 +780,9 @@ class SettingsPage(PageScaffold):
         self.open_folder_btn.setText(tr("settings.open_folder"))
 
     def apply_theme(self) -> None:
+        for key, glyph in (("general", "settings"), ("appearance", "sun"), ("components", "gateway"),
+                           ("logging", "logs"), ("backups", "archive"), ("updates", "download"), ("about", "info")):
+            self.category_buttons[key].setIcon(icons.vector_icon(glyph, theme.TEXT_MUTED, 17))
         for sw in (
             self.compact_check,
             self.autostart,

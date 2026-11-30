@@ -261,20 +261,26 @@ QFrame#Sidebar {
     border-right: 1px solid $HAIRLINE;
 }
 QFrame#TopBar {
-    background: $BG;
+    background: $SIDEBAR;
     border: none;
+    border-bottom: 1px solid $HAIRLINE;
 }
+QFrame#ReferenceFooter { background: $SIDEBAR; border-top: 1px solid $HAIRLINE; }
+QFrame#ReferenceFooter QLabel { color: $TEXT_MUTED; font-size: 10px; }
+QLabel#TopBarBrand { color: $TEXT_STRONG; font-size: 12px; }
+QLabel#ReferenceBrandMark { color: $TEXT_STRONG; background: $SURFACE; border: 1px solid $BORDER; border-radius: 6px; font-weight: 700; }
+QWidget#ReferenceCategories { border-right: 1px solid $HAIRLINE; }
 QLabel#Wordmark {
     color: $TEXT_STRONG;
-    font-size: 14px;
+    font-size: 13px;
     font-weight: 600;
 }
 QPushButton#Nav {
     background: transparent;
     border: none;
     border-radius: 6px;
-    padding: 5px 10px;
-    min-height: 22px;
+    padding: 0 9px;
+    min-height: 34px;
     text-align: left;
     color: $TEXT_MUTED;
     font-weight: 500;
@@ -293,7 +299,7 @@ QPushButton#Nav:focus {
 QPushButton#Nav:checked {
     background: $ACTIVE;
     color: $TEXT_STRONG;
-    font-weight: 500;
+    font-weight: 600;
 }
 QPushButton#Nav[collapsed="true"] {
     padding: 5px 4px;
@@ -333,6 +339,17 @@ QPushButton#ReferenceQuickLink {
 }
 QPushButton#ReferenceQuickLink:hover { background: $CONTROL; }
 QPushButton#ReferenceQuickLink:focus { border: 1px solid $BORDER_STRONG; }
+QLabel#ReferenceHeroIcon { background: $ACTIVE; border-radius: 17px; }
+QLabel#ReferenceMetricValue { font-size: 25px; font-weight: 600; color: $TEXT_STRONG; }
+QLabel#ReferenceEmptyChart { color: $TEXT_MUTED; border-top: 1px solid $HAIRLINE; border-bottom: 1px solid $HAIRLINE; }
+QPushButton#ReferenceFilterButton { background: $CONTROL; border: 1px solid $BORDER; border-radius: 6px; padding: 0 10px; color: $TEXT_MUTED; font-size: 11px; }
+QWidget#ReferenceFilterStrip { border-bottom: 1px solid $HAIRLINE; }
+QPushButton#ReferenceFilterTab { background: transparent; border: none; border-bottom: 2px solid transparent; border-radius: 0; padding: 8px 0; color: $TEXT_MUTED; font-size: 12px; }
+QPushButton#ReferenceFilterTab:checked { border-bottom-color: $TEXT_STRONG; color: $TEXT_STRONG; font-weight: 600; }
+QPushButton#ReferenceFilterTab:focus { border: 1px solid $BORDER_STRONG; }
+QLabel#ReferenceAvatar { background: $ACTIVE; border-radius: 7px; }
+QPushButton#ReferenceInspectorMenu { border: none; background: transparent; padding: 0; }
+QPushButton#ReferenceInspectorMenu:focus { border: 1px solid $BORDER_STRONG; }
 QLabel#ReferenceInspectorTitle { font-size: 16px; font-weight: 600; color: $TEXT_STRONG; }
 QLabel#ReferenceValue { font-size: 12px; color: $TEXT; }
 QWidget#ReferenceKV { border-bottom: 1px solid $HAIRLINE; }
@@ -349,7 +366,7 @@ QLabel#PageLead { color: $TEXT_MUTED; font-size: 12px; }
 QLabel#SectionTitle { color: $TEXT_STRONG; font-size: 14px; font-weight: 600; }
 QLabel#HeroStatusTitle { color: $TEXT_STRONG; font-size: 19px; font-weight: 600; }
 QLabel#FieldLabel { color: $TEXT; font-size: 12px; font-weight: 600; }
-QLabel#SettingTitle { color: $TEXT; font-size: 13px; font-weight: 500; }
+QLabel#SettingTitle { color: $TEXT; font-size: 13px; font-weight: 600; }
 QLabel#Hint { color: $TEXT_MUTED; font-size: 12px; }
 QLabel#Caption { color: $TEXT_FAINT; font-size: 11px; }
 QLabel#Error { color: $ERR; font-size: 12px; font-weight: 500; }
@@ -404,12 +421,9 @@ QFrame#LogToolbar {
     border: 1px solid $HAIRLINE;
     border-radius: 8px;
 }
-QFrame#ProviderRow {
-    background: $SURFACE;
-    border: 1px solid $BORDER;
-    border-radius: 6px;
-}
-QLabel#ProviderName { color: $TEXT; font-size: 12px; font-weight: 400; }
+QFrame#ProviderRow { background: transparent; border: none; border-bottom: 1px solid $HAIRLINE; }
+QLabel#ProviderName { color: $TEXT_STRONG; font-size: 13px; font-weight: 600; }
+QLabel#ReferenceCallout { border: 1px solid $BORDER; border-left: 3px solid $WARN; border-radius: 5px; padding: 10px 12px; color: $TEXT_MUTED; font-size: 12px; }
 QLabel#ProviderStatus { background: transparent; border: none; color: $OK; font-size: 11px; padding: 0; }
 QLabel#LogCount { background: transparent; border: none; color: $TEXT_MUTED; font-size: 12px; padding: 0; }
 QLabel#LogCount[variant="err"] { color: $ERR; }
@@ -456,17 +470,9 @@ QPushButton#ManagementPrimary { color: $ACCENT; border-color: $ACCENT_SOFT_BORDE
 QPushButton#ManagementAction:hover, QPushButton#ManagementPrimary:hover { background: $CONTROL_HOVER; border-color: $BORDER_STRONG; }
 QPushButton#ManagementAction:focus, QPushButton#ManagementPrimary:focus { border-color: $TEXT_MUTED; }
 QPushButton#ManagementAction:disabled, QPushButton#ManagementPrimary:disabled { color: $TEXT_FAINT; border-color: $HAIRLINE; background: transparent; }
-QPushButton#ProviderSelect {
-    background: $CONTROL;
-    border: 1px solid $BORDER;
-    border-radius: 6px;
-    min-height: 0px;
-    min-width: 0px;
-    font-size: 12px;
-    padding: 2px 4px;
-}
-QPushButton#ProviderSelect:hover { background: $CONTROL_HOVER; }
-QPushButton#ProviderSelect:disabled { color: $TEXT_FAINT; background: transparent; border-color: $HAIRLINE; }
+QPushButton#ProviderSelect { background: transparent; border: 1px solid $TEXT_MUTED; border-radius: 7px; padding: 0; min-width: 0; min-height: 0; }
+QPushButton#ProviderSelect:checked { background: $TEXT_STRONG; border: 4px solid $CONTROL; }
+QPushButton#ProviderSelect:focus { border-color: $TEXT_STRONG; }
 QPushButton#ProviderMenu {
     background: transparent;
     border: 1px solid transparent;

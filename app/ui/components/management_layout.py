@@ -465,7 +465,7 @@ class SelectionSummary(QWidget):
         self.extra_heading = QLabel()
         self.extra_heading.setObjectName("ReferenceDetailHeading")
         self.extra_text = QLabel()
-        self.extra_text.setObjectName("ReferenceDetailCode" if icon in ("tasks", "workspaces") else "ReferenceDetailText")
+        self.extra_text.setObjectName("ReferenceWorkspaceCode" if icon == "workspaces" else "ReferenceDetailCode" if icon == "tasks" else "ReferenceDetailText")
         self.extra_text.setWordWrap(True)
         self.extra_text.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.extra_text.setTextFormat(Qt.TextFormat.PlainText)

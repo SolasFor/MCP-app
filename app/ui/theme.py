@@ -360,6 +360,7 @@ QFrame#ReferenceInspector QTabWidget::pane { padding-top: 8px; }
 QLabel#ReferenceDetailHeading { font-size: 13px; font-weight: 600; color: $TEXT_STRONG; border-top: 1px solid $HAIRLINE; padding-top: 15px; }
 QLabel#ReferenceToolName { font-family: Consolas; font-size: 12px; color: $TEXT_MUTED; }
 QLabel#ReferenceDetailText { font-size: 11.5px; color: $TEXT_MUTED; }
+QLabel#ReferenceWorkspaceCode { background: $INPUT; border: 1px solid $HAIRLINE; border-radius: 6px; padding: 12px; font-family: Consolas; font-size: 11.5px; color: $TEXT_MUTED; min-height: 38px; }
 QLabel#ReferenceDetailCode { background: $INPUT; border: 1px solid $HAIRLINE; border-radius: 6px; padding: 12px; font-family: Consolas; font-size: 11.5px; color: $TEXT_MUTED; min-height: 70px; }
 QLabel#ReferenceCallout { font-size: 11px; color: $TEXT_MUTED; border: 1px solid $BORDER; border-left: 3px solid $WARN; border-radius: 5px; padding: 10px 12px; }
 QLabel#ReferenceRecordCount { font-size: 11px; color: $TEXT_MUTED; padding: 0 2px; }

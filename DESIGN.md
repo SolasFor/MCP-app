@@ -135,3 +135,6 @@ Native Qt capture evidence: [screenshots/n07cd](docs/screenshots/n07cd/README.md
 
 ### N07C/D reference fidelity correction
 Original `docs/design-reference` is immutable. The 19 SVG paths are verified against `reference.js`. Native Qt uses reference header, navigation, split, inspector, rows and switch geometry; actual capabilities remain authoritative. Home quick navigation is removed at the owner request. Normal-log export is limited to redacted displayed text and blocks protected storage destinations; retired diagnostics export is not restored. Gateway tool switches visualize existing global policy, without introducing new grants or N09 features. Pixel-identical visual acceptance is still open.
+
+### Inspector and journal follow-up
+Management tabs use full readable short labels, no scroll arrows; complete labels remain accessible as tooltips. Overview actions are pinned below the scrollable content. Extension tools and permissions use existing manifest/stored grants; UI/status and logs remain available. Terminal journal is the default at the owner-requested compact layout; event table is an alternative with the same data and separate audit. Provider rows are clickable exclusive choices with the original confirmation handler; not independent toggles. The original reference files are unchanged.

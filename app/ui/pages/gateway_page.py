@@ -574,6 +574,8 @@ class GatewayPage(PageScaffold):
             self.server_table.setItem(row, 0, name_item)
             self.server_table.setItem(row, 1, QTableWidgetItem(prof.transport))
             self.server_table.setItem(row, 2, QTableWidgetItem(status_text))
+            tone = {"healthy": "ok", "degraded": "warn", "error": "err"}.get(st.health, "idle") if st is not None and prof.enabled and prof.approved_by_owner else "idle"
+            self.server_table.item(row, 2).setData(Qt.ItemDataRole.UserRole + 42, tone)
             self.server_table.setItem(row, 3, QTableWidgetItem(str(tools_count)))
             self.server_table.setItem(row, 4, QTableWidgetItem(tr(f"clients.role.{prof.min_profile}")))
             self.server_table.setItem(

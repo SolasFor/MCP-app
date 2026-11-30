@@ -302,7 +302,8 @@ QPushButton#Nav:checked {
     font-weight: 600;
 }
 QPushButton#Nav[collapsed="true"] {
-    padding: 5px 4px;
+    padding: 0;
+    min-height: 0;
     text-align: center;
 }
 QFrame#SidebarFooter {
@@ -354,6 +355,7 @@ QLabel#ReferenceInspectorTitle { font-size: 16px; font-weight: 600; color: $TEXT
 QLabel#ReferenceValue { font-size: 12px; color: $TEXT; }
 QWidget#ReferenceKV { border-bottom: 1px solid $HAIRLINE; }
 QFrame#ReferenceInspector QTabWidget::pane { padding-top: 8px; }
+QScrollArea#ReferenceOverview, QScrollArea#ReferenceOverview > QWidget, QScrollArea#ReferenceOverview > QWidget > QWidget { background: $SURFACE; border: none; }
 QTableWidget[referenceCompact="true"] QHeaderView::section { background: $INPUT; font-weight: 400; }
 QPushButton#SettingsCategory { min-height: 22px; }
 /* ---------- typography ---------- */
@@ -461,12 +463,12 @@ QPushButton#ManagementAction, QPushButton#ManagementPrimary {
     border: 1px solid $BORDER;
     border-radius: 5px;
     color: $TEXT;
-    font-size: 12px;
-    padding: 2px 8px;
+    font-size: 13px;
+    padding: 7px 11px;
     min-height: 0;
     min-width: 0;
 }
-QPushButton#ManagementPrimary { color: $ACCENT; border-color: $ACCENT_SOFT_BORDER; background: $ACCENT_SOFT_BG; }
+QPushButton#ManagementPrimary { color: $TEXT_STRONG; border-color: $BORDER; background: $CONTROL; font-weight: 600; }
 QPushButton#ManagementAction:hover, QPushButton#ManagementPrimary:hover { background: $CONTROL_HOVER; border-color: $BORDER_STRONG; }
 QPushButton#ManagementAction:focus, QPushButton#ManagementPrimary:focus { border-color: $TEXT_MUTED; }
 QPushButton#ManagementAction:disabled, QPushButton#ManagementPrimary:disabled { color: $TEXT_FAINT; border-color: $HAIRLINE; background: transparent; }

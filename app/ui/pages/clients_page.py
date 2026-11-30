@@ -324,6 +324,7 @@ class ClientsPage(PageScaffold):
                 1,
                 QTableWidgetItem(tr("clients.status.approved" if approved else "clients.status.registered")),
             )
+            self.table.item(idx, 1).setData(Qt.ItemDataRole.UserRole + 42, "ok" if approved else "idle")
             self.table.setItem(idx, 2, QTableWidgetItem(""))
             if approved and self._execution is not None:
                 selector = TableCellCombo()

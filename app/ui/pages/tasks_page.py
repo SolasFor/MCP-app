@@ -435,6 +435,7 @@ class TasksPage(PageScaffold):
             self.table.setItem(idx, 1, QTableWidgetItem(title_clean))
             self.table.setItem(idx, 2, QTableWidgetItem(rec.owner_client_id[:14]))
             self.table.setItem(idx, 3, QTableWidgetItem(status_text))
+            self.table.item(idx, 3).setData(Qt.ItemDataRole.UserRole + 42, {STATUS_SUCCEEDED: "ok", STATUS_FAILED: "err", STATUS_RUNNING: "warn"}.get(rec.status, "idle"))
             self.table.setItem(idx, 4, QTableWidgetItem(str(rec.priority)))
             self.table.setItem(idx, 5, QTableWidgetItem(progress_text))
             self.table.setItem(idx, 6, QTableWidgetItem(elapsed_text))

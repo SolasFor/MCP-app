@@ -285,7 +285,32 @@ class ReferenceRowDelegate(QStyledItemDelegate):
     def paint(self, painter: QPainter | None, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         if painter is None:
             return
-        if not self.table.property("referenceCompact") or index.column() != self.title_column:
+        if not self.table.property("referenceCompact"):
+            super().paint(painter, option, index)
+            return
+        tone = index.data(Qt.ItemDataRole.UserRole + 42)
+        if tone in ("ok", "warn", "err", "idle"):
+            painter.save()
+            rect = option.rect
+            selected = bool(option.state & QStyle.StateFlag.State_Selected)
+            painter.fillRect(rect, QColor(theme.ACTIVE if selected else theme.SURFACE))
+            painter.setPen(QColor(theme.HAIRLINE))
+            painter.drawLine(rect.bottomLeft(), rect.bottomRight())
+            color = QColor({"ok": theme.OK, "warn": theme.WARN, "err": theme.ERR, "idle": theme.TEXT_MUTED}[tone])
+            font = QFont(option.font)
+            font.setPixelSize(11)
+            painter.setFont(font)
+            label = painter.fontMetrics().elidedText(str(index.data(Qt.ItemDataRole.DisplayRole) or ""), Qt.TextElideMode.ElideRight, max(0, rect.width() - 26))
+            width = painter.fontMetrics().horizontalAdvance(label)
+            x = max(rect.x() + 4, rect.right() - width - 17)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(color)
+            painter.drawEllipse(QRect(x, rect.center().y() - 3, 7, 7))
+            painter.setPen(color)
+            painter.drawText(QRect(x + 13, rect.y(), width + 2, rect.height()), Qt.AlignmentFlag.AlignVCenter, label)
+            painter.restore()
+            return
+        if index.column() != self.title_column:
             super().paint(painter, option, index)
             return
         painter.save()
@@ -412,7 +437,9 @@ class SelectionSummary(QWidget):
         self.field_layout.addLayout(self.action_row)
         self.action_buttons: dict[str, QPushButton] = {}
         self.row_delegate = ReferenceRowDelegate(table, title_column, fields)
-        table.setItemDelegateForColumn(title_column, self.row_delegate)
+        for column in compact_columns:
+            if column != table.columnCount() - 1:
+                table.setItemDelegateForColumn(column, self.row_delegate)
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setSingleShot(True)
         self._refresh_timer.setInterval(0)
@@ -573,6 +600,7 @@ def selection_inspector(summary: SelectionSummary, detail: QWidget, *,
         summary.set_actions(actions)
     if isinstance(detail, ManagementTabs) and overview_index is not None:
         overview = QScrollArea()
+        overview.setObjectName("ReferenceOverview")
         overview.setWidgetResizable(True)
         overview.setFrameShape(QFrame.Shape.NoFrame)
         content = QWidget()

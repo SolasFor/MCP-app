@@ -288,6 +288,7 @@ class ExtensionsPage(PageScaffold):
                 if col == 3:
                     color = theme.OK if st == "running" else (theme.ERR if st == "crashed" else theme.IDLE)
                     cell.setData(Qt.ItemDataRole.UserRole, color)
+                    cell.setData(Qt.ItemDataRole.UserRole + 42, "ok" if st == "running" else ("err" if st == "crashed" else "idle"))
                 self.installed_table.setItem(row, col, cell)
             self.installed_table.set_row_actions_cell(row, 6, tooltip=tr("common.actions"))
         self.installed_table.resizeColumnsToContents()

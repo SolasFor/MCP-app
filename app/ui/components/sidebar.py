@@ -66,7 +66,8 @@ class Sidebar(QFrame):
 
         # Brand + collapse toggle
         brand = QHBoxLayout()
-        brand.setContentsMargins(7, 7, 2, 15)
+        brand.setContentsMargins(7, 5, 2, 9)
+        self._brand_layout = brand
         brand.setSpacing(8)
         self._logo = QLabel("M")
         self._logo.setObjectName("ReferenceBrandMark")
@@ -95,7 +96,7 @@ class Sidebar(QFrame):
         nav_host = QWidget()
         nav_col = QVBoxLayout(nav_host)
         nav_col.setContentsMargins(0, 2, 0, 2)
-        nav_col.setSpacing(4)
+        nav_col.setSpacing(2)
 
         remaining = {spec.page_id: spec for spec in specs}
         for key, page_ids in NAV_GROUPS:
@@ -104,7 +105,7 @@ class Sidebar(QFrame):
                 continue
             label = QLabel(tr(key))
             label.setObjectName("NavGroup")
-            label.setContentsMargins(10, 13, 0, 5)
+            label.setContentsMargins(10, 11, 0, 5)
             self._group_labels[key] = label
             nav_col.addWidget(label)
             for spec in members:
@@ -164,6 +165,8 @@ class Sidebar(QFrame):
     def set_collapsed(self, collapsed: bool, *, emit: bool = False) -> None:
         self._collapsed = collapsed
         self.setFixedWidth(self.COLLAPSED_WIDTH if collapsed else self.EXPANDED_WIDTH)
+        self.layout().setContentsMargins(*( (5, 8, 5, 8) if collapsed else (9, 12, 9, 8)))
+        self._brand_layout.setContentsMargins(*( (8, 3, 0, 12) if collapsed else (7, 5, 2, 9)))
         self._wordmark.setVisible(not collapsed)
         self._logo.setVisible(not collapsed)
         for label in self._group_labels.values():

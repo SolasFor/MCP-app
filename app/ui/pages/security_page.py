@@ -181,7 +181,7 @@ class SecurityPage(PageScaffold):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         host = QWidget()
         lay = QVBoxLayout(host)
-        lay.setContentsMargins(2, 6, 6, 6)
+        lay.setContentsMargins(0, 0, 0, 6)
         lay.setSpacing(10)
 
         kpi_row = QHBoxLayout()
@@ -271,14 +271,24 @@ class SecurityPage(PageScaffold):
         self.reference_right.setObjectName("ReferenceSection")
         self.reference_right.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.reference_right.body.setContentsMargins(16, 16, 16, 16)
+        profile_row = QHBoxLayout()
+        self.reference_mode_label = QLabel()
+        self.reference_mode_label.setObjectName("Hint")
+        profile_row.addWidget(self.reference_mode_label, 1)
         self.reference_client = QLabel()
         self.reference_client.setTextFormat(Qt.TextFormat.PlainText)
         self.reference_client.setWordWrap(True)
-        self.reference_client.setObjectName("Hint")
-        self.reference_right.body.addWidget(self.reference_client)
+        self.reference_client.setObjectName("ReferenceValue")
+        profile_row.addWidget(self.reference_client)
+        self.reference_right.body.addLayout(profile_row)
         self.reference_access_table = DataTable(["", "", ""])
-        self.reference_access_table.setMinimumHeight(230)
+        self.reference_access_table.setFixedHeight(188)
+        self.reference_access_table.verticalHeader().setDefaultSectionSize(37)
         self.reference_right.body.addWidget(self.reference_access_table)
+        self.reference_policy_note = QLabel()
+        self.reference_policy_note.setObjectName("ReferenceCallout")
+        self.reference_policy_note.setWordWrap(True)
+        self.reference_right.body.addWidget(self.reference_policy_note)
         self.reference_client_btn = _button("", "Secondary")
         self.reference_client_btn.clicked.connect(self._edit_selected_client_permissions)
         self.reference_right.body.addWidget(self.reference_client_btn)
@@ -312,18 +322,34 @@ class SecurityPage(PageScaffold):
         self.reference_access_table.setRowCount(0)
         self.reference_client_btn.setEnabled(bool(cli and cli.get("approved")))
         if cli is None:
+            self.reference_right.set_texts(tr("security.reference.permissions_short"))
             self.reference_client.setText(tr("security.clients.select_hint"))
             return
         profile = tr(f"clients.role.{cli.get('effective_profile', 'safe')}")
-        self.reference_right.set_texts(tr("security.reference.permissions") + " · " + str(cli.get("client_name") or cli.get("client_id") or ""))
-        self.reference_client.setText(tr("security.reference.policy") + ": " + profile)
-        resources = cli.get("resource_access") or {}
-        keys = ("workspaces", "servers", "devices", "extensions", "gateway")
-        self.reference_access_table.setRowCount(len(keys))
-        for row, key in enumerate(keys):
-            resource = resources.get(key)
-            value = "?" if not isinstance(resource, dict) or resource.get("corrupt") else f"{resource.get('accessible', 0)}/{resource.get('total', 0)}"
-            for col, text in enumerate((tr(f"nav.{key}"), profile, value)):
+        self.reference_right.set_texts(tr("security.reference.permissions_short") + " · " + str(cli.get("client_name") or cli.get("client_id") or ""))
+        self.reference_client.setText(profile)
+        groups = (
+            ("files", {"workspace_tree", "workspace_read_file", "workspace_write_file", "workspace_search", "workspace_apply_patch", "workspace_move_file", "workspace_delete_file", "sftp_list", "sftp_download", "sftp_upload"}),
+            ("commands", {"oauth_windows_command", "oauth_ssh_command", "oauth_managed_server", "task_start", "workspace_run_task", "ssh_execute", "ssh_task_start"}),
+            ("network", {"oauth_ssh_command", "ssh_execute", "ssh_task_start", "sftp_list", "sftp_download", "sftp_upload"}),
+        )
+        tools = cli.get("tools") or []
+        rows = []
+        for key, names in groups:
+            matches = [t for t in tools if not t.get("is_gateway") and t.get("name") in names]
+            available = sum(t.get("status") in ("allowed", "conditional") for t in matches)
+            conditional = any(t.get("status") == "conditional" for t in matches)
+            policy = tr("security.clients.tools_status.conditional") if conditional else profile
+            value = f"{available}/{len(matches)}" if matches else "—"
+            rows.append((tr(f"security.reference.{key}"), policy, value))
+        desktop = (cli.get("computer_use") or {}).get("effective")
+        desktop_value = tr(f"security.reference.desktop_{desktop}") if desktop in ("disabled", "view", "control") else "—"
+        desktop_tools = [t for t in tools if not t.get("is_gateway") and t.get("category") == "desktop"]
+        desktop_available = sum(t.get("status") in ("allowed", "conditional") for t in desktop_tools)
+        rows.append(("Computer Use", desktop_value, f"{desktop_available}/{len(desktop_tools)}" if desktop_tools else "—"))
+        self.reference_access_table.setRowCount(len(rows))
+        for row, values in enumerate(rows):
+            for col, text in enumerate(values):
                 self.reference_access_table.setItem(row, col, QTableWidgetItem(text))
 
     def _build_clients_tab(self) -> None:
@@ -1250,6 +1276,8 @@ class SecurityPage(PageScaffold):
         self.reference_access_table.setHorizontalHeaderLabels([
             tr("security.reference.category"), tr("security.reference.policy"), tr("security.reference.access"),
         ])
+        self.reference_mode_label.setText(tr("reference.access_mode"))
+        self.reference_policy_note.setText(tr("security.reference.summary_note"))
         self.reference_client_btn.setText(tr("security.clients.btn.perms"))
         self._render_reference_permissions(self._selected_client())
         self._retranslate_clients_and_events()

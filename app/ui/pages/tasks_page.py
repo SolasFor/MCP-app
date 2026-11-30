@@ -84,7 +84,8 @@ class TasksPage(PageScaffold):
         self.detail_tabs = ManagementTabs()
         self._build_detail_tabs()
         self.selection_summary = SelectionSummary(self.table, 1, (2, 3, 5, 6), (1, 3, 8), icon="tasks")
-        self.selection_summary.set_overview_extra("management.reference.task", "management.reference.task_desc", "management.reference.task_note", lambda: self.logs_view.toPlainText()[-1200:])
+        self.selection_summary.set_reference_fields(self._reference_task_fields)
+        self.selection_summary.set_overview_extra("management.reference.task", "management.reference.task_desc", "management.reference.task_note", lambda: chr(10).join(self.logs_view.toPlainText().splitlines()[-4:])[-640:])
         self.content.addWidget(management_split(
             collection_with_toolbar(self.collection_toolbar, list_panel), selection_inspector(self.selection_summary, self.detail_tabs, overview_index=0, actions=("stop", "delete")),
         ), 1)
@@ -147,6 +148,7 @@ class TasksPage(PageScaffold):
             row.addWidget(button)
         row.addStretch(1)
         self.collection_toolbar.body.addWidget(scope)
+        self.collection_tabs.setObjectName("ReferenceHiddenCollectionTabs")
         self.collection_tabs.tabBar().hide()
 
         self.table_card = QWidget()
@@ -248,6 +250,18 @@ class TasksPage(PageScaffold):
             return None
         val = item.data(Qt.ItemDataRole.UserRole)
         return str(val) if val else None
+
+    def _reference_task_fields(self, row: int) -> list[tuple[str, str]]:
+        rec = self._record_at_row(row)
+        if rec is None:
+            return []
+        device = tr("reference.local_pc") if rec.kind == "windows" else "—"
+        start = datetime.fromtimestamp(rec.started_at).strftime("%H:%M:%S") if rec.started_at else "—"
+        seconds = int(rec.elapsed_seconds())
+        elapsed = f"{seconds // 60:02d}:{seconds % 60:02d}"
+        return [(tr("reference.client"), rec.owner_client_id[:100]), (tr("reference.device"), device),
+                (tr("reference.status"), tr(f"tasks.status.{rec.status}")),
+                (tr("reference.started"), start), (tr("reference.duration"), elapsed)]
 
     def _record_at_row(self, row: int) -> TaskRecord | None:
         if 0 <= row < len(self._row_task_ids):
@@ -439,7 +453,7 @@ class TasksPage(PageScaffold):
             self.table.setItem(idx, 1, QTableWidgetItem(title_clean))
             self.table.setItem(idx, 2, QTableWidgetItem(rec.owner_client_id[:14]))
             self.table.setItem(idx, 3, QTableWidgetItem(status_text))
-            self.table.item(idx, 3).setData(Qt.ItemDataRole.UserRole + 42, {STATUS_SUCCEEDED: "ok", STATUS_FAILED: "err", STATUS_RUNNING: "warn"}.get(rec.status, "idle"))
+            self.table.item(idx, 3).setData(Qt.ItemDataRole.UserRole + 42, {STATUS_SUCCEEDED: "ok", STATUS_FAILED: "err", STATUS_RUNNING: "info"}.get(rec.status, "idle"))
             self.table.setItem(idx, 4, QTableWidgetItem(str(rec.priority)))
             self.table.setItem(idx, 5, QTableWidgetItem(progress_text))
             self.table.setItem(idx, 6, QTableWidgetItem(elapsed_text))

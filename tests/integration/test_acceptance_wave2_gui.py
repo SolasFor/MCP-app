@@ -166,9 +166,9 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
             self.assertEqual(ws.detail_tabs.count(), 6)
             ws_keys = (
                 "management.reference.overview",
+                "workspaces.details.servers_title",
                 "workspaces.details.tree_title",
                 "workspaces.details.git_title",
-                "workspaces.details.servers_title",
                 "workspaces.details.server_logs_title",
                 "workspaces.details.server_info_title",
             )

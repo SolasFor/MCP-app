@@ -7,7 +7,7 @@ from PyQt6.QtWidgets import QAbstractButton, QSizePolicy, QWidget
 
 from app.ui import theme
 
-_TRACK_W = 34
+_TRACK_W = 32
 _TRACK_H = 18
 _GAP = 10
 

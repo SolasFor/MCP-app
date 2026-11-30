@@ -54,7 +54,7 @@ class ReferenceToolbar(ManagementPanel):
         super().__init__()
         self.setObjectName("ReferenceToolbar")
         self.body.setContentsMargins(0, 0, 0, 0)
-        self.body.setSpacing(12)
+        self.body.setSpacing(13)
         self._actions = tuple(actions)
         self._filters = tuple(filters)
         row = QHBoxLayout()
@@ -241,9 +241,10 @@ class ManagementTabs(QTabWidget):
         self._section_headers: list[tuple[SectionHeader | None, bool]] = []
         self.setUsesScrollButtons(True)
 
-    def insert_section(self, index: int, pane: QWidget, title_key: str) -> None:
+    def insert_section(self, index: int, pane: QWidget, title_key: str, header: SectionHeader | None = None, *, controls: bool = False) -> None:
         self._translation_keys.insert(index, title_key)
-        self._section_headers.insert(index, (None, False))
+        self._section_headers.insert(index, (header, controls))
+        self._hide_duplicate_header(header, controls)
         self.insertTab(index, pane, tr(title_key))
 
     def add_section(
@@ -290,14 +291,14 @@ class ReferenceRowDelegate(QStyledItemDelegate):
             super().paint(painter, option, index)
             return
         tone = index.data(Qt.ItemDataRole.UserRole + 42)
-        if tone in ("ok", "warn", "err", "idle"):
+        if tone in ("ok", "warn", "err", "idle", "info"):
             painter.save()
             rect = option.rect
             selected = bool(option.state & QStyle.StateFlag.State_Selected)
             painter.fillRect(rect, QColor(theme.ACTIVE if selected else theme.SURFACE))
             painter.setPen(QColor(theme.HAIRLINE))
             painter.drawLine(rect.bottomLeft(), rect.bottomRight())
-            color = QColor({"ok": theme.OK, "warn": theme.WARN, "err": theme.ERR, "idle": theme.TEXT_MUTED}[tone])
+            color = QColor({"ok": theme.OK, "warn": theme.WARN, "err": theme.ERR, "idle": theme.TEXT_MUTED, "info": theme.REFERENCE_BLUE}[tone])
             font = QFont(option.font)
             font.setPixelSize(11)
             painter.setFont(font)
@@ -414,7 +415,8 @@ class SelectionSummary(QWidget):
         self.field_layout.setSpacing(0)
         root.addWidget(self.field_panel)
         self.value_rows: list[tuple[QWidget, QLabel, QLabel]] = []
-        for _ in fields:
+        self._reference_fields: Callable[[int], list[tuple[str, str]]] | None = None
+        for _ in range(max(5, len(fields))):
             field = QWidget()
             field.setObjectName("ReferenceKV")
             line = QHBoxLayout(field)
@@ -430,8 +432,8 @@ class SelectionSummary(QWidget):
             val.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             field.setMinimumHeight(38)
-            line.addWidget(key, 1)
-            line.addWidget(val, 1)
+            line.addWidget(key, 2)
+            line.addWidget(val, 3)
             self.field_layout.addWidget(field)
             self.value_rows.append((field, key, val))
         self.overview_extra = QWidget()
@@ -441,7 +443,7 @@ class SelectionSummary(QWidget):
         self.extra_heading = QLabel()
         self.extra_heading.setObjectName("ReferenceDetailHeading")
         self.extra_text = QLabel()
-        self.extra_text.setObjectName("ReferenceDetailText")
+        self.extra_text.setObjectName("ReferenceDetailCode" if icon in ("tasks", "workspaces") else "ReferenceDetailText")
         self.extra_text.setWordWrap(True)
         self.extra_text.setTextFormat(Qt.TextFormat.PlainText)
         self.extra_note = QLabel()
@@ -510,6 +512,10 @@ class SelectionSummary(QWidget):
         menu.exec_clamped(self.menu_button.mapToGlobal(self.menu_button.rect().bottomLeft()))
         menu.deleteLater()
 
+    def set_reference_fields(self, provider: Callable[[int], list[tuple[str, str]]]) -> None:
+        self._reference_fields = provider
+        self._schedule_refresh()
+
     def set_overview_extra(self, heading_key: str, text_key: str, note_key: str, preview: Callable[[], str] | None = None) -> None:
         self._overview_spec = (heading_key, text_key, note_key, preview)
         self._schedule_refresh()
@@ -520,7 +526,8 @@ class SelectionSummary(QWidget):
         heading, text, note, preview = self._overview_spec
         self.overview_extra.setVisible(selected)
         self.extra_heading.setText(tr(heading))
-        self.extra_text.setText(preview() if selected and preview is not None else tr(text))
+        content = preview() if selected and preview is not None else tr(text)
+        self.extra_text.setText(content)
         self.extra_note.setText(tr(note))
 
     def set_actions(self, keys: tuple[str, ...]) -> None:
@@ -556,6 +563,12 @@ class SelectionSummary(QWidget):
 
     def _apply_columns(self, expanded: bool) -> None:
         self.table.setProperty("referenceCompact", not expanded)
+        if not expanded:
+            self.table.horizontalHeader().setMinimumHeight(34)
+            self.table.horizontalHeader().setFixedHeight(34)
+        else:
+            self.table.horizontalHeader().setMinimumHeight(0)
+            self.table.horizontalHeader().setMaximumHeight(16777215)
         self._apply_row_height()
         for col in range(self.table.columnCount()):
             self.table.setColumnHidden(col, not expanded and col not in self.compact_columns)
@@ -636,12 +649,16 @@ class SelectionSummary(QWidget):
         self.meta.setText("  ·  ".join(values[:2]))
         self._refresh_actions(row)
         self._refresh_overview_extra(True)
-        for col, (field, key, val) in zip(self.fields, self.value_rows, strict=True):
-            header = self.table.horizontalHeaderItem(col)
-            value = self._value(row, col)
-            field.setVisible(bool(header is not None and value))
-            key.setText(header.text() if header is not None else "")
-            val.setText(value[:300])
+        data = self._reference_fields(row) if self._reference_fields is not None else [
+            (self.table.horizontalHeaderItem(col).text(), self._value(row, col))
+            for col in self.fields if self.table.horizontalHeaderItem(col) is not None
+        ]
+        for index, (field, key, val) in enumerate(self.value_rows):
+            field.setVisible(index < len(data))
+            if index < len(data):
+                label, value = data[index]
+                key.setText(label)
+                val.setText(value[:300] or "—")
 
 
 def collection_with_toolbar(toolbar: QWidget, collection: QWidget) -> QWidget:
@@ -672,7 +689,7 @@ def selection_inspector(summary: SelectionSummary, detail: QWidget, *,
         overview.setFrameShape(QFrame.Shape.NoFrame)
         content = QWidget()
         content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(0, 8, 0, 0)
+        content_layout.setContentsMargins(0, 12, 0, 0)
         content_layout.addWidget(summary.field_panel)
         content_layout.addStretch(1)
         overview.setWidget(content)

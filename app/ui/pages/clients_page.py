@@ -90,6 +90,7 @@ class ClientsPage(PageScaffold):
         tbl_lay.addWidget(self.table, 1)
         self.empty_state = EmptyState("clients")
         self.selection_summary = SelectionSummary(self.table, 0, (1, 2, 3), (0, 1, 4), icon="clients")
+        self.selection_summary.set_reference_fields(self._reference_client_fields)
         self.selection_summary.set_overview_extra("management.reference.client", "management.reference.client_desc", "management.reference.client_note", None)
         self.detail_tabs = ManagementTabs()
         client_actions = QWidget()
@@ -150,6 +151,22 @@ class ClientsPage(PageScaffold):
                 rights = tr("clients.no_access")
             out.append((entry["client_name"], status, rights))
         return out
+
+    def _reference_client_fields(self, row: int) -> list[tuple[str, str]]:
+        entry = self._entry_at_row(row)
+        if entry is None:
+            return []
+        approved = bool(entry.get("approved_at"))
+        mode = self.selection_summary._value(row, 2)
+        try:
+            public_host = urlsplit(self._public_url).hostname or "—"
+        except ValueError:
+            public_host = "—"
+        return [(tr("reference.access_mode"), mode),
+                (tr("reference.authorization"), tr("clients.status.approved" if approved else "clients.status.registered")),
+                (tr("reference.public_address"), public_host),
+                (tr("reference.last_activity"), "—"),
+                ("Computer Use", "—")]
 
     def _entry_at_row(self, row: int) -> dict | None:
         if 0 <= row < len(self._entries):

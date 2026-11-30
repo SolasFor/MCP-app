@@ -51,6 +51,7 @@ class LogsPage(PageScaffold):
         self._config_root = Path(config_root) if config_root else user_data_dir()
         self._redactor = redactor or SecretRedactor()
         self.tabs = ManagementTabs()
+        self.tabs.setObjectName("ReferenceLogTabs")
         self.viewer = LogViewerWidget()
         self.viewer.protected_data_root = self._config_root
         self.header_actions.addWidget(self.viewer.export_redacted_btn)

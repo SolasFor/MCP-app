@@ -5,7 +5,7 @@ import threading
 from pathlib import Path
 
 from PyQt6.QtCore import QAbstractTableModel, QModelIndex, Qt, QUrl, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QDesktopServices, QFont
+from PyQt6.QtGui import QAction, QColor, QDesktopServices, QFont, QPainter
 from PyQt6.QtWidgets import (
     QCheckBox,
     QButtonGroup,
@@ -14,6 +14,9 @@ from PyQt6.QtWidgets import (
     QAbstractItemView,
     QHeaderView,
     QTableView,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
+    QStyle,
     QLabel,
     QHBoxLayout,
     QLineEdit,
@@ -64,7 +67,7 @@ class LogEventModel(QAbstractTableModel):
             font.setPixelSize(12)
             return font
         if role == Qt.ItemDataRole.ForegroundRole and index.column() == 1:
-            return QColor(theme.ERR if level in ("ERROR", "CRITICAL") else theme.WARN if level == "WARNING" else theme.LINK if level == "INFO" else theme.TEXT_MUTED)
+            return QColor(theme.ERR if level in ("ERROR", "CRITICAL") else theme.WARN if level == "WARNING" else theme.REFERENCE_BLUE if level == "INFO" else theme.TEXT_MUTED)
         return None
 
     def headerData(self, section: int, orientation: Qt.Orientation, role: int = int(Qt.ItemDataRole.DisplayRole)) -> object:  # noqa: N802
@@ -78,6 +81,31 @@ class LogEventModel(QAbstractTableModel):
         self.beginResetModel()
         self.records = records
         self.endResetModel()
+
+
+class ReferenceLogLevelDelegate(QStyledItemDelegate):
+    """Keep severity colors on selected rows, matching the reference table."""
+
+    def paint(self, painter: QPainter | None, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        if painter is None:
+            return
+        color = index.data(Qt.ItemDataRole.ForegroundRole)
+        if not isinstance(color, QColor):
+            super().paint(painter, option, index)
+            return
+        painter.save()
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        painter.fillRect(option.rect, QColor(theme.ACTIVE if selected else theme.SURFACE))
+        painter.setPen(QColor(theme.HAIRLINE))
+        painter.drawLine(option.rect.bottomLeft(), option.rect.bottomRight())
+        painter.setFont(option.font)
+        painter.setPen(color)
+        level = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        text = "WARN" if level == "WARNING" else level
+        rect = option.rect.adjusted(12, 0, -8, 0)
+        painter.drawText(rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                         painter.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, rect.width()))
+        painter.restore()
 
 
 class LogViewerWidget(QWidget):
@@ -251,6 +279,7 @@ class LogViewerWidget(QWidget):
         self.event_table = QTableView()
         self.event_table.setObjectName("ReferenceLogTable")
         self.event_table.setModel(self.event_model)
+        self.event_table.setItemDelegateForColumn(1, ReferenceLogLevelDelegate(self.event_table))
         self.event_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.event_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.event_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -259,19 +288,32 @@ class LogViewerWidget(QWidget):
         self.event_table.verticalHeader().hide()
         self.event_table.verticalHeader().setDefaultSectionSize(39)
         header = self.event_table.horizontalHeader()
+        header.setFixedHeight(37)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.event_table.selectionModel().currentChanged.connect(self._select_event)
-        root.addWidget(self.event_table, 1)
+        self.table_panel = QFrame()
+        self.table_panel.setObjectName("ReferenceLogPanel")
+        table_layout = QVBoxLayout(self.table_panel)
+        table_layout.setContentsMargins(1, 1, 1, 1)
+        table_layout.setSpacing(0)
+        table_layout.addWidget(self.event_table, 1)
         # Match the reference table footer. Less frequent actions are preserved
         # in the source overflow menu, not another full-width toolbar.
         badges.removeWidget(self.count_badge)
         badges.insertWidget(0, self.count_badge)
         badges.addWidget(self.auto_scroll_check)
-        root.addLayout(badges)
+        self.log_footer = QWidget()
+        self.log_footer.setObjectName("ReferenceLogFooter")
+        self.log_footer.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.log_footer.setMinimumHeight(34)
+        badges.setContentsMargins(11, 4, 11, 4)
+        self.log_footer.setLayout(badges)
+        table_layout.addWidget(self.log_footer)
+        root.addWidget(self.table_panel, 1)
         root.addWidget(self.log_view, 1)
         self.log_view.hide()
         self.text_mode = QPushButton()
@@ -309,9 +351,13 @@ class LogViewerWidget(QWidget):
         self.detail_text = QPlainTextEdit()
         self.detail_text.setReadOnly(True)
         self.detail_text.setUndoRedoEnabled(False)
-        self.detail_text.setFixedHeight(66)
-        self.detail_text.setObjectName("Log")
+        self.detail_text.setFixedHeight(48)
+        self.detail_text.setObjectName("ReferenceLogDetail")
         detail_layout.addWidget(self.detail_text)
+        self.detail_note = QLabel()
+        self.detail_note.setObjectName("Hint")
+        self.detail_note.setWordWrap(True)
+        detail_layout.addWidget(self.detail_note)
         root.addWidget(detail_panel)
         self.log_view.cursorPositionChanged.connect(self._sync_selected_line)
         self.log_view.textChanged.connect(self._sync_selected_line)
@@ -374,6 +420,7 @@ class LogViewerWidget(QWidget):
 
     def _toggle_text_mode(self, text_mode: bool) -> None:
         self.log_view.setVisible(text_mode)
+        self.table_panel.setVisible(not text_mode)
         self.event_table.setVisible(not text_mode)
         if text_mode:
             self._sync_selected_line()
@@ -408,13 +455,15 @@ class LogViewerWidget(QWidget):
         row = current.row()
         if 0 <= row < len(self.event_model.records):
             stamp, source, level, message = self.event_model.records[row]
-            self.detail_text.setPlainText(f"{stamp}  {level}  {source}" + chr(10) + message)
+            self.detail_text.setPlainText(f"{stamp} · {level} · {source}" + chr(10) + message)
             self.detail_copy.setEnabled(True)
         else:
             self.detail_text.clear()
             self.detail_copy.setEnabled(False)
 
     def _sync_selected_line(self) -> None:
+        if hasattr(self, "text_mode") and not self.text_mode.isChecked():
+            return
         line = self.log_view.textCursor().block().text()
         if self.detail_text.toPlainText() != line:
             self.detail_text.setPlainText(line)
@@ -498,8 +547,10 @@ class LogViewerWidget(QWidget):
         self.log_view.clear_log()
 
     def retranslate(self) -> None:
-        self.detail_title.setText(tr("logs.selected_event"))
-        self.audit_button.setText(tr("logs.tab.audit"))
+        self.detail_title.setText(tr("logs.reference.event_details"))
+        self.detail_note.setText(tr("logs.reference.redacted_note"))
+        self.audit_button.setText(tr("logs.reference.security"))
+        self.audit_button.setToolTip(tr("logs.tab.audit"))
         self.export_redacted_btn.setText(tr("logs.reference.export"))
         self._sync_pause(self.auto_scroll_check.isChecked())
         for key, button in self.source_buttons.items():

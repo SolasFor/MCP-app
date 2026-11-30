@@ -166,7 +166,7 @@ class Sidebar(QFrame):
         self._collapsed = collapsed
         self.setFixedWidth(self.COLLAPSED_WIDTH if collapsed else self.EXPANDED_WIDTH)
         self.layout().setContentsMargins(*( (5, 8, 5, 8) if collapsed else (9, 12, 9, 8)))
-        self._brand_layout.setContentsMargins(*( (8, 3, 0, 12) if collapsed else (7, 5, 2, 9)))
+        self._brand_layout.setContentsMargins(*( (8, 3, 0, 12) if collapsed else (7, 7, 2, 13)))
         self._wordmark.setVisible(not collapsed)
         self._logo.setVisible(not collapsed)
         for label in self._group_labels.values():

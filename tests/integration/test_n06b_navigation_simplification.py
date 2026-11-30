@@ -488,6 +488,40 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         self.assertTrue(page.reference_tool_scroll.isHidden())
         self.assertFalse(hasattr(self.window.home_page, "quick_links"))
 
+    def test_reference_device_and_security_overviews_are_read_only(self) -> None:
+        from app.ui.i18n import tr
+        from backend.remote.models import DeviceProfile
+
+        page = self.window.devices_page
+        page.store.upsert(DeviceProfile(device_id="ref_device", name="Reference device", host="192.0.2.15", enabled=False, detected_os="linux", detected_capabilities=("ssh",)))
+        page.refresh_all()
+        page.table.selectRow(0)
+        self.app.processEvents()
+        fields = dict(page._reference_device_fields(0))
+        self.assertEqual(fields[tr("reference.os")], "linux")
+        self.assertEqual(fields[tr("reference.status")], tr("reference.disabled"))
+        self.assertEqual(page.detail_tabs.count(), 3)
+        self.assertIn("ssh", page.capability_info.toPlainText())
+        page.filter_strip.buttons["local"].click()
+        self.assertEqual(page.table.rowCount(), 0)
+        page.filter_strip.buttons["remote"].click()
+        self.assertEqual(page.table.rowCount(), 1)
+        self.assertFalse(page.store.get("ref_device").enabled)
+
+        security = self.window.security_page
+        security._render_reference_permissions({"client_name": "Fixture", "approved": True,
+            "effective_profile": "allowlist", "computer_use": {"effective": "disabled"},
+            "tools": [{"name": "workspace_read_file", "status": "conditional", "category": "workspaces"},
+                      {"name": "workspace_write_file", "status": "denied", "category": "workspaces"},
+                      {"name": "desktop_click", "status": "denied", "category": "desktop"}]})
+        matrix = security.reference_access_table
+        self.assertEqual(matrix.rowCount(), 4)
+        self.assertEqual(matrix.item(0, 2).text(), "1/2")
+        self.assertEqual(matrix.item(3, 2).text(), "0/1")
+        security._render_reference_permissions(None)
+        self.assertEqual(matrix.rowCount(), 0)
+        self.assertFalse(security.reference_client_btn.isEnabled())
+
     def test_themes_i18n_responsive_sizes_and_no_nested_cards(self) -> None:
         self.window.show()
         for width, height in ((800, 540), (1366, 768)):

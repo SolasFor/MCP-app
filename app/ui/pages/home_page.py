@@ -108,9 +108,15 @@ class HomePage(PageScaffold):
 
         self.metrics_title = QLabel()
         self.metrics_title.setObjectName("SectionTitle")
-        self.content.addWidget(self.metrics_title)
+        metrics_header = QHBoxLayout()
+        metrics_header.addWidget(self.metrics_title, 1)
+        self.metrics_tag = QLabel()
+        self.metrics_tag.setObjectName("Hint")
+        metrics_header.addWidget(self.metrics_tag)
+        self.content.addLayout(metrics_header)
         self.metrics_grid = QGridLayout()
         self.metrics_grid.setSpacing(12)
+        self.metrics_grid.setContentsMargins(0, 0, 0, 0)
         self.metric_panels: list[Section] = []
         self.metric_values: dict[str, QLabel] = {}
         self.metric_hints: dict[str, QLabel] = {}
@@ -120,6 +126,7 @@ class HomePage(PageScaffold):
             panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
             panel.body.setContentsMargins(16, 15, 16, 15)
             panel.setMinimumHeight(111)
+            panel.header.title_label.setObjectName("Hint")
             value = QLabel("—")
             value.setObjectName("ReferenceMetricValue")
             hint = QLabel()
@@ -305,7 +312,7 @@ class HomePage(PageScaffold):
         self.copy_field.set_value(full_url, display_text=display_text, muted=muted)
 
     def _refresh_hero_icon(self) -> None:
-        self.hero_icon.setPixmap(icons.vector_icon("check" if self._hero_healthy else "info", theme.OK if self._hero_healthy else theme.TEXT_MUTED, 19).pixmap(19, 19))
+        self.hero_icon.setPixmap(icons.vector_icon("check" if self._hero_healthy else "info", theme.OK if self._hero_healthy else theme.TEXT_MUTED, 22).pixmap(22, 22))
 
     def _refresh_toggle_icon(self) -> None:
         icon_name = "stop" if self._is_running else "play"
@@ -315,6 +322,7 @@ class HomePage(PageScaffold):
         self.set_header(tr("home.title"), tr("home.lead"))
         self.open_connection_btn.setText(tr("home.reference.connection"))
         self.metrics_title.setText(tr("home.reference.system"))
+        self.metrics_tag.setText(tr("home.reference.unavailable"))
         self.activity_panel.set_texts(tr("home.reference.activity"))
         self.activity_hint.setText(tr("home.reference.unavailable"))
         self.activity_empty.setText(tr("home.reference.activity_empty"))

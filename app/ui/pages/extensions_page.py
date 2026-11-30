@@ -183,6 +183,7 @@ class ExtensionsPage(PageScaffold):
         )
 
         self.collection_tabs = ManagementTabs()
+        self.collection_tabs.setObjectName("ReferenceCollectionTabs")
         self.detail_tabs = ManagementTabs()
 
         top_widget = ManagementPanel()
@@ -252,6 +253,7 @@ class ExtensionsPage(PageScaffold):
         self.detail_tabs.add_section(ui_panel, "extensions.details.ui", self._ui_hdr)
         self.detail_tabs.add_section(logs_panel, "extensions.details.logs", self._logs_hdr)
         self.selection_summary = SelectionSummary(self.installed_table, 1, (2, 3, 4, 5), (1, 3, 6), icon="extensions")
+        self.selection_summary.set_reference_fields(self._reference_extension_fields)
         self.selection_summary.set_overview_extra("management.reference.extension", "management.reference.extension_desc", "management.reference.extension_note", None)
         self.catalog_summary = SelectionSummary(self.catalog_table, 1, (2, 3, 4), (1, 2, 5), icon="extensions")
         host = selection_inspector(self.selection_summary, self.detail_tabs, overview_index=0, actions=("perms", "toggle"))
@@ -312,6 +314,16 @@ class ExtensionsPage(PageScaffold):
         self.catalog_table.resizeColumnsToContents()
         self._sync_catalog_action()
         self._refresh_details()
+
+    def _reference_extension_fields(self, row: int) -> list[tuple[str, str]]:
+        item = self._installed_at(row)
+        if item is None:
+            return []
+        return [(tr("reference.version"), str(item.get("version") or "—")),
+                (tr("reference.source"), str(item.get("source") or "—")),
+                (tr("reference.status"), tr(f"extensions.status.{item['runtime']['state']}")),
+                (tr("reference.trust"), str(item.get("verified_by") or "—")),
+                (tr("reference.execution"), tr("reference.process_isolation"))]
 
     def _installed_at(self, row: int) -> dict[str, Any] | None:
         if 0 <= row < len(self._installed_cache):

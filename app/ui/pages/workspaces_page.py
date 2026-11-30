@@ -660,6 +660,7 @@ class WorkspacesPage(PageScaffold):
         self.detail_tabs = ManagementTabs()
         self._build_detail_tabs()
         self.selection_summary = SelectionSummary(self.table, 0, (1, 2, 3, 4), (0, 3, 6), icon="workspaces")
+        self.selection_summary.set_reference_fields(self._reference_workspace_fields)
         self.selection_summary.set_overview_extra("management.reference.workspace", "management.reference.workspace_desc", "management.reference.workspace_note", self._reference_linked_servers)
         self.unlinked_summary = SelectionSummary(self.unlinked_table, 0, (1, 3, 4), (0, 3, 8), icon="workspaces")
         detail_host = selection_inspector(self.selection_summary, self.detail_tabs, overview_index=0, actions=("edit",))
@@ -672,6 +673,7 @@ class WorkspacesPage(PageScaffold):
 
     def _build_collection_tabs(self) -> ManagementTabs:
         self.collection_tabs = ManagementTabs()
+        self.collection_tabs.setObjectName("ReferenceCollectionTabs")
 
         self.table_card = QWidget()
         table_lay = QVBoxLayout(self.table_card)
@@ -770,7 +772,7 @@ class WorkspacesPage(PageScaffold):
         ws_card_lay.addWidget(self.ws_servers_table, 1)
         self.ws_servers_empty = EmptyState("servers")
         ws_srv_lay.addWidget(management_list(self.ws_servers_card, self.ws_servers_empty), 1)
-        self.detail_tabs.add_section(ws_srv_pane, "workspaces.details.servers_title", self.servers_header, controls=True)
+        self.detail_tabs.insert_section(0, ws_srv_pane, "workspaces.details.servers_title", self.servers_header, controls=True)
 
         logs_pane = QWidget()
         logs_lay = QVBoxLayout(logs_pane)
@@ -957,6 +959,16 @@ class WorkspacesPage(PageScaffold):
                 chosen, is_missing = self._server_row_info(self.ws_servers_table, restore)
                 if chosen and not is_missing:
                     self._active_server_name = chosen
+
+    def _reference_workspace_fields(self, row: int) -> list[tuple[str, str]]:
+        prof = self._profiles.get(self._row_id(row) or "")
+        if prof is None:
+            return []
+        git = self.table.item(row, 3)
+        return [(tr("reference.path"), prof.root_path), (tr("reference.device"), tr("reference.local_pc")),
+                ("Git", git.text() if git is not None else "—"),
+                (tr("reference.linked_servers"), str(len(prof.linked_servers))),
+                (tr("reference.processes"), "—")]
 
     def _reference_linked_servers(self) -> str:
         prof = self._profiles.get(self._selected_id() or "")

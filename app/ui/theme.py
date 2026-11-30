@@ -48,6 +48,7 @@ BTN_EMPHASIS_PRESSED = tok.DARK_TOKENS.btn_emphasis_pressed
 BTN_EMPHASIS_BORDER = tok.DARK_TOKENS.btn_emphasis_border
 BTN_EMPHASIS_TEXT = tok.DARK_TOKENS.btn_emphasis_text
 LINK = tok.DARK_TOKENS.link
+REFERENCE_BLUE = "#98B5D9"
 OK = tok.DARK_TOKENS.ok
 OK_SOFT_BG = tok.DARK_TOKENS.ok_soft_bg
 OK_SOFT_BORDER = tok.DARK_TOKENS.ok_soft_border
@@ -83,7 +84,7 @@ def _sync_globals(active: tok.ThemeTokens) -> None:
     global BTN_EMPHASIS, BTN_EMPHASIS_HOVER, BTN_EMPHASIS_PRESSED, BTN_EMPHASIS_BORDER, BTN_EMPHASIS_TEXT
     global LINK, OK, OK_SOFT_BG, OK_SOFT_BORDER, WARN, WARN_SOFT_BG, WARN_SOFT_BORDER
     global ERR, ERR_SOFT_BG, ERR_SOFT_BORDER, IDLE, SUCCESS, WARNING, ERROR
-    global OVERALL, SERVICE, LOG_SOURCES
+    global OVERALL, SERVICE, LOG_SOURCES, REFERENCE_BLUE
 
     BG = active.bg
     SIDEBAR = active.sidebar
@@ -114,6 +115,7 @@ def _sync_globals(active: tok.ThemeTokens) -> None:
     BTN_EMPHASIS_BORDER = active.btn_emphasis_border
     BTN_EMPHASIS_TEXT = active.btn_emphasis_text
     LINK = active.link
+    REFERENCE_BLUE = "#98B5D9" if active.name == "dark" else "#315C91"
     OK = active.ok
     OK_SOFT_BG = active.ok_soft_bg
     OK_SOFT_BORDER = active.ok_soft_border
@@ -321,7 +323,7 @@ QPushButton#SettingsCategory {
 QPushButton#SettingsCategory:checked { background: $ACTIVE; color: $TEXT_STRONG; font-weight: 600; }
 QPushButton#SettingsCategory:hover { background: $CONTROL_HOVER; }
 QPushButton#SettingsCategory:focus { border-color: $BORDER_STRONG; }
-QLabel#NavGroup { color: $TEXT_MUTED; font-size: 10px; font-weight: 600; }
+QLabel#NavGroup { color: $TEXT_MUTED; font-size: 10px; font-weight: 400; }
 QLabel#SidebarStatus {
     color: $TEXT_MUTED;
     font-size: 12px;
@@ -352,12 +354,13 @@ QLabel#ReferenceAvatar { background: $ACTIVE; border-radius: 7px; }
 QPushButton#ReferenceInspectorMenu { border: none; background: transparent; padding: 0; }
 QPushButton#ReferenceInspectorMenu:focus { border: 1px solid $BORDER_STRONG; }
 QLabel#ReferenceInspectorTitle { font-size: 16px; font-weight: 600; color: $TEXT_STRONG; }
-QLabel#ReferenceValue { font-size: 12px; color: $TEXT; }
+QLabel#ReferenceValue { font-size: 12.5px; color: $TEXT; }
 QWidget#ReferenceKV { border-bottom: 1px solid $HAIRLINE; }
 QFrame#ReferenceInspector QTabWidget::pane { padding-top: 8px; }
 QLabel#ReferenceDetailHeading { font-size: 13px; font-weight: 600; color: $TEXT_STRONG; border-top: 1px solid $HAIRLINE; padding-top: 15px; }
 QLabel#ReferenceToolName { font-family: Consolas; font-size: 12px; color: $TEXT_MUTED; }
-QLabel#ReferenceDetailText { font-size: 11px; color: $TEXT_MUTED; }
+QLabel#ReferenceDetailText { font-size: 11.5px; color: $TEXT_MUTED; }
+QLabel#ReferenceDetailCode { background: $INPUT; border: 1px solid $HAIRLINE; border-radius: 6px; padding: 12px; font-family: Consolas; font-size: 11.5px; color: $TEXT_MUTED; min-height: 70px; }
 QLabel#ReferenceCallout { font-size: 11px; color: $TEXT_MUTED; border: 1px solid $BORDER; border-left: 3px solid $WARN; border-radius: 5px; padding: 10px 12px; }
 QLabel#ReferenceRecordCount { font-size: 11px; color: $TEXT_MUTED; padding: 0 2px; }
 QFrame#ReferenceInspector QTabBar::tab { padding: 8px 0; margin-right: 18px; font-size: 12px; font-weight: 400; }
@@ -947,8 +950,14 @@ QSplitter::handle:hover {
 }
 
 /* ---------- tables & lists ---------- */
+QTabWidget#ReferenceLogTabs::pane, QTabWidget#ReferenceHiddenCollectionTabs::pane { border: none; padding: 0; margin: 0; }
+QTabWidget#ReferenceCollectionTabs QTabBar::tab { padding: 10px 0; margin-right: 18px; font-size: 12px; font-weight: 400; }
+QTabWidget#ReferenceCollectionTabs QTabBar::tab:selected { font-weight: 600; }
+QFrame#ReferenceLogPanel { background: $SURFACE; border: 1px solid $BORDER; border-radius: 8px; }
+QWidget#ReferenceLogFooter { background: $INPUT; border-top: 1px solid $HAIRLINE; border-bottom-left-radius: 7px; border-bottom-right-radius: 7px; }
+QPlainTextEdit#ReferenceLogDetail { background: transparent; border: none; padding: 0; font-family: Consolas; font-size: 11.5px; }
 QTableView#ReferenceLogTable {
-    background: $SURFACE; border: 1px solid $BORDER; border-radius: 8px;
+    background: $SURFACE; border: none; border-radius: 0;
     color: $TEXT; selection-background-color: $ACTIVE; selection-color: $TEXT_STRONG;
 }
 QTableView#ReferenceLogTable::item { padding: 6px 12px; border-bottom: 1px solid $HAIRLINE; }

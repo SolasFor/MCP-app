@@ -128,7 +128,7 @@ class DataTable(QTableWidget):
         fm_h = self.fontMetrics().height()
         self.verticalHeader().setMinimumSectionSize(max(32, fm_h + 16))
         self.verticalHeader().setDefaultSectionSize(max(38, fm_h + 22))
-        self.horizontalHeader().setFixedHeight(max(30, fm_h + 14))
+        self.horizontalHeader().setFixedHeight(max(34 if self.property("referenceCompact") else 30, fm_h + 14))
 
     def changeEvent(self, event: QEvent | None) -> None:  # noqa: N802
         super().changeEvent(event)

@@ -95,6 +95,7 @@ class Sidebar(QFrame):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         nav_host = QWidget()
         nav_col = QVBoxLayout(nav_host)
+        self._nav_layout = nav_col
         nav_col.setContentsMargins(0, 2, 0, 2)
         nav_col.setSpacing(2)
 
@@ -169,6 +170,7 @@ class Sidebar(QFrame):
         self._brand_layout.setContentsMargins(*( (0, 3, 0, 9) if collapsed else (7, 7, 2, 13)))
         self._brand_layout.setAlignment(self._collapse_btn, Qt.AlignmentFlag.AlignCenter if collapsed else Qt.AlignmentFlag(0))
         self._brand_layout.setStretch(2, 0 if collapsed else 1)
+        self._nav_layout.setContentsMargins(0, 2, 0, 0 if collapsed else 2)
         self._chip.layout().setContentsMargins(*( (0, 9, 0, 0) if collapsed else (7, 12, 4, 2)))
         self._chip.layout().setAlignment(Qt.AlignmentFlag.AlignCenter if collapsed else Qt.AlignmentFlag(0))
         self._wordmark.setVisible(not collapsed)

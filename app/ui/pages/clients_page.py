@@ -7,7 +7,7 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QGuiApplication
+from PyQt6.QtGui import QGuiApplication, QResizeEvent
 from PyQt6.QtWidgets import (
     QHeaderView,
     QLabel,
@@ -102,6 +102,10 @@ class ClientsPage(PageScaffold):
         self.selected_permissions_btn.clicked.connect(self._edit_selected_permissions)
         action_layout.addWidget(self.selected_details_btn)
         action_layout.addWidget(self.selected_permissions_btn)
+        self.refresh_hint = QLabel()
+        self.refresh_hint.setObjectName("Hint")
+        self.refresh_hint.setWordWrap(True)
+        action_layout.addWidget(self.refresh_hint)
         action_layout.addStretch(1)
         self.detail_tabs.add_section(client_actions, "management.reference.permissions")
         activity = QWidget()
@@ -121,13 +125,13 @@ class ClientsPage(PageScaffold):
         ), 1)
         self._sync_selected_actions()
 
-        self.refresh_hint = QLabel()
-        self.refresh_hint.setObjectName("Hint")
-        self.refresh_hint.setWordWrap(True)
-        self.content.addWidget(self.refresh_hint)
-
         self.retranslate()
         self.reload()
+
+    def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if self.window().width() <= 1000:
+            self.content.setContentsMargins(0, 14, 0, 6)
 
     def set_public_url(self, public_url: str) -> None:
         self._public_url = public_url.strip()

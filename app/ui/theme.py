@@ -355,6 +355,13 @@ QLabel#ReferenceInspectorTitle { font-size: 16px; font-weight: 600; color: $TEXT
 QLabel#ReferenceValue { font-size: 12px; color: $TEXT; }
 QWidget#ReferenceKV { border-bottom: 1px solid $HAIRLINE; }
 QFrame#ReferenceInspector QTabWidget::pane { padding-top: 8px; }
+QLabel#ReferenceDetailHeading { font-size: 13px; font-weight: 600; color: $TEXT_STRONG; border-top: 1px solid $HAIRLINE; padding-top: 15px; }
+QLabel#ReferenceToolName { font-family: Consolas; font-size: 12px; color: $TEXT_MUTED; }
+QLabel#ReferenceDetailText { font-size: 11px; color: $TEXT_MUTED; }
+QLabel#ReferenceCallout { font-size: 11px; color: $TEXT_MUTED; border: 1px solid $BORDER; border-left: 3px solid $WARN; border-radius: 5px; padding: 10px 12px; }
+QLabel#ReferenceRecordCount { font-size: 11px; color: $TEXT_MUTED; padding: 0 2px; }
+QFrame#ReferenceInspector QTabBar::tab { padding: 8px 0; margin-right: 18px; font-size: 12px; font-weight: 400; }
+QFrame#ReferenceInspector QTabBar::tab:selected { font-weight: 600; }
 QScrollArea#ReferenceOverview, QScrollArea#ReferenceOverview > QWidget, QScrollArea#ReferenceOverview > QWidget > QWidget { background: $SURFACE; border: none; }
 QTableWidget[referenceCompact="true"] QHeaderView::section { background: $INPUT; font-weight: 400; }
 QPushButton#SettingsCategory { min-height: 22px; }

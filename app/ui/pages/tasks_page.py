@@ -84,6 +84,7 @@ class TasksPage(PageScaffold):
         self.detail_tabs = ManagementTabs()
         self._build_detail_tabs()
         self.selection_summary = SelectionSummary(self.table, 1, (2, 3, 5, 6), (1, 3, 8), icon="tasks")
+        self.selection_summary.set_overview_extra("management.reference.task", "management.reference.task_desc", "management.reference.task_note", lambda: self.logs_view.toPlainText()[-1200:])
         self.content.addWidget(management_split(
             collection_with_toolbar(self.collection_toolbar, list_panel), selection_inspector(self.selection_summary, self.detail_tabs, overview_index=0, actions=("stop", "delete")),
         ), 1)
@@ -124,6 +125,9 @@ class TasksPage(PageScaffold):
         self.refresh_btn = self._make_action_btn(self.reload, obj="Ghost")
         self.list_menu_btn = make_toolbar_menu_button(parent=self)
         self.list_menu_btn.clicked.connect(self._open_list_menu)
+        self.clear_completed_btn = self._make_action_btn(lambda: self.purge_old_tasks(older_than_days=None), obj="ManagementAction")
+        self.clear_completed_btn.setFixedHeight(34)
+        self.header_actions.addWidget(self.clear_completed_btn)
         self.header_actions.addWidget(self.list_menu_btn)
         self.collection_toolbar = management_toolbar(
             self.search_edit, (self.refresh_btn,),
@@ -686,6 +690,7 @@ class TasksPage(PageScaffold):
         self._poll_timer.stop()
 
     def retranslate(self) -> None:
+        self.clear_completed_btn.setText(tr("management.reference.clear_completed"))
         self.set_header(tr("tasks.title"), tr("tasks.lead"))
         self.scope_all_btn.setText(tr("tasks.scope.all"))
         self.scope_active_btn.setText(tr("tasks.scope.active"))

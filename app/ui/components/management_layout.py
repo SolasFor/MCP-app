@@ -1,7 +1,7 @@
 """Shared compact management-page layouts using the application's theme primitives."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from html import escape
 
 from PyQt6.QtCore import QModelIndex, QRect, QSize, Qt, QTimer
@@ -68,6 +68,7 @@ class ReferenceToolbar(ManagementPanel):
         self.filter_button = QPushButton()
         self.filter_button.setObjectName("ReferenceFilterButton")
         self.filter_button.setFixedHeight(34)
+        self.filter_button.setMinimumWidth(76)
         self.filter_button.clicked.connect(self._open)
         row.addWidget(self.filter_button)
         self.body.addLayout(row)
@@ -433,6 +434,29 @@ class SelectionSummary(QWidget):
             line.addWidget(val, 1)
             self.field_layout.addWidget(field)
             self.value_rows.append((field, key, val))
+        self.overview_extra = QWidget()
+        extra = QVBoxLayout(self.overview_extra)
+        extra.setContentsMargins(0, 0, 0, 0)
+        extra.setSpacing(8)
+        self.extra_heading = QLabel()
+        self.extra_heading.setObjectName("ReferenceDetailHeading")
+        self.extra_text = QLabel()
+        self.extra_text.setObjectName("ReferenceDetailText")
+        self.extra_text.setWordWrap(True)
+        self.extra_text.setTextFormat(Qt.TextFormat.PlainText)
+        self.extra_note = QLabel()
+        self.extra_note.setObjectName("ReferenceCallout")
+        self.extra_note.setWordWrap(True)
+        self.extra_note.setTextFormat(Qt.TextFormat.PlainText)
+        extra.addSpacing(14)
+        extra.addWidget(self.extra_heading)
+        extra.addWidget(self.extra_text)
+        extra.addSpacing(4)
+        extra.addWidget(self.extra_note)
+        extra.addSpacing(4)
+        self.field_layout.addWidget(self.overview_extra)
+        self.overview_extra.hide()
+        self._overview_spec: tuple[str, str, str, Callable[[], str] | None] | None = None
         self.action_row = FlowLayout(spacing=8)
         self.field_layout.addLayout(self.action_row)
         self.action_buttons: dict[str, QPushButton] = {}
@@ -452,6 +476,15 @@ class SelectionSummary(QWidget):
             model.rowsInserted.connect(self._schedule_refresh)
             model.rowsRemoved.connect(self._schedule_refresh)
             model.headerDataChanged.connect(self._schedule_refresh)
+        self.record_count = QLabel()
+        self.record_count.setObjectName("ReferenceRecordCount")
+        parent = table.parentWidget()
+        parent_layout = parent.layout() if parent is not None else None
+        if isinstance(parent_layout, QVBoxLayout):
+            parent_layout.insertWidget(parent_layout.indexOf(table) + 1, self.record_count, 0, Qt.AlignmentFlag.AlignTop)
+        else:
+            self.record_count.setParent(self)
+            self.record_count.hide()
         self._apply_columns(False)
         self.refresh()
 
@@ -470,6 +503,19 @@ class SelectionSummary(QWidget):
             menu.insertSeparator(first)
         menu.exec_clamped(self.menu_button.mapToGlobal(self.menu_button.rect().bottomLeft()))
         menu.deleteLater()
+
+    def set_overview_extra(self, heading_key: str, text_key: str, note_key: str, preview: Callable[[], str] | None = None) -> None:
+        self._overview_spec = (heading_key, text_key, note_key, preview)
+        self._schedule_refresh()
+
+    def _refresh_overview_extra(self, selected: bool) -> None:
+        if self._overview_spec is None:
+            return
+        heading, text, note, preview = self._overview_spec
+        self.overview_extra.setVisible(selected)
+        self.extra_heading.setText(tr(heading))
+        self.extra_text.setText(preview() if selected and preview is not None else tr(text))
+        self.extra_note.setText(tr(note))
 
     def set_actions(self, keys: tuple[str, ...]) -> None:
         for key in keys:
@@ -549,6 +595,9 @@ class SelectionSummary(QWidget):
                 layout.setAlignment(self.table, Qt.AlignmentFlag(0))
             self.table.setMaximumHeight(16777215)
         self.table.updateGeometry()
+        shown = sum(not self.table.isRowHidden(r) for r in range(self.table.rowCount()))
+        self.record_count.setText(tr("management.reference.count", count=shown))
+        self.record_count.setVisible(bool(shown) and self.table.isVisibleTo(self.table.parentWidget()))
         row = self.table.currentRow()
         selection = self.table.selectionModel()
         if (row < 0 or row >= self.table.rowCount() or self.table.isRowHidden(row)
@@ -556,6 +605,7 @@ class SelectionSummary(QWidget):
             self.title.setText(tr("management.select_item"))
             self.meta.clear()
             self._refresh_actions(-1)
+            self._refresh_overview_extra(False)
             for field, _, _ in self.value_rows:
                 field.hide()
             return
@@ -569,6 +619,7 @@ class SelectionSummary(QWidget):
                 values.append(f"{header.text()}: {value[:100]}")
         self.meta.setText("  ·  ".join(values[:2]))
         self._refresh_actions(row)
+        self._refresh_overview_extra(True)
         for col, (field, key, val) in zip(self.fields, self.value_rows, strict=True):
             header = self.table.horizontalHeaderItem(col)
             value = self._value(row, col)
@@ -605,7 +656,7 @@ def selection_inspector(summary: SelectionSummary, detail: QWidget, *,
         overview.setFrameShape(QFrame.Shape.NoFrame)
         content = QWidget()
         content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(0, 4, 0, 0)
+        content_layout.setContentsMargins(0, 8, 0, 0)
         content_layout.addWidget(summary.field_panel)
         content_layout.addStretch(1)
         overview.setWidget(content)
@@ -624,9 +675,32 @@ class AdaptiveManagementSplit(QSplitter):
         self.setHandleWidth(18)
         self.addWidget(primary)
         self.addWidget(inspector)
+        self._reference_host = inspector if inspector.objectName() == "ReferenceInspector" else None
+        if self._reference_host is not None:
+            tabs = inspector.findChild(ManagementTabs)
+            if tabs is not None:
+                tabs.currentChanged.connect(lambda _index: self._fit_reference_inspector())
+            summary = inspector.findChild(SelectionSummary)
+            if summary is not None:
+                summary.table.itemSelectionChanged.connect(lambda: QTimer.singleShot(0, self._fit_reference_inspector))
         self.setStretchFactor(0, 96)
         self.setStretchFactor(1, 145)
         self.setSizes([300, 220])
+
+    def _fit_reference_inspector(self) -> None:
+        host = self._reference_host
+        if host is None:
+            return
+        tabs = host.findChild(ManagementTabs)
+        current = tabs.currentWidget() if tabs is not None else None
+        if (self.orientation() != Qt.Orientation.Horizontal or self.window().width() <= 1000
+                or not isinstance(current, QScrollArea) or current.objectName() != "ReferenceOverview"):
+            host.setMaximumHeight(16777215)
+            return
+        body = current.widget()
+        height = max(430, (body.sizeHint().height() if body is not None else 0) + 132)
+        host.setMaximumHeight(min(max(430, self.height()), height))
+        host.updateGeometry()
 
     def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -645,6 +719,7 @@ class AdaptiveManagementSplit(QSplitter):
         extent = (self.width() if wide else self.height()) - self.handleWidth()
         ratio = (0.9 / 2.2 if compact else 0.96 / 2.41) if wide else 0.58
         self.setSizes([int(extent * ratio), int(extent * (1 - ratio))])
+        self._fit_reference_inspector()
 
 
 def management_split(primary: QWidget, inspector: QWidget) -> QSplitter:

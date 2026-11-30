@@ -660,6 +660,7 @@ class WorkspacesPage(PageScaffold):
         self.detail_tabs = ManagementTabs()
         self._build_detail_tabs()
         self.selection_summary = SelectionSummary(self.table, 0, (1, 2, 3, 4), (0, 3, 6), icon="workspaces")
+        self.selection_summary.set_overview_extra("management.reference.workspace", "management.reference.workspace_desc", "management.reference.workspace_note", self._reference_linked_servers)
         self.unlinked_summary = SelectionSummary(self.unlinked_table, 0, (1, 3, 4), (0, 3, 8), icon="workspaces")
         detail_host = selection_inspector(self.selection_summary, self.detail_tabs, overview_index=0, actions=("edit",))
         detail_layout = detail_host.layout()
@@ -956,6 +957,12 @@ class WorkspacesPage(PageScaffold):
                 chosen, is_missing = self._server_row_info(self.ws_servers_table, restore)
                 if chosen and not is_missing:
                     self._active_server_name = chosen
+
+    def _reference_linked_servers(self) -> str:
+        prof = self._profiles.get(self._selected_id() or "")
+        if prof is None or not prof.linked_servers:
+            return tr("management.reference.workspace_desc")
+        return chr(10).join(str(name) for name in prof.linked_servers[:8])
 
     def _on_selected(self) -> None:
         wid = self._selected_id()

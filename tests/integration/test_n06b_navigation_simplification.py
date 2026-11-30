@@ -448,6 +448,37 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         self.assertFalse(table.isColumnHidden(2))
         self.assertEqual(table.item(0, 2).text(), "Metadata")
 
+    def test_reference_svg_paths_and_gateway_policy_view(self) -> None:
+        import re
+        from app.ui.reference_icons import PATHS
+        from app.ui.components.toggle_switch import ToggleSwitch
+        from backend.gateway.models import UpstreamServerProfile, UpstreamToolEntry
+
+        source = (Path(__file__).resolve().parents[2] / "docs" / "design-reference" / "reference.js").read_text(encoding="utf-8")
+        paths = dict(re.findall(r'(\w+):"([^"]+)"', source.split("const icons={", 1)[1].split("};", 1)[0]))
+        self.assertEqual(PATHS, paths)
+        self.assertEqual(len(paths), 19)
+        page = self.window.gateway_page
+        self.assertEqual(page.store.upsert(UpstreamServerProfile(server_id="ref_test", name="Reference test", command="not-executed", enabled=True, approved_by_owner=True, denied_tools=("write",))), [])
+        page._catalog_by_server["ref_test"] = [
+            UpstreamToolEntry("ref_test__read", "ref_test", "read", "", {}),
+            UpstreamToolEntry("ref_test__write", "ref_test", "write", "", {}),
+        ]
+        page.reload()
+        page.server_table.selectRow(0)
+        self.app.processEvents()
+        switches = page.reference_tool_host.findChildren(ToggleSwitch)
+        self.assertEqual([switch.isChecked() for switch in switches], [True, False])
+        self.assertTrue(all(not switch.isEnabled() for switch in switches))
+        page.tool_search.setText("write")
+        self.app.processEvents()
+        self.assertIn("1", page.tool_count.text())
+        self.assertEqual(page.store.get("ref_test").denied_tools, ("write",))
+        page.schema_toggle_btn.setChecked(True)
+        self.assertFalse(page.schema_panel.isHidden())
+        self.assertTrue(page.reference_tool_scroll.isHidden())
+        self.assertFalse(hasattr(self.window.home_page, "quick_links"))
+
     def test_themes_i18n_responsive_sizes_and_no_nested_cards(self) -> None:
         self.window.show()
         for width, height in ((800, 540), (1366, 768)):

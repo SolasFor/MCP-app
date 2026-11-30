@@ -243,6 +243,8 @@ class SettingsPage(PageScaffold):
     def _build_startup_section(self, tray_available: bool) -> Section:
         start_sec = Section(spacing=4)
         self.startup_title = start_sec.header.title_label
+        self.startup_subtitle = start_sec.header.subtitle_label
+        start_sec.body.addWidget(Divider())
 
         self.autostart = ToggleSwitch()
         self.autostart.setEnabled(autostart.is_supported())
@@ -729,7 +731,9 @@ class SettingsPage(PageScaffold):
         self.lang_buttons[LANG_EN].setText(tr("settings.lang.en"))
         self._compact_row.set_texts(tr("settings.sidebar_compact"))
 
-        self.startup_title.setText(tr("settings.startup.title"))
+        self.startup_title.setText(tr("settings.category.general"))
+        self.startup_subtitle.setText(tr("settings.startup.title"))
+        self.startup_subtitle.show()
         self._autostart_row.set_texts(tr("settings.autostart"), tr("settings.reference.autostart"))
         self._start_launch_row.set_texts(tr("settings.start_on_launch"), tr("settings.reference.start"))
         self._minimize_row.set_texts(tr("settings.minimize"), tr("settings.reference.minimize"))

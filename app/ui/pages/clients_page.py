@@ -90,6 +90,7 @@ class ClientsPage(PageScaffold):
         tbl_lay.addWidget(self.table, 1)
         self.empty_state = EmptyState("clients")
         self.selection_summary = SelectionSummary(self.table, 0, (1, 2, 3), (0, 1, 4), icon="clients")
+        self.selection_summary.set_overview_extra("management.reference.client", "management.reference.client_desc", "management.reference.client_note", None)
         self.detail_tabs = ManagementTabs()
         client_actions = QWidget()
         action_layout = QVBoxLayout(client_actions)

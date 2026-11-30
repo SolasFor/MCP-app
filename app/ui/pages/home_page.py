@@ -42,7 +42,8 @@ class HomePage(PageScaffold):
         self.header_actions.addWidget(self.open_connection_btn)
 
         # --- Hero Server Status Card (single card on Home)
-        self.hero_card = Card(margins=(16, 14, 16, 14), spacing=0)
+        self.hero_card = Card(margins=(18, 17, 18, 17), spacing=0)
+        self.hero_card.setMinimumHeight(83)
         hero_row = QHBoxLayout()
         hero_row.setContentsMargins(0, 0, 0, 0)
         hero_row.setSpacing(16)
@@ -70,17 +71,20 @@ class HomePage(PageScaffold):
         self.local_addr_lbl = QLabel()
         self.local_addr_lbl.setObjectName("ServiceDetail")
         self.local_addr_lbl.setContentsMargins(0, 0, 0, 0)
-        left_col.addWidget(self.local_addr_lbl)
+        address_line = QHBoxLayout()
+        address_line.setSpacing(8)
+        address_line.addWidget(self.local_addr_lbl)
 
         self.tunnel_status_lbl = QLabel()
         self.tunnel_status_lbl.setObjectName("Hint")
         self.tunnel_status_lbl.setContentsMargins(0, 0, 0, 0)
-        left_col.addWidget(self.tunnel_status_lbl)
+        address_line.addWidget(self.tunnel_status_lbl, 1)
+        left_col.addLayout(address_line)
 
         hero_row.addLayout(left_col, 1)
 
         self.toggle_btn = _button("", "Primary")
-        self.toggle_btn.setMinimumWidth(124)
+        self.toggle_btn.setMinimumWidth(78)
         self.toggle_btn.setMinimumHeight(34)
         self.toggle_btn.setIconSize(QSize(13, 13))
         self.toggle_btn.clicked.connect(self.toggle_requested.emit)

@@ -4,7 +4,7 @@ from __future__ import annotations
 import threading
 
 from PyQt6.QtCore import QAbstractTableModel, QModelIndex, Qt, QUrl, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QDesktopServices
+from PyQt6.QtGui import QAction, QColor, QDesktopServices, QFont
 from PyQt6.QtWidgets import (
     QCheckBox,
     QButtonGroup,
@@ -51,11 +51,15 @@ class LogEventModel(QAbstractTableModel):
             return None
         stamp, source, level, message = self.records[index.row()]
         if role == Qt.ItemDataRole.DisplayRole:
-            return (stamp, level, source, message)[index.column()]
+            return (stamp, level, tr(f"logs.reference.source.{source}") if source in ("backend", "tunnel", "oauth", "computer_use") else source, message)[index.column()]
         if role == Qt.ItemDataRole.ToolTipRole:
             return message
+        if role == Qt.ItemDataRole.FontRole and index.column() == 0:
+            font = QFont("Consolas")
+            font.setPixelSize(12)
+            return font
         if role == Qt.ItemDataRole.ForegroundRole and index.column() == 1:
-            return QColor(theme.ERR if level in ("ERROR", "CRITICAL") else theme.WARN if level == "WARNING" else theme.TEXT_MUTED)
+            return QColor(theme.ERR if level in ("ERROR", "CRITICAL") else theme.WARN if level == "WARNING" else theme.LINK if level == "INFO" else theme.TEXT_MUTED)
         return None
 
     def headerData(self, section: int, orientation: Qt.Orientation, role: int = int(Qt.ItemDataRole.DisplayRole)) -> object:  # noqa: N802
@@ -89,7 +93,7 @@ class LogViewerWidget(QWidget):
 
         # One compact toolbar with distinct filter and action groups.
         toolbar = QFrame()
-        toolbar.setObjectName("LogToolbar")
+        toolbar.setObjectName("ReferenceToolbar")
         toolbar_layout = QVBoxLayout(toolbar)
         toolbar_layout.setContentsMargins(0, 0, 0, 0)
         toolbar_layout.setSpacing(9)
@@ -228,7 +232,7 @@ class LogViewerWidget(QWidget):
         self.more_sources.clicked.connect(self._open_source_menu)
         source_row.addWidget(self.more_sources)
         toolbar_layout.addWidget(self.source_strip)
-        toolbar_layout.addLayout(actions_bar)
+        self._reference_footer_actions = actions_bar
 
         self.log_view = LogView()
         self.log_view.counts_changed.connect(self._update_count)
@@ -244,13 +248,15 @@ class LogViewerWidget(QWidget):
         self.event_table.verticalHeader().hide()
         self.event_table.verticalHeader().setDefaultSectionSize(39)
         header = self.event_table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.event_table.selectionModel().currentChanged.connect(self._select_event)
         root.addWidget(self.event_table, 1)
         root.addLayout(badges)
+        root.addLayout(self._reference_footer_actions)
         root.addWidget(self.log_view, 1)
         self.log_view.hide()
         self.text_mode = QPushButton()
@@ -305,6 +311,13 @@ class LogViewerWidget(QWidget):
             action.triggered.connect(lambda _checked=False, index=i: self.component_combo.setCurrentIndex(index))
         menu.exec(self.more_sources.mapToGlobal(self.more_sources.rect().bottomLeft()))
         menu.deleteLater()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802, ANN001
+        super().resizeEvent(event)
+        if hasattr(self, "event_table"):
+            width = self.event_table.viewport().width()
+            for column, fraction in enumerate((.14, .12, .21)):
+                self.event_table.setColumnWidth(column, max(74, int(width * fraction)))
 
     def _toggle_text_mode(self, text_mode: bool) -> None:
         self.log_view.setVisible(text_mode)

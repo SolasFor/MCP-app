@@ -186,6 +186,8 @@ class ExtensionsPage(PageScaffold):
         self.detail_tabs = ManagementTabs()
 
         top_widget = ManagementPanel()
+        top_widget.setObjectName("ReferenceToolbar")
+        top_widget.body.setContentsMargins(0, 0, 0, 0)
         top_lay = top_widget.body
 
         self._installed_hdr = SectionHeader(tr("extensions.installed.title"))
@@ -250,6 +252,7 @@ class ExtensionsPage(PageScaffold):
         self.detail_tabs.add_section(ui_panel, "extensions.details.ui", self._ui_hdr)
         self.detail_tabs.add_section(logs_panel, "extensions.details.logs", self._logs_hdr)
         self.selection_summary = SelectionSummary(self.installed_table, 1, (2, 3, 4, 5), (1, 3, 6), icon="extensions")
+        self.selection_summary.set_overview_extra("management.reference.extension", "management.reference.extension_desc", "management.reference.extension_note", None)
         self.catalog_summary = SelectionSummary(self.catalog_table, 1, (2, 3, 4), (1, 2, 5), icon="extensions")
         host = selection_inspector(self.selection_summary, self.detail_tabs, overview_index=0, actions=("perms", "toggle"))
         layout = host.layout()

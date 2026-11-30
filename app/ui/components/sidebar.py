@@ -66,7 +66,7 @@ class Sidebar(QFrame):
 
         # Brand + collapse toggle
         brand = QHBoxLayout()
-        brand.setContentsMargins(7, 5, 2, 9)
+        brand.setContentsMargins(7, 7, 2, 11)
         self._brand_layout = brand
         brand.setSpacing(8)
         self._logo = QLabel("M")
@@ -105,7 +105,7 @@ class Sidebar(QFrame):
                 continue
             label = QLabel(tr(key))
             label.setObjectName("NavGroup")
-            label.setContentsMargins(10, 11, 0, 5)
+            label.setContentsMargins(10, 13, 0, 5)
             self._group_labels[key] = label
             nav_col.addWidget(label)
             for spec in members:

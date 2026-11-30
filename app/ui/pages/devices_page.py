@@ -293,9 +293,12 @@ class DevicesPage(PageScaffold):
         self.content.addWidget(self.corrupt_banner)
 
         top_pane = ManagementPanel()
+        top_pane.setObjectName("ReferenceToolbar")
+        top_pane.body.setContentsMargins(0, 0, 0, 0)
         top_lay = top_pane.body
         self._table_hdr = SectionHeader(tr("devices.table.title"))
         top_lay.addWidget(self._table_hdr)
+        self._table_hdr.hide()
         self.table = DataTable([
             tr("devices.col.id"),
             tr("devices.col.name"),
@@ -321,6 +324,7 @@ class DevicesPage(PageScaffold):
         self.output_view.setReadOnly(True)
         bottom_lay.addWidget(self.output_view, 1)
         self.selection_summary = SelectionSummary(self.table, 1, (2, 3, 4, 5), (1, 2, 6), icon="devices")
+        self.selection_summary.set_overview_extra("management.reference.device", "management.reference.device_desc", "management.reference.device_note", None)
         self.detail_tabs = ManagementTabs()
         self.detail_tabs.add_section(bottom_pane, "management.reference.connection", self._output_hdr)
         self.content.addWidget(management_split(

@@ -82,7 +82,7 @@ class TasksPage(PageScaffold):
         list_panel = self._build_collection_tabs()
         self.detail_tabs = ManagementTabs()
         self._build_detail_tabs()
-        self.selection_summary = SelectionSummary(self.table, 1, (2, 3, 5, 6), (1, 3, 6, 8))
+        self.selection_summary = SelectionSummary(self.table, 1, (2, 3, 5, 6), (1, 3, 8))
         self.content.addWidget(management_split(
             collection_with_toolbar(self.collection_toolbar, list_panel), selection_inspector(self.selection_summary, self.detail_tabs),
         ), 1)

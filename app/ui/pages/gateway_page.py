@@ -382,7 +382,7 @@ class GatewayPage(PageScaffold):
 
         self.detail_tabs = ManagementTabs()
         self._build_detail_tabs()
-        self.selection_summary = SelectionSummary(self.server_table, 0, (1, 2, 3, 4), (0, 2, 3, 6))
+        self.selection_summary = SelectionSummary(self.server_table, 0, (1, 2, 3, 4), (0, 2, 6))
         self.content.addWidget(management_split(
             collection_with_toolbar(self.collection_toolbar, list_panel), selection_inspector(self.selection_summary, self.detail_tabs),
         ), 1)

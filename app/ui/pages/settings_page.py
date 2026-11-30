@@ -391,6 +391,7 @@ class SettingsPage(PageScaffold):
 
         log_form = QFormLayout()
         log_form.setSpacing(8)
+        log_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.logging_level_combo = SafeComboBox()
         for lvl in LOG_LEVEL_NAMES:
             self.logging_level_combo.addItem(lvl, lvl)
@@ -427,6 +428,7 @@ class SettingsPage(PageScaffold):
         ):
             if isinstance(lbl, QLabel):
                 lbl.setObjectName("FieldLabel")
+                lbl.setWordWrap(True)
         log_sec.body.addLayout(log_form)
 
         log_dir = str(get_logging_manager().base_dir)

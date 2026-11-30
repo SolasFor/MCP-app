@@ -104,6 +104,7 @@ class HomePage(PageScaffold):
         for index, key in enumerate(("cpu", "ram", "uptime", "requests")):
             panel = Section(spacing=6)
             panel.setObjectName("ReferenceSection")
+            panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
             panel.body.setContentsMargins(16, 12, 16, 12)
             panel.setMinimumHeight(105)
             value = QLabel("—")
@@ -137,6 +138,7 @@ class HomePage(PageScaffold):
         self.url_panel = Section(spacing=6)
         self.url_panel.header.hide()
         self.url_panel.setObjectName("ReferenceSection")
+        self.url_panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.url_panel.body.setContentsMargins(16, 12, 16, 12)
         self.url_panel.body.addLayout(url_block)
 
@@ -160,6 +162,7 @@ class HomePage(PageScaffold):
         self.component_panel = Section(spacing=6)
         self.component_panel.header.hide()
         self.component_panel.setObjectName("ReferenceSection")
+        self.component_panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.component_panel.body.setContentsMargins(16, 16, 16, 16)
         self.component_panel.body.addLayout(comp_block)
 
@@ -185,6 +188,7 @@ class HomePage(PageScaffold):
         self.quick_panel = Section(spacing=4)
         self.quick_panel.header.hide()
         self.quick_panel.setObjectName("ReferenceSection")
+        self.quick_panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.quick_panel.body.setContentsMargins(16, 16, 16, 16)
         self.quick_panel.body.addWidget(self.quick_links_title)
         self.quick_links: dict[str, QPushButton] = {}

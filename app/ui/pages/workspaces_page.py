@@ -659,7 +659,7 @@ class WorkspacesPage(PageScaffold):
         list_panel = self._build_collection_tabs()
         self.detail_tabs = ManagementTabs()
         self._build_detail_tabs()
-        self.selection_summary = SelectionSummary(self.table, 0, (1, 3, 4), (0, 1, 3, 6))
+        self.selection_summary = SelectionSummary(self.table, 0, (1, 2, 3, 4), (0, 3, 6))
         self.unlinked_summary = SelectionSummary(self.unlinked_table, 0, (1, 3, 4), (0, 3, 8))
         detail_host = selection_inspector(self.selection_summary, self.detail_tabs)
         detail_layout = detail_host.layout()

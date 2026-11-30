@@ -269,6 +269,7 @@ class LogViewerWidget(QWidget):
     def _refresh_event_table(self, _shown: int, _total: int) -> None:
         old = self.event_table.currentIndex().row()
         old_record = self.event_model.records[old] if 0 <= old < len(self.event_model.records) else None
+        follow_tail = self.auto_scroll_check.isChecked() and (old_record is None or old == len(self.event_model.records) - 1)
         records = self.log_view.visible_records()
         self.event_model.update_records(records)
         if not records:
@@ -276,13 +277,15 @@ class LogViewerWidget(QWidget):
                 self.detail_text.clear()
                 self.detail_copy.setEnabled(False)
             return
-        if old_record in records:
+        if follow_tail:
+            row = len(records) - 1
+        elif old_record in records:
             row = records.index(old_record)
         else:
             row = len(records) - 1 if self.auto_scroll_check.isChecked() else 0
         self.event_table.selectRow(row)
         self._select_event(self.event_model.index(row, 0), QModelIndex())
-        if self.auto_scroll_check.isChecked() and old_record is None:
+        if follow_tail:
             self.event_table.scrollToBottom()
 
     def _select_event(self, current: QModelIndex, _previous: QModelIndex) -> None:

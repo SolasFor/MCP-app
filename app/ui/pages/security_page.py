@@ -248,6 +248,7 @@ class SecurityPage(PageScaffold):
         left.addStretch(1)
         self.reference_right = Section(spacing=10)
         self.reference_right.setObjectName("ReferenceSection")
+        self.reference_right.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.reference_right.body.setContentsMargins(16, 16, 16, 16)
         self.reference_client = QLabel()
         self.reference_client.setTextFormat(Qt.TextFormat.PlainText)
@@ -267,6 +268,7 @@ class SecurityPage(PageScaffold):
         right.addStretch(1)
         for panel in (self.policy_section, self.warnings_section, self.secret_section):
             panel.setObjectName("ReferenceSection")
+            panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
             panel.body.setContentsMargins(16, 16, 16, 16)
         self.reference_policy_columns.addLayout(left, 140)
         self.reference_policy_columns.addLayout(right, 100)

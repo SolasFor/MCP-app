@@ -225,6 +225,7 @@ class ConnectionsPage(PageScaffold):
         self.connection_columns.addLayout(provider_column, 100)
         for panel in (self.active_section, self.providers_section, self.recovery_section, self.history_section):
             panel.setObjectName("ReferenceSection")
+            panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
             panel.body.setContentsMargins(16, 16, 16, 16)
             panel.body.setSpacing(12)
         self.content.addLayout(self.connection_columns)

@@ -27,7 +27,7 @@ from PyQt6.QtWidgets import (
 from app.ui import theme
 from app.ui.components.cards import FlowLayout, SectionHeader
 from app.ui.components.silent_dialog import SilentDialog
-from app.ui.components.table import DataTable
+from app.ui.components.table import DataTable, TableCellCombo
 from app.ui.i18n import tr
 
 
@@ -314,12 +314,22 @@ class SelectionSummary(QWidget):
             self.table.setRowHeight(row, height)
 
     def _value(self, row: int, col: int) -> str:
+        widget = self.table.cellWidget(row, col)
+        if isinstance(widget, TableCellCombo):
+            return widget.currentText()
         item = self.table.item(row, col)
         return item.text() if item is not None else ""
 
     def refresh(self) -> None:
         self.all_columns.setText(tr("management.all_columns"))
         self._apply_row_height()
+        self.table.horizontalHeader().setSectionResizeMode(self.title_column, QHeaderView.ResizeMode.Stretch)
+        if self.table.property("referenceCompact"):
+            visible = [r for r in range(self.table.rowCount()) if not self.table.isRowHidden(r)]
+            height = self.table.horizontalHeader().height() + sum(self.table.rowHeight(r) for r in visible[:7]) + 6
+            self.table.setMaximumHeight(max(self.table.minimumHeight(), 100, height))
+        else:
+            self.table.setMaximumHeight(16777215)
         row = self.table.currentRow()
         selection = self.table.selectionModel()
         if (row < 0 or row >= self.table.rowCount() or self.table.isRowHidden(row)

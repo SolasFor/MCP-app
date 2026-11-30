@@ -354,8 +354,13 @@ class SecurityPage(PageScaffold):
                 self.reference_access_table.setItem(row, col, QTableWidgetItem(text))
 
     def _build_clients_tab(self) -> None:
-        container = QWidget()
-        lay = QVBoxLayout(container)
+        container = QScrollArea()
+        container.setWidgetResizable(True)
+        container.setFrameShape(QFrame.Shape.NoFrame)
+        container.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        client_body = QWidget()
+        container.setWidget(client_body)
+        lay = QVBoxLayout(client_body)
         lay.setContentsMargins(0, 6, 0, 0)
         lay.setSpacing(8)
 
@@ -464,11 +469,16 @@ class SecurityPage(PageScaffold):
         self.tools_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         tools_layout.addWidget(self.tools_table, 1)
         self.client_detail_tabs.insert_section(1, tools_page, "reference.tab.tools")
+        list_host = QWidget()
+        list_layout = QVBoxLayout(list_host)
+        list_layout.setContentsMargins(0, 0, 0, 0)
+        list_layout.setSpacing(4)
+        list_layout.addWidget(self.clients_table, 1)
         self.selection_summary = SelectionSummary(self.clients_table, 0, (1,), (0, 4), icon="security")
         self.selection_summary.field_panel.hide()
-        lay.addWidget(management_split(
-            self.clients_table, selection_inspector(self.selection_summary, self.client_detail_tabs),
-        ), 1)
+        split = management_split(list_host, selection_inspector(self.selection_summary, self.client_detail_tabs))
+        split.setMinimumHeight(400)
+        lay.addWidget(split, 1)
         self.tabs.add_section(container, "security.tab.clients")
 
     def _build_desktop_tab(self) -> None:

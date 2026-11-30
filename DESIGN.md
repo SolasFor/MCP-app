@@ -141,3 +141,6 @@ Management tabs use full readable short labels, no scroll arrows; complete label
 
 ### Owner refinement: terminal-only journal and confirmations
 Supersedes the earlier alternate-table journal: terminal only, no duplicate inspector. Audit remains a separate read-only view. The duplicate Home URL panel is hidden; Connections remains authoritative. Compact sidebar toggle uses the same footprint as navigation items. Extension summary is compact; full trust and sandbox notes remain in Permissions. Shared confirmation dialogs use existing theme tokens and a safe default; irreversible operations and security boundary changes retain explicit consent. Non-actionable information uses toasts when possible.
+
+### Owner refinement: settings and access
+Use existing green application emblem in all app branding. Sidebar compact preference changes via sidebar only. Windows launch and service startup are independent. Computer Use indicator reports actual state with distinct active/blocked warnings. Client rights inspector separates overview/tools/grants and editor keeps save/cancel visible. Antigravity setup copies a current URL-only JSON example; no credential export or automatic external config mutation.

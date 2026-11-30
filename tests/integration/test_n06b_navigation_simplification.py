@@ -645,6 +645,32 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         self.assertFalse(target.property("selected"))
         self.assertEqual(self.manager.active_provider, self.settings.active_provider)
 
+    def test_owner_startup_preferences_and_antigravity_config(self) -> None:
+        import json
+        from app.config import PROVIDER_CF_QUICK, PROVIDER_NONE
+        w = self.window
+        self.assertFalse(hasattr(w.settings_page, "compact_check"))
+        w.settings_page.start_on_launch.setChecked(False)
+        with patch("app.ui.main_window.autostart.set_enabled") as autostart:
+            w._on_autostart(True)
+            autostart.assert_called_once_with(True)
+            self.assertFalse(self.settings.start_services_on_launch)
+            self.assertFalse(w.settings_page.start_on_launch.isChecked())
+            w.settings_page.start_on_launch.setChecked(True)
+            w._on_autostart(False)
+            self.assertTrue(self.settings.start_services_on_launch)
+        self.settings.active_provider = PROVIDER_CF_QUICK
+        self.manager._quick_url = "https://fixture.trycloudflare.com/mcp"
+        config = json.loads(w.clients_page.antigravity_config())
+        self.assertEqual(config, {"mcpServers": {"mcp-app": {"serverUrl": self.manager.public_url}}})
+        w.clients_page._public_url = "https://old.example.com/mcp"
+        self.manager._quick_url = ""
+        self.assertEqual(w.clients_page.antigravity_config(), "")
+        self.settings.active_provider = PROVIDER_NONE
+        self.assertEqual(w.clients_page.antigravity_config(), "")
+        w.clients_page._endpoint_provider = lambda: "https://user:secret@example.com/mcp"
+        self.assertEqual(w.clients_page.antigravity_config(), "")
+
     def test_themes_i18n_responsive_sizes_and_no_nested_cards(self) -> None:
         self.window.show()
         for width, height in ((800, 540), (1366, 768)):

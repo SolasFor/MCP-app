@@ -69,7 +69,8 @@ class Sidebar(QFrame):
         brand.setContentsMargins(7, 7, 2, 13)
         self._brand_layout = brand
         brand.setSpacing(8)
-        self._logo = QLabel("M")
+        self._logo = QLabel()
+        self._logo.setPixmap(icons.app_icon().pixmap(24, 24))
         self._logo.setObjectName("ReferenceBrandMark")
         self._logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._logo.setFixedSize(24, 24)

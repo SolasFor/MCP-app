@@ -1,6 +1,7 @@
 """AI Clients page: aligned DataTable with inline access combo and per-row context menus."""
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -10,6 +11,8 @@ from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QGuiApplication, QResizeEvent
 from PyQt6.QtWidgets import (
     QHeaderView,
+    QMenu,
+    QPlainTextEdit,
     QLabel,
     QLineEdit,
     QPushButton,
@@ -22,7 +25,7 @@ from PyQt6.QtWidgets import (
 from app.ui.components.cards import EmptyState
 from app.ui.components.context_menu import MenuActionSpec
 from app.ui.components.management_layout import SelectionSummary, ManagementTabs, ReferenceFilterStrip, management_toolbar, management_list, collection_with_toolbar, management_split, selection_inspector
-from app.ui.components.silent_dialog import SilentMessageBox
+from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
 from app.ui.components.table import DataTable, TableCellCombo
 from app.ui.i18n import tr
 from app.ui.oauth_execution_dialogs import ClientPermissionsDialog
@@ -51,9 +54,11 @@ class ClientsPage(PageScaffold):
         desktop_policy_path: Path | None = None,
         admin_client_provider: Callable[[], Any] | None = None,
         security_audit_path: Path | None = None,
+        endpoint_provider: Callable[[], str] | None = None,
     ) -> None:
         super().__init__(scroll=False, parent=parent)
         self._public_url = ""
+        self._endpoint_provider = endpoint_provider or (lambda: self._public_url)
         self._store_path_fn = store_path_fn or default_store_path
         self._default_profile_fn = default_profile_fn
         self._desktop_store = DesktopPolicyStore(desktop_policy_path) if desktop_policy_path is not None else None
@@ -76,7 +81,7 @@ class ClientsPage(PageScaffold):
         self.refresh_button.clicked.connect(self.reload)
         self.connect_button = QPushButton()
         self.connect_button.setObjectName("ManagementPrimary")
-        self.connect_button.clicked.connect(self.connect_requested.emit)
+        self.connect_button.clicked.connect(self._open_connection_menu)
         self.header_actions.addWidget(self.connect_button)
         self.collection_toolbar = management_toolbar(self.search_edit, (self.refresh_button, self.allowlist_button), reference=True)
 
@@ -132,6 +137,50 @@ class ClientsPage(PageScaffold):
         super().resizeEvent(event)
         if self.window().width() <= 1000:
             self.content.setContentsMargins(0, 14, 0, 6)
+
+    def _open_connection_menu(self) -> None:
+        menu = QMenu(self.connect_button)
+        menu.addAction(tr("nav.connections"), self.connect_requested.emit)
+        menu.addAction("Antigravity", self._show_antigravity_setup)
+        menu.exec(self.connect_button.mapToGlobal(self.connect_button.rect().bottomLeft()))
+        menu.deleteLater()
+
+    def antigravity_config(self) -> str:
+        url = self._endpoint_provider().strip()
+        try:
+            parsed = urlsplit(url)
+            if parsed.scheme not in ("https", "http") or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+                return ""
+            if parsed.scheme == "http" and parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
+                return ""
+        except ValueError:
+            return ""
+        return json.dumps({"mcpServers": {"mcp-app": {"serverUrl": url}}}, ensure_ascii=False, indent=2)
+
+    def _show_antigravity_setup(self) -> None:
+        snippet = self.antigravity_config()
+        if not snippet:
+            self.status_message.emit(tr("clients.antigravity.no_url"), "info")
+            self.connect_requested.emit()
+            return
+        dialog = SilentDialog(self)
+        dialog.setWindowTitle("Antigravity · MCP App")
+        dialog.resize(540, 380)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(18, 16, 18, 16)
+        lead = QLabel(tr("clients.antigravity.steps"))
+        lead.setWordWrap(True)
+        lead.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(lead)
+        config = QPlainTextEdit(snippet)
+        config.setReadOnly(True)
+        config.setObjectName("ConsoleLog")
+        layout.addWidget(config, 1)
+        copy = QPushButton(tr("common.copy"))
+        copy.setObjectName("ManagementPrimary")
+        copy.clicked.connect(lambda: (QGuiApplication.clipboard().setText(snippet), self.status_message.emit(tr("toast.copied"), "ok")))
+        layout.addWidget(copy)
+        dialog.exec()
 
     def set_public_url(self, public_url: str) -> None:
         self._public_url = public_url.strip()

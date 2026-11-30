@@ -199,6 +199,7 @@ class MainWindow(QMainWindow):
             desktop_policy_path=manager.desktop_policy_path(),
             admin_client_provider=manager.admin_client,
             security_audit_path=manager.security_audit_path(),
+            endpoint_provider=self._current_client_endpoint,
         )
         self.gateway_page = GatewayPage(
             config_path=manager.gateway_config_path(),
@@ -342,7 +343,8 @@ class MainWindow(QMainWindow):
         self._topbar_title = QLabel()
         self._topbar_title.setObjectName("TopBarTitle")
         self._topbar_title.hide()
-        mark = QLabel("M")
+        mark = QLabel()
+        mark.setPixmap(icons.app_icon().pixmap(19, 19))
         mark.setObjectName("ReferenceBrandMark")
         mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
         mark.setFixedSize(19, 19)
@@ -352,11 +354,12 @@ class MainWindow(QMainWindow):
         row.addWidget(brand)
 
         self._desktop_indicator_btn = QPushButton("")
-        self._desktop_indicator_btn.setObjectName("Danger")
+        self._desktop_indicator_btn.setObjectName("DesktopIndicator")
+        self._desktop_indicator_btn.setFixedHeight(26)
         self._desktop_indicator_btn.clicked.connect(lambda: self.show_page("security"))
         self._desktop_indicator_btn.hide()
-        row.addWidget(self._desktop_indicator_btn)
         row.addStretch(1)
+        row.addWidget(self._desktop_indicator_btn)
 
         self._palette_top_btn = QPushButton("")
         self._palette_top_btn.setObjectName("IconBtn")
@@ -437,7 +440,6 @@ class MainWindow(QMainWindow):
         st = self.settings_page
         st.theme_mode_selected.connect(self.set_theme_mode)
         st.language_selected.connect(self.set_language)
-        st.sidebar_compact_toggled.connect(lambda checked: self.sidebar.set_collapsed(checked, emit=True))
         st.autostart_toggled.connect(self._on_autostart)
         st.start_on_launch_toggled.connect(self._on_start_on_launch)
         st.minimize_toggled.connect(self._on_minimize_toggled)
@@ -1043,6 +1045,10 @@ class MainWindow(QMainWindow):
             return path
         return default_store_path()
 
+    def _current_client_endpoint(self) -> str:
+        ident = self.manager.connection_identity
+        return ident.public_url or (ident.local_url if ident.provider_id == PROVIDER_LOCAL else "")
+
     def _effective_oauth_url(self) -> str:
         active_url = getattr(self.manager, "active_server_oauth_url", "")
         if isinstance(active_url, str) and active_url:
@@ -1220,28 +1226,29 @@ class MainWindow(QMainWindow):
         self._refresh_desktop_indicator()
 
     def _refresh_desktop_indicator(self) -> None:
+        state = "off"
         try:
             pol = self.security_page._desktop_store.load()
             act = self.security_page._desktop_store.read_activity()
-            if act.get("active"):
-                self._desktop_indicator_btn.setText(tr("topbar.desktop_active"))
-                self._desktop_indicator_btn.setObjectName("Danger")
-                repolish(self._desktop_indicator_btn)
-                self._desktop_indicator_btn.show()
-            elif pol.enabled and not pol.emergency_stop and pol.allow_input_control:
-                self._desktop_indicator_btn.setText(tr("topbar.desktop_control"))
-                self._desktop_indicator_btn.setObjectName("Danger")
-                repolish(self._desktop_indicator_btn)
-                self._desktop_indicator_btn.show()
-            elif pol.enabled and not pol.emergency_stop and pol.allow_screen_capture:
-                self._desktop_indicator_btn.setText(tr("topbar.desktop_view"))
-                self._desktop_indicator_btn.setObjectName("Secondary")
-                repolish(self._desktop_indicator_btn)
-                self._desktop_indicator_btn.show()
-            else:
-                self._desktop_indicator_btn.hide()
+            if pol.emergency_stop:
+                state = "blocked"
+            elif act.get("active"):
+                state = "active"
+            elif pol.enabled and pol.allow_input_control:
+                state = "control"
+            elif pol.enabled and pol.allow_screen_capture:
+                state = "view"
         except Exception:
-            self._desktop_indicator_btn.hide()
+            state = "unknown"
+        button = self._desktop_indicator_btn
+        color = theme.ERR if state in ("active", "blocked") else theme.WARN if state == "control" else theme.OK if state == "view" else theme.TEXT_MUTED
+        button.setText(tr(f"topbar.desktop_{state}"))
+        button.setToolTip(tr(f"topbar.desktop_{state}_hint"))
+        button.setIcon(icons.vector_icon("shield", color, 15))
+        if button.property("desktopState") != state:
+            button.setProperty("desktopState", state)
+            repolish(button)
+        button.show()
 
     def _on_proxy_saved(self, settings: object) -> None:
         self.manager.apply_proxy_settings(settings)
@@ -1331,8 +1338,6 @@ class MainWindow(QMainWindow):
             self.settings_page.autostart.setChecked(not enabled)
             self.settings_page.autostart.blockSignals(False)
             return
-        if enabled and not self.settings_page.start_on_launch.isChecked():
-            self.settings_page.start_on_launch.setChecked(True)
 
     def _on_start_on_launch(self, enabled: bool) -> None:
         self.settings.start_services_on_launch = enabled

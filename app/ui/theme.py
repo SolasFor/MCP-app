@@ -270,7 +270,12 @@ QFrame#TopBar {
 QFrame#ReferenceFooter { background: $SIDEBAR; border-top: 1px solid $HAIRLINE; }
 QFrame#ReferenceFooter QLabel { color: $TEXT_MUTED; font-size: 10px; }
 QLabel#TopBarBrand { color: $TEXT_STRONG; font-size: 12px; }
-QLabel#ReferenceBrandMark { color: $TEXT_STRONG; background: $SURFACE; border: 1px solid $BORDER; border-radius: 6px; font-weight: 700; }
+QLabel#ReferenceBrandMark { background: transparent; border: none; }
+QPushButton#DesktopIndicator { background: transparent; border: 1px solid transparent; border-radius: 5px; padding: 3px 7px; min-height: 0; color: $TEXT_MUTED; font-size: 11px; }
+QPushButton#DesktopIndicator[desktopState="active"], QPushButton#DesktopIndicator[desktopState="blocked"] { color: $ERR; border-color: $ERR; }
+QPushButton#DesktopIndicator[desktopState="control"] { color: $WARN; }
+QPushButton#DesktopIndicator[desktopState="view"] { color: $OK; }
+QPushButton#DesktopIndicator:hover { background: $CONTROL; border-color: $BORDER; }
 QWidget#ReferenceCategories { border-right: 1px solid $HAIRLINE; }
 QLabel#Wordmark {
     color: $TEXT_STRONG;

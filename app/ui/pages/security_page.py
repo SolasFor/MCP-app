@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import (
     QBoxLayout,
     QFrame,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QPushButton,
@@ -391,48 +392,84 @@ class SecurityPage(PageScaffold):
         self.clients_table.itemSelectionChanged.connect(self._on_client_selected)
         self.clients_table.set_row_menu_provider(self._client_row_menu)
 
-        inspector = ManagementPanel()
+        self.client_detail_tabs = ManagementTabs()
+        overview = QScrollArea()
+        overview.setWidgetResizable(True)
+        overview.setFrameShape(QFrame.Shape.NoFrame)
+        overview.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        overview_body = QWidget()
+        overview_layout = QVBoxLayout(overview_body)
+        overview_layout.setContentsMargins(4, 8, 8, 4)
+        overview_layout.setSpacing(10)
         self.client_meta_lbl = QLabel()
-        self.client_meta_lbl.setWordWrap(True)
         self.client_activity_lbl = QLabel()
-        self.client_activity_lbl.setObjectName("Hint")
-        self.client_activity_lbl.setWordWrap(True)
         self.client_resources_lbl = QLabel()
-        self.client_resources_lbl.setObjectName("Hint")
-        self.client_resources_lbl.setWordWrap(True)
-        inspector.body.addWidget(self.client_meta_lbl)
-        inspector.body.addWidget(self.client_activity_lbl)
-        inspector.body.addWidget(self.client_resources_lbl)
+        self.client_section_labels = []
+        for key, value in (("security.client_section.access", self.client_meta_lbl),
+                           ("security.client_section.activity", self.client_activity_lbl),
+                           ("security.client_section.resources", self.client_resources_lbl)):
+            heading = QLabel(tr(key))
+            heading.setObjectName("SectionTitle")
+            self.client_section_labels.append((heading, key))
+            value.setWordWrap(True)
+            value.setTextFormat(Qt.TextFormat.PlainText)
+            value.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            overview_layout.addWidget(heading)
+            overview_layout.addWidget(value)
+            overview_layout.addWidget(Divider())
+        overview_layout.addStretch(1)
+        overview.setWidget(overview_body)
+        self.client_detail_tabs.add_section(overview, "management.reference.overview")
 
+        grants_page = QScrollArea()
+        grants_page.setWidgetResizable(True)
+        grants_page.setFrameShape(QFrame.Shape.NoFrame)
+        grants_body = QWidget()
+        grants_outer = QVBoxLayout(grants_body)
+        grants_outer.setContentsMargins(4, 8, 8, 4)
         self.grants_layout = QVBoxLayout()
         self.grants_layout.setContentsMargins(0, 0, 0, 0)
-        self.grants_layout.setSpacing(4)
-        inspector.body.addLayout(self.grants_layout)
+        self.grants_layout.setSpacing(8)
+        grants_outer.addLayout(self.grants_layout)
+        grants_outer.addStretch(1)
+        grants_page.setWidget(grants_body)
+        self.client_detail_tabs.add_section(grants_page, "security.client_section.grants")
 
-        filter_row = QHBoxLayout()
-        filter_row.setSpacing(6)
+        tools_page = QWidget()
+        tools_layout = QVBoxLayout(tools_page)
+        tools_layout.setContentsMargins(0, 8, 0, 0)
+        tools_layout.setSpacing(8)
         self.tools_search_edit = QLineEdit()
         self.tools_search_edit.setObjectName("UiInput")
         self.tools_search_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.tools_search_edit.textChanged.connect(self._filter_tools_table)
-
+        tools_layout.addWidget(self.tools_search_edit)
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(6)
         self.tools_category_combo = SafeComboBox()
         self.tools_category_combo.currentIndexChanged.connect(self._filter_tools_table)
         self.tools_status_combo = SafeComboBox()
         for key in ("all", "allowed", "conditional", "denied"):
             self.tools_status_combo.addItem("", key)
         self.tools_status_combo.currentIndexChanged.connect(self._filter_tools_table)
-        filter_row.addWidget(self.tools_search_edit, 1)
-        filter_row.addWidget(self.tools_category_combo)
-        filter_row.addWidget(self.tools_status_combo)
-        inspector.body.addLayout(filter_row)
-
+        for combo in (self.tools_category_combo, self.tools_status_combo):
+            combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            filter_row.addWidget(combo, 1)
+        tools_layout.addLayout(filter_row)
         self.tools_table = DataTable(["", "", "", ""])
-        inspector.body.addWidget(self.tools_table, 1)
-
+        self.tools_table.setWordWrap(True)
+        header = self.tools_table.horizontalHeader()
+        for col in range(4):
+            header.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
+        self.tools_table.hideColumn(1)  # Category remains available in the filter and row tooltip.
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.tools_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        tools_layout.addWidget(self.tools_table, 1)
+        self.client_detail_tabs.insert_section(1, tools_page, "reference.tab.tools")
         self.selection_summary = SelectionSummary(self.clients_table, 0, (1, 2, 3), (0, 1, 4), icon="security")
+        self.selection_summary.field_panel.hide()
         lay.addWidget(management_split(
-            self.clients_table, selection_inspector(self.selection_summary, inspector),
+            self.clients_table, selection_inspector(self.selection_summary, self.client_detail_tabs),
         ), 1)
         self.tabs.add_section(container, "security.tab.clients")
 
@@ -964,6 +1001,11 @@ class SecurityPage(PageScaffold):
             self.tools_table.setItem(r, 1, QTableWidgetItem(cat))
             self.tools_table.setItem(r, 2, QTableWidgetItem(tr(f"security.clients.tools_status.{status}")))
             self.tools_table.setItem(r, 3, QTableWidgetItem(format_tool_reasons(tool.get("reasons") or ())))
+        for row in range(self.tools_table.rowCount()):
+            for col in range(self.tools_table.columnCount()):
+                item = self.tools_table.item(row, col)
+                if item is not None:
+                    item.setToolTip(item.text() + "\n" + str(tools[row].get("category") or ""))
         self._filter_tools_table()
 
     def _filter_tools_table(self, *_args: object) -> None:
@@ -1271,6 +1313,9 @@ class SecurityPage(PageScaffold):
         self.stop_access_btn.setText(tr("security.btn.emergency_stop"))
         self.resume_access_btn.setText(tr("security.btn.emergency_resume"))
         self.tabs.retranslate()
+        self.client_detail_tabs.retranslate()
+        for label, key in self.client_section_labels:
+            label.setText(tr(key))
         self._retranslate_overview()
         self.reference_right.set_texts(tr("security.reference.permissions"))
         self.reference_access_table.setHorizontalHeaderLabels([

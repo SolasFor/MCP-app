@@ -44,7 +44,6 @@ from backend.automation.backup_updater import BackupManager
 class SettingsPage(PageScaffold):
     theme_mode_selected = pyqtSignal(str)
     language_selected = pyqtSignal(str)
-    sidebar_compact_toggled = pyqtSignal(bool)
     autostart_toggled = pyqtSignal(bool)
     start_on_launch_toggled = pyqtSignal(bool)
     minimize_toggled = pyqtSignal(bool)
@@ -234,11 +233,6 @@ class SettingsPage(PageScaffold):
         app_sec.body.addWidget(self._lang_row)
         app_sec.body.addWidget(Divider())
 
-        self.compact_check = ToggleSwitch()
-        self.compact_check.setChecked(self.settings.sidebar_collapsed)
-        self.compact_check.toggled.connect(self.sidebar_compact_toggled.emit)
-        self._compact_row = SettingRow("", self.compact_check)
-        app_sec.body.addWidget(self._compact_row)
         return app_sec
 
     def _build_startup_section(self, tray_available: bool) -> Section:
@@ -692,9 +686,6 @@ class SettingsPage(PageScaffold):
             self.theme_buttons[theme_mode].setChecked(True)
         if language in self.lang_buttons:
             self.lang_buttons[language].setChecked(True)
-        self.compact_check.blockSignals(True)
-        self.compact_check.setChecked(sidebar_collapsed)
-        self.compact_check.blockSignals(False)
 
     def shutdown(self) -> None:
         """Detach UI callbacks and shut down owned update controller safely on exit."""
@@ -730,7 +721,6 @@ class SettingsPage(PageScaffold):
         self.lang_label.setText(tr("settings.lang.label"))
         self.lang_buttons[LANG_RU].setText(tr("settings.lang.ru"))
         self.lang_buttons[LANG_EN].setText(tr("settings.lang.en"))
-        self._compact_row.set_texts(tr("settings.sidebar_compact"))
 
         self.startup_title.setText(tr("settings.category.general"))
         self.startup_subtitle.setText(tr("settings.startup.title"))
@@ -789,7 +779,6 @@ class SettingsPage(PageScaffold):
                            ("logging", "logs"), ("backups", "archive"), ("updates", "download"), ("about", "info")):
             self.category_buttons[key].setIcon(icons.vector_icon(glyph, theme.TEXT_MUTED, 17))
         for sw in (
-            self.compact_check,
             self.autostart,
             self.start_on_launch,
             self.minimize,

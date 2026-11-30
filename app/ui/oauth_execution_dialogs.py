@@ -7,8 +7,12 @@ from __future__ import annotations
 
 from typing import Any
 
+from PyQt6.QtCore import Qt
+
 from PyQt6.QtWidgets import (
     QCheckBox,
+    QScrollArea,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -129,16 +133,28 @@ class ClientPermissionsDialog(SilentDialog):
         self.desktop_store = desktop_store
 
         self.setWindowTitle(tr("clients.perms.title", name=self.client_name))
-        self.setMinimumSize(540, 520)
-        self.resize(620, 580)
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 16)
+        self.setMinimumSize(540, 380)
+        screen = self.screen()
+        available_height = screen.availableGeometry().height() - 64 if screen is not None else 660
+        self.resize(650, max(380, min(660, available_height)))
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(20, 16, 20, 16)
+        outer.setSpacing(12)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        host = QWidget()
+        root = QVBoxLayout(host)
+        root.setContentsMargins(0, 0, 8, 0)
         root.setSpacing(8)
+        scroll.setWidget(host)
+        outer.addWidget(scroll, 1)
 
         lead = QLabel(tr("clients.perms.lead", client_id=self.client_id))
         lead.setObjectName("Hint")
         lead.setWordWrap(True)
+        lead.setTextFormat(Qt.TextFormat.PlainText)
         root.addWidget(lead)
 
         # 1. Scenario selector (inherit global vs explicit override)
@@ -178,6 +194,7 @@ class ClientPermissionsDialog(SilentDialog):
         # 3. Custom per-client Windows / SSH allowlist
         custom_al = approvals.client_allowlist(client_id)
         base_pol = approvals.policy()
+        root.addSpacing(10)
         self.use_custom_allowlist = QCheckBox(tr("clients.perms.custom_allowlist"))
         self.use_custom_allowlist.setChecked(custom_al is not None)
         root.addWidget(self.use_custom_allowlist)
@@ -185,17 +202,20 @@ class ClientPermissionsDialog(SilentDialog):
         al_src = custom_al if custom_al is not None else base_pol
         self.windows_edit = QPlainTextEdit("\n".join(al_src["windows"]))
         self.windows_edit.setObjectName("ConsoleLog")
-        self.windows_edit.setMaximumHeight(82)
+        self.windows_edit.setMinimumHeight(100)
+        self.windows_edit.setMaximumHeight(140)
         self.windows_edit.setPlaceholderText("\n".join(DEFAULT_WINDOWS_ALLOWLIST))
 
         self.hosts_edit = QPlainTextEdit("\n".join(al_src["hosts"]))
         self.hosts_edit.setObjectName("ConsoleLog")
-        self.hosts_edit.setMaximumHeight(56)
+        self.hosts_edit.setMinimumHeight(80)
+        self.hosts_edit.setMaximumHeight(100)
         self.hosts_edit.setPlaceholderText("SSH host / alias")
 
         self.ssh_edit = QPlainTextEdit("\n".join(al_src["ssh_commands"]))
         self.ssh_edit.setObjectName("ConsoleLog")
-        self.ssh_edit.setMaximumHeight(56)
+        self.ssh_edit.setMinimumHeight(80)
+        self.ssh_edit.setMaximumHeight(100)
         self.ssh_edit.setPlaceholderText("uptime\nhostname")
 
         for w in (self.windows_edit, self.hosts_edit, self.ssh_edit):
@@ -225,12 +245,14 @@ class ClientPermissionsDialog(SilentDialog):
 
         # 4. Per-client denied MCP tools
         tool_pol = approvals.client_tool_policy(client_id)
+        root.addSpacing(10)
         denied_lbl = QLabel(tr("clients.perms.denied_tools"))
         denied_lbl.setObjectName("FieldLabel")
         root.addWidget(denied_lbl)
         self.denied_tools_edit = QPlainTextEdit("\n".join(tool_pol.get("denied_tools", ())))
         self.denied_tools_edit.setObjectName("ConsoleLog")
-        self.denied_tools_edit.setMaximumHeight(68)
+        self.denied_tools_edit.setMinimumHeight(90)
+        self.denied_tools_edit.setMaximumHeight(120)
         self.denied_tools_edit.setPlaceholderText("workspace_delete_file, git_commit")
         root.addWidget(self.denied_tools_edit)
 
@@ -238,15 +260,16 @@ class ClientPermissionsDialog(SilentDialog):
         footer.setSpacing(6)
         footer.addStretch(1)
         cancel_btn = QPushButton(tr("common.cancel"))
-        cancel_btn.setObjectName("Ghost")
+        cancel_btn.setObjectName("ManagementAction")
         cancel_btn.clicked.connect(self.reject)
         save_btn = QPushButton(tr("common.save"))
-        save_btn.setObjectName("Accent")
+        save_btn.setObjectName("ManagementPrimary")
         save_btn.setDefault(True)
         save_btn.clicked.connect(self.save)
         footer.addWidget(cancel_btn)
         footer.addWidget(save_btn)
-        root.addLayout(footer)
+        root.addStretch(1)
+        outer.addLayout(footer)
 
     def _toggle_allowlist_fields(self, checked: bool) -> None:
         for w in (self.windows_edit, self.hosts_edit, self.ssh_edit):

@@ -31,10 +31,11 @@ from app.updater.helper import (
     run_apply_update_cli,
     verify_handoff_token,
 )
-from app.updater.manager import UpdateManager
+from app.updater.manager import UpdateCheckSnapshot, UpdateManager
 from app.updater.models import (
     TrustRootKey,
     UpdateBlockReason,
+    UpdateError,
     UpdateState,
     UpdateTransaction,
 )
@@ -320,6 +321,8 @@ class UpdaterLifecycleIntegrationTests(unittest.TestCase):
 
                 # Production build blocks auto_install by default when no trust roots provisioned
                 self.assertFalse(settings.update_auto_install)
+                self.assertFalse(page.updater_auto_install_toggle.isEnabled())
+                self.assertFalse(page.updater_download_btn.isEnabled())
                 i18n.set_language(LANG_EN)
                 page.retranslate()
                 en_btn = page.updater_check_btn.text()
@@ -327,10 +330,75 @@ class UpdaterLifecycleIntegrationTests(unittest.TestCase):
                 page.retranslate()
                 ru_btn = page.updater_check_btn.text()
                 self.assertNotEqual(en_btn, ru_btn)
+                for lang, equal_text, newer_text in ((LANG_RU, "1.2.1", "1.2.2"), (LANG_EN, "1.2.1", "1.2.2")):
+                    i18n.set_language(lang)
+                    page.retranslate()
+                    for state, version, expected in ((UpdateState.IDLE, "1.2.1", equal_text), (UpdateState.MANUAL_AVAILABLE, "1.2.2", newer_text)):
+                        page._apply_updater_snapshot(UpdateCheckSnapshot(state=state, current_version="1.2.1", reported_version=version, block_reason=UpdateBlockReason.MISSING_TRUST_ROOTS))
+                        self.assertIn(expected, page.updater_status.text())
+                        self.assertFalse(page.updater_auto_install_toggle.isEnabled())
+                        self.assertFalse(page.updater_download_btn.isEnabled())
+                        self.assertFalse(page.updater_install_btn.isEnabled())
+                        self.assertTrue(page.updater_releases_btn.isEnabled())
+                    page._apply_updater_snapshot(UpdateCheckSnapshot(state=UpdateState.FAILED, current_version="1.2.1", block_reason=UpdateBlockReason.NETWORK_POLICY, block_detail="RAW_ERROR_FIXTURE"))
+                    self.assertNotIn("RAW_ERROR_FIXTURE", page.updater_status.text())
+
             finally:
                 i18n.set_language(LANG_RU)
                 page.shutdown()
                 page.close()
+
+    def test_unsigned_release_metadata_is_informational_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mgr = UpdateManager(Settings(update_auto_install=True, update_auto_download=True), root, current_version="1.2.1")
+            for tag, state in (("v1.2.1", UpdateState.IDLE), ("v1.2.2", UpdateState.MANUAL_AVAILABLE), ("v1.2.0", UpdateState.IDLE)):
+                with self.subTest(tag=tag):
+                    calls = []
+
+                    def fetch(url: str, calls=calls, tag=tag) -> bytes:
+                        calls.append(url)
+                        self.assertTrue(url.endswith("/releases/latest"))
+                        return json.dumps({"tag_name": tag, "draft": False, "prerelease": False,
+                                           "assets": [{"name": "update-manifest.json", "browser_download_url": "https://github.com/fixture/update-manifest.json"}]}).encode()
+
+                    snap = mgr.check_for_updates(fetch_bytes=fetch)
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(snap.state, state)
+                    self.assertEqual(snap.reported_version, tag[1:])
+                    self.assertEqual(snap.latest_version, "")
+                    self.assertEqual(snap.block_reason, UpdateBlockReason.MISSING_TRUST_ROOTS)
+                    self.assertIsNone(snap.manifest)
+                    self.assertFalse(mgr.can_auto_install())
+                    self.assertFalse(mgr.launch_staged_install_handoff())
+                    with self.assertRaises(UpdateError):
+                        mgr.download_and_stage()
+                    self.assertFalse((root / "updates/manifests").exists())
+            persisted = json.loads((root / "updates/state.json").read_text())
+            self.assertEqual(persisted["highest_seen_version"], "0.0.0")
+            self.assertEqual(persisted["last_known_version"], "")
+
+            def offline(_url: str) -> bytes:
+                raise OSError("fixture offline")
+
+            failure = mgr.check_for_updates(fetch_bytes=offline)
+            self.assertEqual(failure.state, UpdateState.FAILED)
+            self.assertEqual(failure.block_reason, UpdateBlockReason.NETWORK_POLICY)
+            self.assertEqual(failure.reported_version, "")
+
+    def test_configured_trust_does_not_accept_unsigned_or_malformed_release(self) -> None:
+        priv = Ed25519PrivateKey.generate()
+        import base64
+        public = base64.b64encode(priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)).decode()
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = UpdateManager(Settings(), Path(tmp), policy=TrustPolicy(trust_roots=(TrustRootKey("fixture", public),)), current_version="1.2.1")
+            for tag, assets in (("v1.2.2", []), ("v1.2.2-rc1", [])):
+                snap = mgr.check_for_updates(fetch_bytes=lambda _url, tag=tag, assets=assets: json.dumps({"tag_name": tag, "assets": assets}).encode())
+                self.assertEqual(snap.state, UpdateState.FAILED)
+                self.assertEqual(snap.block_reason, UpdateBlockReason.SIGNATURE_INVALID)
+                self.assertIsNone(snap.manifest)
+                with self.assertRaises(UpdateError):
+                    mgr.download_and_stage()
 
     def test_release_manifest_tool_and_update_manager_end_to_end_staging(self) -> None:
         priv = Ed25519PrivateKey.generate()

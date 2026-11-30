@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.2.1] - 2026-11-30 (Updater status hotfix)
+- Separate informational GitHub release version discovery from signed-manifest installation authority.
+- Show current, newer/manual, and ahead-of-release states; localize check failures and signing-disabled reason in RU/EN.
+- Link to the official release page; disable auto-install without trust. No unsigned staging or installation; production keys and rollback gates unchanged.
+
 ## [1.2.0] - 2026-11-30 (Compact UI and secure connection management)
 - N06/N06B: unified navigation, tasks, workspaces, updates and backups; retired legacy automation UI and schedules.
 - N07: bounded connection recovery, current endpoint display and OAuth issuer isolation.

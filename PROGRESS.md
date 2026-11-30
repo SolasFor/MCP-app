@@ -1194,3 +1194,7 @@ Rebuilt common Qt geometry from original reference CSS and copied all 19 origina
 ### v1.2.0 final RC acceptance
 - c65922d passed all 4 PR checks. CI 46491608794 verified 58 native files, Schannel TLS, complete installer/ZIP notice hashes and actual v1.1.0 -> v1.2.0 upgrade with synthetic OAuth migration, owner token and settings preserved. Local clean build independently matched 58 native files and selftest PASS. Paramiko exact source SHA256 and LGPL-or-later header checked; PyQt/PyInstaller source URLs HTTP 200.
 - PR #49 merged e6d0525. Technical distribution review recorded VERIFIED; final public tag workflow still mandatory. No N08 or changes to updater trust.
+
+### v1.2.1 updater status hotfix
+- v1.2.0 published successfully, tag commit 818b7f1. Owner authorized patch release. Separate GitHub stable version metadata from signed installation authority (reported_version, MANUAL_AVAILABLE); unsigned metadata never updates trusted version or manifest cache. New check invalidates stale staging authority; signed tag/version mismatch rejected. RU/EN localized status, official release page, auto-install disabled without policy.
+- 36 targeted tests PASS, Ruff/mypy PASS. Requirements, native packaging, licenses and trust/helper unchanged. RC upgrade now tests actual v1.2.0 installer pinned by SHA256 and exact tag source, then verifies OAuth policy migration. v1.2.1 compliance report BLOCKED until fresh package and all CI checks pass.

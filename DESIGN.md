@@ -147,3 +147,5 @@ Use existing green application emblem in all app branding. Sidebar compact prefe
 
 ### Owner refinement: chrome and journal
 Keep the green app icon and name in the native window title only; internal toolbar and sidebar do not repeat the identity. Home start/stop uses text only. Security omits redundant status/profile badges while retaining corruption and full-access warnings. Gateway client import supports Antigravity configuration discovery; AI Clients remains an OAuth-client manager. The live terminal is session-only and chronologically ordered; search/source/severity are the only filters, clear affects the display only, and historical files/audit remain separate. Common modal shells use compact spacing and existing policy-safe confirmation semantics.
+
+Updater hotfix v1.2.1: distinguish reported stable release version (informational) from signed staging authority. Current/latest/manual update states are localized; link only to official GitHub release page. Keep installation controls unavailable when trust is missing and retain all trust and rollback gates.

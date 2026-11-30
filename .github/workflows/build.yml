@@ -331,6 +331,8 @@ jobs:
             **Установка:** скачайте `MCPApp-Setup-${{ needs.build-windows.outputs.version }}.exe` и запустите. Права администратора не нужны.
             **Без установки:** `MCPApp-${{ needs.build-windows.outputs.version }}-portable.zip` — распакуйте и запустите `MCPApp.exe`.
 
+            Требуется установленный Microsoft Visual C++ Redistributable x64 v14.44 или новее: https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist
+
             Сборка не подписана сертификатом издателя (если явно не приложена подпись владельца); контрольные суммы SHA-256 и SBOM приложены (`SHA256SUMS.txt`, `SBOM.cdx.json`).
           fail_on_unmatched_files: true
           files: |

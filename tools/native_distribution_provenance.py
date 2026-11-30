@@ -20,6 +20,7 @@ def is_microsoft_runtime(name: str) -> bool:
 
 
 def inventory(internal: Path) -> dict:
+    import pefile
     from cryptography.hazmat.backends.openssl.backend import backend
 
     lookup: dict[str, list[tuple[str, str, str]]] = {}
@@ -36,6 +37,16 @@ def inventory(internal: Path) -> dict:
         rel = path.relative_to(internal).as_posix()
         if is_microsoft_runtime(path.name):
             raise ValueError(f"Microsoft runtime must be external: {rel}")
+        if path.suffix.lower() in {".dll", ".pyd", ".exe"}:
+            # Prove optional Qt/OpenSSL DLLs are not PE imports of retained binaries.
+            with pefile.PE(str(path), fast_load=True) as pe:
+                pe.parse_data_directories(directories=[1, 13])
+                imports = {item.dll.decode("ascii", errors="replace").lower()
+                           for table in ("DIRECTORY_ENTRY_IMPORT", "DIRECTORY_ENTRY_DELAY_IMPORT")
+                           for item in getattr(pe, table, [])}
+            optional = {"libcrypto-3-x64.dll", "libssl-3-x64.dll"}
+            if path.name.lower() in optional or imports & optional:
+                raise ValueError(f"Unexpected Qt OpenSSL binary/dependency: {rel}")
         digest = hashlib.sha256(path.read_bytes()).digest()
         entry = {"path": "_internal/" + rel, "sha256": digest.hex()}
         if rel == "bin/cloudflared.exe" and digest.hex() == cf["sha256"]:

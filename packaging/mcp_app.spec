@@ -131,6 +131,10 @@ _DROP_BINARY_NAMES = {
     "qnetworklistmanager.dll",
     "qminimal.dll",
     "qopensslbackend.dll",
+    # QtNetwork hook can find these optional TLS DLLs on the build host PATH.
+    # The retained Windows TLS backend is Schannel; CPython libssl-3.dll/libcrypto-3.dll stay.
+    "libssl-3-x64.dll",
+    "libcrypto-3-x64.dll",
     "qcertonlybackend.dll",
     "qgif.dll",
     "qicns.dll",

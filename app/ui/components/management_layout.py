@@ -250,6 +250,19 @@ class AdaptiveTabBar(QTabBar):
     def minimumTabSizeHint(self, index: int) -> QSize:  # noqa: N802
         return self.tabSizeHint(index)
 
+    def fit_labels(self) -> None:
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        # The native tab size already incorporates QSS font and padding.
+        # Generic widget font metrics overestimate this and truncate labels early.
+        previous = self.elideMode()
+        if previous != Qt.TextElideMode.ElideNone:
+            self.setElideMode(Qt.TextElideMode.ElideNone)
+        total = sum(super(AdaptiveTabBar, self).tabSizeHint(i).width() for i in range(self.count()))
+        if total > parent.contentsRect().width() - 4:
+            self.setElideMode(Qt.TextElideMode.ElideRight)
+
 
 class ManagementTabs(QTabWidget):
     """Full-width inspectors; translated tabs avoid cramped side-by-side panes."""
@@ -268,13 +281,8 @@ class ManagementTabs(QTabWidget):
     def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802
         super().resizeEvent(event)
         bar = self.tabBar()
-        # Font/DPI fallback on CI and user systems: Qt may need elision when even
-        # shortened labels exceed the available width. Keep every tab reachable.
-        needed = sum(bar.fontMetrics().horizontalAdvance(self.tabText(i)) + 26 for i in range(self.count()))
-        mode = Qt.TextElideMode.ElideRight if needed > self.width() else Qt.TextElideMode.ElideNone
-        if bar.elideMode() != mode:
-            bar.setElideMode(mode)
-        bar.updateGeometry()
+        if isinstance(bar, AdaptiveTabBar):
+            bar.fit_labels()
 
     def insert_section(self, index: int, pane: QWidget, title_key: str, header: SectionHeader | None = None, *, controls: bool = False) -> None:
         self._translation_keys.insert(index, title_key)

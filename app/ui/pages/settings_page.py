@@ -589,11 +589,14 @@ class SettingsPage(PageScaffold):
         self.updater_download_btn.setEnabled(can_dl)
         self.updater_install_btn.setEnabled(snap.state == UpdateState.READY_TO_INSTALL and snap.manifest is not None)
         policy_reason = self._update_controller.evaluate_block_reason()
-        can_auto = policy_reason == UpdateBlockReason.OK
-        self.updater_auto_install_toggle.setEnabled(can_auto)
-        if not can_auto:
-            with QSignalBlocker(self.updater_auto_install_toggle):
-                self.updater_auto_install_toggle.setChecked(False)
+        trust_unavailable = policy_reason in {
+            UpdateBlockReason.MISSING_TRUST_ROOTS,
+            UpdateBlockReason.NO_AUTHENTICODE_POLICY,
+        }
+        self.updater_auto_install_toggle.setEnabled(not trust_unavailable)
+        with QSignalBlocker(self.updater_auto_install_toggle):
+            # Temporary environmental blocks must not misrepresent the persisted opt-in.
+            self.updater_auto_install_toggle.setChecked(self.settings.update_auto_install and not trust_unavailable)
 
         avail = snap.reported_version or snap.latest_version or "—"
         self.updater_version_lbl.setText(

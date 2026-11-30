@@ -13,6 +13,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from PyQt6.QtWidgets import QApplication
 from cryptography.hazmat.primitives import serialization
@@ -342,6 +343,14 @@ class UpdaterLifecycleIntegrationTests(unittest.TestCase):
                         self.assertTrue(page.updater_releases_btn.isEnabled())
                     page._apply_updater_snapshot(UpdateCheckSnapshot(state=UpdateState.FAILED, current_version="1.2.1", block_reason=UpdateBlockReason.NETWORK_POLICY, block_detail="RAW_ERROR_FIXTURE"))
                     self.assertNotIn("RAW_ERROR_FIXTURE", page.updater_status.text())
+                # Future trusted builds must retain the user's opt-in during temporary blocks.
+                settings.update_auto_install = True
+                with patch.object(page.update_controller, "evaluate_block_reason", return_value=UpdateBlockReason.ACTIVE_TASKS):
+                    page._apply_updater_snapshot(UpdateCheckSnapshot(state=UpdateState.BLOCKED, current_version="1.2.1", block_reason=UpdateBlockReason.ACTIVE_TASKS))
+                    self.assertTrue(page.updater_auto_install_toggle.isChecked())
+                    self.assertTrue(page.updater_auto_install_toggle.isEnabled())
+                self.assertTrue(settings.update_auto_install)
+
 
             finally:
                 i18n.set_language(LANG_RU)

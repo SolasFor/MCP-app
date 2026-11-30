@@ -731,10 +731,11 @@ class AdaptiveManagementSplit(QSplitter):
             overview = True
         if (self.orientation() != Qt.Orientation.Horizontal or self.window().width() <= 1000
                 or not overview or target is None):
+            host.setMinimumHeight(0)
             host.setMaximumHeight(16777215)
             layout.setAlignment(host, Qt.AlignmentFlag(0))
             return
-        host.setMaximumHeight(max(320, min(target, shell.height())))
+        host.setFixedHeight(max(320, min(target, self.height())))
         layout.setAlignment(host, Qt.AlignmentFlag.AlignTop)
         host.updateGeometry()
 
@@ -746,8 +747,7 @@ class AdaptiveManagementSplit(QSplitter):
             return
         compact = self.window().width() <= 1000
         self.setHandleWidth(12 if compact else 18)
-        required = sum(max(w.minimumWidth(), w.minimumSizeHint().width())
-                       for w in (primary, inspector)) + self.handleWidth()
+        required = sum(w.minimumWidth() for w in (primary, inspector)) + self.handleWidth()
         wide = self.width() >= max(650, required)
         orientation = Qt.Orientation.Horizontal if wide else Qt.Orientation.Vertical
         if self.orientation() != orientation:

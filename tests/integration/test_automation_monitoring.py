@@ -331,7 +331,7 @@ class AutomationMonitoringIntegrationTests(unittest.TestCase):
                 for pg in (tasks_page, gateway_page, logs_page, settings_page):
                     pg.retranslate()
                 self.assertEqual(tasks_page.collection_tabs.tabText(0), "Task Queue")
-                self.assertEqual(gateway_page.detail_tabs.tabText(0), "Discovered Tools & Input Schemas")
+                self.assertEqual(gateway_page.detail_tabs.tabText(0), "Tools")
                 self.assertEqual(logs_page.tabs.tabText(1), "Audit")
                 self.assertEqual(settings_page.backup_create_btn.text(), "Create Backup (ZIP)")
                 i18n.set_language(LANG_RU)

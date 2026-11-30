@@ -63,9 +63,9 @@ class UnifiedHomeTests(unittest.TestCase):
             NAV_TITLES,
             (
                 "Главная",
-                "Подключения",
+                "Подключение",
                 "AI-клиенты",
-                "Gateway",
+                "MCP Gateway",
                 "Задачи",
                 "Workspaces",
                 "Расширения",

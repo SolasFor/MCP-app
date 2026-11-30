@@ -1,10 +1,21 @@
-# MCP App
+<p align="center">
+  <img width="128" src=".github/assets/logo.png" alt="MCP App logo">
+</p>
+<h1 align="center">MCP App</h1>
+<p align="center">
+  <strong>MCP App — локальный MCP-сервер, менеджер подключений и шлюз инструментов для Windows 10/11.</strong> Управляйте доступом AI-клиентов к компьютеру, проектам, задачам, удалённым устройствам и другим MCP-серверам из одного приложения PyQt6. Приложение работает в системном трее, поддерживает русский и английский языки, тёмную, светлую и системную темы.
+</p>
 
-[![Последний релиз](https://img.shields.io/github/v/release/SolasFor/MCP-app)](https://github.com/SolasFor/MCP-app/releases/latest) [![GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue)](LICENSE)
+<p align="center">
+  <a href="https://github.com/SolasFor/MCP-app/releases/latest"><img alt="Последний релиз" src="https://img.shields.io/github/v/release/SolasFor/MCP-app"></a>
+  <a href="LICENSE"><img alt="GPL-3.0-only" src="https://img.shields.io/badge/license-GPL--3.0--only-blue"></a>
+</p>
 
-**MCP App — локальный MCP-сервер, менеджер подключений и шлюз инструментов для Windows 10/11.** Управляйте доступом AI-клиентов к компьютеру, проектам, задачам, удалённым устройствам и другим MCP-серверам из одного приложения PyQt6. Приложение работает в системном трее, поддерживает русский и английский языки, тёмную, светлую и системную темы.
-
-[Скачать последнюю опубликованную версию](https://github.com/SolasFor/MCP-app/releases/latest) · [Журнал изменений](CHANGELOG.md) · [Документация по инструментам](docs/tool-reference.md)
+<p align="center">
+  <a href="https://github.com/SolasFor/MCP-app/releases/latest">Скачать</a>
+  · <a href="CHANGELOG.md">Журнал изменений</a>
+  · <a href="docs/tool-reference.md">Документация</a>
+</p>
 
 > Эта документация описывает v1.2.0. До публикации релиза бинарные пакеты последней стабильной версии доступны по ссылке выше. Статус релизной проверки: [v1.2.0 compliance](docs/releases/v1.2.0-compliance.md).
 

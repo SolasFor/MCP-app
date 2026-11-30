@@ -44,6 +44,7 @@ class PageScaffold(QWidget):
         canvas = QWidget()
         canvas.setObjectName("Canvas")
         row = QHBoxLayout(canvas)
+        self.canvas_layout = row
         row.setContentsMargins(20, 0, 20, 0)
         row.addStretch(1)
         row.addWidget(column, 100)

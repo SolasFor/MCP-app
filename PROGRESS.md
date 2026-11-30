@@ -1122,3 +1122,6 @@ Full unit regression found one obsolete diagnostics UI export test (331 run, 1 e
 
 ### N07A merged / N07B design foundation
 PR #45 final head 56464c9: CI 4/4 SUCCESS, unit 330 PASS / 1 SKIP, integration 146 PASS / 1 SKIP. Merged with owner approval at 6bb18da; main synchronized. N07B groups sidebar visually without changing numeric page IDs/shortcuts, automatically compacts at <=900 px without persisting preference, and adapts common management split at wide/narrow sizes. Real offscreen Qt verified 1366x768 and 800x540 for tasks, gateway, devices, workspaces, extensions; 27 prior targeted tests and 5 N06B/N07B checks PASS; Ruff/mypy PASS. Review and CI pending. N08/release not started.
+
+### N07B merged / N07C system UI
+PR #46 merged 730c274 after CI 4/4 and owner approval. Existing Croli review still running; owner instructed to continue without Croli. N07C: seven settings categories with responsive selector, connection/recovery and provider/history columns, home quick links, redacted log line detail. Initial grouped GUI process crashed without a report; isolated final targeted suite 62/62 PASS, Ruff/mypy PASS. Qt screenshots and full CI pending. No N08 or release.

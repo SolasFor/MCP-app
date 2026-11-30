@@ -5,7 +5,7 @@ from PyQt6.QtCore import QSize, Qt, pyqtSignal
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from app.ui import icons, theme
-from app.ui.components.cards import Card, CopyField, Divider, ErrorBanner
+from app.ui.components.cards import Card, CopyField, Divider, ErrorBanner, FlowLayout
 from app.ui.i18n import tr
 from app.ui.pages.base import PageScaffold
 from app.ui.widgets import StatusDot, StatusRow
@@ -141,6 +141,18 @@ class HomePage(PageScaffold):
         footer_row.addWidget(self.emergency_btn, 0, Qt.AlignmentFlag.AlignRight)
         self.content.addLayout(footer_row)
 
+        self.content.addWidget(Divider())
+        self.quick_links_title = QLabel()
+        self.quick_links_title.setObjectName("SectionTitle")
+        self.content.addWidget(self.quick_links_title)
+        self.quick_links: dict[str, QPushButton] = {}
+        links = FlowLayout(spacing=8)
+        for page in ("clients", "devices", "gateway", "tasks", "logs"):
+            button = _button("", "ManagementAction")
+            button.clicked.connect(lambda _checked=False, target=page: self.open_page_requested.emit(target))
+            self.quick_links[page] = button
+            links.addWidget(button)
+        self.content.addLayout(links)
         self.content.addStretch(1)
         self.retranslate()
         self.apply_theme()
@@ -171,6 +183,9 @@ class HomePage(PageScaffold):
 
     def retranslate(self) -> None:
         self.set_header(tr("home.title"), tr("home.lead"))
+        self.quick_links_title.setText(tr("home.quick_links"))
+        for page, button in self.quick_links.items():
+            button.setText(tr(f"nav.{page}"))
         self.url_section_lbl.setText(tr("home.url.section"))
         self.copy_field.set_button_text(tr("common.copy"))
         self.copy_field.set_placeholder(tr("home.url.placeholder_quick"))

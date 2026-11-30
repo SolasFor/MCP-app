@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QHBoxLayout,
     QLineEdit,
+    QPlainTextEdit,
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
@@ -161,10 +162,38 @@ class LogViewerWidget(QWidget):
         self.log_view.counts_changed.connect(self._update_count)
         root.addWidget(self.log_view, 1)
 
+        self.detail_title = QLabel()
+        self.detail_title.setObjectName("SectionTitle")
+        self.detail_copy = QPushButton()
+        self.detail_copy.setObjectName("LogAction")
+        self.detail_copy.clicked.connect(
+            lambda: self.copy_requested.emit(self.detail_text.toPlainText(), self.detail_copy)
+        )
+        detail_header = QHBoxLayout()
+        detail_header.addWidget(self.detail_title)
+        detail_header.addStretch(1)
+        detail_header.addWidget(self.detail_copy)
+        root.addLayout(detail_header)
+        self.detail_text = QPlainTextEdit()
+        self.detail_text.setReadOnly(True)
+        self.detail_text.setUndoRedoEnabled(False)
+        self.detail_text.setFixedHeight(66)
+        self.detail_text.setObjectName("Log")
+        root.addWidget(self.detail_text)
+        self.log_view.cursorPositionChanged.connect(self._sync_selected_line)
+        self.log_view.textChanged.connect(self._sync_selected_line)
+        self._sync_selected_line()
+
         self._page_loaded.connect(self._apply_loaded_page)
         self.retranslate()
         self._update_count(0, 0)
         self.apply_theme()
+
+    def _sync_selected_line(self) -> None:
+        line = self.log_view.textCursor().block().text()
+        if self.detail_text.toPlainText() != line:
+            self.detail_text.setPlainText(line)
+        self.detail_copy.setEnabled(bool(line))
 
     def log_view_auto_scroll(self, enabled: bool) -> None:
         self.log_view.set_auto_scroll(enabled)
@@ -242,6 +271,9 @@ class LogViewerWidget(QWidget):
         self.log_view.clear_log()
 
     def retranslate(self) -> None:
+        self.detail_title.setText(tr("logs.selected_event"))
+        self.detail_copy.setText(tr("common.copy"))
+        self.detail_text.setPlaceholderText(tr("logs.select_event"))
         self.search_label.setText(tr("logs.filter.search"))
         self.source_label.setText(tr("logs.filter.source"))
         self.level_label.setText(tr("logs.filter.level"))

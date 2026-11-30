@@ -153,6 +153,7 @@ class NavButton(QPushButton):
         self.setText("" if collapsed else self._full_text)
         self._tag.setVisible(bool(self._tag_text) and not collapsed)
         repolish(self)
+        self.setFixedHeight(34)
         self._place_decorations()
 
     def set_badge(self, count: int) -> None:
@@ -170,6 +171,7 @@ class NavButton(QPushButton):
             self.setStyleSheet("QPushButton#Nav { padding-right: 54px; }")
         else:
             self.setStyleSheet("")
+        self.setFixedHeight(34)
 
     def showEvent(self, event) -> None:  # noqa: ANN001
         super().showEvent(event)

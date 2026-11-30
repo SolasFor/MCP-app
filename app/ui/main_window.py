@@ -185,7 +185,9 @@ class MainWindow(QMainWindow):
         footer_row.setContentsMargins(12, 0, 12, 0)
         footer_row.addWidget(QLabel("MCP App"))
         footer_row.addStretch(1)
-        footer_row.addWidget(QLabel("RU / EN · Dark / Light / System"))
+        self._footer_configuration = QLabel()
+        self._footer_configuration.setObjectName("FooterConfiguration")
+        footer_row.addWidget(self._footer_configuration)
         window_layout.addWidget(self._reference_footer)
 
         self._stack = QStackedWidget()
@@ -638,6 +640,12 @@ class MainWindow(QMainWindow):
             self._theme_combo.setCurrentIndex(target_idx)
         self._theme_combo.setToolTip(tr("topbar.theme.tooltip"))
         self._theme_combo.blockSignals(False)
+        language = i18n.language.upper()
+        selected = tr(f"settings.theme.{mode}")
+        if mode == theme.THEME_SYSTEM:
+            selected += " (" + tr(f"settings.theme.{theme.manager().resolved}") + ")"
+        self._footer_configuration.setText(f"{language} · {selected}")
+        self._footer_configuration.setToolTip(tr("footer.configuration"))
 
     def set_language(self, lang: str) -> None:
         chosen = i18n.set_language(lang)
@@ -785,8 +793,16 @@ class MainWindow(QMainWindow):
         else:
             self.home_page.oauth_row.set_state(tr("home.oauth.stopped"), theme.IDLE)
 
-        local_addr = f"MCP {s.local_host()}:{s.server_port}"
-        self.home_page.server_row.set_detail(f"{s.local_host()}:{s.server_port}")
+        ident = m.connection_identity
+        if ident.public_url:
+            display_endpoint = ident.public_url
+        elif pid == PROVIDER_LOCAL:
+            display_endpoint = ident.local_url
+        elif pid == PROVIDER_NONE:
+            display_endpoint = tr("conn.provider.none")
+        else:
+            display_endpoint = tr("home.url.placeholder_quick" if quick else "home.url.placeholder_named") if pid in (PROVIDER_CF_QUICK, PROVIDER_CF_NAMED) else tr("conn.reference.waiting_endpoint")
+        self.home_page.server_row.set_detail(ident.local_url)
         host = urlsplit(m.public_url).hostname if m.public_url else ""
         if pid in (PROVIDER_LOCAL, PROVIDER_NONE):
             detail = (
@@ -811,7 +827,7 @@ class MainWindow(QMainWindow):
             title=hero_title,
             dot_color=dot_color,
             pending=overall_state.value in theme.PENDING,
-            local_addr=local_addr,
+            local_addr=display_endpoint,
             tunnel_line=tunnel_line,
             running=m.is_active,
         )
@@ -823,8 +839,10 @@ class MainWindow(QMainWindow):
         m, s = self.manager, self.settings
         pid = m.active_provider
         self.connections_page.refresh_providers(active_provider=pid)
-        self.connections_page.refresh_recovery(m.recovery_snapshot)
-        self.home_page.set_recovery_snapshot(m.recovery_snapshot)
+        snapshot = dict(m.recovery_snapshot)
+        snapshot["local_url"] = m.connection_identity.local_url
+        self.connections_page.refresh_recovery(snapshot)
+        self.home_page.set_recovery_snapshot(snapshot)
         self.settings_page.auto_restart.blockSignals(True)
         self.settings_page.auto_restart.setChecked(s.auto_restart)
         self.settings_page.auto_restart.blockSignals(False)
@@ -1357,7 +1375,8 @@ class MainWindow(QMainWindow):
     # ================================================================== utilities & window geometry
     def _handle_copy_request(self, kind: str, button: object) -> None:
         if kind == "url":
-            text = self.manager.public_url or self.home_page.copy_field.full_text()
+            ident = self.manager.connection_identity
+            text = ident.public_url or (ident.local_url if ident.provider_id == PROVIDER_LOCAL else "")
         else:
             text = self.manager.token
         if isinstance(button, QPushButton):

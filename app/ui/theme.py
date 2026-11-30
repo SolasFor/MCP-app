@@ -305,7 +305,7 @@ QPushButton#Nav:checked {
 }
 QPushButton#Nav[collapsed="true"] {
     padding: 0;
-    min-height: 0;
+    min-height: 34px;
     text-align: center;
 }
 QFrame#SidebarFooter {

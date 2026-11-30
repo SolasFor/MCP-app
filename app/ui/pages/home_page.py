@@ -69,16 +69,19 @@ class HomePage(PageScaffold):
         left_col.addLayout(status_line)
 
         self.local_addr_lbl = QLabel()
+        self.local_addr_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.local_addr_lbl.setWordWrap(True)
+        self.local_addr_lbl.setMinimumWidth(0)
         self.local_addr_lbl.setObjectName("ServiceDetail")
         self.local_addr_lbl.setContentsMargins(0, 0, 0, 0)
         address_line = QHBoxLayout()
         address_line.setSpacing(8)
-        address_line.addWidget(self.local_addr_lbl)
+        address_line.addWidget(self.local_addr_lbl, 1)
 
         self.tunnel_status_lbl = QLabel()
         self.tunnel_status_lbl.setObjectName("Hint")
         self.tunnel_status_lbl.setContentsMargins(0, 0, 0, 0)
-        address_line.addWidget(self.tunnel_status_lbl, 1)
+        address_line.addWidget(self.tunnel_status_lbl)
         left_col.addLayout(address_line)
 
         hero_row.addLayout(left_col, 1)
@@ -305,6 +308,7 @@ class HomePage(PageScaffold):
         self._refresh_hero_icon()
         self.status_title_lbl.setText(title)
         self.local_addr_lbl.setText(local_addr)
+        self.local_addr_lbl.setToolTip(local_addr)
         self.tunnel_status_lbl.setText(tunnel_line)
         self._refresh_toggle_icon()
 

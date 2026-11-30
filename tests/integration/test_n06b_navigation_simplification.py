@@ -522,6 +522,62 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         self.assertEqual(matrix.rowCount(), 0)
         self.assertFalse(security.reference_client_btn.isEnabled())
 
+    def test_compact_nav_footer_and_current_endpoint(self) -> None:
+        from PyQt6.QtCore import QPoint
+        from app.config import PROVIDER_CF_QUICK, PROVIDER_CF_NAMED, PROVIDER_NGROK, PROVIDER_NONE
+        from app.ui.i18n import tr
+
+        w = self.window
+        w.resize(800, 540)
+        w.show()
+        w.show_page("clients")
+        self.app.processEvents()
+        for lang in (LANG_RU, LANG_EN):
+            w.set_language(lang)
+            for mode in theme.THEME_MODES:
+                w.set_theme_mode(mode)
+                self.app.processEvents()
+                expected = lang.upper() + " · " + tr(f"settings.theme.{mode}")
+                if mode == theme.THEME_SYSTEM:
+                    expected += " (" + tr(f"settings.theme.{theme.manager().resolved}") + ")"
+                self.assertEqual(w._footer_configuration.text(), expected)
+                buttons = [w.sidebar.button(pid) for pid in w.sidebar._order]
+                self.assertEqual([b.height() for b in buttons], [34] * 11)
+                ys = [b.mapTo(w, QPoint()).y() for b in buttons]
+                self.assertEqual([b - a for a, b in zip(ys[:-1], ys[1:], strict=True)], [36] * 10)
+        w.resize(1366, 768)
+        self.app.processEvents()
+        self.assertEqual(w.sidebar.width(), 184)
+        self.settings.active_provider = PROVIDER_CF_QUICK
+        self.settings.server_port = 8765
+        self.manager._quick_url = "https://reference-a.trycloudflare.com/mcp"
+        self.manager.public_url_changed.emit(self.manager.public_url)
+        self.assertEqual(w.home_page.local_addr_lbl.text(), self.manager.public_url)
+        self.assertEqual(w.connections_page.endpoint.text(), self.manager.public_url)
+        self.assertEqual(w.home_page.copy_field.full_text(), self.manager.public_url)
+        self.assertIn(":8765/mcp", w.connections_page.connection_fields["local"][1].text())
+        self.manager._quick_url = "https://reference-b.trycloudflare.com/mcp"
+        self.manager.public_url_changed.emit(self.manager.public_url)
+        self.assertIn("reference-b", w.home_page.local_addr_lbl.text())
+        self.manager._quick_url = ""
+        self.manager.public_url_changed.emit("")
+        self.assertEqual(w.connections_page.endpoint.text(), "")
+        self.assertFalse(w.connections_page.copy_endpoint.isEnabled())
+        self.assertEqual(w.home_page.copy_field.full_text(), "")
+        self.assertNotIn("127.0.0.1", w.home_page.local_addr_lbl.text())
+        self.settings.active_provider = PROVIDER_CF_NAMED
+        self.settings.public_url = "https://mcp.example.com/mcp"
+        w._refresh_mode()
+        self.assertEqual(w.home_page.local_addr_lbl.text(), self.settings.public_url)
+        self.settings.active_provider = PROVIDER_NGROK
+        self.manager._runtime_provider_url = "https://example.ngrok.app/mcp"
+        w._refresh_mode()
+        self.assertEqual(w.home_page.local_addr_lbl.text(), self.manager.public_url)
+        self.settings.active_provider = PROVIDER_NONE
+        w._refresh_mode()
+        self.assertEqual(w.home_page.local_addr_lbl.text(), tr("conn.provider.none"))
+        self.assertEqual(w.connections_page.endpoint.text(), "")
+
     def test_themes_i18n_responsive_sizes_and_no_nested_cards(self) -> None:
         self.window.show()
         for width, height in ((800, 540), (1366, 768)):

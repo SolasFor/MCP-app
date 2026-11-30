@@ -23,6 +23,7 @@ from app.config import (
     PROVIDER_CF_NAMED,
     PROVIDER_CF_QUICK,
     PROVIDER_NGROK,
+    PROVIDER_LOCAL,
     PROVIDER_TAILSCALE,
 )
 from app.ui import icons, theme
@@ -426,11 +427,12 @@ class ConnectionsPage(PageScaffold):
         names = dict(_PROVIDER_SPEC)
         provider_name = tr(f"conn.provider.{names[provider]}") if provider in names else tr("conn.provider.none")
         self.active_title.set_texts(tr("conn.reference.active"))
-        self.endpoint_label.setText(tr("conn.reference.endpoint"))
+        self.endpoint_label.setText(tr("conn.reference.local_endpoint" if provider == PROVIDER_LOCAL else "conn.reference.endpoint"))
         self.connection_state.setText(tr(f"conn.recovery.state.{state}"))
         self.connection_state.set_variant("ok" if state == "healthy" else "err" if state in ("blocked", "exhausted")
                                           else "neutral" if state == "stopped" else "warn")
-        url = snapshot.get("url", "")
+        url = snapshot.get("url", "") or (snapshot.get("local_url", "") if provider == PROVIDER_LOCAL else "")
+        self.endpoint.setPlaceholderText(tr("conn.reference.waiting_endpoint"))
         self.endpoint.setText(url)
         self.endpoint.setToolTip(url)
         self.copy_endpoint.setEnabled(bool(url))
@@ -464,7 +466,9 @@ class ConnectionsPage(PageScaffold):
             if result == "stale":
                 return tr("conn.recovery.stale")
             return tr(f"conn.recovery.reason.{result}") if result else unknown
-        values = {"local": observed("local"), "tunnel": provider_name, "public": observed("public"),
+        local_url = str(snapshot.get("local_url") or "")
+        local_detail = observed("local") + (" · " + local_url if local_url else "")
+        values = {"local": local_detail, "tunnel": provider_name, "public": observed("public"),
                   "auth": observed("auth"), "latency": f"{latency:.0f} ms / {uptime:.0f} s" if latency is not None and uptime is not None else unknown}
         for field, (key, val) in self.connection_fields.items():
             key.setText(tr(f"conn.reference.{field}"))

@@ -345,8 +345,7 @@ class LogViewerWidget(QWidget):
             lambda: self.copy_requested.emit(self.detail_text.toPlainText(), self.detail_copy)
         )
         detail_header = QHBoxLayout()
-        detail_header.addWidget(self.detail_title)
-        detail_header.addStretch(1)
+        detail_header.addWidget(self.detail_title, 1)
         detail_header.addWidget(self.detail_copy)
         detail_panel = QFrame()
         detail_panel.setObjectName("ReferenceInspector")
@@ -498,7 +497,13 @@ class LogViewerWidget(QWidget):
     def _sync_selected_line(self) -> None:
         if hasattr(self, "text_mode") and not self.text_mode.isChecked():
             return
-        line = self.log_view.textCursor().block().text()
+        cursor = self.log_view.textCursor()
+        block = cursor.block().text()
+        offset = cursor.positionInBlock()
+        # LogView batches HTML using line separators in a single QTextBlock.
+        start = max(block.rfind(chr(0x2028), 0, offset), block.rfind(chr(10), 0, offset)) + 1
+        ends = [pos for sep in (chr(0x2028), chr(10)) if (pos := block.find(sep, offset)) >= 0]
+        line = block[start:min(ends) if ends else len(block)]
         if self.detail_text.toPlainText() != line:
             self.detail_text.setPlainText(line)
         self.detail_copy.setEnabled(bool(line))

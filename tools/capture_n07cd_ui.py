@@ -129,8 +129,8 @@ def populate_view(fixture: N06BNavigationSimplificationTests, page_id: str) -> N
         view.flush_now()
         viewer = w.logs_page.viewer
         viewer.text_mode.setChecked(True)
-        cursor = view.textCursor()
-        cursor.setPosition(view.document().findBlockByNumber(3).position())
+        cursor = view.document().find("Request timeout")
+        cursor.clearSelection()
         view.setTextCursor(cursor)
         viewer.event_table.selectRow(3)
     elif page_id == "settings":

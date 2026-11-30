@@ -240,7 +240,7 @@ class ManagementTabs(QTabWidget):
         self._translation_keys: list[str] = []
         self._section_headers: list[tuple[SectionHeader | None, bool]] = []
         self.setUsesScrollButtons(False)
-        self.setElideMode(Qt.TextElideMode.ElideRight)
+        self.setElideMode(Qt.TextElideMode.ElideNone)
         self.tabBar().setExpanding(False)
         self.tabBar().setDocumentMode(True)
         self.tabBar().setDrawBase(False)
@@ -483,8 +483,10 @@ class SelectionSummary(QWidget):
         self.field_layout.addWidget(self.overview_extra)
         self.overview_extra.hide()
         self._overview_spec: tuple[str, str, str, Callable[[], str] | None] | None = None
-        self.action_row = FlowLayout(spacing=8)
-        self.field_layout.addLayout(self.action_row)
+        self.action_host = QWidget()
+        self.action_row = FlowLayout(self.action_host, spacing=8)
+        self.field_layout.addWidget(self.action_host)
+        self.action_host.hide()
         self.action_buttons: dict[str, QPushButton] = {}
         self.row_delegate = ReferenceRowDelegate(table, title_column, fields)
         for column in compact_columns:
@@ -574,6 +576,7 @@ class SelectionSummary(QWidget):
 
     def _refresh_actions(self, row: int) -> None:
         specs = {s.key: s for s in self.table.row_menu_specs(row)} if row >= 0 else {}
+        self.action_host.setVisible(any(key in specs for key in self.action_buttons))
         for key, button in self.action_buttons.items():
             spec = specs.get(key)
             button.setVisible(spec is not None)
@@ -707,6 +710,11 @@ def selection_inspector(summary: SelectionSummary, detail: QWidget, *,
     if actions:
         summary.set_actions(actions)
     if isinstance(detail, ManagementTabs) and overview_index is not None:
+        pane = QWidget()
+        pane.setObjectName("ReferenceOverview")
+        pane_layout = QVBoxLayout(pane)
+        pane_layout.setContentsMargins(0, 0, 0, 0)
+        pane_layout.setSpacing(8)
         overview = QScrollArea()
         overview.setObjectName("ReferenceOverview")
         overview.setWidgetResizable(True)
@@ -718,7 +726,11 @@ def selection_inspector(summary: SelectionSummary, detail: QWidget, *,
         content_layout.addWidget(summary.field_panel)
         content_layout.addStretch(1)
         overview.setWidget(content)
-        detail.insert_section(overview_index, overview, "management.reference.overview")
+        pane_layout.addWidget(overview, 1)
+        # Keep actions reachable even when the overview needs vertical scrolling.
+        summary.field_layout.removeWidget(summary.action_host)
+        pane_layout.addWidget(summary.action_host)
+        detail.insert_section(overview_index, pane, "management.reference.overview")
         detail.setCurrentIndex(0)
     layout.addWidget(detail, 1)
     return host
@@ -764,7 +776,7 @@ class AdaptiveManagementSplit(QSplitter):
             return
         current = tabs.currentWidget()
         page = str(summary.table.property("referenceIcon") or "")
-        overview = isinstance(current, QScrollArea) and current.objectName() == "ReferenceOverview"
+        overview = current is not None and current.objectName() == "ReferenceOverview"
         # Original desktop reference panel heights, with native overflow handled by
         # the existing scroll area. Larger detail tabs retain the full available height.
         target = {"clients": 495, "devices": 495, "extensions": 495, "workspaces": 559, "tasks": 581}.get(page)

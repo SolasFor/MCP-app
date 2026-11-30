@@ -167,9 +167,9 @@ class Sidebar(QFrame):
         self._collapsed = collapsed
         self.setFixedWidth(self.COLLAPSED_WIDTH if collapsed else self.EXPANDED_WIDTH)
         self.layout().setContentsMargins(*( (5, 8, 5, 8) if collapsed else (9, 12, 9, 8)))
-        self._brand_layout.setContentsMargins(*( (0, 3, 0, 9) if collapsed else (7, 7, 2, 13)))
+        self._brand_layout.setContentsMargins(*( (0, 0, 0, 2) if collapsed else (7, 7, 2, 13)))
         self._brand_layout.setAlignment(self._collapse_btn, Qt.AlignmentFlag.AlignCenter if collapsed else Qt.AlignmentFlag.AlignVCenter)
-        self._collapse_btn.setFixedWidth(34 if collapsed else 26)
+        self._collapse_btn.setFixedSize(self.COLLAPSED_WIDTH - 11 if collapsed else 26, 34 if collapsed else 24)
         self._brand_layout.setStretch(2, 0 if collapsed else 1)
         self._nav_layout.setContentsMargins(0, 2, 0, 0 if collapsed else 2)
         self._chip.layout().setContentsMargins(*( (0, 9, 0, 0) if collapsed else (7, 12, 4, 2)))

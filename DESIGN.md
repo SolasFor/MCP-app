@@ -138,3 +138,6 @@ Original `docs/design-reference` is immutable. The 19 SVG paths are verified aga
 
 ### Inspector and journal follow-up
 Management tabs use full readable short labels, no scroll arrows; complete labels remain accessible as tooltips. Overview actions are pinned below the scrollable content. Extension tools and permissions use existing manifest/stored grants; UI/status and logs remain available. Terminal journal is the default at the owner-requested compact layout; event table is an alternative with the same data and separate audit. Provider rows are clickable exclusive choices with the original confirmation handler; not independent toggles. The original reference files are unchanged.
+
+### Owner refinement: terminal-only journal and confirmations
+Supersedes the earlier alternate-table journal: terminal only, no duplicate inspector. Audit remains a separate read-only view. The duplicate Home URL panel is hidden; Connections remains authoritative. Compact sidebar toggle uses the same footprint as navigation items. Extension summary is compact; full trust and sandbox notes remain in Permissions. Shared confirmation dialogs use existing theme tokens and a safe default; irreversible operations and security boundary changes retain explicit consent. Non-actionable information uses toasts when possible.

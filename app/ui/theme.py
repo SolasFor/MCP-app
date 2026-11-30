@@ -357,6 +357,12 @@ QLabel#ReferenceInspectorTitle { font-size: 16px; font-weight: 600; color: $TEXT
 QLabel#ReferenceValue { font-size: 12.5px; color: $TEXT; }
 QWidget#ReferenceKV { border-bottom: 1px solid $HAIRLINE; }
 QFrame#ReferenceInspector QTabWidget::pane { padding-top: 8px; }
+QDialog#ReferenceConfirmation { background: $SURFACE; }
+QLabel#ReferenceDialogIcon { background: $ACTIVE; border-radius: 8px; }
+QLabel#ReferenceDialogHeadline { font-size: 16px; font-weight: 600; color: $TEXT_STRONG; }
+QLabel#ReferenceDialogMessage { font-size: 13px; color: $TEXT; }
+QLabel#ReferenceCompactHeading { font-size: 12px; font-weight: 600; color: $TEXT_STRONG; border-top: 1px solid $HAIRLINE; padding-top: 4px; }
+QLabel#ReferenceCompactCallout { font-size: 11px; color: $TEXT_MUTED; border: 1px solid $BORDER; border-left: 3px solid $WARN; border-radius: 5px; padding: 5px 8px; }
 QLabel#ReferenceDetailHeading { font-size: 13px; font-weight: 600; color: $TEXT_STRONG; border-top: 1px solid $HAIRLINE; padding-top: 15px; }
 QLabel#ReferenceToolName { font-family: Consolas; font-size: 12px; color: $TEXT_MUTED; }
 QLabel#ReferenceDetailText { font-size: 11.5px; color: $TEXT_MUTED; }

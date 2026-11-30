@@ -65,7 +65,8 @@ class SilentMessageBox(SilentDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.setMinimumWidth(400)
+        self.setObjectName("ReferenceConfirmation")
+        self.setMinimumWidth(380)
         self.setMaximumWidth(560)
         self.setModal(True)
         self._clicked_button: StandardButton = StandardButton.NoButton
@@ -73,11 +74,11 @@ class SilentMessageBox(SilentDialog):
         self._custom_buttons: list[QPushButton] = []
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 16)
-        root.setSpacing(10)
+        root.setContentsMargins(20, 20, 20, 16)
+        root.setSpacing(16)
 
         body = QHBoxLayout()
-        body.setSpacing(10)
+        body.setSpacing(12)
         body.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         icon_name, icon_color = {
@@ -89,20 +90,24 @@ class SilentMessageBox(SilentDialog):
 
         icon_lbl = QLabel()
         icon_lbl.setPixmap(icons.vector_icon(icon_name, icon_color, 22).pixmap(22, 22))
-        icon_lbl.setFixedSize(26, 26)
-        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
+        icon_lbl.setObjectName("ReferenceDialogIcon")
+        icon_lbl.setFixedSize(36, 36)
+        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         body.addWidget(icon_lbl)
 
         text_col = QVBoxLayout()
         text_col.setSpacing(6)
         self.message_label = QLabel(text)
-        self.message_label.setObjectName("SectionTitle" if informative_text else "")
+        self.message_label.setObjectName("ReferenceDialogHeadline" if informative_text else "ReferenceDialogMessage")
+        self.message_label.setTextFormat(Qt.TextFormat.PlainText)
         self.message_label.setWordWrap(True)
         self.message_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         text_col.addWidget(self.message_label)
 
         if informative_text:
             self.info_label = QLabel(informative_text)
+            self.info_label.setObjectName("ReferenceDialogMessage")
+            self.info_label.setTextFormat(Qt.TextFormat.PlainText)
             self.info_label.setWordWrap(True)
             self.info_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             text_col.addWidget(self.info_label)
@@ -119,17 +124,19 @@ class SilentMessageBox(SilentDialog):
             details.setMaximumHeight(160)
             root.addWidget(details)
 
+        from app.ui.components.cards import Divider
+        root.addWidget(Divider())
         self._btn_row = QHBoxLayout()
         self._btn_row.setSpacing(8)
         self._btn_row.addStretch(1)
 
-        for std_btn, label in _button_specs():
+        for std_btn, label in sorted(_button_specs(), key=lambda spec: spec[0] in (StandardButton.Yes, StandardButton.Ok)):
             if buttons & std_btn:
                 btn = QPushButton(label)
-                if std_btn in (StandardButton.Yes, StandardButton.Ok) and kind != "warning":
-                    btn.setObjectName("Accent")
-                elif std_btn == StandardButton.Yes and kind == "warning":
-                    btn.setObjectName("Danger")
+                btn.setObjectName("Danger" if std_btn == StandardButton.Yes and kind in ("warning", "critical") else "ManagementPrimary" if std_btn in (StandardButton.Yes, StandardButton.Ok) else "ManagementAction")
+                btn.setMinimumHeight(34)
+                btn.setMinimumWidth(84)
+                btn.setAutoDefault(False)
                 btn.clicked.connect(lambda _c=False, b=std_btn: self._finish_with(b))
                 self._buttons_map[std_btn] = btn
                 self._btn_row.addWidget(btn)
@@ -313,9 +320,13 @@ class SilentMessageBox(SilentDialog):
         )
         accepted = {"ok": False}
         accept_btn = QPushButton(eff_accept)
-        accept_btn.setObjectName("Accent")
+        accept_btn.setObjectName("ManagementPrimary")
         cancel_btn = QPushButton(eff_cancel)
-        cancel_btn.setDefault(True)
+        cancel_btn.setObjectName("ManagementAction")
+        for button in (cancel_btn, accept_btn):
+            button.setMinimumHeight(34)
+            button.setMinimumWidth(84)
+            button.setAutoDefault(False)
 
         def on_accept() -> None:
             accepted["ok"] = True
@@ -323,7 +334,9 @@ class SilentMessageBox(SilentDialog):
 
         accept_btn.clicked.connect(on_accept)
         cancel_btn.clicked.connect(dlg.reject)
-        dlg._btn_row.addWidget(accept_btn)
         dlg._btn_row.addWidget(cancel_btn)
+        dlg._btn_row.addWidget(accept_btn)
+        cancel_btn.setDefault(True)
+        cancel_btn.setFocus()
         dlg.exec()
         return accepted["ok"]

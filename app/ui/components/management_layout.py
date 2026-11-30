@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
     QSplitter,
     QSizePolicy,
     QTabWidget,
+    QTabBar,
     QStyledItemDelegate,
     QStyle,
     QStyleOptionViewItem,
@@ -232,6 +233,24 @@ def management_list(table: QWidget, empty: QWidget) -> ManagementPanel:
     return panel
 
 
+class AdaptiveTabBar(QTabBar):
+    """Use complete labels when they fit; proportionally compress only on overflow."""
+
+    def tabSizeHint(self, index: int) -> QSize:  # noqa: N802
+        hint = super().tabSizeHint(index)
+        parent = self.parentWidget()
+        if parent is None or self.count() < 2 or not 0 <= index < self.count():
+            return hint
+        widths = [super(AdaptiveTabBar, self).tabSizeHint(i).width() for i in range(self.count())]
+        available = max(1, parent.contentsRect().width() - 4)
+        if sum(widths) > available:
+            hint.setWidth(max(1, int(widths[index] * available / sum(widths))))
+        return hint
+
+    def minimumTabSizeHint(self, index: int) -> QSize:  # noqa: N802
+        return self.tabSizeHint(index)
+
+
 class ManagementTabs(QTabWidget):
     """Full-width inspectors; translated tabs avoid cramped side-by-side panes."""
 
@@ -239,11 +258,23 @@ class ManagementTabs(QTabWidget):
         super().__init__(parent)
         self._translation_keys: list[str] = []
         self._section_headers: list[tuple[SectionHeader | None, bool]] = []
+        self.setTabBar(AdaptiveTabBar(self))
         self.setUsesScrollButtons(False)
         self.setElideMode(Qt.TextElideMode.ElideNone)
         self.tabBar().setExpanding(False)
         self.tabBar().setDocumentMode(True)
         self.tabBar().setDrawBase(False)
+
+    def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        bar = self.tabBar()
+        # Font/DPI fallback on CI and user systems: Qt may need elision when even
+        # shortened labels exceed the available width. Keep every tab reachable.
+        needed = sum(bar.fontMetrics().horizontalAdvance(self.tabText(i)) + 26 for i in range(self.count()))
+        mode = Qt.TextElideMode.ElideRight if needed > self.width() else Qt.TextElideMode.ElideNone
+        if bar.elideMode() != mode:
+            bar.setElideMode(mode)
+        bar.updateGeometry()
 
     def insert_section(self, index: int, pane: QWidget, title_key: str, header: SectionHeader | None = None, *, controls: bool = False) -> None:
         self._translation_keys.insert(index, title_key)
@@ -722,7 +753,27 @@ def selection_inspector(summary: SelectionSummary, detail: QWidget, *,
         overview.setFrameShape(QFrame.Shape.NoFrame)
         content = QWidget()
         content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(0, 8, 0, 0)
+        compact_extension = summary.table.property("referenceIcon") == "extensions"
+        content_layout.setContentsMargins(0, 2 if compact_extension else 8, 0, 0)
+        if compact_extension:
+            for field, _key, _val in summary.value_rows:
+                field.setMinimumHeight(24)
+                if field.layout() is not None:
+                    field.layout().setContentsMargins(0, 2, 0, 2)
+            summary.extra_heading.setObjectName("ReferenceCompactHeading")
+            summary.extra_note.setObjectName("ReferenceCompactCallout")
+            extra_layout = summary.overview_extra.layout()
+            if extra_layout is not None:
+                extra_layout.setSpacing(2)
+                for index in (0, 3, 5):
+                    item = extra_layout.itemAt(index)
+                    spacer = item.spacerItem() if item is not None else None
+                    if spacer is not None:
+                        spacer.changeSize(0, 1)
+            summary.extra_heading.setMinimumHeight(21)
+            summary.extra_text.setMinimumHeight(17)
+            summary.extra_note.setMinimumHeight(26)
+            pane_layout.setSpacing(4)
         content_layout.addWidget(summary.field_panel)
         content_layout.addStretch(1)
         overview.setWidget(content)

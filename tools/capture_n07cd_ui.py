@@ -127,12 +127,6 @@ def populate_view(fixture: N06BNavigationSimplificationTests, page_id: str) -> N
         )):
             view.append_line(source, message, level=level, stamp=f"12:43:{i:02d}")
         view.flush_now()
-        viewer = w.logs_page.viewer
-        viewer.text_mode.setChecked(True)
-        cursor = view.document().find("Request timeout")
-        cursor.clearSelection()
-        view.setTextCursor(cursor)
-        viewer.event_table.selectRow(3)
     elif page_id == "settings":
         w.settings_page.show_category("general")
 
@@ -172,14 +166,6 @@ def main() -> None:
                         target = output / f"{index:02d}-{page_id}-{mode}-{size}.png"
                         assert image.save(str(target)), target
                         count += 1
-                        if page_id == "logs":
-                            viewer = window.logs_page.viewer
-                            viewer.text_mode.setChecked(False)
-                            viewer.event_table.selectRow(3)
-                            fixture.app.processEvents()
-                            target = output / f"{index:02d}-logs-table-{mode}-{size}.png"
-                            assert window.grab().save(str(target)), target
-                            viewer.text_mode.setChecked(True)
             assert count == 44
             print(f"CAPTURE PASS: {count} native Qt screenshots")
         finally:

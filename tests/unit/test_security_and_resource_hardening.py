@@ -155,6 +155,13 @@ class SecurityAndResourceHardeningTests(unittest.TestCase):
             assert yes_en is not None and no_en is not None
             self.assertEqual(yes_en.text(), "Yes")
             self.assertEqual(no_en.text(), "No")
+            self.assertTrue(no_en.isDefault())
+            self.assertFalse(yes_en.isDefault())
+            self.assertFalse(yes_en.autoDefault())
+            self.assertEqual(dlg_en.objectName(), "ReferenceConfirmation")
+            self.assertEqual(yes_en.minimumHeight(), 34)
+            dlg_en.reject()
+            self.assertEqual(dlg_en.result_button(), SilentMessageBox.StandardButton.No)
             dlg_en.close()
 
             i18n.set_language(LANG_RU)

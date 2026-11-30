@@ -821,7 +821,7 @@ class GatewayPage(PageScaffold):
         """Parse standard MCP JSON, require owner confirmation, and persist."""
         items = self.store.preview_standard_mcp_json(raw_json)
         if not items:
-            SilentMessageBox.information(self, tr("gateway.import.title"), tr("gateway.import.no_servers"))
+            self.status_message.emit(tr("gateway.import.no_servers"), "info")
             return []
         preview = GatewayImportPreviewDialog(items, parent=self)
         if preview.exec() != QDialog.DialogCode.Accepted or not preview.approve_chk.isChecked():

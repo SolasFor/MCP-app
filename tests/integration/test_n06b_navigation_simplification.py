@@ -344,8 +344,8 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         viewer.log_view.append_line("backend", "event fixture-secret", stamp="12:00:00")
         viewer.log_view._flush()
         viewer.log_view.moveCursor(viewer.log_view.textCursor().MoveOperation.End)
-        self.assertIn("[redacted]", viewer.detail_text.toPlainText())
-        self.assertNotIn("fixture-secret", viewer.detail_text.toPlainText())
+        self.assertIn("[redacted]", viewer.log_view.plain_text())
+        self.assertNotIn("fixture-secret", viewer.log_view.plain_text())
         w.set_language(LANG_RU)
 
     def test_n07d_summary_compact_columns_and_selection(self) -> None:
@@ -401,7 +401,7 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         self.assertTrue(ws.selection_summary.isVisible())
         self.assertEqual(ws.detail_tabs.currentIndex(), 0)
 
-    def test_reference_structured_logs_and_compact_list(self) -> None:
+    def test_reference_terminal_logs_and_compact_list(self) -> None:
         from PyQt6.QtCore import Qt
         from PyQt6.QtWidgets import QTableWidgetItem
         from app.ui.components.management_layout import SelectionSummary, ReferenceRowDelegate
@@ -417,22 +417,17 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         view.append_line("backend", "first canary-secret", level="INFO", stamp="12:00:00")
         view.append_line("oauth", "second message", level="ERROR", stamp="12:00:01")
         view.flush_now()
-        self.assertEqual(viewer.event_model.rowCount(), 2)
-        self.assertEqual(viewer.event_model.data(viewer.event_model.index(0, 3)), "first [REDACTED]")
-        self.assertEqual(viewer.event_model.data(viewer.event_model.index(1, 1)), "ERROR")
-        self.assertTrue(viewer.text_mode.isChecked())
-        cursor = viewer.log_view.document().find("first [REDACTED]")
-        cursor.clearSelection()
-        viewer.log_view.setTextCursor(cursor)
-        self.assertIn("first [REDACTED]", viewer.detail_text.toPlainText())
-        self.assertNotIn("second message", viewer.detail_text.toPlainText())
-        viewer.text_mode.setChecked(False)
-        viewer.event_table.selectRow(0)
-        self.assertIn("first [REDACTED]", viewer.detail_text.toPlainText())
+        self.assertEqual(len(view.visible_records()), 2)
+        self.assertEqual(view.visible_records()[0][3], "first [REDACTED]")
+        self.assertEqual(view.visible_records()[1][2], "ERROR")
+        self.assertFalse(hasattr(viewer, "event_table"))
+        self.assertFalse(hasattr(viewer, "detail_panel"))
+        self.assertFalse(hasattr(viewer, "text_mode"))
+        self.assertIn("first [REDACTED]", view.plain_text())
         viewer.search_edit.setText("second")
-        self.assertEqual(viewer.event_model.rowCount(), 1)
-        self.assertIn("second message", viewer.detail_text.toPlainText())
-        self.assertNotIn("canary-secret", viewer.detail_text.toPlainText())
+        self.assertEqual(len(view.visible_records()), 1)
+        self.assertIn("second message", view.plain_text())
+        self.assertNotIn("canary-secret", view.plain_text())
         import tempfile
         with tempfile.TemporaryDirectory(dir=self.root.parent) as export_dir:
             target = Path(export_dir) / "filtered.txt"
@@ -442,11 +437,8 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 viewer.export_redacted_to(self.root / "protected.txt")
             self.assertFalse((self.root / "protected.txt").exists())
-        viewer.text_mode.setChecked(True)
         self.assertFalse(view.isHidden())
-        self.assertTrue(viewer.event_table.isHidden())
-        viewer.text_mode.setChecked(False)
-        self.assertFalse(viewer.event_table.isHidden())
+        self.assertTrue(viewer.auto_scroll_check.isVisible())
 
         table = DataTable(["Name", "Status", "Details", ""])
         summary = SelectionSummary(table, 0, (1, 2), (0, 1, 3))
@@ -614,16 +606,24 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
                             self.assertTrue(tabs.tabToolTip(idx))
                 w.show_page("logs")
                 viewer = w.logs_page.viewer
-                for terminal in (True, False):
-                    viewer.text_mode.setChecked(terminal)
-                    self.app.processEvents()
-                    a = viewer.table_panel.geometry()
-                    b = viewer.detail_panel.geometry()
-                    self.assertFalse(a.intersects(b), (width, height, terminal, a, b))
-                    self.assertLessEqual(max(a.bottom(), b.bottom()), viewer.height())
-                    self.assertEqual(viewer.log_view.isHidden(), not terminal)
-                    self.assertEqual(viewer.event_table.isHidden(), terminal)
-                    self.assertTrue(viewer.auto_scroll_check.isVisible())
+                self.app.processEvents()
+                self.assertLessEqual(viewer.table_panel.geometry().bottom(), viewer.height())
+                self.assertFalse(viewer.log_view.isHidden())
+                self.assertTrue(viewer.auto_scroll_check.isVisible())
+                self.assertFalse(hasattr(viewer, "detail_panel"))
+                if width == 800:
+                    self.assertEqual(w.sidebar._collapse_btn.size(), w.sidebar.button("home").size())
+        w.resize(800, 540)
+        w.show_page("clients")
+        bar = w.clients_page.detail_tabs.tabBar()
+        bar.setStyleSheet("QTabBar::tab { font-size: 22px; padding: 8px 12px; }")
+        self.app.processEvents()
+        for index in range(bar.count()):
+            rect = bar.tabRect(index)
+            self.assertLess(rect.right(), bar.width())
+            QTest.mouseClick(bar, Qt.MouseButton.LeftButton, pos=rect.center())
+            self.assertEqual(bar.currentIndex(), index)
+        bar.setStyleSheet("")
         w.show_page("connections")
         page = w.connections_page
         # Isolate the UI signal from the production provider-switch handler.

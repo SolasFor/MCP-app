@@ -262,7 +262,7 @@ class ExtensionsPage(PageScaffold):
         self.detail_tabs.add_section(logs_panel, "extensions.details.logs", self._logs_hdr)
         self.selection_summary = SelectionSummary(self.installed_table, 1, (2, 3, 4, 5), (1, 3, 6), icon="extensions")
         self.selection_summary.set_reference_fields(self._reference_extension_fields)
-        self.selection_summary.set_overview_extra("management.reference.extension", "management.reference.extension_desc", "management.reference.extension_note", None)
+        self.selection_summary.set_overview_extra("management.reference.extension", "reference.extension.short_desc", "reference.extension.short_note", None)
         self.catalog_summary = SelectionSummary(self.catalog_table, 1, (2, 3, 4), (1, 2, 5), icon="extensions")
         host = selection_inspector(self.selection_summary, self.detail_tabs, overview_index=0, actions=("perms", "toggle"))
         layout = host.layout()
@@ -456,6 +456,8 @@ class ExtensionsPage(PageScaffold):
         self.reference_tools.setPlainText(chr(10).join(tools) or tr("reference.extension.no_tools"))
         permissions = [f"{name}  ·  {tr('reference.extension.granted' if name in granted else 'reference.extension.not_granted')}" for name in sorted(requested | granted)]
         permissions.append("")
+        permissions.append(tr("management.reference.extension_desc"))
+        permissions.append(tr("management.reference.extension_note"))
         permissions.append(tr("reference.extension.policy_note"))
         self.reference_permissions.setPlainText(chr(10).join(permissions))
         try:

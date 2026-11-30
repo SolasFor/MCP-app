@@ -248,7 +248,9 @@ class HomePage(PageScaffold):
         self.dashboard_columns.addWidget(self.component_panel, 100)
         self.content.addLayout(self.dashboard_columns)
         self.content.addWidget(self.recent_panel)
-        self.content.addWidget(self.url_panel)
+        # Keep legacy copy-field state for shortcuts; never show a duplicate endpoint card.
+        self.url_panel.setParent(self)
+        self.url_panel.hide()
         self.content.addStretch(1)
         self._recent_events: list[dict] = []
         self.retranslate()

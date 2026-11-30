@@ -661,7 +661,7 @@ class TasksPage(PageScaffold):
             return None
         count = store.count_purgeable_inactive(older_than_days=older_than_days)
         if count == 0:
-            SilentMessageBox.information(self, tr("tasks.purge.menu"), tr("tasks.purge.none"))
+            self.status_message.emit(tr("tasks.purge.none"), "info")
             return {"deleted_count": 0, "deleted_task_ids": [], "cleaned_dirs": 0}
         if confirm:
             scope_txt = (

@@ -1,4 +1,4 @@
-"""Seed v1.1.0 OAuth records and verify migration in an isolated release-test profile."""
+"""Seed v1.2.0 OAuth records and verify migration in an isolated release-test profile."""
 from __future__ import annotations
 
 import argparse
@@ -33,7 +33,7 @@ def main() -> None:
     from backend.oauth_execution import ExecutionApprovals
     from backend.oauth_store import OAuthStore
 
-    expected_version = "1.1.0" if args.mode == "seed" else "1.2.0"
+    expected_version = "1.2.0" if args.mode == "seed" else "1.2.1"
     if __version__ != expected_version:
         raise ValueError(f"Expected source version {expected_version}, got {__version__}")
     owner = token_store.load(strict=True)

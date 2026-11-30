@@ -30,6 +30,7 @@ from app.updater.models import (
     parse_semver,
 )
 from app.updater.network import (
+    ReleaseInfo,
     download_verified_asset,
     fetch_latest_release_info,
     fetch_release_text_asset,
@@ -56,6 +57,7 @@ class UpdateCheckSnapshot:
     manifest: UpdateManifest | None = None
     staged_path: str = ""
     expected_hashes: dict[str, str] | str | None = None
+    reported_version: str = ""  # GitHub metadata only; never an installation authority.
 
 
 @dataclass
@@ -149,10 +151,10 @@ class UpdateManager:
     def _fetch_verified_release_manifest(
         self,
         *,
+        release: ReleaseInfo,
         highest_seen_version: str,
         fetch_bytes: Callable[[str], bytes] | None,
     ) -> tuple[dict[str, str], Any]:
-        release = fetch_latest_release_info(fetch_bytes=fetch_bytes)
         manifest_url = release.assets.get("update-manifest.json")
         sig_url = release.assets.get("update-manifest.json.sig")
         if not manifest_url or not sig_url:
@@ -161,8 +163,13 @@ class UpdateManager:
                 "Release does not publish update-manifest.json and update-manifest.json.sig",
             )
         manifest_raw = fetch_release_text_asset(manifest_url, fetch_bytes=fetch_bytes)
-        sig_text = fetch_release_text_asset(sig_url, fetch_bytes=fetch_bytes).decode("utf-8")
-        sig_raw = json.loads(sig_text)
+        try:
+            sig_text = fetch_release_text_asset(sig_url, fetch_bytes=fetch_bytes).decode("utf-8")
+            sig_raw = json.loads(sig_text)
+            if not isinstance(sig_raw, dict):
+                raise ValueError("Expected a signature object")
+        except (ValueError, UnicodeError) as exc:
+            raise UpdateError(UpdateBlockReason.SIGNATURE_INVALID, "Invalid detached signature metadata") from exc
         manifest = verify_manifest_and_signature(
             manifest_bytes=manifest_raw,
             key_id=str(sig_raw.get("key_id") or ""),
@@ -171,6 +178,8 @@ class UpdateManager:
             highest_seen_version=highest_seen_version,
             policy=self._policy,
         )
+        if parse_semver(release.tag_name.removeprefix("v")) != parse_semver(manifest.version):
+            raise UpdateError(UpdateBlockReason.SIGNATURE_INVALID, "Release tag and signed manifest differ")
         manifest_dir = self._updates_dir / "manifests" / manifest.version
         manifest_dir.mkdir(parents=True, exist_ok=True)
         get_platform().restrict_path_acl(manifest_dir, is_dir=True)
@@ -193,8 +202,33 @@ class UpdateManager:
         st = UpdaterPersistentState.load(self._state_path)
         st.last_check_at = time.time()
 
+        reported = ""
+        with self._lock:
+            # A new check invalidates stale staging authority; the helper still independently verifies.
+            self._latest_release_assets = {}
+            self._staged = None
+            self._snapshot = UpdateCheckSnapshot(
+                state=UpdateState.CHECKING, current_version=self._current_version,
+                install_type=env.install_type, block_reason=self.evaluate_block_reason(env),
+            )
         try:
+            release = fetch_latest_release_info(fetch_bytes=fetch_bytes)
+            if len(release.tag_name) > 64:
+                raise UpdateError(UpdateBlockReason.SIGNATURE_INVALID, "Stable release tag exceeds length bound")
+            public_version = parse_semver(release.tag_name.removeprefix("v"))
+            reported = public_version.raw
+            if not self._policy.auto_install_permitted():
+                # Informational only: never fetch an unsigned manifest or cache install authority.
+                st.save(self._state_path)
+                with self._lock:
+                    self._snapshot = UpdateCheckSnapshot(
+                        state=UpdateState.MANUAL_AVAILABLE if public_version > parse_semver(self._current_version) else UpdateState.IDLE,
+                        current_version=self._current_version, reported_version=reported,
+                        install_type=env.install_type, block_reason=self._policy.block_reason(),
+                    )
+                return self._snapshot
             assets, manifest = self._fetch_verified_release_manifest(
+                release=release,
                 highest_seen_version=st.highest_seen_version,
                 fetch_bytes=fetch_bytes,
             )
@@ -210,6 +244,7 @@ class UpdateManager:
                     state=UpdateState.AVAILABLE if newer else UpdateState.IDLE,
                     current_version=self._current_version,
                     latest_version=manifest.version,
+                    reported_version=reported,
                     changelog=manifest.changelog,
                     install_type=env.install_type,
                     block_reason=reason,
@@ -231,6 +266,7 @@ class UpdateManager:
                     install_type=env.install_type,
                     block_reason=exc.code,
                     block_detail=str(exc),
+                    reported_version=reported,
                 )
             return self._snapshot
 

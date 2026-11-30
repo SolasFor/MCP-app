@@ -127,7 +127,7 @@ def collect() -> dict:
     (output / "NOTICE-INVENTORY.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     shutil.copyfile(ROOT / "packaging/license-sources.json", output / "SOURCE-LOCATIONS.json")
     shutil.copyfile(ROOT / "docs/third-party-licenses.md", output / "THIRD-PARTY-LICENSES.md")
-    shutil.copyfile(ROOT / "docs/releases/v1.2.0-compliance.md", output / "CORRESPONDING-SOURCE.md")
+    shutil.copyfile(ROOT / "docs/releases/v1.2.1-compliance.md", output / "CORRESPONDING-SOURCE.md")
     return report
 
 

@@ -37,7 +37,7 @@ from app.ui.i18n import LANG_EN, LANG_RU, tr
 from app.ui.pages.base import PageScaffold
 from app.ui.update_controller import UpdateUiController
 from app.updater.manager import UpdateCheckSnapshot, UpdateManager
-from app.updater.models import UpdateBlockReason, UpdateState
+from app.updater.models import OFFICIAL_REPO, UpdateBlockReason, UpdateError, UpdateState, parse_semver
 from backend.automation.backup_updater import BackupManager
 
 
@@ -290,6 +290,13 @@ class SettingsPage(PageScaffold):
         self.updater_check_btn.setObjectName("Ghost")
         self.updater_check_btn.clicked.connect(self.check_for_updates)
         u_actions.addWidget(self.updater_check_btn)
+
+        self.updater_releases_btn = QPushButton()
+        self.updater_releases_btn.setObjectName("ManagementAction")
+        self.updater_releases_btn.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(f"https://github.com/{OFFICIAL_REPO}/releases/latest"))
+        )
+        u_actions.addWidget(self.updater_releases_btn)
 
         self.updater_download_btn = QPushButton()
         self.updater_download_btn.setObjectName("Accent")
@@ -554,11 +561,20 @@ class SettingsPage(PageScaffold):
             return tr("automation.updater.available", version=snap.latest_version)
         if snap.state == UpdateState.READY_TO_INSTALL:
             return tr("automation.updater.staged", version=snap.latest_version)
+        if snap.state == UpdateState.MANUAL_AVAILABLE:
+            return tr("automation.updater.manual_available", version=snap.reported_version)
         if snap.state == UpdateState.FAILED:
-            return tr("automation.updater.failed", detail=snap.block_detail or snap.block_reason)
-        if snap.latest_version:
+            return tr("automation.updater.failed", detail=tr(f"automation.updater.reason.{snap.block_reason}"))
+        if snap.state == UpdateState.CHECKING:
+            return tr("automation.updater.checking")
+        if snap.state == UpdateState.IDLE and (snap.reported_version or snap.latest_version):
+            try:
+                if parse_semver(snap.current_version) > parse_semver(snap.reported_version or snap.latest_version):
+                    return tr("automation.updater.ahead", version=snap.current_version)
+            except UpdateError:
+                return tr("automation.updater.idle", mode=snap.install_type)
             return tr("automation.updater.up_to_date", version=snap.current_version)
-        return tr("automation.updater.idle", mode=snap.install_type)
+        return tr("automation.updater.ready_to_check")
 
     def _apply_updater_snapshot(self, snap: object) -> None:
         if self._shutting_down or not isinstance(snap, UpdateCheckSnapshot):
@@ -566,25 +582,34 @@ class SettingsPage(PageScaffold):
         self.updater_check_btn.setEnabled(True)
         self.updater_cancel_btn.setEnabled(False)
         self.updater_progress.setVisible(False)
-        can_dl = snap.state == UpdateState.AVAILABLE and snap.block_reason in {
+        can_dl = snap.manifest is not None and snap.state == UpdateState.AVAILABLE and snap.block_reason in {
             UpdateBlockReason.OK,
             UpdateBlockReason.NO_AUTHENTICODE_POLICY,
         }
         self.updater_download_btn.setEnabled(can_dl)
-        self.updater_install_btn.setEnabled(snap.state == UpdateState.READY_TO_INSTALL)
+        self.updater_install_btn.setEnabled(snap.state == UpdateState.READY_TO_INSTALL and snap.manifest is not None)
+        policy_reason = self._update_controller.evaluate_block_reason()
+        trust_unavailable = policy_reason in {
+            UpdateBlockReason.MISSING_TRUST_ROOTS,
+            UpdateBlockReason.NO_AUTHENTICODE_POLICY,
+        }
+        self.updater_auto_install_toggle.setEnabled(not trust_unavailable)
+        with QSignalBlocker(self.updater_auto_install_toggle):
+            # Temporary environmental blocks must not misrepresent the persisted opt-in.
+            self.updater_auto_install_toggle.setChecked(self.settings.update_auto_install and not trust_unavailable)
 
-        avail = snap.latest_version or "—"
+        avail = snap.reported_version or snap.latest_version or "—"
         self.updater_version_lbl.setText(
             tr("settings.updates.version_line", current=snap.current_version, available=avail)
         )
-        if snap.changelog:
-            self.updater_changelog.setPlainText(snap.changelog)
+        self.updater_changelog.setPlainText(snap.changelog)
         self.updater_status.setText(self._format_updater_status(snap))
 
-        has_block = snap.block_reason != UpdateBlockReason.OK
+        auto_block_reason = policy_reason if policy_reason != UpdateBlockReason.OK else snap.block_reason
+        has_block = auto_block_reason != UpdateBlockReason.OK
         self.updater_block_lbl.setVisible(has_block)
         if has_block:
-            reason_text = tr(f"automation.updater.reason.{snap.block_reason}")
+            reason_text = tr(f"automation.updater.reason.{auto_block_reason}")
             self.updater_block_lbl.setText(tr("automation.updater.blocked", reason=reason_text))
 
     # ------------------------------------------------------------------ backups
@@ -735,6 +760,7 @@ class SettingsPage(PageScaffold):
             tr("automation.updater.notice", version=__version__),
         )
         self.updater_check_btn.setText(tr("automation.updater.check"))
+        self.updater_releases_btn.setText(tr("automation.updater.releases"))
         self.updater_download_btn.setText(tr("automation.updater.download"))
         self.updater_install_btn.setText(tr("automation.updater.install"))
         self.updater_cancel_btn.setText(tr("automation.updater.cancel"))

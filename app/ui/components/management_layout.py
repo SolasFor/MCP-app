@@ -347,6 +347,7 @@ class SelectionSummary(QWidget):
             if layout is not None:
                 layout.setAlignment(self.table, Qt.AlignmentFlag(0))
             self.table.setMaximumHeight(16777215)
+        self.table.updateGeometry()
         row = self.table.currentRow()
         selection = self.table.selectionModel()
         if (row < 0 or row >= self.table.rowCount() or self.table.isRowHidden(row)

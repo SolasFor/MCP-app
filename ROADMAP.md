@@ -17,7 +17,7 @@
 | N07A | Удаление остаточной автоматизации | N07 | MERGED (PR #45, 6bb18da; CI 4/4 SUCCESS) |
 | N07B | Единая дизайн-система PyQt6 | N07A | MERGED (PR #46, 730c274; CI 4/4 SUCCESS) |
 | N07C | Главная, Подключение, Настройки, Журналы | N07B | IMPLEMENTED (PR #47, cbea8ae; CI 4/4 SUCCESS; merge pending) |
-| N07D | Интерфейсы управления и безопасности | N07B, N07C | IMPLEMENTED (local full regression PASS; CI and visual acceptance pending) |
+| N07D | Интерфейсы управления и безопасности | N07B, N07C | IMPLEMENTED / VISUAL REWORK IN PROGRESS (PR #48; original references preserved; visual parity not accepted; final CI pending) |
 | N08 | Мониторинг и главная страница | N06, N07D | TODO |
 | N09 | Gateway: удобство и права инструментов | N06, N07D | TODO |
 | N10 | Windows/Linux-устройства, метрики, службы, SFTP-проводник | N05, N06, N07D | TODO |

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Callable
 
-from PyQt6.QtCore import QEvent, QPoint, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QPoint, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QWheelEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -116,6 +116,12 @@ class DataTable(QTableWidget):
             for col in range(1, len(headers)):
                 header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         self._sync_metrics()
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        size = super().sizeHint()
+        if self.property("referenceCompact"):
+            size.setHeight(self.maximumHeight())
+        return size
 
     def _sync_metrics(self) -> None:
         fm_h = self.fontMetrics().height()

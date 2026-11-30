@@ -66,7 +66,7 @@ class Sidebar(QFrame):
 
         # Brand + collapse toggle
         brand = QHBoxLayout()
-        brand.setContentsMargins(7, 7, 2, 11)
+        brand.setContentsMargins(7, 7, 2, 13)
         self._brand_layout = brand
         brand.setSpacing(8)
         self._logo = QLabel("M")

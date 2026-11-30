@@ -106,6 +106,7 @@ class SettingsPage(PageScaffold):
         self.category_combo.hide()
         self.content.addWidget(self.category_combo)
         forms = QVBoxLayout()
+        forms.setContentsMargins(0, 0, 0, 0)
         forms.setSpacing(8)
         for key, (_, section) in self.categories.items():
             button = QPushButton()

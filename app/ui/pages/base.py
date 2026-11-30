@@ -58,13 +58,16 @@ class PageScaffold(QWidget):
         row.setContentsMargins(24, 0, 24, 0)
         row.addWidget(column, 1)
 
+        self._reference_scroll: QScrollArea | None = None
         if scroll:
             area = QScrollArea()
+            self._reference_scroll = area
             area.setObjectName("Page")
             area.setWidgetResizable(True)
             area.setFrameShape(QFrame.Shape.NoFrame)
             area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             area.setWidget(canvas)
+            area.verticalScrollBar().rangeChanged.connect(lambda _lo, _hi: self._sync_canvas_margin())
             outer.addWidget(area)
         else:
             outer.addWidget(canvas, 1)
@@ -74,8 +77,14 @@ class PageScaffold(QWidget):
         compact = self.window().width() <= 1000
         self._reference_header.setMinimumHeight(72 if compact else 85)
         self._reference_header_layout.setContentsMargins(*( (16, 12, 16, 12) if compact else (24, 17, 24, 16)))
-        self.canvas_layout.setContentsMargins(16 if compact else 24, 0, 16 if compact else 24, 0)
+        self._sync_canvas_margin()
         self._reference_content.setContentsMargins(0, 14 if compact else 20, 0, 18 if compact else 24)
+
+    def _sync_canvas_margin(self) -> None:
+        margin = 16 if self.window().width() <= 1000 else 24
+        scrollbar = self._reference_scroll.verticalScrollBar() if self._reference_scroll is not None else None
+        reserve = scrollbar.sizeHint().width() if scrollbar is not None and scrollbar.maximum() > 0 else 0
+        self.canvas_layout.setContentsMargins(margin, 0, max(0, margin - reserve), 0)
 
     def set_header(self, title: str, lead: str) -> None:
         self.title_label.setText(title)

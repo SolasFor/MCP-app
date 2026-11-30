@@ -426,6 +426,15 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         self.assertEqual(viewer.event_model.rowCount(), 1)
         self.assertIn("second message", viewer.detail_text.toPlainText())
         self.assertNotIn("canary-secret", viewer.detail_text.toPlainText())
+        import tempfile
+        with tempfile.TemporaryDirectory(dir=self.root.parent) as export_dir:
+            target = Path(export_dir) / "filtered.txt"
+            viewer.export_redacted_to(target)
+            self.assertIn("second message", target.read_text(encoding="utf-8"))
+            self.assertNotIn("canary-secret", target.read_text(encoding="utf-8"))
+            with self.assertRaises(ValueError):
+                viewer.export_redacted_to(self.root / "protected.txt")
+            self.assertFalse((self.root / "protected.txt").exists())
         viewer.text_mode.setChecked(True)
         self.assertFalse(view.isHidden())
         self.assertTrue(viewer.event_table.isHidden())

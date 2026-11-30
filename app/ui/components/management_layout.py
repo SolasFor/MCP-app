@@ -478,10 +478,16 @@ class SelectionSummary(QWidget):
             model.headerDataChanged.connect(self._schedule_refresh)
         self.record_count = QLabel()
         self.record_count.setObjectName("ReferenceRecordCount")
+        self.record_count.setFixedHeight(20)
+        self.record_count.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self._list_spacer: QWidget | None = None
         parent = table.parentWidget()
         parent_layout = parent.layout() if parent is not None else None
         if isinstance(parent_layout, QVBoxLayout):
             parent_layout.insertWidget(parent_layout.indexOf(table) + 1, self.record_count, 0, Qt.AlignmentFlag.AlignTop)
+            self._list_spacer = QWidget(parent)
+            self._list_spacer.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+            parent_layout.addWidget(self._list_spacer, 1)
         else:
             self.record_count.setParent(self)
             self.record_count.hide()
@@ -587,17 +593,27 @@ class SelectionSummary(QWidget):
         if self.table.property("referenceCompact"):
             if layout is not None:
                 layout.setAlignment(self.table, Qt.AlignmentFlag.AlignTop)
+                if isinstance(layout, QVBoxLayout):
+                    layout.setStretch(layout.indexOf(self.table), 0)
+            if self._list_spacer is not None:
+                self._list_spacer.show()
             visible = [r for r in range(self.table.rowCount()) if not self.table.isRowHidden(r)]
             height = self.table.horizontalHeader().height() + sum(self.table.rowHeight(r) for r in visible[:7]) + 6
             self.table.setMaximumHeight(max(self.table.minimumHeight(), 100, height))
         else:
             if layout is not None:
                 layout.setAlignment(self.table, Qt.AlignmentFlag(0))
+                if isinstance(layout, QVBoxLayout):
+                    layout.setStretch(layout.indexOf(self.table), 1)
+            if self._list_spacer is not None:
+                self._list_spacer.hide()
             self.table.setMaximumHeight(16777215)
         self.table.updateGeometry()
         shown = sum(not self.table.isRowHidden(r) for r in range(self.table.rowCount()))
         self.record_count.setText(tr("management.reference.count", count=shown))
-        self.record_count.setVisible(bool(shown) and self.table.isVisibleTo(self.table.parentWidget()))
+        self.record_count.setVisible(bool(shown) and self._list_spacer is not None and not self.table.isHidden())
+        if self._list_spacer is not None:
+            self._list_spacer.setVisible(bool(shown) and bool(self.table.property("referenceCompact")) and not self.table.isHidden())
         row = self.table.currentRow()
         selection = self.table.selectionModel()
         if (row < 0 or row >= self.table.rowCount() or self.table.isRowHidden(row)
@@ -674,15 +690,22 @@ class AdaptiveManagementSplit(QSplitter):
         self.setChildrenCollapsible(False)
         self.setHandleWidth(18)
         self.addWidget(primary)
-        self.addWidget(inspector)
         self._reference_host = inspector if inspector.objectName() == "ReferenceInspector" else None
         if self._reference_host is not None:
+            shell = QWidget()
+            shell_layout = QVBoxLayout(shell)
+            shell_layout.setContentsMargins(0, 0, 0, 0)
+            shell_layout.setSpacing(0)
+            shell_layout.addWidget(inspector, 1)
+            self.addWidget(shell)
             tabs = inspector.findChild(ManagementTabs)
             if tabs is not None:
                 tabs.currentChanged.connect(lambda _index: self._fit_reference_inspector())
             summary = inspector.findChild(SelectionSummary)
             if summary is not None:
                 summary.table.itemSelectionChanged.connect(lambda: QTimer.singleShot(0, self._fit_reference_inspector))
+        else:
+            self.addWidget(inspector)
         self.setStretchFactor(0, 96)
         self.setStretchFactor(1, 145)
         self.setSizes([300, 220])
@@ -691,15 +714,28 @@ class AdaptiveManagementSplit(QSplitter):
         host = self._reference_host
         if host is None:
             return
+        shell = self.widget(1)
+        layout = shell.layout() if shell is not None else None
         tabs = host.findChild(ManagementTabs)
-        current = tabs.currentWidget() if tabs is not None else None
-        if (self.orientation() != Qt.Orientation.Horizontal or self.window().width() <= 1000
-                or not isinstance(current, QScrollArea) or current.objectName() != "ReferenceOverview"):
-            host.setMaximumHeight(16777215)
+        summary = host.findChild(SelectionSummary)
+        if tabs is None or layout is None or summary is None or shell is None:
             return
-        body = current.widget()
-        height = max(430, (body.sizeHint().height() if body is not None else 0) + 132)
-        host.setMaximumHeight(min(max(430, self.height()), height))
+        current = tabs.currentWidget()
+        page = str(summary.table.property("referenceIcon") or "")
+        overview = isinstance(current, QScrollArea) and current.objectName() == "ReferenceOverview"
+        # Original desktop reference panel heights, with native overflow handled by
+        # the existing scroll area. Larger detail tabs retain the full available height.
+        target = {"clients": 495, "devices": 495, "extensions": 495, "workspaces": 559, "tasks": 581}.get(page)
+        if page == "gateway" and tabs.currentIndex() == 0:
+            target = 490
+            overview = True
+        if (self.orientation() != Qt.Orientation.Horizontal or self.window().width() <= 1000
+                or not overview or target is None):
+            host.setMaximumHeight(16777215)
+            layout.setAlignment(host, Qt.AlignmentFlag(0))
+            return
+        host.setMaximumHeight(max(320, min(target, shell.height())))
+        layout.setAlignment(host, Qt.AlignmentFlag.AlignTop)
         host.updateGeometry()
 
     def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802

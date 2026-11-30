@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 
 from PyQt6.QtCore import QAbstractTableModel, QModelIndex, Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QDesktopServices, QFont
@@ -9,6 +10,7 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QButtonGroup,
     QFrame,
+    QFileDialog,
     QAbstractItemView,
     QHeaderView,
     QTableView,
@@ -23,6 +25,9 @@ from PyQt6.QtWidgets import (
 )
 
 from app.core.logging_manager import LOG_COMPONENTS, LOG_LEVELS, get_logging_manager
+from app.core.atomic_io import atomic_write_text
+from app.paths import user_data_dir
+from app.ui.components.silent_dialog import SilentMessageBox
 from app.ui import icons, theme
 from app.ui.components.cards import Badge, FlowLayout
 from app.ui.components.safe_combo import SafeComboBox
@@ -79,6 +84,7 @@ class LogViewerWidget(QWidget):
     """Compact structured log viewer maximizing vertical space for log output."""
 
     copy_requested = pyqtSignal(str, object)
+    audit_requested = pyqtSignal()
     _page_loaded = pyqtSignal(int, list, int, bool)  # token, records, next_offset, has_more
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -86,6 +92,7 @@ class LogViewerWidget(QWidget):
         self._load_token = 0
         self._next_offset = 0
         self._has_more = False
+        self.protected_data_root = user_data_dir()
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -181,7 +188,7 @@ class LogViewerWidget(QWidget):
         )
 
         self.clear_btn = QPushButton()
-        self.clear_btn.setObjectName("LogClearAction")
+        self.clear_btn.setObjectName("ManagementAction")
         self.clear_btn.clicked.connect(self.clear_logs)
 
         self.load_more_btn = QPushButton()
@@ -217,7 +224,7 @@ class LogViewerWidget(QWidget):
         source_row.setSpacing(18)
         self.source_buttons = {}
         self.source_group = QButtonGroup(self)
-        for key in ("all", "backend", "tunnel", "oauth", "computer_use"):
+        for key in ("all", "backend", "tunnel", "oauth"):
             button = QPushButton()
             button.setObjectName("ReferenceFilterTab")
             button.setCheckable(True)
@@ -226,6 +233,10 @@ class LogViewerWidget(QWidget):
             self.source_buttons[key] = button
             source_row.addWidget(button)
         self.source_buttons["all"].setChecked(True)
+        self.audit_button = QPushButton()
+        self.audit_button.setObjectName("ReferenceFilterTab")
+        self.audit_button.clicked.connect(self.audit_requested.emit)
+        source_row.addWidget(self.audit_button)
         source_row.addStretch(1)
         self.more_sources = QPushButton("...")
         self.more_sources.setObjectName("ReferenceFilterTab")
@@ -255,8 +266,12 @@ class LogViewerWidget(QWidget):
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.event_table.selectionModel().currentChanged.connect(self._select_event)
         root.addWidget(self.event_table, 1)
+        # Match the reference table footer. Less frequent actions are preserved
+        # in the source overflow menu, not another full-width toolbar.
+        badges.removeWidget(self.count_badge)
+        badges.insertWidget(0, self.count_badge)
+        badges.addWidget(self.auto_scroll_check)
         root.addLayout(badges)
-        root.addLayout(self._reference_footer_actions)
         root.addWidget(self.log_view, 1)
         self.log_view.hide()
         self.text_mode = QPushButton()
@@ -264,6 +279,15 @@ class LogViewerWidget(QWidget):
         self.text_mode.setCheckable(True)
         self.text_mode.toggled.connect(self._toggle_text_mode)
         actions.addWidget(self.text_mode)
+        self._overflow_actions = (self.open_folder_btn, self.copy_btn, self.load_more_btn, self.text_mode)
+        for button in self._overflow_actions:
+            actions.removeWidget(button)
+            button.setParent(self)
+            button.hide()
+        self.export_redacted_btn = QPushButton()
+        self.export_redacted_btn.setObjectName("ManagementAction")
+        self.export_redacted_btn.setFixedHeight(34)
+        self.export_redacted_btn.clicked.connect(self._export_redacted_interactive)
         self.log_view.counts_changed.connect(self._refresh_event_table)
 
         self.detail_title = QLabel()
@@ -301,6 +325,27 @@ class LogViewerWidget(QWidget):
     def _sync_pause(self, enabled: bool) -> None:
         self.pause_button.setText(tr("logs.reference.pause" if enabled else "logs.reference.resume"))
 
+    def export_redacted_to(self, path: Path) -> None:
+        # Export only the currently displayed normal log text, never the audit
+        # store, credentials, diagnostics bundle or other application files.
+        destination = path.resolve()
+        manager = get_logging_manager()
+        for root in (self.protected_data_root, user_data_dir(), manager.base_dir):
+            if destination.is_relative_to(Path(root).resolve()):
+                raise ValueError("Cannot export into protected application storage")
+        self.log_view.flush_now()
+        text = manager.redactor.redact_text(self.log_view.plain_text())
+        atomic_write_text(destination, text, restrict_acl=True)
+
+    def _export_redacted_interactive(self) -> None:
+        filename, _ = QFileDialog.getSaveFileName(self, tr("logs.reference.export"), "mcp-app-logs.txt", "Text (*.txt);;All files (*)")
+        if not filename:
+            return
+        try:
+            self.export_redacted_to(Path(filename))
+        except (OSError, ValueError):
+            SilentMessageBox.warning(self, tr("logs.reference.export"), tr("logs.reference.export_error"))
+
     def _open_source_menu(self) -> None:
         from PyQt6.QtWidgets import QMenu
         menu = QMenu(self.more_sources)
@@ -309,6 +354,14 @@ class LogViewerWidget(QWidget):
             action.setCheckable(True)
             action.setChecked(i == self.component_combo.currentIndex())
             action.triggered.connect(lambda _checked=False, index=i: self.component_combo.setCurrentIndex(index))
+        menu.addSeparator()
+        for button in self._overflow_actions:
+            action = menu.addAction(button.text())
+            action.setEnabled(button.isEnabled() and (button is not self.load_more_btn or self._has_more))
+            if button is self.text_mode:
+                action.setCheckable(True)
+                action.setChecked(button.isChecked())
+            action.triggered.connect(lambda _checked=False, b=button: b.click())
         menu.exec(self.more_sources.mapToGlobal(self.more_sources.rect().bottomLeft()))
         menu.deleteLater()
 
@@ -423,7 +476,7 @@ class LogViewerWidget(QWidget):
         self._next_offset = next_off
         self._has_more = has_more
         self.load_more_btn.setEnabled(True)
-        self.load_more_btn.setVisible(bool(has_more))
+        self.load_more_btn.hide()
         if records or not prepend:
             if prepend:
                 self.log_view.load_records(records, prepend=True)
@@ -446,6 +499,8 @@ class LogViewerWidget(QWidget):
 
     def retranslate(self) -> None:
         self.detail_title.setText(tr("logs.selected_event"))
+        self.audit_button.setText(tr("logs.tab.audit"))
+        self.export_redacted_btn.setText(tr("logs.reference.export"))
         self._sync_pause(self.auto_scroll_check.isChecked())
         for key, button in self.source_buttons.items():
             button.setText(tr(f"logs.reference.source.{key}"))

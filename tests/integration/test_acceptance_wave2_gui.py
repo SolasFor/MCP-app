@@ -147,7 +147,7 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
                 self.assertIn(tr("management.reference.overview"), [tabs.tabText(i) for i in range(tabs.count())])
                 host = tabs.parentWidget()
                 self.assertIsNotNone(host)
-                self.assertIsInstance(host.parentWidget(), QSplitter)
+                self.assertIsInstance(host.parentWidget().parentWidget(), QSplitter)
                 self.assertTrue(host.isAncestorOf(page.selection_summary))
                 w._stack.setCurrentWidget(page)
                 for widget, key in tab_specs:

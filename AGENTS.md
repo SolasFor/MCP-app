@@ -93,3 +93,5 @@ N07C/D implementation submitted as separate dependent branches. Preserve the exi
 
 ## v1.2.0 release authorization (2026-11-30)
 Owner approved GPL-3.0-only, merge of PR #47/#48 after green CI, and public v1.2.0 only after mandatory distribution compliance and final validation. Both PRs merged. Active release branch release/v1.2.0. ChatGPT executes and reviews independently, no Croli. Keep unsigned auto-install blocked; no N08. Do not publish while docs/releases/v1.2.0-compliance.md has outstanding mandatory checks.
+
+2026-11-30: PR #49 merged e6d0525 after 4/4 checks; technical distribution review is recorded in docs/releases/v1.2.0-compliance.md. Authorized v1.2.0 publication only via successful gated Build workflow. N08 remains TODO, no unsigned auto-install.

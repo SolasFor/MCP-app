@@ -17,7 +17,7 @@
   · <a href="docs/tool-reference.md">Документация</a>
 </p>
 
-> Эта документация описывает v1.2.0. До публикации релиза бинарные пакеты последней стабильной версии доступны по ссылке выше. Статус релизной проверки: [v1.2.0 compliance](docs/releases/v1.2.0-compliance.md).
+> Документация версии v1.2.0. Стабильные сборки доступны в [Releases](https://github.com/SolasFor/MCP-app/releases). [Отчёт технической проверки комплекта поставки](docs/releases/v1.2.0-compliance.md).
 
 ![Главная — тёмная тема](docs/screenshots/n07cd-parity/01-home-dark-desktop.png)
 

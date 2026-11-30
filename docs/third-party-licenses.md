@@ -1,11 +1,11 @@
-# Сторонние компоненты и лицензии (MCP App v1.1.0, преемственность с v0.8.6)
+# Сторонние компоненты и лицензии (MCP App v1.2.0)
 
 Проверка совместимости лицензий выполняется автоматически скриптом [`tools/check_licenses.py`](../tools/check_licenses.py) по зафиксированному списку зависимостей [`requirements.lock`](../requirements.lock) и манифесту [`packaging/cloudflared.json`](../packaging/cloudflared.json). Полный машиночитаемый перечень компонентов с версиями, PURL и лицензиями генерируется в `SBOM.cdx.json` ([`tools/generate_sbom.py`](../tools/generate_sbom.py)).
 
 ## Статус лицензии проекта и итоги N06A (`2026-11-29`)
 
 - 2026-11-30: владелец согласовал `GPL-3.0-only`. В релизной ветке добавлен неизменённый официальный текст GPLv3 в `LICENSE`.
-- **Отдельный блокер публичного релиза (`BLOCKED` до подтверждения комплекта поставки):** распространение собранных бинарных пакетов (`MCPApp.exe` / `MCPApp-Setup-*.exe`) включает `PyQt6==6.12.1` (`GPL-3.0-only`), `PyQt6-Qt6==6.12.1` (`LGPL v3`), `paramiko==5.1.0` (`LGPL-2.1`) и `cloudflared==2026.11.2` (`Apache-2.0`), что требует обязательной проверки **GPL/LGPL compliance** (включая наличие согласованной корневой лицензии и соблюдение обязательств раскрытия/уведомлений) перед публикацией релиза.
+- Для v1.2.0 проверены корневая GPLv3, уведомления зависимостей, соответствующие исходники, нативная поставка и обновление установщика. См. [отчёт технической приёмки](releases/v1.2.0-compliance.md). Лицензии сторонних компонентов сохранены; Microsoft CRT устанавливается отдельно, автоматически неподписанные обновления не устанавливаются.
 - По результатам сравнительного аудита **N06A** ([`docs/technology-reuse.md`](technology-reuse.md)): **0 новых сторонних зависимостей** добавлено в `requirements.txt` / `requirements.lock` и **0 файлов стороннего исходного кода (`PORT`)** заимствовано для этапов `N07–N11`.
 
 ## Ключевые лицензионные обязательства (сводка)
@@ -15,7 +15,7 @@
 | `PyQt6` | `6.12.1` | `GPL-3.0-only` | GUI-оболочка; распространение собранного бинарника требует соблюдения условий GPLv3 |
 | `PyQt6-Qt6` | `6.12.1` | `LGPL v3` | Qt6 runtime-библиотеки |
 | `PyQt6_sip` | `13.13.1` | `BSD-2-Clause` | Связующий слой SIP |
-| `paramiko` | `5.1.0` | `LGPL-2.1` | SSH/SFTP-клиент (используется в N05/N10 поверх `RejectPolicy`) |
+| `paramiko` | `5.1.0` | `LGPL-2.1-or-later` | SSH/SFTP-клиент (используется в N05/N10 поверх `RejectPolicy`) |
 | `cryptography` | `50.0.2` | `Apache-2.0 OR BSD-3-Clause` | Шифрование Fernet, DPAPI-ключи и `Ed25519`-подписи |
 | `mcp`, `mcp-types` | `2.3.0` | `MIT` | Официальный MCP Python SDK (N09 Gateway и Downstream Server) |
 | `uvicorn`, `starlette`, `httpx2`, `httpcore2`, `sse-starlette`, `psutil` | см. таблицу ниже | `BSD-3-Clause` | HTTP-стек, клиенты и системные метрики (N07/N08) |
@@ -44,7 +44,7 @@
 | 15 | `mcp` | `2.3.0` | `MIT` | PyPI (ядро MCP) |
 | 16 | `mcp-types` | `2.3.0` | `MIT` | PyPI (`mcp`) |
 | 17 | `opentelemetry-api` | `1.45.2` | `Apache-2.0` | PyPI (`mcp`) |
-| 18 | `paramiko` | `5.1.0` | `LGPL-2.1` | PyPI (SSH/SFTP) |
+| 18 | `paramiko` | `5.1.0` | `LGPL-2.1-or-later` | PyPI (SSH/SFTP) |
 | 19 | `psutil` | `7.2.2` | `BSD-3-Clause` | PyPI (процессы/сеть/метрики) |
 | 20 | `pycparser` | `3.12` | `BSD-3-Clause` | PyPI (`cffi`) |
 | 21 | `pydantic` | `2.14.4` | `MIT` | PyPI (модели / `mcp`) |

@@ -331,6 +331,9 @@ jobs:
             **Установка:** скачайте `MCPApp-Setup-${{ needs.build-windows.outputs.version }}.exe` и запустите. Права администратора не нужны.
             **Без установки:** `MCPApp-${{ needs.build-windows.outputs.version }}-portable.zip` — распакуйте и запустите `MCPApp.exe`.
 
+            **Исходный код (GPL-3.0-only):** https://github.com/${{ github.repository }}/tree/v${{ needs.build-windows.outputs.version }}
+            **Соответствующие исходники зависимостей и лицензии:** https://github.com/${{ github.repository }}/blob/v${{ needs.build-windows.outputs.version }}/docs/releases/v${{ needs.build-windows.outputs.version }}-compliance.md
+
             Требуется установленный Microsoft Visual C++ Redistributable x64 v14.44 или новее: https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist
 
             Сборка не подписана сертификатом издателя (если явно не приложена подпись владельца); контрольные суммы SHA-256 и SBOM приложены (`SHA256SUMS.txt`, `SBOM.cdx.json`).

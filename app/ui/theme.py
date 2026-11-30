@@ -362,7 +362,9 @@ QLabel#ReferenceInspectorTitle { font-size: 16px; font-weight: 600; color: $TEXT
 QLabel#ReferenceValue { font-size: 12.5px; color: $TEXT; }
 QWidget#ReferenceKV { border-bottom: 1px solid $HAIRLINE; }
 QFrame#ReferenceInspector QTabWidget::pane { padding-top: 8px; }
-QDialog#ReferenceConfirmation { background: $SURFACE; }
+QDialog#ReferenceConfirmation, QDialog#ReferenceModal { background: $SURFACE; }
+QDialog#ReferenceModal QPushButton { border-radius: 5px; }
+QDialog#ReferenceModal QGroupBox { margin-top: 12px; padding: 10px 8px 8px; }
 QLabel#ReferenceDialogIcon { background: $ACTIVE; border-radius: 8px; }
 QLabel#ReferenceDialogHeadline { font-size: 16px; font-weight: 600; color: $TEXT_STRONG; }
 QLabel#ReferenceDialogMessage { font-size: 13px; color: $TEXT; }

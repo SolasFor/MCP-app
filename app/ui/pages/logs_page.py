@@ -53,8 +53,6 @@ class LogsPage(PageScaffold):
         self.tabs = ManagementTabs()
         self.tabs.setObjectName("ReferenceLogTabs")
         self.viewer = LogViewerWidget()
-        self.viewer.protected_data_root = self._config_root
-        self.header_actions.addWidget(self.viewer.export_redacted_btn)
         self.header_actions.addWidget(self.viewer.clear_btn)
         self.viewer.clear_btn.setFixedHeight(34)
         self.viewer.audit_requested.connect(lambda: self.tabs.setCurrentIndex(1))
@@ -105,7 +103,6 @@ class LogsPage(PageScaffold):
         return page
 
     def _on_tab_changed(self, idx: int) -> None:
-        self.viewer.export_redacted_btn.setVisible(idx == 0)
         self.viewer.clear_btn.setVisible(idx == 0)
         if idx == 1:
             self.refresh_audit()

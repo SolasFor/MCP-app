@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from PyQt6.QtCore import QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QResizeEvent
+from PyQt6.QtGui import QIcon, QResizeEvent
 from PyQt6.QtWidgets import QBoxLayout, QGridLayout, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from app.ui import icons, theme
@@ -321,8 +321,7 @@ class HomePage(PageScaffold):
         self.hero_icon.setPixmap(icons.vector_icon("check" if self._hero_healthy else "info", theme.OK if self._hero_healthy else theme.TEXT_MUTED, 22).pixmap(22, 22))
 
     def _refresh_toggle_icon(self) -> None:
-        icon_name = "stop" if self._is_running else "play"
-        self.toggle_btn.setIcon(icons.vector_icon(icon_name, theme.ACCENT_TEXT, 12))
+        self.toggle_btn.setIcon(QIcon())
 
     def retranslate(self) -> None:
         self.set_header(tr("home.title"), tr("home.lead"))

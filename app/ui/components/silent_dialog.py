@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QShowEvent
 from PyQt6.QtWidgets import (
     QDialog,
+    QBoxLayout,
     QHBoxLayout,
     QLabel,
     QMessageBox,
@@ -42,8 +44,23 @@ class SilentDialog(QDialog):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setObjectName("ReferenceModal")
+        self.setWindowIcon(icons.app_icon())
         theme.apply_to_widget(self)
         theme.apply_window_titlebar(self)
+
+
+    def showEvent(self, event: QShowEvent | None) -> None:  # noqa: N802
+        # Keep dialog shell spacing consistent without touching field-level layouts,
+        # button defaults, required confirmations, or wizard-specific validation.
+        layout = self.layout()
+        if isinstance(layout, QBoxLayout) and self.objectName() == "ReferenceModal":
+            margins = layout.contentsMargins()
+            layout.setContentsMargins(min(margins.left(), 16), min(margins.top(), 14),
+                                      min(margins.right(), 16), min(margins.bottom(), 14))
+            if layout.spacing() > 10:
+                layout.setSpacing(10)
+        super().showEvent(event)
 
 
 class SilentMessageBox(SilentDialog):
@@ -74,8 +91,8 @@ class SilentMessageBox(SilentDialog):
         self._custom_buttons: list[QPushButton] = []
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 20, 20, 16)
-        root.setSpacing(16)
+        root.setContentsMargins(18, 16, 18, 14)
+        root.setSpacing(12)
 
         body = QHBoxLayout()
         body.setSpacing(12)

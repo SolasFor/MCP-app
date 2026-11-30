@@ -428,17 +428,28 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         self.assertEqual(len(view.visible_records()), 1)
         self.assertIn("second message", view.plain_text())
         self.assertNotIn("canary-secret", view.plain_text())
-        import tempfile
-        with tempfile.TemporaryDirectory(dir=self.root.parent) as export_dir:
-            target = Path(export_dir) / "filtered.txt"
-            viewer.export_redacted_to(target)
-            self.assertIn("second message", target.read_text(encoding="utf-8"))
-            self.assertNotIn("canary-secret", target.read_text(encoding="utf-8"))
-            with self.assertRaises(ValueError):
-                viewer.export_redacted_to(self.root / "protected.txt")
-            self.assertFalse((self.root / "protected.txt").exists())
+        self.assertFalse(hasattr(viewer, "export_redacted_btn"))
+        self.assertFalse(hasattr(viewer, "pause_button"))
+        self.assertFalse(hasattr(viewer, "auto_scroll_check"))
+        with patch("app.core.logging_manager.LoggingManager.read_tail_page", side_effect=AssertionError("old session read")):
+            viewer.search_edit.clear()
+            viewer.component_combo.setCurrentIndex(viewer.component_combo.findData("backend"))
+            self.assertEqual(len(view.visible_records()), 1)
+            viewer.component_combo.setCurrentIndex(0)
+            self.assertEqual(len(view.visible_records()), 2)
+            w.show_page("home")
+            w.show_page("logs")
+            self.assertEqual(len(view.visible_records()), 2)
+        viewer.level_combo.setCurrentIndex(viewer.level_combo.findData("ERR"))
+        self.assertEqual(len(view.visible_records()), 1)
+        with patch("app.core.logging_manager.LoggingManager.clear_normal_logs", side_effect=AssertionError("disk delete")):
+            viewer.clear_logs()
+        self.assertEqual(view.records_count(), (0, 0))
+        viewer.level_combo.setCurrentIndex(0)
+        view.append_line("server", "2026-11-30 12:00:01 | WARNING | oauth | pid=1 | req=- | event=fixture | session event")
+        view.flush_now()
+        self.assertEqual(view.visible_records(), [("12:00:01", "oauth", "WARNING", "session event")])
         self.assertFalse(view.isHidden())
-        self.assertTrue(viewer.auto_scroll_check.isVisible())
 
         table = DataTable(["Name", "Status", "Details", ""])
         summary = SelectionSummary(table, 0, (1, 2), (0, 1, 3))
@@ -609,7 +620,7 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
                 self.app.processEvents()
                 self.assertLessEqual(viewer.table_panel.geometry().bottom(), viewer.height())
                 self.assertFalse(viewer.log_view.isHidden())
-                self.assertTrue(viewer.auto_scroll_check.isVisible())
+                self.assertFalse(hasattr(viewer, "auto_scroll_check"))
                 self.assertFalse(hasattr(viewer, "detail_panel"))
                 if width == 800:
                     self.assertEqual(w.sidebar._collapse_btn.size(), w.sidebar.button("home").size())
@@ -645,9 +656,7 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         self.assertFalse(target.property("selected"))
         self.assertEqual(self.manager.active_provider, self.settings.active_provider)
 
-    def test_owner_startup_preferences_and_antigravity_config(self) -> None:
-        import json
-        from app.config import PROVIDER_CF_QUICK, PROVIDER_NONE
+    def test_owner_startup_preferences_and_single_brand(self) -> None:
         w = self.window
         self.assertFalse(hasattr(w.settings_page, "compact_check"))
         w.settings_page.start_on_launch.setChecked(False)
@@ -659,17 +668,14 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
             w.settings_page.start_on_launch.setChecked(True)
             w._on_autostart(False)
             self.assertTrue(self.settings.start_services_on_launch)
-        self.settings.active_provider = PROVIDER_CF_QUICK
-        self.manager._quick_url = "https://fixture.trycloudflare.com/mcp"
-        config = json.loads(w.clients_page.antigravity_config())
-        self.assertEqual(config, {"mcpServers": {"mcp-app": {"serverUrl": self.manager.public_url}}})
-        w.clients_page._public_url = "https://old.example.com/mcp"
-        self.manager._quick_url = ""
-        self.assertEqual(w.clients_page.antigravity_config(), "")
-        self.settings.active_provider = PROVIDER_NONE
-        self.assertEqual(w.clients_page.antigravity_config(), "")
-        w.clients_page._endpoint_provider = lambda: "https://user:secret@example.com/mcp"
-        self.assertEqual(w.clients_page.antigravity_config(), "")
+        w.show()
+        w.sidebar.set_collapsed(False)
+        self.assertTrue(w.sidebar._logo.isHidden())
+        self.assertTrue(w.sidebar._wordmark.isHidden())
+        self.assertTrue(w.home_page.toggle_btn.icon().isNull())
+        self.assertTrue(w.security_page.mode_badge.isHidden())
+        self.assertTrue(w.security_page.posture_badge.isHidden())
+        self.assertFalse(hasattr(w.clients_page, "antigravity_config"))
 
     def test_themes_i18n_responsive_sizes_and_no_nested_cards(self) -> None:
         self.window.show()

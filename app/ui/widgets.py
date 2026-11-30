@@ -10,6 +10,7 @@ from PyQt6.QtCore import QPointF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QTextOption
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QSizePolicy, QWidget
 
+from app.core.logging_manager import parse_log_line
 from app.ui import icons, theme
 from app.ui.i18n import tr
 
@@ -271,6 +272,15 @@ class LogView(QPlainTextEdit):
         if self._redact is not None:
             line = self._redact(line)
         norm_source = "backend" if source == "server" else source
+        if norm_source == "backend":
+            parsed = parse_log_line(line, fallback_component=norm_source)
+            if parsed.get("pid"):
+                norm_source = parsed["component"]
+                level = level or parsed["level"]
+                timestamp = parsed.get("timestamp", "")
+                if len(timestamp) >= 19:
+                    stamp = stamp or timestamp[11:19]
+                line = parsed["message"]
         lvl = self._infer_level(line, level)
         record = (stamp or datetime.now().strftime("%H:%M:%S"), norm_source, lvl, line)
         self._records.append(record)
@@ -386,8 +396,6 @@ class LogView(QPlainTextEdit):
             color = theme.TEXT_FAINT
         elif line.startswith("✔"):
             color = theme.OK
-        elif source in ("app", "backend"):
-            color = theme.TEXT
         else:
             color = theme.TEXT_MUTED
         pad = "&nbsp;" * max(1, 9 - len(label))

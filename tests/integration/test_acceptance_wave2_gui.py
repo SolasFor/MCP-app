@@ -255,7 +255,7 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
         self.assertEqual(page.token_eye.toolTip(), "Показать")
         viewer = self.window.logs_page.viewer
         for control in (viewer.search_edit, viewer.component_combo, viewer.level_combo):
-            self.assertEqual(control.minimumHeight(), 36)
+            self.assertEqual(control.minimumHeight(), 34)
         self.assertEqual(viewer.errors_badge.objectName(), "LogCount")
         self.assertFalse(viewer._search_icon.icon().isNull())
 
@@ -463,8 +463,11 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
         # The Logs toolbar no longer offers export; filtering and copy remain.
         self.assertFalse(hasattr(viewer, "export_btn"))
         self.assertTrue(viewer.search_edit.isClearButtonEnabled())
-        self.assertEqual(viewer.source_label.text(), tr("logs.filter.source"))
-        self.assertEqual(viewer.level_label.text(), tr("logs.filter.level"))
+        self.assertEqual(viewer.component_combo.itemText(0), tr("logs.session.all_sources"))
+        self.assertEqual(viewer.level_combo.itemText(0), tr("logs.session.all"))
+        self.assertEqual(viewer.level_combo.count(), 3)
+        self.assertFalse(hasattr(viewer, "export_redacted_btn"))
+        self.assertFalse(hasattr(viewer, "pause_button"))
         viewer.search_edit.setText("Redacted sample")
         self.assertIn("Redacted sample", viewer.log_view.plain_text())
 
@@ -476,6 +479,8 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
             self.assertNotIn("super-secret-xyz", zf.read("logs/oauth.log").decode("utf-8"))
 
         viewer.clear_logs()
+        self.assertEqual(viewer.log_view.records_count(), (0, 0))
+        self.assertIn("Redacted sample", (self.logs_dir / "oauth.log").read_text(encoding="utf-8"))
         self.assertEqual(audit_file.read_text(encoding="utf-8"), '{"event":"keep_me"}\n')
 
     def test_proxy_page_wave2_modes_and_save(self) -> None:

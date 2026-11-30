@@ -175,8 +175,8 @@ class Sidebar(QFrame):
         self._nav_layout.setContentsMargins(0, 2, 0, 0 if collapsed else 2)
         self._chip.layout().setContentsMargins(*( (0, 9, 0, 0) if collapsed else (7, 12, 4, 2)))
         self._chip.layout().setAlignment(Qt.AlignmentFlag.AlignCenter if collapsed else Qt.AlignmentFlag(0))
-        self._wordmark.setVisible(not collapsed)
-        self._logo.setVisible(not collapsed)
+        self._wordmark.hide()
+        self._logo.hide()
         for label in self._group_labels.values():
             label.setVisible(not collapsed)
         self._chip_text.setVisible(not collapsed)

@@ -160,6 +160,7 @@ class SecurityPage(PageScaffold):
         self.resume_access_btn.hide()
 
         bar.addWidget(self.posture_badge)
+        self.posture_badge.hide()
         self.header_actions.addWidget(self.refresh_btn)
         self.header_actions.addWidget(self.stop_access_btn)
         self.header_actions.addWidget(self.resume_access_btn)
@@ -206,6 +207,7 @@ class SecurityPage(PageScaffold):
         self.policy_header = self.policy_section.header
         self.mode_badge = Badge("safe", variant="ok")
         self.policy_header.right_box.addWidget(self.mode_badge)
+        self.mode_badge.hide()
 
         self.access_label = QLabel()
         self.access_label.setObjectName("FieldLabel")
@@ -815,6 +817,7 @@ class SecurityPage(PageScaffold):
             self.posture_badge.setText(tr("security.mode.offline"))
             self.posture_badge.set_variant("neutral")
 
+        self.posture_badge.setVisible(mode == "corrupt")
         emg_active = bool((ov.get("emergency_stop") or {}).get("active"))
         self.resume_access_btn.setVisible(emg_active)
         self._refresh_policy_summary()

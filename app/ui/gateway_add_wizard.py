@@ -178,12 +178,14 @@ class AddMcpServerWizard(SilentDialog):
         self.oauth_btn.clicked.connect(self._run_url_oauth)
         self.oauth_btn.hide()
         self.cancel_btn = QPushButton(tr("common.cancel"))
-        self.cancel_btn.setObjectName("Ghost")
+        self.cancel_btn.setObjectName("ManagementAction")
         self.cancel_btn.clicked.connect(self.reject)
         self.connect_btn = QPushButton(tr("gateway.wizard.btn.connect"))
-        self.connect_btn.setObjectName("Accent")
+        self.connect_btn.setObjectName("ManagementPrimary")
         self.connect_btn.clicked.connect(self._connect_and_save)
 
+        for button in (self.verify_btn, self.oauth_btn, self.cancel_btn, self.connect_btn):
+            button.setMinimumHeight(34)
         footer.addWidget(self.verify_btn)
         footer.addWidget(self.oauth_btn)
         footer.addStretch(1)

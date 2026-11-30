@@ -199,7 +199,6 @@ class MainWindow(QMainWindow):
             desktop_policy_path=manager.desktop_policy_path(),
             admin_client_provider=manager.admin_client,
             security_audit_path=manager.security_audit_path(),
-            endpoint_provider=self._current_client_endpoint,
         )
         self.gateway_page = GatewayPage(
             config_path=manager.gateway_config_path(),
@@ -343,16 +342,6 @@ class MainWindow(QMainWindow):
         self._topbar_title = QLabel()
         self._topbar_title.setObjectName("TopBarTitle")
         self._topbar_title.hide()
-        mark = QLabel()
-        mark.setPixmap(icons.app_icon().pixmap(19, 19))
-        mark.setObjectName("ReferenceBrandMark")
-        mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        mark.setFixedSize(19, 19)
-        row.addWidget(mark)
-        brand = QLabel("MCP App")
-        brand.setObjectName("TopBarBrand")
-        row.addWidget(brand)
-
         self._desktop_indicator_btn = QPushButton("")
         self._desktop_indicator_btn.setObjectName("DesktopIndicator")
         self._desktop_indicator_btn.setFixedHeight(26)
@@ -499,7 +488,6 @@ class MainWindow(QMainWindow):
         if page_id == "logs":
             self._unseen_errors = 0
             self.sidebar.set_badge("logs", 0)
-            self.logs_page.viewer.reload_from_disk()
             if self.logs_page.tabs.currentIndex() == 1:
                 self.logs_page.refresh_audit()
             return
@@ -1044,10 +1032,6 @@ class MainWindow(QMainWindow):
         if path is not None:
             return path
         return default_store_path()
-
-    def _current_client_endpoint(self) -> str:
-        ident = self.manager.connection_identity
-        return ident.public_url or (ident.local_url if ident.provider_id == PROVIDER_LOCAL else "")
 
     def _effective_oauth_url(self) -> str:
         active_url = getattr(self.manager, "active_server_oauth_url", "")

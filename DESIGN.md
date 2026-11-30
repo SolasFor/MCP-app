@@ -144,3 +144,6 @@ Supersedes the earlier alternate-table journal: terminal only, no duplicate insp
 
 ### Owner refinement: settings and access
 Use existing green application emblem in all app branding. Sidebar compact preference changes via sidebar only. Windows launch and service startup are independent. Computer Use indicator reports actual state with distinct active/blocked warnings. Client rights inspector separates overview/tools/grants and editor keeps save/cancel visible. Antigravity setup copies a current URL-only JSON example; no credential export or automatic external config mutation.
+
+### Owner refinement: chrome and journal
+Keep the green app icon and name in the native window title only; internal toolbar and sidebar do not repeat the identity. Home start/stop uses text only. Security omits redundant status/profile badges while retaining corruption and full-access warnings. Gateway client import supports Antigravity configuration discovery; AI Clients remains an OAuth-client manager. The live terminal is session-only and chronologically ordered; search/source/severity are the only filters, clear affects the display only, and historical files/audit remain separate. Common modal shells use compact spacing and existing policy-safe confirmation semantics.

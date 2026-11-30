@@ -149,3 +149,11 @@ Use existing green application emblem in all app branding. Sidebar compact prefe
 Keep the green app icon and name in the native window title only; internal toolbar and sidebar do not repeat the identity. Home start/stop uses text only. Security omits redundant status/profile badges while retaining corruption and full-access warnings. Gateway client import supports Antigravity configuration discovery; AI Clients remains an OAuth-client manager. The live terminal is session-only and chronologically ordered; search/source/severity are the only filters, clear affects the display only, and historical files/audit remain separate. Common modal shells use compact spacing and existing policy-safe confirmation semantics.
 
 Updater hotfix v1.2.1: distinguish reported stable release version (informational) from signed staging authority. Current/latest/manual update states are localized; link only to official GitHub release page. Keep installation controls unavailable when trust is missing and retain all trust and rollback gates.
+
+
+
+
+## Current shell UI clarification (2026-12-01)
+- The sidebar expand/collapse control belongs in the shared top bar beside command palette/search and theme selection, not in the sidebar brand row.
+- Keep the control's geometry and hit area stable when navigation changes between collapsed and expanded states; only navigation state and accessible tooltip/name should change.
+- The toolbar Filter button opens a dropdown. Its page-specific contents may include filter selectors and secondary actions passed to `management_toolbar`. Do not remove these actions without checking their purpose, callback and alternative access path.

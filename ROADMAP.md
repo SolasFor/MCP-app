@@ -1,6 +1,6 @@
 # MCP App — дорожная карта после v1.0.2
 
-База: опубликованный v1.0.2, main f8ba86f. Предыдущий план сохранён в [архиве](docs/roadmap-v1.0.0.md). Этот документ — согласованное направление, не свидетельство реализации. Перед этапом сверяй код и PROGRESS.md. Версии будущих релизов назначаются после приёмки; не менять версию заранее.
+Historical plan baseline: published v1.0.2, main f8ba86f. Previous plan is archived in [docs/roadmap-v1.0.0.md](docs/roadmap-v1.0.0.md). Current baseline (2026-12-01): `main` `088849450be88a5b3ab75ec6f54dacb637823b83`, release v1.2.1 published, PR #50 merged, root license GPL-3.0-only. N07A-N07D are merged; Stage A is post-release documentation and UX/startup maintenance. This document is a plan, not proof of implementation; verify code and PROGRESS.md before each stage.
 
 | ID | Этап | Зависимости | Статус |
 |---|---|---|---|
@@ -26,7 +26,7 @@
 | N13 | Полная регрессия, документация, релизная приёмка | N02–N11, N06A, N06B, N07A–N07D | TODO |
 
 ## Порядок следующих этапов
-N06B–N07 завершены. После отдельного согласования владельца: N07A → N07B → N07C → N07D → N08–N11; N12 исключён. N08–N11: feature-first, целевая независимая приёмка и обязательные CI/security gates. Некритичные P2/P3 в [реестр N13](docs/deferred-review.md); блокирующие дефекты безопасности, данных, прав и работоспособности исправлять до merge. N13 — комплексная доработка. v1.1.0 опубликован (5ffa0f0, 2026-11-28, gated Build SUCCESS).
+N06B-N07D are complete and merged (N07A PR #45, N07B #46, N07C #47, N07D #48; exact pixel parity is not claimed). Latest release is v1.2.1 (2026-11-30, PR #50 and gated Build SUCCESS); root license is GPL-3.0-only. Current step: Stage A - synchronize instructions/status, audit toolbar/filter actions, and fix confirmed UX defects. N08-N11 remain TODO and MUST NOT start without separate owner approval; N12 is cancelled. N08-N11 require feature-first delivery, independent acceptance and CI/security gates. Track non-blocking P2/P3 in [deferred-review.md](docs/deferred-review.md); fix confirmed security, data, permission and core-functionality blockers before merge. N13 is the comprehensive final hardening stage.
 
 ## Содержание этапов
 
@@ -43,7 +43,7 @@ N06B–N07 завершены. После отдельного согласов�
 Выбор каталога или обнаружение в выбранной пользователем директории; read-only анализ Git, package.json/lockfile, pyproject.toml/requirements, venv, runtime, Docker Compose, scripts, порты/entrypoints. Предпросмотр предложенных конфигов и команд, изменения вручную, проверка путей, дубликатов и доступов. Не исполнять project hooks, install, build, npm scripts или код проекта на этапе обнаружения; не искать секреты, не импортировать env secret values. Запуск только после подтверждения доверия и необходимых прав. Примеры Python/Node/Next.js, пустой/неоднозначный проект, монорепо, невалидная конфигурация.
 
 ### N05. Мастер SSH
-Пошагово: ручной адрес, импорт явных Host из ~/.ssh/config, ограниченное обнаружение на явно выбранной доверенной сети или Tailscale (при наличии CLI и разрешении); проверка TCP, host-key fingerprint, авторизация, ОС, выбор прав, итоговая диагностика. Не AutoAddPolicy, не доверять ssh-keyscan без независимой сверки, не сканировать сеть без явного согласия, не включать sshd/брандмауэр на целевом устройстве автоматически. Предложить инструкции Windows/Linux для SSH, ключей и known_hosts; генерировать ключ только с согласия, не перезаписывать существующий, не отправлять приватный ключ. Импорт без расширения прав. Секреты только SecretStore. Без автоматического sudo/UAC.
+### N07 implementation evidence (historical acceptance contract; current status and CI evidence are recorded in PROGRESS.md)
 
 ### N06–N07. Безопасность и соединения
 Центр безопасности: effective rights, client-specific tool inventory, журнал событий/последних подключений, предупреждения, revoke; не обещать sandbox для full. Реальный контроль backend, deny-by-default, не перезаписывать права при UI refresh. Восстановление: health, sleep/network change, DNS, bounded backoff/jitter, отмена при ручной остановке; не создавать новые публичные маршруты, не переиспользовать OAuth между разными origin; уведомление при смене Quick URL.
@@ -51,7 +51,7 @@ N06B–N07 завершены. После отдельного согласов�
 ### N06A–N06B. Подготовка и навигация
 N06A: завершить read-only сравнительный аудит по docs/technology-reuse.md, без новых зависимостей или стороннего кода. N06B: убрать вкладку «Автоматизация», перенести существующие бэкапы и обновления в настройки без расширения; сохранить scheduler, MCP/API, данные, права и lifecycle updater; доступ к остальным действующим функциям сохранить через подходящие существующие страницы. Исторический scope N06B; новым N07A согласовано удаление остаточной автоматизации, без автоматического удаления сохранённых данных.
 ### N07A–N07D. Упрощение и визуальная система
-Спецификация и референсы: [docs/design-reference/README.md](docs/design-reference/README.md), [галерея](docs/design-reference/index.html). N07A — убрать пользовательские расписания/старый мониторинг/Playground, сохранить данные, TaskManager, аудит, бэкапы и updater; совместимое прекращение legacy-вызовов. N07B — общие компоненты и навигация; N07C — системные экраны; N07D — экраны управления и безопасности. Отдельные PR и gates. Реализация не начата; сначала разрешение владельца. Не расширять backup, не менять MCP tools вне согласованного удаления, не снижать права/проверки.
+N07A-N07D are implemented and merged (PR #45-#48). The criteria above remain the acceptance contract; exact pixel parity is not claimed. See PROGRESS.md for CI evidence and docs/deferred-review.md for remaining NOT_RUN/BLOCKED/P3 items.
 
 ### N08–N09. Мониторинг и Gateway
 Метрики CPU/RAM, запросов, latency, ошибок, клиентов и активных задач с ограниченными буферами и минимизацией данных; главная — компактный status overview с навигацией, без ложных live-значений. Gateway: существующий мастер улучшать, импорт/дедупликация, проверка совместимости/protocol, права на отдельные tools и client scopes, live revoke; не автоматически запускать импортированный STDIO или передавать secrets. Не дублировать существующие функции.

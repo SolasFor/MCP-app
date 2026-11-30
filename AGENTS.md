@@ -99,3 +99,14 @@ Owner approved GPL-3.0-only, merge of PR #47/#48 after green CI, and public v1.2
 2026-11-30: owner authorized v1.2.1 updater status hotfix and release only after green CI and technical compliance review. Keep production trust and rollback requirements unchanged; release metadata is informational and cannot authorize staging. N08 remains TODO. No Croli.
 
 2026-11-30: PR #50 merged cac0daf after all four checks; v1.2.1 technical distribution review VERIFIED. Publish only via gated release workflow. N08 remains TODO; no unsigned auto-install.
+
+
+## Current project state (2026-12-01; supersedes older active-stage notes above)
+- `main` baseline: `088849450be88a5b3ab75ec6f54dacb637823b83`; latest public release: `v1.2.1` (2026-11-30), PR #50 merged. Root license: `GPL-3.0-only`; distribution compliance is VERIFIED in `docs/releases/v1.2.1-compliance.md`.
+- N07A-N07D are MERGED (PR #45-#48). Older sections above describing N07 as active, not started, or awaiting merge are historical and must not override this current status.
+- Current maintenance boundary: Stage A post-release audit/documentation/UX maintenance. N08 remains TODO and MUST NOT start without a separate explicit owner instruction. Do not create a release or change version/tags without authorization.
+- Keep updater production trust gates unchanged: empty production trust roots/publisher thumbprints mean auto-install and automatic boot recovery remain BLOCKED; installed rollback remains blocked without its signed rollback contract. Never allow unsigned auto-updates.
+- Filter toolbar behavior is intentional and page-specific: the Filter dropdown can contain actual filter selectors and secondary actions passed by that page. Audit every page's controls and callbacks before moving/removing anything; never remove a working Filter button merely because its dropdown contains add/import/export/refresh actions.
+- Sidebar collapse control belongs in the shared top bar beside command search/palette and theme selection; its geometry must not change when navigation expands/collapses. Keep keyboard shortcut, accessibility name, RU/EN and themes.
+- A transient startup window/process has not yet been conclusively identified. Trace its actual process/parent/launch path and reproduce before changing startup behavior. Do not suppress errors, hide diagnostic output indiscriminately, or disable security checks as a workaround.
+- Stale PRs #21-#32 were closed after confirming each head had `ahead_by=0` versus current `main`; do not delete their branches automatically.

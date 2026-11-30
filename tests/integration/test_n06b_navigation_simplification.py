@@ -623,7 +623,13 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
                 self.assertFalse(hasattr(viewer, "auto_scroll_check"))
                 self.assertFalse(hasattr(viewer, "detail_panel"))
                 if width == 800:
-                    self.assertEqual(w.sidebar._collapse_btn.size(), w.sidebar.button("home").size())
+                    toggle_size = w._sidebar_toggle_btn.size()
+                    self.assertIs(w._sidebar_toggle_btn.parentWidget(), w._topbar)
+                    collapsed_before = w.sidebar.is_collapsed
+                    QTest.mouseClick(w._sidebar_toggle_btn, Qt.MouseButton.LeftButton)
+                    self.app.processEvents()
+                    self.assertNotEqual(w.sidebar.is_collapsed, collapsed_before)
+                    self.assertEqual(w._sidebar_toggle_btn.size(), toggle_size)
         w.resize(800, 540)
         w.show_page("clients")
         bar = w.clients_page.detail_tabs.tabBar()

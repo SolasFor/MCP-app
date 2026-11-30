@@ -348,6 +348,13 @@ class MainWindow(QMainWindow):
         self._desktop_indicator_btn.clicked.connect(lambda: self.show_page("security"))
         self._desktop_indicator_btn.hide()
         row.addStretch(1)
+
+        self._sidebar_toggle_btn = self.sidebar.collapse_button
+        self._sidebar_toggle_btn.setFixedSize(28, 28)
+        self._sidebar_toggle_btn.clicked.connect(
+            lambda: self.sidebar.set_collapsed(not self.sidebar.is_collapsed, emit=True)
+        )
+        row.addWidget(self._sidebar_toggle_btn)
         row.addWidget(self._desktop_indicator_btn)
 
         self._palette_top_btn = QPushButton("")

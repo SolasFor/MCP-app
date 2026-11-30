@@ -220,7 +220,7 @@ class MinimalistUiRedesignTests(unittest.TestCase):
         for n in range(1, 10):
             self.assertIn(f"Ctrl+{n}", keys)
 
-        self.assertTrue(self.window.sidebar._collapse_btn.accessibleName())
+        self.assertTrue(self.window._sidebar_toggle_btn.accessibleName())
         self.assertTrue(self.window._palette_top_btn.accessibleName())
         for pid in PAGE_IDS:
             self.assertTrue(self.window.sidebar.button(pid).accessibleName())

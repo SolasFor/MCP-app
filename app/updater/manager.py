@@ -35,11 +35,9 @@ from app.updater.network import (
     fetch_latest_release_info,
     fetch_release_text_asset,
 )
+from app.updater.rollback import prepare_installed_rollback
 from app.updater.staging import ensure_disk_headroom, extract_verified_portable_zip
 from app.updater.trust import TrustPolicy, verify_manifest_and_signature, verify_windows_authenticode
-
-AUTO_CHECK_COOLDOWN_SECONDS = 24 * 3600
-
 
 @dataclass(frozen=True)
 class UpdateCheckSnapshot:
@@ -134,19 +132,33 @@ class UpdateManager:
             return active_op
         return UpdateBlockReason.OK
 
+    def can_prepare_update(self, snap: UpdateCheckSnapshot | None = None) -> bool:
+        """Permit explicit staging only for a verified newer manifest and safe environment."""
+        snap = snap or self.snapshot()
+        if (not self._policy.auto_install_permitted() or snap.state != UpdateState.AVAILABLE
+                or snap.manifest is None or parse_semver(snap.manifest.version) <= parse_semver(self._current_version)):
+            return False
+        env = self._environment()
+        reason = self.evaluate_block_reason(env)
+        if reason == UpdateBlockReason.OK:
+            return True
+        return (
+            env.install_type == "installed" and env.writable
+            and env.block_reasons == (UpdateBlockReason.NO_ROLLBACK_CONTRACT,)
+            and bool(self._policy.allowed_thumbprints)
+            and not has_active_tasks(tasks_db_path(self._data_dir))
+            and check_active_operations(self._data_dir) == UpdateBlockReason.OK
+        )
+
     def can_auto_install(self) -> bool:
-        """True only when user opted in AND policy/environment/tasks allow safe install."""
-        return bool(self._settings.update_auto_install) and self.evaluate_block_reason() == UpdateBlockReason.OK
+        """Legacy query: automatic installation is disabled."""
+        return False
 
     def cancel(self) -> None:
         self._cancel_event.set()
 
     def should_auto_check(self, now: float | None = None) -> bool:
-        if not self._settings.update_auto_check:
-            return False
-        st = UpdaterPersistentState.load(self._state_path)
-        cur = time.time() if now is None else now
-        return (cur - st.last_check_at) >= AUTO_CHECK_COOLDOWN_SECONDS
+        return False
 
     def _fetch_verified_release_manifest(
         self,
@@ -293,6 +305,7 @@ class UpdateManager:
         *,
         on_progress: Callable[[int, int], None] | None = None,
         open_url: Callable[..., Any] | None = None,
+        fetch_bytes: Callable[[str], bytes] | None = None,
     ) -> UpdateCheckSnapshot:
         """Download matching verified asset for install_type and stage securely without touching install dir."""
         snap = self.snapshot()
@@ -302,6 +315,22 @@ class UpdateManager:
             raise UpdateError(UpdateBlockReason.SIGNATURE_INVALID, "No verified manifest available to stage")
         if env.install_type == "dev":
             raise UpdateError(UpdateBlockReason.DEV_MODE, "Staging blocked in development workspace mode")
+
+        if not self.can_prepare_update(snap):
+            reason = self.evaluate_block_reason(env)
+            raise UpdateError(reason if reason != UpdateBlockReason.OK else UpdateBlockReason.SIGNATURE_INVALID,
+                              "Update staging is not permitted")
+        self._cancel_event.clear()
+        if env.install_type == "installed" and not env.has_rollback_contract:
+            prepare_installed_rollback(
+                self._updates_dir / "rollback", current_version=self._current_version,
+                policy=self._policy, cancel_event=self._cancel_event,
+                fetch_bytes=fetch_bytes, open_url=open_url, on_progress=on_progress,
+            )
+            env = self._environment()
+            reason = self.evaluate_block_reason(env)
+            if reason != UpdateBlockReason.OK:
+                raise UpdateError(reason, "Update remains blocked after rollback preparation")
 
         asset = manifest.installer if env.install_type == "installed" else manifest.portable
         asset_url = self._latest_release_assets.get(asset.name, "")
@@ -313,7 +342,6 @@ class UpdateManager:
         ensure_disk_headroom(self._updates_dir, asset.size * 2)
 
         dl_path = self._updates_dir / "downloads" / asset.name
-        self._cancel_event.clear()
         download_verified_asset(
             asset_url,
             dl_path,

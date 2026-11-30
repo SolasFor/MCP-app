@@ -371,21 +371,15 @@ class SecurityPage(PageScaffold):
         self.clients_search_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.clients_search_edit.textChanged.connect(lambda q: self.clients_table.filter_rows(q))
 
-        self.grant_temp_btn = _button("", "Accent")
         self.client_perms_btn = _button("")
-        self.client_reset_btn = _button("")
         self.client_open_clients_btn = _button("")
-        self.client_revoke_btn = _button("", "Danger")
-        self.grant_temp_btn.clicked.connect(self._issue_temp_grant_dialog)
         self.client_perms_btn.clicked.connect(self._edit_selected_client_permissions)
-        self.client_reset_btn.clicked.connect(self._reset_selected_client_overrides)
         self.client_open_clients_btn.clicked.connect(self.clients_requested.emit)
-        self.client_revoke_btn.clicked.connect(self._revoke_selected_client)
 
         self.client_toolbar = management_toolbar(
             self.clients_search_edit,
-            [self.grant_temp_btn, self.client_reset_btn, self.client_open_clients_btn, self.client_revoke_btn],
-            reference=True,
+            [self.client_open_clients_btn],
+            reference=True, show_filter_button=False,
         )
         compact_management_button(self.client_perms_btn, primary=True)
         first_row = self.client_toolbar.body.itemAt(0).layout()
@@ -929,12 +923,8 @@ class SecurityPage(PageScaffold):
             it = self.grants_layout.takeAt(0)
             if it is not None and it.widget() is not None:
                 it.widget().deleteLater()
-        enabled = cli is not None
         approved = bool(cli and cli.get("approved"))
-        self.grant_temp_btn.setEnabled(approved)
         self.client_perms_btn.setEnabled(approved)
-        self.client_reset_btn.setEnabled(approved)
-        self.client_revoke_btn.setEnabled(enabled)
         if cli is None:
             self.client_meta_lbl.setText(tr("security.clients.select_hint"))
             self.client_activity_lbl.setText("")
@@ -1286,11 +1276,8 @@ class SecurityPage(PageScaffold):
 
     def _retranslate_clients_and_events(self) -> None:
         self.clients_search_edit.setPlaceholderText(tr("security.clients.search"))
-        self.grant_temp_btn.setText(tr("security.clients.btn.grant_temp"))
         self.client_perms_btn.setText(tr("security.clients.btn.perms"))
-        self.client_reset_btn.setText(tr("security.clients.btn.reset"))
         self.client_open_clients_btn.setText(tr("security.clients.btn.open_clients"))
-        self.client_revoke_btn.setText(tr("security.clients.btn.revoke"))
         self.clients_table.setHorizontalHeaderLabels([
             tr("security.clients.col.name"),
             tr("security.clients.col.profile"),

@@ -333,6 +333,5 @@ def run_gui(argv: list[str]) -> int:
     QTimer.singleShot(0, window.workspaces_page.start_autostart_servers)
     if settings.start_services_on_launch and settings.active_provider != PROVIDER_NONE:
         QTimer.singleShot(0, manager.start_all)
-    window.schedule_startup_auto_check(4000)
 
     return app.exec()

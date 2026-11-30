@@ -124,7 +124,7 @@ class N07ARetireAutomationTests(unittest.TestCase):
                 self.assertNotIn("owner-secret-canary", logs.audit_view.toPlainText())
                 self.assertEqual(logs.tabs.count(), 2)
 
-                self.assertTrue(hasattr(settings, "updater_auto_check_toggle"))
+                self.assertFalse(hasattr(settings, "updater_auto_check_toggle"))
                 self.assertTrue(hasattr(settings, "updater_cancel_btn"))
                 self.assertFalse(settings.settings.update_auto_install)
                 self.assertEqual(tasks.collection_tabs.count(), 1)

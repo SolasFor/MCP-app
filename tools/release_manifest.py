@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -16,7 +17,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.updater.models import CHANNEL_STABLE, UpdateManifest, parse_semver  # noqa: E402
-from app.updater.trust import canonical_manifest_bytes, sign_manifest_bytes  # noqa: E402
+from app.updater.trust import (  # noqa: E402
+    TrustPolicy, canonical_manifest_bytes, sign_manifest_bytes,
+    verify_release_manifest_signature, verify_windows_authenticode,
+)
 
 
 def _safe_cli_path(raw: Path, *, expected_suffix: str) -> Path:
@@ -105,6 +109,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--key-id", default=os.environ.get("MCPAPP_UPDATER_KEY_ID", ""))
     parser.add_argument("--privkey-env", default="MCPAPP_UPDATER_ED25519_PRIV_B64")
     parser.add_argument("--thumbprint", action="append", default=[])
+    parser.add_argument("--require-production-signature", action="store_true")
+    parser.add_argument("--app-exe", type=Path)
     args = parser.parse_args(argv)
     ver = parse_semver(args.version).raw
     installer_path = _safe_cli_path(args.installer, expected_suffix=".exe")
@@ -119,18 +125,44 @@ def main(argv: list[str] | None = None) -> int:
         changelog=args.changelog,
         thumbprints=args.thumbprint,
     )
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_bytes(raw)
-
     priv_b64 = os.environ.get(args.privkey_env, "").strip()
-    if priv_b64 and args.key_id:
+    if bool(priv_b64) != bool(args.key_id):
+        raise ValueError("Both signing key and key ID must be configured")
+    sig_b64 = ""
+    if priv_b64:
         priv_raw = base64.b64decode(priv_b64, validate=True)
         sig_b64 = sign_manifest_bytes(raw, priv_raw)
-        sig_path = output_path.with_name(f"{output_path.name}.sig")
+    if args.require_production_signature:
+        policy = TrustPolicy.production_default()
+        if not sig_b64 or not policy.trust_roots or not policy.allowed_thumbprints or args.app_exe is None:
+            raise ValueError("Production release requires provisioned trust roots, publisher pins, signing key and app executable")
+        manifest = verify_release_manifest_signature(
+            manifest_bytes=raw, key_id=args.key_id, signature_b64=sig_b64, policy=policy,
+        )
+        allowed = {thumb.upper() for thumb in policy.allowed_thumbprints}
+        if not manifest.publisher_thumbprints or not set(manifest.publisher_thumbprints) <= allowed:
+            raise ValueError("Manifest publisher pins do not match embedded production policy")
+        app_exe = _safe_cli_path(args.app_exe, expected_suffix=".exe")
+        for artifact in (installer_path, app_exe):
+            auth = verify_windows_authenticode(artifact, allowed_thumbprints=policy.allowed_thumbprints)
+            if not auth.verified or auth.thumbprint.upper() not in manifest.publisher_thumbprints:
+                raise ValueError("Production Authenticode check failed: " + artifact.name)
+        with zipfile.ZipFile(portable_path) as archive:
+            with archive.open("MCPApp/MCPApp.exe") as bundled:
+                digest = hashlib.file_digest(bundled, "sha256").hexdigest()
+        if digest != _sha256_and_size(app_exe)[0]:
+            raise ValueError("Portable bundle does not contain the verified executable")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_bytes(raw)
+    sig_path = output_path.with_name(f"{output_path.name}.sig")
+    if sig_b64:
         sig_path.write_text(
             json.dumps({"key_id": args.key_id, "signature_b64": sig_b64}, indent=2) + "\n",
             encoding="utf-8",
         )
+    else:
+        sig_path.unlink(missing_ok=True)
     return 0
 
 

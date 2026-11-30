@@ -35,7 +35,6 @@ from backend.oauth_store import OAuthStore, canonical_oauth_urls, default_store_
 class ClientsPage(PageScaffold):
     """Full-page OAuth client manager with live search, inline scenario selector, and row context menu."""
 
-    allowlist_requested = pyqtSignal()
     clients_updated = pyqtSignal(list)
     clients_mutated = pyqtSignal()
     status_message = pyqtSignal(str, str)
@@ -69,8 +68,6 @@ class ClientsPage(PageScaffold):
         self.search_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.search_edit.textChanged.connect(lambda q: self.table.filter_rows(q))
 
-        self.allowlist_button = QPushButton()
-        self.allowlist_button.clicked.connect(self.allowlist_requested.emit)
         self.refresh_button = QPushButton()
         self.refresh_button.setObjectName("Ghost")
         self.refresh_button.clicked.connect(self.reload)
@@ -78,7 +75,9 @@ class ClientsPage(PageScaffold):
         self.connect_button.setObjectName("ManagementPrimary")
         self.connect_button.clicked.connect(self.connect_requested.emit)
         self.header_actions.addWidget(self.connect_button)
-        self.collection_toolbar = management_toolbar(self.search_edit, (self.refresh_button, self.allowlist_button), reference=True)
+        self.collection_toolbar = management_toolbar(
+            self.search_edit, (self.refresh_button,), reference=True, show_filter_button=False,
+        )
 
         self.table_card = QWidget()
         tbl_lay = QVBoxLayout(self.table_card)
@@ -658,7 +657,6 @@ class ClientsPage(PageScaffold):
         self.selection_summary.refresh()
         self.search_edit.setPlaceholderText(tr("clients.search"))
         self.refresh_button.setText(tr("clients.refresh"))
-        self.allowlist_button.setText(tr("home.access.allowlist_btn"))
         self.refresh_hint.setText(tr("clients.tools_refresh_hint"))
         self.table.setHorizontalHeaderLabels(
             [

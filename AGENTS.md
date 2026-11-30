@@ -110,3 +110,8 @@ Owner approved GPL-3.0-only, merge of PR #47/#48 after green CI, and public v1.2
 - Sidebar collapse control belongs in the shared top bar beside command search/palette and theme selection; its geometry must not change when navigation expands/collapses. Keep keyboard shortcut, accessibility name, RU/EN and themes.
 - A transient startup window/process has not yet been conclusively identified. Trace its actual process/parent/launch path and reproduce before changing startup behavior. Do not suppress errors, hide diagnostic output indiscriminately, or disable security checks as a workaround.
 - Stale PRs #21-#32 were closed after confirming each head had `ahead_by=0` versus current `main`; do not delete their branches automatically.
+
+## Stage B update policy (2026-12-01)
+- Stage B is approved UX/updater maintenance, separate from N08. Checks and downloads require explicit user action; only existing transaction recovery remains a startup safety operation.
+- Production publication now requires Authenticode-signed installer/app executable and the detached Ed25519 manifest signature, verified against embedded production roots/pins. Never substitute a test key, self-signed untrusted certificate, unsigned asset, or manifest-only claim.
+- Signing infrastructure is prepared locally; production root/publisher provisioning and actual Installed/Portable signed update acceptance remain BLOCKED/NOT_RUN. Configure a protected release environment before storing signing credentials. First migration from unsigned v1.2.1 is manual. N08 remains TODO.

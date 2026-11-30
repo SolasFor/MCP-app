@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import threading
-from pathlib import Path
 from typing import Any
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
@@ -14,7 +13,6 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
-    QListWidgetItem,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -51,10 +49,8 @@ from backend.remote.models import (
 )
 from backend.remote.onboarding import (
     RemoteCapabilityProbeResult,
-    SSHConfigHostCandidate,
     SSHDevicePreview,
     commit_device_wizard_plan,
-    inspect_ssh_config,
     prepare_device_wizard_preview,
     probe_remote_os_and_capabilities,
     test_ssh_authentication,
@@ -149,7 +145,6 @@ class SSHDeviceWizardDialog(SilentDialog):
         self._capability_probe: RemoteCapabilityProbeResult | None = None
         self._preview: SSHDevicePreview | None = None
 
-        self._config_candidates: list[SSHConfigHostCandidate] = []
         self._cidr_endpoints: list[DiscoveredSSHEndpoint] = []
         self._tailscale_result: TailscaleDiscoveryResult | None = None
 
@@ -228,7 +223,7 @@ class SSHDeviceWizardDialog(SilentDialog):
 
         pills = FlowLayout(spacing=6)
         self._src_btns: dict[str, QPushButton] = {}
-        for key in ("manual", "ssh_config", "cidr", "tailscale"):
+        for key in ("manual", "cidr", "tailscale"):
             btn = QPushButton()
             btn.setObjectName("FilterPill")
             btn.setCheckable(True)
@@ -239,7 +234,6 @@ class SSHDeviceWizardDialog(SilentDialog):
 
         self.source_stack = QStackedWidget()
         self.source_stack.addWidget(self._build_manual_source_pane())
-        self.source_stack.addWidget(self._build_ssh_config_pane())
         self.source_stack.addWidget(self._build_cidr_pane())
         self.source_stack.addWidget(self._build_tailscale_pane())
         lay.addWidget(self.source_stack, 1)
@@ -278,39 +272,6 @@ class SSHDeviceWizardDialog(SilentDialog):
             lbl.setMaximumWidth(230)
             self._src_labels[key] = lbl
             form.addRow(lbl, widget)
-        return w
-
-    def _build_ssh_config_pane(self) -> QWidget:
-        w = QWidget()
-        lay = QVBoxLayout(w)
-        lay.setSpacing(6)
-        row = QHBoxLayout()
-        self.ssh_cfg_path_edit = QLineEdit()
-        self.ssh_cfg_path_edit.setObjectName("UiInput")
-        self.ssh_cfg_path_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.ssh_cfg_browse_btn = QPushButton()
-        self.ssh_cfg_browse_btn.clicked.connect(self._browse_ssh_config)
-        self.ssh_cfg_load_btn = QPushButton()
-        self.ssh_cfg_load_btn.clicked.connect(self.load_ssh_config_candidates)
-        row.addWidget(self.ssh_cfg_path_edit, 1)
-        row.addWidget(self.ssh_cfg_browse_btn)
-        row.addWidget(self.ssh_cfg_load_btn)
-        lay.addLayout(row)
-
-        self.ssh_cfg_list = QListWidget()
-        self.ssh_cfg_list.setMaximumHeight(130)
-        self.ssh_cfg_list.itemActivated.connect(self.apply_selected_ssh_config)
-        lay.addWidget(self.ssh_cfg_list)
-
-        self.ssh_cfg_diag = QPlainTextEdit()
-        self.ssh_cfg_diag.setObjectName("ConsoleLog")
-        self.ssh_cfg_diag.setReadOnly(True)
-        self.ssh_cfg_diag.setMaximumHeight(72)
-        lay.addWidget(self.ssh_cfg_diag)
-
-        self.ssh_cfg_apply_btn = QPushButton()
-        self.ssh_cfg_apply_btn.clicked.connect(self.apply_selected_ssh_config)
-        lay.addWidget(self.ssh_cfg_apply_btn, 0, Qt.AlignmentFlag.AlignLeft)
         return w
 
     def _build_cidr_pane(self) -> QWidget:
@@ -598,7 +559,7 @@ class SSHDeviceWizardDialog(SilentDialog):
 
     def _set_source_tab(self, key: str) -> None:
         self._clear_error()
-        order = ("manual", "ssh_config", "cidr", "tailscale")
+        order = ("manual", "cidr", "tailscale")
         idx = order.index(key) if key in order else 0
         for name, btn in self._src_btns.items():
             btn.setChecked(name == order[idx])
@@ -706,11 +667,6 @@ class SSHDeviceWizardDialog(SilentDialog):
     def _open_setup_guide(self) -> None:
         SSHSetupGuideDialog(self).exec()
 
-    def _browse_ssh_config(self) -> None:
-        chosen, _ = QFileDialog.getOpenFileName(self, tr("devices.wizard.src_ssh_config"))
-        if chosen:
-            self.ssh_cfg_path_edit.setText(chosen)
-
     def _browse_private_key(self) -> None:
         chosen, _ = QFileDialog.getOpenFileName(self, tr("devices.dlg.key_path"))
         if chosen:
@@ -720,36 +676,6 @@ class SSHDeviceWizardDialog(SilentDialog):
         dlg = GenerateSSHKeyDialog(parent=self)
         if dlg.exec() == SilentDialog.DialogCode.Accepted and dlg.generated_private_path:
             self.key_path_edit.setText(dlg.generated_private_path)
-
-    def load_ssh_config_candidates(self) -> None:
-        raw = self.ssh_cfg_path_edit.text().strip()
-        report = inspect_ssh_config(Path(raw) if raw else None, existing_store=self._store)
-        self._config_candidates = list(report.candidates)
-        self.ssh_cfg_list.clear()
-        for cand in self._config_candidates:
-            tag = f"[DUP: {cand.duplicate_reason}]" if cand.is_duplicate else "[NEW]"
-            item = QListWidgetItem(f"{cand.source_alias} -> {cand.profile.host}:{cand.profile.port} {tag}")
-            self.ssh_cfg_list.addItem(item)
-        diag_lines = list(report.warnings)
-        for cand in self._config_candidates:
-            diag_lines.extend(f"{cand.source_alias}: {d}" for d in cand.diagnostics)
-        self.ssh_cfg_diag.setPlainText("\n".join(diag_lines) or f"Found {len(self._config_candidates)} Host entries.")
-
-    def apply_selected_ssh_config(self) -> None:
-        row = self.ssh_cfg_list.currentRow()
-        if not (0 <= row < len(self._config_candidates)):
-            return
-        prof = self._config_candidates[row].profile
-        self.id_edit.setText(prof.device_id)
-        self.name_edit.setText(prof.name)
-        self.group_edit.setText(prof.group)
-        self.host_edit.setText(prof.host)
-        self.port_spin.setValue(prof.port)
-        self.user_edit.setText(prof.username)
-        idx = max(0, self.auth_combo.findData(prof.auth_method))
-        self.auth_combo.setCurrentIndex(idx)
-        self.key_path_edit.setText(prof.key_path)
-        self._set_source_tab("manual")
 
     def start_cidr_scan(self) -> None:
         if not self.cidr_consent_chk.isChecked():
@@ -1121,14 +1047,10 @@ class SSHDeviceWizardDialog(SilentDialog):
         for idx, key in enumerate(("step0", "step1", "step2", "step3", "step4")):
             self._step_pills[idx].setText(tr(f"devices.wizard.{key}"))
         self._src_btns["manual"].setText(tr("devices.wizard.src_manual"))
-        self._src_btns["ssh_config"].setText(tr("devices.wizard.src_ssh_config"))
         self._src_btns["cidr"].setText(tr("devices.wizard.src_cidr"))
         self._src_btns["tailscale"].setText(tr("devices.wizard.src_tailscale"))
         for k, lbl in self._src_labels.items():
             lbl.setText(tr(k))
-        self.ssh_cfg_browse_btn.setText(tr("devices.wizard.browse"))
-        self.ssh_cfg_load_btn.setText(tr("devices.wizard.load_config"))
-        self.ssh_cfg_apply_btn.setText(tr("devices.wizard.apply_candidate"))
         self._cidr_lbl.setText(tr("devices.wizard.cidr_label"))
         self.cidr_edit.setPlaceholderText(tr("devices.wizard.cidr_ph"))
         self._ports_lbl.setText(tr("devices.wizard.ports_label"))

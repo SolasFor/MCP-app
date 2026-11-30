@@ -12,7 +12,7 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 from app.platform import get_platform
-from app.updater.models import MAX_MANIFEST_BYTES, OFFICIAL_REPO, UpdateBlockReason, UpdateError
+from app.updater.models import MAX_MANIFEST_BYTES, OFFICIAL_REPO, UpdateBlockReason, UpdateError, parse_semver
 
 ALLOWED_GITHUB_HOSTS = frozenset(
     {
@@ -107,7 +107,23 @@ def fetch_latest_release_info(
     fetch_bytes: Callable[[str], bytes] | None = None,
 ) -> ReleaseInfo:
     """Query official `/releases/latest` endpoint and extract verified asset URLs."""
-    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    return _fetch_release_info(f"https://api.github.com/repos/{repo}/releases/latest", fetch_bytes)
+
+
+def fetch_release_info_for_version(
+    version: str, *, fetch_bytes: Callable[[str], bytes] | None = None,
+) -> ReleaseInfo:
+    """Fetch exactly the installed version for its rollback contract, never an arbitrary URL."""
+    tag = f"v{parse_semver(version).raw}"
+    release = _fetch_release_info(
+        f"https://api.github.com/repos/{OFFICIAL_REPO}/releases/tags/{tag}", fetch_bytes,
+    )
+    if release.tag_name != tag:
+        raise UpdateError(UpdateBlockReason.SIGNATURE_INVALID, "Rollback release tag mismatch")
+    return release
+
+
+def _fetch_release_info(url: str, fetch_bytes: Callable[[str], bytes] | None) -> ReleaseInfo:
     validate_github_url(url)
     reader = fetch_bytes or (lambda target: _fetch_bounded_bytes(target))
     try:

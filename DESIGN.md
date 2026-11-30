@@ -157,3 +157,16 @@ Updater hotfix v1.2.1: distinguish reported stable release version (informationa
 - The sidebar expand/collapse control belongs in the shared top bar beside command palette/search and theme selection, not in the sidebar brand row.
 - Keep the control's geometry and hit area stable when navigation changes between collapsed and expanded states; only navigation state and accessible tooltip/name should change.
 - The toolbar Filter button opens a dropdown. Its page-specific contents may include filter selectors and secondary actions passed to `management_toolbar`. Do not remove these actions without checking their purpose, callback and alternative access path.
+
+
+## Stage A toolbar decisions (2026-12-01)
+- AI Clients, Devices, Extensions, MCP Gateway and Workspaces do not show the generic Filter dropdown. Their useful page actions remain available through the intended primary/header or list-row context-menu paths.
+- Devices: remove the standalone `Import ~/.ssh/config` action and the SSH-config source from the Add Device wizard. Manual/CIDR/Tailscale onboarding and the Devices `All/Local/Remote` scope tabs remain. Backend SSH-config parsing helpers remain separate from the UI and retain their security/unit coverage.
+- Extensions: remove the top-level `Install from Catalog` button. Catalog installation remains available from each catalog row context menu; ZIP installation remains a primary header action.
+- MCP Gateway: remove the page-specific `All/Connected/Disconnected` strip and its predicate callback as well as the Filter dropdown. Search, Refresh and the separate list menu (Add, Import, SolidWorks, Manual, Export) remain.
+- Tasks retains its actual status filter; do not remove shared filtering infrastructure needed by Tasks or other pages.
+
+## Stage B updates and toolbar decisions (2026-12-01)
+- Settings / Updates: one main action Check for Update -> Update, concise current/new version and status; Cancel and progress are visible only during explicit downloading. No startup/periodic checks, background prefetch, automatic-update toggles or changelog panel. If trust is unavailable, Update opens the official releases page for manual installation.
+- Security / Clients: remove the generic Filter menu that contains actions rather than predicates; row context menu retains temporary grant, permissions, reset and revoke. Keep explicit navigation and permissions. Preserve actual task, audit, tool and log filters.
+- Devices: supersede the Stage A scope-strip decision; All and Remote were identical, Local only displayed an informational empty state. Remove the strip and keep functional search.

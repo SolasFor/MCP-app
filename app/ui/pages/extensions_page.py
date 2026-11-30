@@ -169,17 +169,13 @@ class ExtensionsPage(PageScaffold):
         self.install_zip_btn = QPushButton(tr("extensions.btn.install_zip"))
         self.install_zip_btn.setObjectName("Accent")
         self.install_zip_btn.clicked.connect(self.install_zip_interactive)
-        self.install_official_btn = QPushButton(tr("extensions.btn.install_official"))
-        self.install_official_btn.setObjectName("Ghost")
-        self.install_official_btn.clicked.connect(self.install_selected_catalog)
-        self.install_official_btn.setEnabled(False)
         self.refresh_btn = QPushButton(tr("extensions.btn.refresh"))
         self.refresh_btn.setObjectName("Ghost")
         self.refresh_btn.clicked.connect(self.refresh_all)
         compact_management_button(self.install_zip_btn, primary=True)
         self.header_actions.addWidget(self.install_zip_btn)
         self.collection_toolbar = management_toolbar(
-            self.search_input, (self.install_official_btn, self.refresh_btn), compact=True, reference=True,
+            self.search_input, (self.refresh_btn,), compact=True, reference=True, show_filter_button=False,
         )
 
         self.collection_tabs = ManagementTabs()
@@ -225,7 +221,6 @@ class ExtensionsPage(PageScaffold):
         ])
         self.catalog_table.setMinimumHeight(88)
         self.catalog_table.set_row_menu_provider(self._build_catalog_row_menu)
-        self.catalog_table.itemSelectionChanged.connect(self._sync_catalog_action)
         catalog_panel.body.addWidget(self.catalog_table, 1)
         self.collection_tabs.add_section(catalog_panel, "extensions.catalog.title", self._catalog_hdr)
 
@@ -249,7 +244,6 @@ class ExtensionsPage(PageScaffold):
         self.logs_view.setMinimumHeight(64)
         logs_col.addWidget(self.logs_view, 1)
 
-        self.collection_tabs.currentChanged.connect(self._sync_catalog_action)
         self.reference_tools = QPlainTextEdit()
         self.reference_tools.setObjectName("ConsoleLog")
         self.reference_tools.setReadOnly(True)
@@ -320,7 +314,6 @@ class ExtensionsPage(PageScaffold):
                 self.catalog_table.setItem(row, col, QTableWidgetItem(text))
             self.catalog_table.set_row_actions_cell(row, 5, tooltip=tr("common.actions"))
         self.catalog_table.resizeColumnsToContents()
-        self._sync_catalog_action()
         self._refresh_details()
 
     def _reference_extension_fields(self, row: int) -> list[tuple[str, str]]:
@@ -493,16 +486,6 @@ class ExtensionsPage(PageScaffold):
         except Exception as exc:  # noqa: BLE001
             SilentMessageBox.warning(self, tr("extensions.title"), str(exc))
 
-    def _sync_catalog_action(self) -> None:
-        self.install_official_btn.setEnabled(
-            self.collection_tabs.currentIndex() == 1 and self.catalog_table.currentRow() >= 0
-        )
-
-    def install_selected_catalog(self) -> None:
-        cat = self._catalog_at(self.catalog_table.currentRow())
-        if cat:
-            self._install_catalog_id(str(cat["id"]))
-
     def _toggle_extension(self, item: dict[str, Any]) -> None:
         try:
             if item["enabled"]:
@@ -590,7 +573,6 @@ class ExtensionsPage(PageScaffold):
         self.guide_btn.setText(tr("management.guide.open"))
         self.search_input.setPlaceholderText(tr("extensions.search"))
         self.install_zip_btn.setText(tr("extensions.btn.install_zip"))
-        self.install_official_btn.setText(tr("extensions.btn.install_official"))
         self.refresh_btn.setText(tr("extensions.btn.refresh"))
         self._installed_hdr.set_texts(tr("extensions.installed.title"))
         self._catalog_hdr.set_texts(tr("extensions.catalog.title"))

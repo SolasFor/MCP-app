@@ -134,7 +134,7 @@ class Settings:
     auto_restart: bool = True
 
     # Автообновление (N02: opt-in)
-    update_auto_check: bool = True
+    update_auto_check: bool = False
     update_auto_download: bool = False
     update_auto_install: bool = False
     update_channel: str = "stable"
@@ -245,8 +245,11 @@ class Settings:
             "update_auto_install",
         ):
             if not isinstance(getattr(self, field_name), bool):
-                default_val = field_name.startswith("logging_") or field_name == "update_auto_check"
+                default_val = field_name.startswith("logging_")
                 setattr(self, field_name, default_val)
+        self.update_auto_check = False
+        self.update_auto_download = False
+        self.update_auto_install = False
         if self.update_channel != "stable":
             self.update_channel = "stable"
         # Query tokens can leak via logs, history and copied URLs. OAuth

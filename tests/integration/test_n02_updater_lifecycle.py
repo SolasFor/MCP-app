@@ -10,10 +10,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import sqlite3
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PyQt6.QtWidgets import QApplication
 from cryptography.hazmat.primitives import serialization
@@ -23,6 +24,7 @@ from app.config import Settings
 from app.core.redaction import SecretRedactor
 from app.ui.i18n import LANG_EN, LANG_RU, i18n
 from app.ui.pages.settings_page import SettingsPage
+from app.ui.update_controller import UpdateUiController
 from app.updater.detector import InstallEnvironment, detect_install_environment
 from app.updater.helper import (
     apply_installed_transaction,
@@ -313,44 +315,33 @@ class UpdaterLifecycleIntegrationTests(unittest.TestCase):
                 redactor=SecretRedactor([]),
             )
             try:
-                self.assertTrue(hasattr(page, "updater_auto_check_toggle"))
-                self.assertTrue(hasattr(page, "updater_auto_download_toggle"))
-                self.assertTrue(hasattr(page, "updater_auto_install_toggle"))
-                self.assertTrue(hasattr(page, "updater_cancel_btn"))
-                self.assertTrue(hasattr(page, "updater_changelog"))
-                self.assertTrue(hasattr(page, "updater_progress"))
-
-                # Production build blocks auto_install by default when no trust roots provisioned
+                for name in ("updater_auto_check_toggle", "updater_auto_download_toggle",
+                             "updater_auto_install_toggle", "updater_download_btn",
+                             "updater_install_btn", "updater_releases_btn", "updater_changelog"):
+                    self.assertFalse(hasattr(page, name), name)
+                self.assertTrue(page.updater_cancel_btn.isHidden())
                 self.assertFalse(settings.update_auto_install)
-                self.assertFalse(page.updater_auto_install_toggle.isEnabled())
-                self.assertFalse(page.updater_download_btn.isEnabled())
-                i18n.set_language(LANG_EN)
-                page.retranslate()
-                en_btn = page.updater_check_btn.text()
-                i18n.set_language(LANG_RU)
-                page.retranslate()
-                ru_btn = page.updater_check_btn.text()
-                self.assertNotEqual(en_btn, ru_btn)
-                for lang, equal_text, newer_text in ((LANG_RU, "1.2.1", "1.2.2"), (LANG_EN, "1.2.1", "1.2.2")):
+                for lang in (LANG_RU, LANG_EN):
                     i18n.set_language(lang)
                     page.retranslate()
-                    for state, version, expected in ((UpdateState.IDLE, "1.2.1", equal_text), (UpdateState.MANUAL_AVAILABLE, "1.2.2", newer_text)):
-                        page._apply_updater_snapshot(UpdateCheckSnapshot(state=state, current_version="1.2.1", reported_version=version, block_reason=UpdateBlockReason.MISSING_TRUST_ROOTS))
-                        self.assertIn(expected, page.updater_status.text())
-                        self.assertFalse(page.updater_auto_install_toggle.isEnabled())
-                        self.assertFalse(page.updater_download_btn.isEnabled())
-                        self.assertFalse(page.updater_install_btn.isEnabled())
-                        self.assertTrue(page.updater_releases_btn.isEnabled())
+                    for state, version in ((UpdateState.IDLE, "1.2.1"), (UpdateState.MANUAL_AVAILABLE, "1.2.2")):
+                        page._apply_updater_snapshot(UpdateCheckSnapshot(
+                            state=state, current_version="1.2.1", reported_version=version,
+                            block_reason=UpdateBlockReason.MISSING_TRUST_ROOTS))
+                        self.assertIn(version, page.updater_status.text())
+                        self.assertTrue(page.updater_check_btn.isEnabled())
+                        if state == UpdateState.MANUAL_AVAILABLE:
+                            with patch("app.ui.pages.settings_page.QDesktopServices.openUrl") as open_url, patch.object(page.update_controller, "download_staged_update") as download:
+                                page.updater_check_btn.click()
+                                open_url.assert_called_once()
+                                self.assertEqual(open_url.call_args.args[0].toString(), "https://github.com/SolasFor/MCP-app/releases/latest")
+                                download.assert_not_called()
+                        else:
+                            with patch.object(page.update_controller, "check_for_updates") as check:
+                                page.updater_check_btn.click()
+                                check.assert_called_once_with(force=True)
                     page._apply_updater_snapshot(UpdateCheckSnapshot(state=UpdateState.FAILED, current_version="1.2.1", block_reason=UpdateBlockReason.NETWORK_POLICY, block_detail="RAW_ERROR_FIXTURE"))
                     self.assertNotIn("RAW_ERROR_FIXTURE", page.updater_status.text())
-                # Future trusted builds must retain the user's opt-in during temporary blocks.
-                settings.update_auto_install = True
-                with patch.object(page.update_controller, "evaluate_block_reason", return_value=UpdateBlockReason.ACTIVE_TASKS):
-                    page._apply_updater_snapshot(UpdateCheckSnapshot(state=UpdateState.BLOCKED, current_version="1.2.1", block_reason=UpdateBlockReason.ACTIVE_TASKS))
-                    self.assertTrue(page.updater_auto_install_toggle.isChecked())
-                    self.assertTrue(page.updater_auto_install_toggle.isEnabled())
-                self.assertTrue(settings.update_auto_install)
-
 
             finally:
                 i18n.set_language(LANG_RU)
@@ -526,7 +517,31 @@ class UpdaterLifecycleIntegrationTests(unittest.TestCase):
                     return False
 
             port_bytes = port.read_bytes()
-            staged_snap = mgr.download_and_stage(open_url=lambda req, timeout=30: _Resp(port_bytes))
+            # An explicit user update starts the real signed download and requests handoff only after staging.
+            quit_callback = Mock()
+            uc = UpdateUiController(settings=settings, config_root=data_dir, quit_for_update_callback=quit_callback)
+            uc.update_manager = mgr
+            settings.update_auto_download = True  # Legacy persisted flags must be ignored.
+            original_download = mgr.download_and_stage
+            try:
+                with patch.object(mgr, "download_and_stage", side_effect=lambda **kw: original_download(
+                    open_url=lambda req, timeout=30: _Resp(port_bytes), **kw,
+                )) as download:
+                    uc._on_worker_snapshot(snap)
+                    download.assert_not_called()
+                    self.assertTrue(uc.download_staged_update(install_after=True))
+                    deadline = time.monotonic() + 5
+                    while quit_callback.call_count == 0 and time.monotonic() < deadline:
+                        self.app.processEvents()
+                        time.sleep(0.01)
+                    quit_callback.assert_called_once()
+                    download.assert_called_once()
+                with patch.object(uc, "evaluate_block_reason", return_value=UpdateBlockReason.ACTIVE_TASKS):
+                    self.assertFalse(uc.request_restart_and_install())
+                quit_callback.assert_called_once()
+            finally:
+                uc.shutdown()
+            staged_snap = mgr.snapshot()
             self.assertEqual(staged_snap.state, UpdateState.READY_TO_INSTALL)
             self.assertTrue((Path(staged_snap.staged_path) / "MCPApp.exe").is_file())
             self.assertEqual(

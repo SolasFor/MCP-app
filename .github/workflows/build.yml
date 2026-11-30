@@ -58,6 +58,8 @@ jobs:
     name: Build Windows
     needs: verify
     runs-on: windows-latest
+    # Owner must configure the release environment with protected refs and required approval.
+    environment: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && 'release' || 'ci' }}
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -73,9 +75,33 @@ jobs:
           python-version: "3.12"
       - name: Install Inno Setup 6
         run: choco install innosetup -y --no-progress
-      - name: Build
+      - name: Build and selftest unsigned candidate
         shell: pwsh
         run: ./packaging/build.ps1 -Python python
+      - name: Build signed release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)
+        shell: pwsh
+        env:
+          MCPAPP_UPDATER_KEY_ID: ${{ secrets.MCPAPP_UPDATER_KEY_ID }}
+          MCPAPP_UPDATER_ED25519_PRIV_B64: ${{ secrets.MCPAPP_UPDATER_ED25519_PRIV_B64 }}
+          MCP_SIGN_PFX_B64: ${{ secrets.MCP_SIGN_PFX_B64 }}
+          MCP_SIGN_PFX_PASSWORD: ${{ secrets.MCP_SIGN_PFX_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not $env:MCP_SIGN_PFX_B64 -or -not $env:MCPAPP_UPDATER_KEY_ID -or -not $env:MCPAPP_UPDATER_ED25519_PRIV_B64) {
+            throw "Release signing credentials not provisioned"
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP "mcpapp-release-signing.pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:MCP_SIGN_PFX_B64))
+            Remove-Item Env:MCP_SIGN_PFX_B64
+            $env:MCP_SIGN_PFX_PATH = $pfx
+            ./packaging/build.ps1 -Python python -SigningOnly -RequireTrustedRelease
+            if ($LASTEXITCODE -ne 0) { throw "Trusted release build failed" }
+          } finally {
+            Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue
+            Remove-Item Env:MCP_SIGN_PFX_PATH -ErrorAction SilentlyContinue
+          }
       - name: Verify build outputs
         shell: pwsh
         run: |
@@ -314,7 +340,7 @@ jobs:
         run: |
           $v = "${{ needs.build-windows.outputs.version }}"
           if (Test-Path "build") { Remove-Item "build" -Recurse -Force }
-          foreach ($f in @("dist/MCPApp-Setup-$v.exe", "dist/MCPApp-$v-portable.zip", "dist/SBOM.cdx.json", "dist/SHA256SUMS.txt")) {
+          foreach ($f in @("dist/MCPApp-Setup-$v.exe", "dist/MCPApp-$v-portable.zip", "dist/SBOM.cdx.json", "dist/SHA256SUMS.txt", "dist/update-manifest.json", "dist/update-manifest.json.sig")) {
             if (-not (Test-Path $f)) { throw "Missing release file: $f" }
           }
           gh release view "v$v" --repo "${{ github.repository }}" *> $null
@@ -336,7 +362,7 @@ jobs:
 
             Требуется установленный Microsoft Visual C++ Redistributable x64 v14.44 или новее: https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist
 
-            Сборка не подписана сертификатом издателя (если явно не приложена подпись владельца); контрольные суммы SHA-256 и SBOM приложены (`SHA256SUMS.txt`, `SBOM.cdx.json`).
+            Authenticode-signed Windows binaries, detached Ed25519 manifest signature, SHA-256 checksums and SBOM are required for this release.
           fail_on_unmatched_files: true
           files: |
             dist/*.exe

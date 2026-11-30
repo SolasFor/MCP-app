@@ -203,21 +203,18 @@ class RemoteManagementIntegrationTests(unittest.TestCase):
                 denied_exec = asyncio.run(server.ssh_execute("box1", "echo ok"))
                 self.assertIn("denied", denied_exec["error"].lower())
 
-    def test_headless_devices_gui_import_health_and_i18n(self) -> None:
-        cfg = self.root / "ssh_config"
-        cfg.write_text(f"Host ci-imported\n  HostName {self.ssh_srv.host}\n  User {self.ssh_srv.username}\n  Port {self.ssh_srv.port}\n", encoding="utf-8")
+    def test_headless_devices_gui_health_and_i18n(self) -> None:
         page = DevicesPage(
             config_path=self.root / "gui_devices.json",
             secrets_dir=self.root / "gui_secrets",
             redactor=self.redactor,
         )
         try:
-            cnt = page.import_from_ssh_config(cfg)
-            self.assertEqual(cnt, 1)
-            self.assertEqual(page.table.rowCount(), 1)
+            self.assertFalse(hasattr(page, "import_btn"))
+            self.assertFalse(hasattr(page, "import_from_ssh_config"))
             i18n.set_language(LANG_EN)
             page.retranslate()
-            self.assertEqual(page.import_btn.text(), "Import ~/.ssh/config")
+            self.assertEqual(page.add_btn.text(), "Add Device")
         finally:
             page.shutdown()
 

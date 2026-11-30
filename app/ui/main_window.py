@@ -405,7 +405,6 @@ class MainWindow(QMainWindow):
         c.stop_requested.connect(self.manager.stop_all)
 
         cl = self.clients_page
-        cl.allowlist_requested.connect(self._open_allowlist)
         cl.status_message.connect(self.toasts.show_toast)
 
         gw = self.gateway_page

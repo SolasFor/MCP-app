@@ -88,9 +88,9 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
             w.set_language(lang)
             for topic, page, buttons, notice in (
                 ("devices", w.devices_page, (w.devices_page.add_btn,
-                 w.devices_page.import_btn, w.devices_page.refresh_btn), "devices.security_notice"),
+                 w.devices_page.refresh_btn), "devices.security_notice"),
                 ("extensions", w.extensions_page, (w.extensions_page.install_zip_btn,
-                 w.extensions_page.install_official_btn, w.extensions_page.refresh_btn), "extensions.isolation_notice"),
+                 w.extensions_page.refresh_btn), "extensions.isolation_notice"),
             ):
                 self.assertFalse(page.lead_label.isHidden())
                 self.assertEqual(page.lead_label.text(), tr(f"{topic}.lead"))
@@ -107,6 +107,72 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
             self.assertIsInstance(w.devices_page.table.parentWidget(), ManagementPanel)
             self.assertIsInstance(w.devices_page.output_view.parentWidget(), ManagementPanel)
             self.assertTrue(w.devices_page.findChildren(QSplitter))
+        w.set_language(LANG_RU)
+
+    def test_stage_a_filter_removal_and_workspace_new_server_action(self) -> None:
+        from app.ui.i18n import LANG_EN, tr
+        from backend.workspaces.models import WorkspaceProfile
+
+        w = self.window
+        pages = (
+            w.clients_page,
+            w.devices_page,
+            w.extensions_page,
+            w.gateway_page,
+            w.workspaces_page,
+        )
+        for page in pages:
+            self.assertIsNone(page.collection_toolbar.filter_button)
+
+        self.assertEqual(w.clients_page.collection_toolbar._actions, (w.clients_page.refresh_button,))
+        self.assertFalse(hasattr(w.clients_page, "allowlist_button"))
+        self.assertTrue(hasattr(w.security_page, "allowlist_btn"))
+        self.assertEqual(w.devices_page.collection_toolbar._actions, (w.devices_page.refresh_btn,))
+        self.assertFalse(hasattr(w.devices_page, "import_btn"))
+        self.assertEqual(w.extensions_page.collection_toolbar._actions, (w.extensions_page.refresh_btn,))
+        self.assertFalse(hasattr(w.extensions_page, "install_official_btn"))
+        with patch.object(w.extensions_page, "_catalog_at", return_value={"id": "catalog-fixture", "installed": False}):
+            catalog_actions = w.extensions_page._build_catalog_row_menu(0)
+        install_action = next(action for action in catalog_actions if action.key == "install")
+        self.assertTrue(install_action.enabled)
+        with patch.object(w.extensions_page, "_install_catalog_id") as install_catalog:
+            install_action.callback()
+        install_catalog.assert_called_once_with("catalog-fixture")
+        self.assertEqual(w.gateway_page.collection_toolbar._actions, (w.gateway_page.refresh_btn, w.gateway_page.list_menu_btn))
+        self.assertFalse(hasattr(w.gateway_page, "filter_strip"))
+        self.assertFalse(hasattr(w.gateway_page, "_set_reference_filter"))
+        self.assertEqual(
+            {spec.key for spec in w.gateway_page._build_list_menu_specs()},
+            {"add_wizard", "import", "solidworks", "manual", "export"},
+        )
+
+        workspaces = w.workspaces_page
+        self.assertEqual(workspaces.header_actions.indexOf(workspaces.add_server_btn), workspaces.header_actions.indexOf(workspaces.add_btn) + 1)
+        self.assertEqual(workspaces.collection_toolbar._actions, (workspaces.refresh_btn, workspaces.list_menu_btn))
+        self.assertEqual(workspaces.add_server_btn.text(), tr("workspaces.btn.add_server"))
+
+        profile = WorkspaceProfile(
+            workspace_id="stage-a-project",
+            name="Stage A Project",
+            root_path=str(self.root),
+        )
+        workspaces.store.upsert_workspace(profile)
+        workspaces.reload()
+        self.assertTrue(workspaces.select_workspace(profile.workspace_id))
+
+        with patch("app.ui.pages.workspaces_page.ServerProfileDialog") as dialog_type:
+            dialog = dialog_type.return_value
+            dialog.exec.return_value = 0
+            workspaces.add_server_btn.click()
+            dialog_type.assert_called_once()
+            self.assertTrue(dialog_type.call_args.kwargs["is_new"])
+            self.assertEqual(dialog_type.call_args.kwargs["default_cwd"], str(self.root))
+            self.assertEqual(dialog_type.call_args.kwargs["selected_workspaces"], (profile.workspace_id,))
+            dialog.exec.assert_called_once()
+
+        for lang in (LANG_RU, LANG_EN):
+            w.set_language(lang)
+            self.assertEqual(workspaces.add_server_btn.text(), tr("workspaces.btn.add_server"))
         w.set_language(LANG_RU)
 
     def test_management_page_inspectors_and_translation(self) -> None:

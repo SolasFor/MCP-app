@@ -141,9 +141,9 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         )
         self.assertFalse(ok)
         self.assertFalse(self.settings.update_auto_install)
-        self.assertFalse(self.window.settings_page.updater_auto_install_toggle.isChecked())
+        self.assertFalse(hasattr(self.window.settings_page, "updater_auto_install_toggle"))
 
-        # Startup auto-check runs even when SettingsPage was never opened
+        # Startup never checks, even with legacy settings. Explicit click checks once.
         fake_snap = UpdateCheckSnapshot(
             state=UpdateState.AVAILABLE,
             current_version="1.1.0",
@@ -162,7 +162,13 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
             "check_for_updates",
             side_effect=_fake_check,
         ) as check_mock:
+            self.settings.update_auto_check = True
+            self.settings.update_auto_download = True
+            self.window.schedule_startup_auto_check(0)
             self.window.maybe_run_startup_auto_check()
+            self.app.processEvents()
+            check_mock.assert_not_called()
+            self.window.settings_page.updater_check_btn.click()
             deadline = time.monotonic() + 3.0
             while check_mock.call_count == 0 and time.monotonic() < deadline:
                 self.app.processEvents()
@@ -172,7 +178,7 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
             snap = self.window.update_manager.snapshot()
             self.assertEqual(snap.latest_version, "1.1.1")
             self.assertIn("1.1.1", self.window.settings_page.updater_version_lbl.text())
-            self.assertIn("Security & UI polish", self.window.settings_page.updater_changelog.toPlainText())
+            self.assertFalse(hasattr(self.window.settings_page, "updater_changelog"))
 
         # Cancel & shutdown must unblock active worker cleanly with no post-shutdown emissions
         started = threading.Event()
@@ -512,9 +518,10 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         self.assertEqual(fields[tr("reference.status")], tr("reference.disabled"))
         self.assertEqual(page.detail_tabs.count(), 3)
         self.assertIn("ssh", page.capability_info.toPlainText())
-        page.filter_strip.buttons["local"].click()
+        self.assertFalse(hasattr(page, "filter_strip"))
+        page.search_input.setText("no-such-device")
         self.assertEqual(page.table.rowCount(), 0)
-        page.filter_strip.buttons["remote"].click()
+        page.search_input.clear()
         self.assertEqual(page.table.rowCount(), 1)
         self.assertFalse(page.store.get("ref_device").enabled)
 

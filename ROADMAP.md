@@ -64,3 +64,7 @@ Windows/Linux: capability-based OS detection, реальные метрики/с
 
 ## Не входит в scope
 Новые функции резервного копирования не нужны. Существующий BackupManager сохраняется без расширения; техническая копия файлов для безопасной миграции/rollback обновления не является новой функцией бэкапа. Не переписывать стек, не добавлять платные сервисы, не запускать релиз или внешние изменения без разрешения. Общие критерии: docs/acceptance-criteria.md.
+
+## Stage B post-release UX and signed updater readiness (2026-12-01)
+- Manual update UX, real filter audit, signed rollback contract preparation and release signature gate implemented locally; no N08 work.
+- Production acceptance remains BLOCKED: actual trusted Authenticode signer, protected release credentials, pinned production keys, real Installed/Portable upgrade/rollback acceptance and final CI/compliance are required before publication. Do not label v1.2.2 as published or enable unsigned updates.

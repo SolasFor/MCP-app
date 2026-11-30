@@ -84,6 +84,8 @@ def _verify_rollback_manifest_file(manifest_path: Path, sig_path: Path, expected
         return None
     try:
         sig_raw = json.loads(sig_path.read_text(encoding="utf-8"))
+        if not isinstance(sig_raw, dict):
+            return None
         manifest = verify_release_manifest_signature(
             manifest_bytes=manifest_path.read_bytes(),
             key_id=str(sig_raw.get("key_id") or ""),
@@ -106,6 +108,8 @@ def verify_cached_rollback_bundle(
         return None
     ver_dir = rollback_cache_dir / expected_version
     base = ver_dir if ver_dir.is_dir() else rollback_cache_dir
+    if any(is_reparse_or_symlink(p) for p in (base, *base.parents)):
+        return None
     exe_path = base / f"{APP_ID}-Setup-{expected_version}.exe"
     if not exe_path.is_file() or is_reparse_or_symlink(exe_path):
         return None

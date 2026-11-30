@@ -11,6 +11,8 @@
 
 param(
     [string]$Python = "python",   # interpreter for the build venv, e.g. "py -3.13" or a full path
+    [switch]$SigningOnly,       # sign and repackage an already verified local build
+    [switch]$RequireTrustedRelease, # mandatory for public signed release builds
     [switch]$SkipInstaller,       # do not build Setup.exe even if Inno Setup is installed
     [switch]$UpdateCloudflared,   # re-download cloudflared.exe even if bin\cloudflared.exe exists
     [string]$SignCertPath = $env:MCP_SIGN_PFX_PATH,
@@ -21,6 +23,17 @@ param(
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
+if ($RequireTrustedRelease) {
+    if (-not $SigningOnly -or $SkipInstaller -or -not $SignCertPath -or -not (Test-Path $SignCertPath) -or
+        -not $env:MCPAPP_UPDATER_KEY_ID -or -not $env:MCPAPP_UPDATER_ED25519_PRIV_B64) {
+        throw "Trusted release requires an authorized code-signing certificate and manifest signing credentials."
+    }
+}
+
+if ($SigningOnly -and -not $RequireTrustedRelease) { throw "SigningOnly requires RequireTrustedRelease" }
+$ManifestPrivateKey = $env:MCPAPP_UPDATER_ED25519_PRIV_B64
+Remove-Item Env:MCPAPP_UPDATER_ED25519_PRIV_B64 -ErrorAction SilentlyContinue
+Remove-Item Env:MCP_SIGN_PFX_PASSWORD -ErrorAction SilentlyContinue
 
 function Step($text) { Write-Host "`n==> $text" -ForegroundColor Cyan }
 function Check($what) { if ($LASTEXITCODE -ne 0) { throw "$what failed (exit code $LASTEXITCODE)" } }
@@ -49,10 +62,13 @@ function Invoke-SignTool([string]$FilePath, [string]$PfxPath, [string]$Password,
 $Version = (Select-String -Path "app\__init__.py" -Pattern '__version__\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
 Write-Host "MCP app $Version" -ForegroundColor White
 
-# ------------------------------------------------------------------ 1. venv
-Step "Build environment (.venv-build)"
 $Venv = Join-Path $Root ".venv-build"
 $Py = Join-Path $Venv "Scripts\python.exe"
+$Exe = Join-Path $Root "dist\MCPApp\MCPApp.exe"
+
+if (-not $SigningOnly) {
+# ------------------------------------------------------------------ 1. venv
+Step "Build environment (.venv-build)"
 if (-not (Test-Path $Py)) {
     if (Test-Path -LiteralPath $Python) {
         $exe = $Python
@@ -145,6 +161,12 @@ $proc = Start-Process -FilePath $Exe -ArgumentList @("--selftest", "`"$Report`""
 if (Test-Path $Report) { Get-Content $Report -Encoding UTF8 | ForEach-Object { Write-Host "  $_" } }
 if ($proc.ExitCode -ne 0) { throw "Selftest failed (exit code $($proc.ExitCode)). See build\selftest.txt" }
 
+} else {
+    if (-not (Test-Path $Py) -or -not (Test-Path $Exe)) {
+        throw "Build and test the unsigned candidate before signing"
+    }
+}
+
 # ------------------------------------------------------------------ 6. optional Authenticode (real cert only; never fake)
 if (Invoke-SignTool -FilePath $Exe -PfxPath $SignCertPath -Password $SignCertPassword -TsUrl $TimestampUrl) {
     Write-Host "Signed $Exe with Authenticode certificate" -ForegroundColor Green
@@ -192,10 +214,25 @@ Check "generate_sbom.py"
 $ManifestPath = Join-Path $Root "dist\update-manifest.json"
 $ManifestSigPath = Join-Path $Root "dist\update-manifest.json.sig"
 if ((Test-Path $Setup) -and (Test-Path $Zip)) {
-    & $Py tools\release_manifest.py --version $Version --installer $Setup --portable $Zip --output $ManifestPath
-    Check "release_manifest.py"
+    $ManifestArgs = @("--version", $Version, "--installer", $Setup, "--portable", $Zip, "--output", $ManifestPath)
+    if ($RequireTrustedRelease) {
+        $Signer = Get-AuthenticodeSignature $Setup
+        if ($Signer.Status -ne "Valid" -or -not $Signer.SignerCertificate) { throw "Installer signer unavailable" }
+        $ManifestArgs += @("--require-production-signature", "--app-exe", $Exe, "--thumbprint", $Signer.SignerCertificate.Thumbprint)
+    }
+    try {
+        if ($ManifestPrivateKey) { $env:MCPAPP_UPDATER_ED25519_PRIV_B64 = $ManifestPrivateKey }
+        & $Py tools\release_manifest.py @ManifestArgs
+        Check "release_manifest.py"
+    } finally {
+        Remove-Item Env:MCPAPP_UPDATER_ED25519_PRIV_B64 -ErrorAction SilentlyContinue
+        $ManifestPrivateKey = $null
+    }
 }
 
+if ($RequireTrustedRelease -and (-not (Test-Path $ManifestSigPath))) {
+    throw "Detached release signature missing"
+}
 $HashTargets = @($Zip, $SbomPath)
 if (Test-Path $ManifestPath) { $HashTargets += $ManifestPath }
 if (Test-Path $ManifestSigPath) { $HashTargets += $ManifestSigPath }

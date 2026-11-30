@@ -375,18 +375,16 @@ class SecurityPage(PageScaffold):
         self.client_open_clients_btn.clicked.connect(self.clients_requested.emit)
         self.client_revoke_btn.clicked.connect(self._revoke_selected_client)
 
-        toolbar = management_toolbar(
+        self.client_toolbar = management_toolbar(
             self.clients_search_edit,
-            [
-                self.grant_temp_btn,
-                self.client_perms_btn,
-                self.client_reset_btn,
-                self.client_open_clients_btn,
-                self.client_revoke_btn,
-            ],
-            compact=True,
+            [self.grant_temp_btn, self.client_reset_btn, self.client_open_clients_btn, self.client_revoke_btn],
+            reference=True,
         )
-        lay.addWidget(toolbar)
+        compact_management_button(self.client_perms_btn, primary=True)
+        first_row = self.client_toolbar.body.itemAt(0).layout()
+        if first_row is not None:
+            first_row.addWidget(self.client_perms_btn)
+        lay.addWidget(self.client_toolbar)
 
         self.clients_table = DataTable(["", "", "", "", ""])
         self.clients_table.itemSelectionChanged.connect(self._on_client_selected)
@@ -466,7 +464,7 @@ class SecurityPage(PageScaffold):
         self.tools_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         tools_layout.addWidget(self.tools_table, 1)
         self.client_detail_tabs.insert_section(1, tools_page, "reference.tab.tools")
-        self.selection_summary = SelectionSummary(self.clients_table, 0, (1, 2, 3), (0, 1, 4), icon="security")
+        self.selection_summary = SelectionSummary(self.clients_table, 0, (1,), (0, 4), icon="security")
         self.selection_summary.field_panel.hide()
         lay.addWidget(management_split(
             self.clients_table, selection_inspector(self.selection_summary, self.client_detail_tabs),
@@ -865,7 +863,9 @@ class SecurityPage(PageScaffold):
         dt_eff = str((cli.get("computer_use") or {}).get("effective") or "off")
         act_txt = format_client_activity(cli.get("activity") or {}, approved=bool(cli.get("approved")))
         self.clients_table.setItem(row_i, 0, item0)
-        self.clients_table.setItem(row_i, 1, QTableWidgetItem(prof_txt))
+        profile_item = QTableWidgetItem(prof_txt)
+        profile_item.setToolTip(prof_txt)
+        self.clients_table.setItem(row_i, 1, profile_item)
         self.clients_table.setItem(row_i, 2, QTableWidgetItem(dt_eff))
         self.clients_table.setItem(row_i, 3, QTableWidgetItem(act_txt))
         self.clients_table.set_row_actions_cell(row_i, 4, tooltip=tr("common.actions"))
@@ -1314,6 +1314,7 @@ class SecurityPage(PageScaffold):
         self.resume_access_btn.setText(tr("security.btn.emergency_resume"))
         self.tabs.retranslate()
         self.client_detail_tabs.retranslate()
+        self.client_toolbar.retranslate()
         for label, key in self.client_section_labels:
             label.setText(tr(key))
         self._retranslate_overview()

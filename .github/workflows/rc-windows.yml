@@ -64,6 +64,8 @@ jobs:
           $ErrorActionPreference = "Stop"
           $version = (Select-String -Path app/__init__.py -Pattern '__version__\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           $SetupExe = (Resolve-Path "dist/MCPApp-Setup-$version.exe").Path
+          ./.venv-build/Scripts/python.exe tools/verify_distribution_notices.py "dist/MCPApp-$version-portable.zip"
+          if ($LASTEXITCODE -ne 0) { throw "Portable license notice verification failed" }
 
           # 1. Verify SHA256SUMS.txt covers Setup EXE, portable ZIP, and SBOM accurately
           $sumLines = Get-Content "dist/SHA256SUMS.txt" -Encoding ASCII | Where-Object { $_.Trim() }
@@ -140,7 +142,15 @@ jobs:
 
           try {
             # 2. Clean per-user silent installation (no admin rights required)
-            $p1 = Start-Process -FilePath $SetupExe -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/LOG=`"$WorkDir\install1.log`"") -Wait -PassThru
+            $InitialSetup = $SetupExe
+            $InitialVersion = $version
+            if ($version -eq "1.2.0") {
+              $InitialSetup = Join-Path $WorkDir "MCPApp-Setup-1.1.0.exe"
+              Invoke-WebRequest -Uri "https://github.com/SolasFor/MCP-app/releases/download/v1.1.0/MCPApp-Setup-1.1.0.exe" -OutFile $InitialSetup -UseBasicParsing
+              if ((Get-FileHash $InitialSetup -Algorithm SHA256).Hash.ToLowerInvariant() -ne "225d9fdbb6b3836a2b4d306f8d83f5b3235fbc591e023b6287c46ddd27db06e0") { throw "Previous installer SHA256 mismatch" }
+              $InitialVersion = "1.1.0"
+            }
+            $p1 = Start-Process -FilePath $InitialSetup -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/LOG=`"$WorkDir\install1.log`"") -Wait -PassThru
             if ($p1.ExitCode -ne 0) { throw "Initial silent install failed with exit code $($p1.ExitCode)" }
 
             foreach ($req in @($InstalledExe, (Join-Path $InstallDir "_internal\bin\cloudflared.exe"), (Join-Path $InstallDir "unins000.exe"), $StartMenuLnk)) {
@@ -148,7 +158,11 @@ jobs:
             }
             if (-not (Test-Path $UninstKey)) { throw "Missing Uninstall registry key: $UninstKey" }
             $regProps = Get-ItemProperty $UninstKey
-            if ($regProps.DisplayVersion -ne $version) { throw "Uninstall DisplayVersion mismatch: $($regProps.DisplayVersion) vs $version" }
+            if ($regProps.DisplayVersion -ne $InitialVersion) { throw "Initial DisplayVersion mismatch" }
+            if ($InitialVersion -eq $version) {
+              & $VenvPy tools/verify_distribution_notices.py $InstallDir
+              if ($LASTEXITCODE -ne 0) { throw "Installed license notice verification failed" }
+            }
 
             # 3. Runtime checks, owner token creation, settings marker, and --repair-acl in isolated profile
             Invoke-InstalledRuntimeCheck -Tag "fresh" -Port 18971
@@ -158,6 +172,17 @@ jobs:
             if (-not (Test-Path $KeyPath)) { throw "secrets.key not created after installed run" }
             $TokenHash1 = (Get-FileHash -Path $TokenPath -Algorithm SHA256).Hash
             Set-Content -Path (Join-Path $DataDir "settings.json") -Value '{"port": 18971}' -Encoding UTF8
+            if ($InitialVersion -eq "1.1.0" -and $version -eq "1.2.0") {
+              git fetch origin refs/tags/v1.1.0:refs/tags/v1.1.0
+              if ($LASTEXITCODE -ne 0 -or (git rev-parse 'v1.1.0^{commit}').Trim() -ne "405568440cfc6ac541c019b0aa80933a8f6b754f") { throw "Previous release source pin mismatch" }
+              $OldSourceZip = Join-Path $WorkDir "old-source.zip"
+              $OldSource = Join-Path $WorkDir "old-source"
+              git archive --format=zip --output=$OldSourceZip v1.1.0 app backend
+              if ($LASTEXITCODE -ne 0) { throw "Previous source extraction failed" }
+              Expand-Archive -LiteralPath $OldSourceZip -DestinationPath $OldSource
+              & $VenvPy tools/release_upgrade_fixture.py seed $ProfileDir $OldSource
+              if ($LASTEXITCODE -ne 0) { throw "Old-version OAuth fixture failed" }
+            }
 
             $StaleMarker = Join-Path $InstallDir "_internal\stale_old_version.marker"
             Set-Content -Path $StaleMarker -Value "old-version-leftover" -Encoding ASCII
@@ -187,6 +212,10 @@ jobs:
             # 4. In-place upgrade install over existing installation
             $p2 = Start-Process -FilePath $SetupExe -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/LOG=`"$WorkDir\install2.log`"") -Wait -PassThru
             if ($p2.ExitCode -ne 0) { throw "Upgrade silent install failed with exit code $($p2.ExitCode)" }
+            if ((Get-ItemProperty $UninstKey).DisplayVersion -ne $version) { throw "Post-upgrade DisplayVersion mismatch" }
+            & $VenvPy tools/verify_distribution_notices.py $InstallDir
+            if ($LASTEXITCODE -ne 0) { throw "Upgraded license notice verification failed" }
+            Write-Host "Installer upgrade $InitialVersion -> $version verified"
             if (Test-Path $StaleMarker) { throw "[InstallDelete] failed to remove stale _internal marker during upgrade" }
             if ((Get-FileHash -Path $TokenPath -Algorithm SHA256).Hash -ne $TokenHash1) {
               throw "token.json changed during in-place upgrade"
@@ -196,6 +225,10 @@ jobs:
             }
 
             Invoke-InstalledRuntimeCheck -Tag "upgrade" -Port 18973
+            if ($InitialVersion -eq "1.1.0" -and $version -eq "1.2.0") {
+              & $VenvPy tools/release_upgrade_fixture.py verify $ProfileDir (Get-Location).Path
+              if ($LASTEXITCODE -ne 0) { throw "OAuth migration fixture failed" }
+            }
             if ((Get-FileHash -Path $TokenPath -Algorithm SHA256).Hash -ne $TokenHash1) {
               throw "token.json changed after post-upgrade headless run"
             }

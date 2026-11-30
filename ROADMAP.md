@@ -16,8 +16,8 @@
 | N07 | Восстановление соединений | N01, N06A, N06B | MERGED (PR #44, a8cff4d; независимые 55/55 PASS, CI 4/4 SUCCESS) |
 | N07A | Удаление остаточной автоматизации | N07 | MERGED (PR #45, 6bb18da; CI 4/4 SUCCESS) |
 | N07B | Единая дизайн-система PyQt6 | N07A | MERGED (PR #46, 730c274; CI 4/4 SUCCESS) |
-| N07C | Главная, Подключение, Настройки, Журналы | N07B | IMPLEMENTED (PR #47, cbea8ae; CI 4/4 SUCCESS; merge pending) |
-| N07D | Интерфейсы управления и безопасности | N07B, N07C | IMPLEMENTED / VISUAL REWORK IN PROGRESS (PR #48; original references preserved; visual parity not accepted; final CI pending) |
+| N07C | Главная, Подключение, Настройки, Журналы | N07B | MERGED (PR #47, ebb8ae4; CI 4/4 SUCCESS) |
+| N07D | Интерфейсы управления и безопасности | N07B, N07C | MERGED (PR #48, 1e77072; CI 4/4 SUCCESS; owner authorized release preparation; exact pixel parity not asserted) |
 | N08 | Мониторинг и главная страница | N06, N07D | TODO |
 | N09 | Gateway: удобство и права инструментов | N06, N07D | TODO |
 | N10 | Windows/Linux-устройства, метрики, службы, SFTP-проводник | N05, N06, N07D | TODO |

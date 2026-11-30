@@ -34,6 +34,7 @@ CloseApplications=yes
 OutputDir=..\dist
 OutputBaseFilename=MCPApp-Setup-{#AppVersion}
 SetupIconFile=..\build\MCPApp.ico
+LicenseFile=..\LICENSE
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppName}
 Compression=lzma2/max

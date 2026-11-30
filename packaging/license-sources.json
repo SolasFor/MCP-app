@@ -1,0 +1,35 @@
+{
+  "project": {
+    "license": "GPL-3.0-only",
+    "license_source": "https://www.gnu.org/licenses/gpl-3.0.txt",
+    "license_sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+  },
+  "PyQt6": {
+    "version": "6.12.1",
+    "url": "https://files.pythonhosted.org/packages/61/5f/39d2cf3eabc36006a5c87df6e1ed34928025b4a1768d752859bf404ec341/pyqt6-6.12.1.tar.gz",
+    "sha256": "17bb18b3ae953ab54b23026291ecea2579b028597b56c281a752c8ed66dd1a58"
+  },
+  "PyQt6-Qt6": {
+    "version": "6.12.1",
+    "url": "https://download.qt.io/official_releases/qt/6.12/6.12.1/single/qt-everywhere-src-6.12.1.zip",
+    "mirror": "https://mirrors.20i.com/pub/qt.io/official_releases/qt/6.12/6.12.1/single/qt-everywhere-src-6.12.1.zip"
+  },
+  "paramiko": {
+    "version": "5.1.0",
+    "url": "https://files.pythonhosted.org/packages/76/cb/b1fde76618d84b1acf54d3d03d2b833ba5878afd12b9899346cc080f209d/paramiko-5.1.0.tar.gz",
+    "sha256": "239b5f9b2a53006cd54f83cf8495ee742083708ead947882c8dd2786de79f39b"
+  },
+  "PyInstaller": {
+    "version": "6.22.3",
+    "url": "https://files.pythonhosted.org/packages/63/41/f90302845945abd4ed647933ff5ee7c6ac93983187be67f897b6cb613331/pyinstaller-6.22.3.tar.gz",
+    "sha256": "05eb2f5615503e72939a7224d68b4aff572c6b0438ee4a17d0a4b481f399362d"
+  },
+  "cloudflared": {
+    "version": "2026.11.2",
+    "commit": "dc57315806d5faa8715f728fd37b5302c81c467b",
+    "url": "https://github.com/cloudflare/cloudflared/tree/dc57315806d5faa8715f728fd37b5302c81c467b",
+    "license_url": "https://raw.githubusercontent.com/cloudflare/cloudflared/dc57315806d5faa8715f728fd37b5302c81c467b/LICENSE",
+    "license_sha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd",
+    "binary_sha256": "555b46c85582461d189cac30d14ad05480d612613801be9f110b8ce08c5b2113"
+  }
+}

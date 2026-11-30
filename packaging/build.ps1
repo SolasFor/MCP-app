@@ -123,6 +123,13 @@ if (Test-Path "dist\MCPApp") { Remove-Item -Recurse -Force "dist\MCPApp" }
 & $Py -m PyInstaller packaging\mcp_app.spec --noconfirm --clean --distpath dist --workpath build\pyinstaller
 Check "PyInstaller"
 
+# Include legal texts in both portable and installed distributions.
+Step "Distribution license notices"
+$LegalDir = Join-Path $Root "dist\MCPApp\licenses-and-source"
+& $Py tools\collect_distribution_notices.py --output $LegalDir
+Check "collect_distribution_notices.py"
+Copy-Item -LiteralPath (Join-Path $LegalDir "LICENSE") -Destination (Join-Path $Root "dist\MCPApp\LICENSE")
+
 # ------------------------------------------------------------------ 5. selftest
 Step "Selftest of the built exe"
 $Exe = Join-Path $Root "dist\MCPApp\MCPApp.exe"

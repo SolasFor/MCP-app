@@ -145,6 +145,10 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1
 
 **CI.** Проверки MCP, безопасности и сборки находятся в `.github/workflows/transport-checks.yml`, `.github/workflows/rc-windows.yml` и едином gated-workflow `.github/workflows/build.yml`.
 
+## Лицензия
+
+Исходный код MCP App распространяется по [GNU GPL v3.0 only](LICENSE) (`GPL-3.0-only`). Сторонние компоненты сохраняют собственные лицензии. См. [перечень зависимостей](docs/third-party-licenses.md) и [сведения об исходных текстах](docs/releases/v1.2.0-compliance.md).
+
 ## Структура
 
 ```

@@ -99,6 +99,8 @@ jobs:
           $ErrorActionPreference = "Stop"
           $version = "${{ steps.version.outputs.version }}"
           $SetupExe = (Resolve-Path "dist/MCPApp-Setup-$version.exe").Path
+          ./.venv-build/Scripts/python.exe tools/verify_distribution_notices.py "dist/MCPApp-$version-portable.zip"
+          if ($LASTEXITCODE -ne 0) { throw "Portable license notice verification failed" }
 
           # 1. Verify SHA256SUMS.txt covers Setup EXE, portable ZIP, and SBOM accurately
           $sumLines = Get-Content "dist/SHA256SUMS.txt" -Encoding ASCII | Where-Object { $_.Trim() }
@@ -184,6 +186,8 @@ jobs:
             if (-not (Test-Path $UninstKey)) { throw "Missing Uninstall registry key: $UninstKey" }
             $regProps = Get-ItemProperty $UninstKey
             if ($regProps.DisplayVersion -ne $version) { throw "Uninstall DisplayVersion mismatch: $($regProps.DisplayVersion) vs $version" }
+            & $VenvPy tools/verify_distribution_notices.py $InstallDir
+            if ($LASTEXITCODE -ne 0) { throw "Installed license notice verification failed" }
 
             # 3. Runtime checks, owner token creation, settings marker, and --repair-acl in isolated profile
             Invoke-InstalledRuntimeCheck -Tag "fresh" -Port 18971
@@ -293,6 +297,16 @@ jobs:
         with:
           name: MCPApp-${{ needs.build-windows.outputs.version }}
           path: .
+      - name: Require completed distribution compliance review
+        shell: pwsh
+        run: |
+          $v = "${{ needs.build-windows.outputs.version }}"
+          $review = "docs/releases/v$v-compliance.md"
+          if (-not (Test-Path $review)) { throw "Missing distribution compliance review: $review" }
+          $text = Get-Content $review -Raw -Encoding UTF8
+          if ($text -notmatch '(?m)^Status: \*\*VERIFIED\*\*' -or $text -match '(?m)^- \[ \]') {
+            throw "Public binary distribution compliance is not verified. No release published."
+          }
       - name: Prevent overwriting existing release
         shell: pwsh
         env:

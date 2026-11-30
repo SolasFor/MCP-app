@@ -249,8 +249,8 @@ class ExtensionsPage(PageScaffold):
         self.collection_tabs.currentChanged.connect(self._sync_catalog_action)
         self.detail_tabs.add_section(ui_panel, "extensions.details.ui", self._ui_hdr)
         self.detail_tabs.add_section(logs_panel, "extensions.details.logs", self._logs_hdr)
-        self.selection_summary = SelectionSummary(self.installed_table, 1, (2, 3, 4, 5), (1, 3, 6))
-        self.catalog_summary = SelectionSummary(self.catalog_table, 1, (2, 3, 4), (1, 2, 5))
+        self.selection_summary = SelectionSummary(self.installed_table, 1, (2, 3, 4, 5), (1, 3, 6), icon="extensions")
+        self.catalog_summary = SelectionSummary(self.catalog_table, 1, (2, 3, 4), (1, 2, 5), icon="extensions")
         host = selection_inspector(self.selection_summary, self.detail_tabs)
         layout = host.layout()
         if isinstance(layout, QVBoxLayout):

@@ -24,7 +24,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from app.ui import theme
+from app.ui import icons, theme
 from app.ui.components.cards import FlowLayout, SectionHeader
 from app.ui.components.silent_dialog import SilentDialog
 from app.ui.components.table import DataTable, TableCellCombo
@@ -197,10 +197,20 @@ class ReferenceRowDelegate(QStyledItemDelegate):
         title_font.setWeight(QFont.Weight.DemiBold)
         painter.setFont(title_font)
         painter.setPen(QColor(theme.TEXT_STRONG))
-        width = max(0, rect.width() - 24)
+        tile_icon = self.table.property("referenceIcon") or ""
+        left = 12
+        if tile_icon:
+            tile = QRect(rect.x() + 10, rect.y() + (rect.height() - 28) // 2, 28, 28)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(theme.CONTROL))
+            painter.drawRoundedRect(tile, 6, 6)
+            icons.vector_icon(str(tile_icon), theme.TEXT_MUTED, 16).paint(painter, tile.adjusted(6, 6, -6, -6))
+            painter.setPen(QColor(theme.TEXT_STRONG))
+            left = 48
+        width = max(0, rect.width() - left - 12)
         value = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
         fm = painter.fontMetrics()
-        painter.drawText(QRect(rect.x() + 12, rect.y() + 9, width, 20),
+        painter.drawText(QRect(rect.x() + left, rect.y() + 9, width, 20),
                          Qt.AlignmentFlag.AlignVCenter, fm.elidedText(value, Qt.TextElideMode.ElideRight, width))
         sub = []
         for col in self.fields:
@@ -212,7 +222,7 @@ class ReferenceRowDelegate(QStyledItemDelegate):
         painter.setFont(caption_font)
         painter.setPen(QColor(theme.TEXT_MUTED))
         caption = painter.fontMetrics().elidedText("  ·  ".join(sub), Qt.TextElideMode.ElideRight, width)
-        painter.drawText(QRect(rect.x() + 12, rect.y() + 30, width, 20), Qt.AlignmentFlag.AlignVCenter, caption)
+        painter.drawText(QRect(rect.x() + left, rect.y() + 30, width, 20), Qt.AlignmentFlag.AlignVCenter, caption)
         painter.restore()
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:  # noqa: N802
@@ -226,12 +236,13 @@ class SelectionSummary(QWidget):
     """Compact selected-row context from the displayed model, not raw stored records."""
 
     def __init__(self, table: DataTable, title_column: int, fields: tuple[int, ...],
-                 compact_columns: tuple[int, ...]) -> None:
+                 compact_columns: tuple[int, ...], *, icon: str = "") -> None:
         super().__init__()
         self.table = table
         self.title_column = title_column
         self.fields = fields
         self.compact_columns = compact_columns
+        table.setProperty("referenceIcon", icon)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(4)
@@ -324,11 +335,17 @@ class SelectionSummary(QWidget):
         self.all_columns.setText(tr("management.all_columns"))
         self._apply_row_height()
         self.table.horizontalHeader().setSectionResizeMode(self.title_column, QHeaderView.ResizeMode.Stretch)
+        container = self.table.parentWidget()
+        layout = container.layout() if container is not None else None
         if self.table.property("referenceCompact"):
+            if layout is not None:
+                layout.setAlignment(self.table, Qt.AlignmentFlag.AlignTop)
             visible = [r for r in range(self.table.rowCount()) if not self.table.isRowHidden(r)]
             height = self.table.horizontalHeader().height() + sum(self.table.rowHeight(r) for r in visible[:7]) + 6
             self.table.setMaximumHeight(max(self.table.minimumHeight(), 100, height))
         else:
+            if layout is not None:
+                layout.setAlignment(self.table, Qt.AlignmentFlag(0))
             self.table.setMaximumHeight(16777215)
         row = self.table.currentRow()
         selection = self.table.selectionModel()

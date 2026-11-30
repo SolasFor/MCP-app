@@ -126,6 +126,7 @@ class SettingsPage(PageScaffold):
         settings_surface.setLayout(forms)
         host.addWidget(settings_surface, 1)
         host.addStretch(1)
+        self._category_layout = host
         self.content.addLayout(host, 1)
         self.current_category = "general"
         self.show_category("general")
@@ -164,6 +165,7 @@ class SettingsPage(PageScaffold):
             compact = self.width() < 1000
             self.category_nav.setVisible(not compact)
             self.category_combo.setVisible(compact)
+            self._category_layout.setStretch(2, 1 if compact else 0)
 
     def _build_about_section(self) -> Section:
         section = Section(spacing=8)

@@ -380,7 +380,7 @@ class SecurityPage(PageScaffold):
         self.tools_table = DataTable(["", "", "", ""])
         inspector.body.addWidget(self.tools_table, 1)
 
-        self.selection_summary = SelectionSummary(self.clients_table, 0, (1, 2, 3), (0, 1, 4))
+        self.selection_summary = SelectionSummary(self.clients_table, 0, (1, 2, 3), (0, 1, 4), icon="security")
         lay.addWidget(management_split(
             self.clients_table, selection_inspector(self.selection_summary, inspector),
         ), 1)

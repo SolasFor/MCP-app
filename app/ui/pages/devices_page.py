@@ -311,6 +311,7 @@ class DevicesPage(PageScaffold):
         top_lay.addWidget(self.table, 1)
         self.empty_state = EmptyState("devices", tr("devices.empty.title"), tr("devices.empty.desc"))
         top_lay.addWidget(self.empty_state)
+        top_lay.addStretch(1)
         bottom_pane = ManagementPanel()
         bottom_lay = bottom_pane.body
         self._output_hdr = SectionHeader(tr("devices.details.output"))
@@ -319,7 +320,7 @@ class DevicesPage(PageScaffold):
         self.output_view.setObjectName("ConsoleLog")
         self.output_view.setReadOnly(True)
         bottom_lay.addWidget(self.output_view, 1)
-        self.selection_summary = SelectionSummary(self.table, 1, (2, 4, 5), (1, 2, 6))
+        self.selection_summary = SelectionSummary(self.table, 1, (2, 4, 5), (1, 2, 6), icon="devices")
         self.content.addWidget(management_split(
             collection_with_toolbar(self.collection_toolbar, top_pane), selection_inspector(self.selection_summary, bottom_pane),
         ), 1)

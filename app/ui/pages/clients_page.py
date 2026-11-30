@@ -89,7 +89,7 @@ class ClientsPage(PageScaffold):
         self.table.set_row_menu_provider(self._build_row_menu)
         tbl_lay.addWidget(self.table, 1)
         self.empty_state = EmptyState("clients")
-        self.selection_summary = SelectionSummary(self.table, 0, (1, 2, 3), (0, 1, 4))
+        self.selection_summary = SelectionSummary(self.table, 0, (1, 2, 3), (0, 1, 4), icon="clients")
         client_actions = QWidget()
         action_layout = QVBoxLayout(client_actions)
         action_layout.setContentsMargins(4, 4, 4, 4)

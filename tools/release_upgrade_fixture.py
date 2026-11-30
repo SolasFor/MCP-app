@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import sys
 import tempfile
@@ -38,6 +39,7 @@ def main() -> None:
     owner = token_store.load(strict=True)
     if not owner:
         raise ValueError("Missing synthetic owner token from initial installed run")
+    fixture_access = hashlib.sha256(("isolated-upgrade-fixture/v1:" + owner).encode()).hexdigest()
     store = OAuthStore(profile / "Roaming/MCPApp/oauth/connections.sqlite3", ISSUER, ISSUER + "/mcp")
     store.bind_owner(owner)
     approvals = ExecutionApprovals(store)
@@ -47,14 +49,14 @@ def main() -> None:
         approvals.set_client_profile(CLIENT, "allowlist")
         approvals.set_client_allowlist(CLIENT, windows="echo", hosts="fixture.invalid", ssh_commands="pwd")
         approvals.set_client_tool_policy(CLIENT, denied_tools=("oauth_windows_command",))
-        store.save_token(AccessToken(token="fixture-access-not-a-real-credential", client_id=CLIENT, scopes=["mcp"], expires_at=4102444800, resource=ISSUER + "/mcp"), "access", "fixture-family")
+        store.save_token(AccessToken(token=fixture_access, client_id=CLIENT, scopes=["mcp"], expires_at=4102444800, resource=ISSUER + "/mcp"), "access", "fixture-family")
     assert store.get_client(CLIENT) is not None
     assert approvals.client_approved(CLIENT)
     assert approvals.profile_for(CLIENT) == "allowlist"
     allowlist = approvals.client_allowlist(CLIENT)
     assert allowlist is not None and "echo" in allowlist["windows"] and "fixture.invalid" in allowlist["hosts"] and "pwd" in allowlist["ssh_commands"]
     assert "oauth_windows_command" in approvals.client_tool_policy(CLIENT)["denied_tools"]
-    assert store.get_token("fixture-access-not-a-real-credential", "access") is not None
+    assert store.get_token(fixture_access, "access") is not None
     print(f"{args.mode}: synthetic OAuth registration, token, approval and per-client policy verified using {__version__}")
 
 

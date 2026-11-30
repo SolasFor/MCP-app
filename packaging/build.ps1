@@ -126,7 +126,7 @@ Check "PyInstaller"
 # Include legal texts in both portable and installed distributions.
 Step "Distribution license notices"
 $LegalDir = Join-Path $Root "dist\MCPApp\licenses-and-source"
-& $Py tools\collect_distribution_notices.py --output $LegalDir
+& $Py tools\collect_distribution_notices.py
 Check "collect_distribution_notices.py"
 Copy-Item -LiteralPath (Join-Path $LegalDir "LICENSE") -Destination (Join-Path $Root "dist\MCPApp\LICENSE")
 

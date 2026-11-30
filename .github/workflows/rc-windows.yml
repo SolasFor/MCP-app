@@ -174,7 +174,7 @@ jobs:
             Set-Content -Path (Join-Path $DataDir "settings.json") -Value '{"port": 18971}' -Encoding UTF8
             if ($InitialVersion -eq "1.1.0" -and $version -eq "1.2.0") {
               git fetch origin refs/tags/v1.1.0:refs/tags/v1.1.0
-              if ($LASTEXITCODE -ne 0 -or (git rev-parse 'v1.1.0^{commit}').Trim() -ne "405568440cfc6ac541c019b0aa80933a8f6b754f") { throw "Previous release source pin mismatch" }
+              if ($LASTEXITCODE -ne 0 -or (git rev-parse 'v1.1.0^{commit}').Trim() -ne "5ffa0f01fd56fae0ebb0e1cbe69548834166955b") { throw "Previous release source pin mismatch" }
               $OldSourceZip = Join-Path $WorkDir "old-source.zip"
               $OldSource = Join-Path $WorkDir "old-source"
               git archive --format=zip --output=$OldSourceZip v1.1.0 app backend

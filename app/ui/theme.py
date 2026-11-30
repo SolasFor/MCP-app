@@ -844,6 +844,7 @@ QTextEdit[readOnly="true"]:focus, QPlainTextEdit[readOnly="true"]:focus {
 QPlainTextEdit#Log:hover, QTextEdit#Log:hover {
     border-color: $HAIRLINE;
 }
+QPlainTextEdit#GatewayImportPreview { font-family: $FONT_MONO; font-size: 12px; color: $TEXT_MUTED; min-height: 96px; }
 QPlainTextEdit#ConsoleLog {
     font-family: $FONT_MONO;
     font-size: 12px;

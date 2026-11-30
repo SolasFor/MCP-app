@@ -143,9 +143,10 @@ class AddMcpServerWizard(SilentDialog):
         root.addWidget(Divider())
 
         self.preview_box = QPlainTextEdit()
-        self.preview_box.setObjectName("ConsoleLog")
+        self.preview_box.setObjectName("GatewayImportPreview")
         self.preview_box.setReadOnly(True)
-        self.preview_box.setMaximumHeight(110)
+        self.preview_box.setMinimumHeight(96)
+        self.preview_box.setMaximumHeight(140)
         self.preview_box.setPlaceholderText(tr("gateway.wizard.preview_placeholder"))
 
         self.stack = QStackedWidget()

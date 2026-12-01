@@ -145,7 +145,7 @@ class UpdateManager:
         return (
             env.install_type == "installed" and env.writable
             and env.block_reasons == (UpdateBlockReason.NO_ROLLBACK_CONTRACT,)
-            and bool(self._policy.allowed_thumbprints)
+            and (not self._policy.require_authenticode_for_installer or bool(self._policy.allowed_thumbprints))
             and not has_active_tasks(tasks_db_path(self._data_dir))
             and check_active_operations(self._data_dir) == UpdateBlockReason.OK
         )
@@ -292,8 +292,10 @@ class UpdateManager:
         if env.install_type != "installed":
             staged = self._updates_dir / "staged" / manifest.version
             return staged, extract_verified_portable_zip(dl_path, staged)
-        if asset.authenticode_required:
-            thumbs = self._policy.allowed_thumbprints or manifest.publisher_thumbprints
+        if self._policy.require_authenticode_for_installer or asset.authenticode_required:
+            thumbs = self._policy.allowed_thumbprints
+            if not thumbs:
+                raise UpdateError(UpdateBlockReason.NO_AUTHENTICODE_POLICY, "Pinned publisher certificate required")
             auth = verify_windows_authenticode(dl_path, allowed_thumbprints=thumbs)
             if not auth.verified:
                 dl_path.unlink(missing_ok=True)

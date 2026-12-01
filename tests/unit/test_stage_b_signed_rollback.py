@@ -19,6 +19,7 @@ from app.updater.models import TrustRootKey, UpdateBlockReason, UpdateError
 from app.updater.rollback import prepare_installed_rollback
 from app.updater.trust import AuthenticodeResult, TrustPolicy, sign_manifest_bytes
 from tools.release_manifest import build_manifest_payload, main as release_manifest_main
+from tools.updater_keygen import create_keypair
 
 
 class SignedRollbackPreparationTests(unittest.TestCase):
@@ -143,3 +144,63 @@ class SignedRollbackPreparationTests(unittest.TestCase):
                 with patch("tools.release_manifest.verify_windows_authenticode", return_value=AuthenticodeResult(False)):
                     with self.assertRaises(ValueError):
                         release_manifest_main(args)
+
+    def test_ed25519_only_rollback_and_release_manifest(self) -> None:
+        self.policy = TrustPolicy(
+            trust_roots=self.policy.trust_roots,
+            require_authenticode_for_installer=False,
+        )
+        _, self.raw = build_manifest_payload(
+            version="1.2.2", installer_path=self.setup, portable_path=self.portable,
+            require_authenticode=False,
+        )
+        self.sig = json.dumps({
+            "key_id": "fixture", "signature_b64": sign_manifest_bytes(self.raw, self.key_bytes),
+        }).encode()
+        # A negative Authenticode result must be irrelevant only to an explicitly Ed25519-only manifest/policy.
+        self.prepare(auth=False)
+        output = self.root / "update-manifest.json"
+        args = [
+            "--version", "1.2.2", "--installer", str(self.setup), "--portable", str(self.portable),
+            "--output", str(output), "--app-exe", str(self.exe), "--require-production-signature",
+        ]
+        env = {"MCPAPP_UPDATER_KEY_ID": "fixture",
+               "MCPAPP_UPDATER_ED25519_PRIV_B64": base64.b64encode(self.key_bytes).decode("ascii")}
+        with patch.dict("os.environ", env), patch(
+            "tools.release_manifest.TrustPolicy.production_default", return_value=self.policy,
+        ), patch("tools.release_manifest.verify_windows_authenticode") as authenticode:
+            self.assertEqual(release_manifest_main(args), 0)
+            authenticode.assert_not_called()
+        manifest = json.loads(output.read_bytes())
+        self.assertFalse(manifest["installer"]["authenticode_required"])
+        self.assertEqual(manifest["publisher_thumbprints"], [])
+
+    def test_owner_keygen_encrypted_and_local_signing(self) -> None:
+        # All private material here is ephemeral test data and must never become a production root.
+        directory = self.root / "owner-test-key"
+        password = b"fixture-passphrase-not-production"
+        public = create_keypair(directory, password)
+        private = directory / "mcpapp-update-private.pem"
+        self.assertTrue(private.read_bytes().startswith(b"-----BEGIN ENCRYPTED PRIVATE KEY-----"))
+        self.assertEqual(json.loads((directory / "mcpapp-update-public.json").read_bytes()), public)
+        with self.assertRaises((ValueError, TypeError)):
+            serialization.load_pem_private_key(private.read_bytes(), password=None)
+        with self.assertRaises(FileExistsError):
+            create_keypair(directory, password)
+        policy = TrustPolicy(
+            trust_roots=(TrustRootKey(public["key_id"], public["public_key_b64"]),),
+            require_authenticode_for_installer=False,
+        )
+        output = self.root / "offline-manifest.json"
+        args = [
+            "--version", "1.2.2", "--installer", str(self.setup), "--portable", str(self.portable),
+            "--output", str(output), "--app-exe", str(self.exe), "--require-production-signature",
+            "--key-id", public["key_id"], "--signing-key-file", str(private),
+        ]
+        with patch.dict("os.environ", {"MCPAPP_UPDATER_ED25519_PRIV_B64": ""}), patch(
+            "tools.release_manifest.TrustPolicy.production_default", return_value=policy,
+        ), patch("tools.release_manifest.sys.stdin.isatty", return_value=True), patch(
+            "tools.release_manifest.sys.stdout.isatty", return_value=True,
+        ), patch("tools.release_manifest.getpass.getpass", return_value=password.decode("ascii")):
+            self.assertEqual(release_manifest_main(args), 0)
+            self.assertTrue(output.with_name("offline-manifest.json.sig").is_file())

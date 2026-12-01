@@ -170,3 +170,7 @@ Updater hotfix v1.2.1: distinguish reported stable release version (informationa
 - Settings / Updates: one main action Check for Update -> Update, concise current/new version and status; Cancel and progress are visible only during explicit downloading. No startup/periodic checks, background prefetch, automatic-update toggles or changelog panel. If trust is unavailable, Update opens the official releases page for manual installation.
 - Security / Clients: remove the generic Filter menu that contains actions rather than predicates; row context menu retains temporary grant, permissions, reset and revoke. Keep explicit navigation and permissions. Preserve actual task, audit, tool and log filters.
 - Devices: supersede the Stage A scope-strip decision; All and Remote were identical, Local only displayed an informational empty state. Remove the strip and keep functional search.
+
+## Ed25519-only trust design (preparation)
+- Distinguish Windows publisher trust from updater trust. The Ed25519-only release profile must be selected explicitly in reviewed source and use a pinned public key; untrusted release metadata never authorizes execution. Maintain signature/hash/size, anti-downgrade, exact-version rollback, and active-operation gates.
+- Offline signing is performed by the owner with encrypted PKCS8 private key outside the repository. Only public key metadata and detached release signatures are shared. Production activation and release are blocked pending cryptographic verification of the Portable source tree and exact CI artifact binding.

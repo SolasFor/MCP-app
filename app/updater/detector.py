@@ -123,10 +123,11 @@ def verify_cached_rollback_bundle(
         return None
     if exe_path.stat().st_size != manifest.installer.size or compute_file_sha256(exe_path) != manifest.installer.sha256:
         return None
-    if policy.require_authenticode_for_installer and not verify_windows_authenticode(
-        exe_path, allowed_thumbprints=policy.allowed_thumbprints
-    ).verified:
-        return None
+    if policy.require_authenticode_for_installer or manifest.installer.authenticode_required:
+        if not policy.allowed_thumbprints or not verify_windows_authenticode(
+            exe_path, allowed_thumbprints=policy.allowed_thumbprints
+        ).verified:
+            return None
     return exe_path, manifest.installer.sha256
 
 

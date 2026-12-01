@@ -68,3 +68,7 @@ Windows/Linux: capability-based OS detection, реальные метрики/с
 ## Stage B post-release UX and signed updater readiness (2026-12-01)
 - Manual update UX, real filter audit, signed rollback contract preparation and release signature gate implemented locally; no N08 work.
 - Production acceptance remains BLOCKED: actual trusted Authenticode signer, protected release credentials, pinned production keys, real Installed/Portable upgrade/rollback acceptance and final CI/compliance are required before publication. Do not label v1.2.2 as published or enable unsigned updates.
+
+## Ed25519-only readiness
+- Preparation: encrypted owner key generator, interactive offline manifest signing, explicit policy support for Installed rollback. Production policy remains unchanged.
+- Remaining gates: signed source Portable rollback verification before execution; interrupted-swap recovery; offline CI artifact provenance and publication workflow; owner key creation/pinning, revocation and rotation acceptance, full CI/real Windows update and rollback. N08 is not started.

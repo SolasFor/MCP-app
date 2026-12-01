@@ -115,3 +115,7 @@ Owner approved GPL-3.0-only, merge of PR #47/#48 after green CI, and public v1.2
 - Stage B is approved UX/updater maintenance, separate from N08. Checks and downloads require explicit user action; only existing transaction recovery remains a startup safety operation.
 - Production publication now requires Authenticode-signed installer/app executable and the detached Ed25519 manifest signature, verified against embedded production roots/pins. Never substitute a test key, self-signed untrusted certificate, unsigned asset, or manifest-only claim.
 - Signing infrastructure is prepared locally; production root/publisher provisioning and actual Installed/Portable signed update acceptance remain BLOCKED/NOT_RUN. Configure a protected release environment before storing signing credentials. First migration from unsigned v1.2.1 is manual. N08 remains TODO.
+
+## Ed25519-only direction (owner approved, preparation only)
+- Prefer owner-local encrypted Ed25519 signing without a paid Authenticode certificate. Current production trust remains unchanged until cryptographic portable rollback, offline artifact verification/publication, production key pinning and release acceptance are complete. Authenticode policies and signed manifest claims must still be enforced where required.
+- The owner runs tools/updater_keygen.py interactively; only public JSON may be shared. Never generate production private keys using remote tool output, transmit passphrases, commit private keys, or use fixtures as real trust roots.

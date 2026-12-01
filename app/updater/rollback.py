@@ -28,8 +28,8 @@ def prepare_installed_rollback(
 ) -> None:
     """Download and independently verify the exact installed release; never execute it here."""
     version = parse_semver(current_version).raw
-    if not policy.auto_install_permitted() or not policy.allowed_thumbprints:
-        raise UpdateError(UpdateBlockReason.NO_ROLLBACK_CONTRACT, "Rollback requires production trust and publisher pins")
+    if not policy.auto_install_permitted() or (policy.require_authenticode_for_installer and not policy.allowed_thumbprints):
+        raise UpdateError(UpdateBlockReason.NO_ROLLBACK_CONTRACT, "Rollback requires production trust and policy-required publisher pins")
     target = cache / version
     if any(is_reparse_or_symlink(p) for p in (target, *target.parents)):
         raise UpdateError(UpdateBlockReason.NO_ROLLBACK_CONTRACT, "Unsafe rollback cache path")
@@ -59,7 +59,7 @@ def prepare_installed_rollback(
     if manifest.version != version:
         raise UpdateError(UpdateBlockReason.SIGNATURE_INVALID, "Rollback manifest must match the running version")
     asset = manifest.installer
-    if not asset.authenticode_required:
+    if policy.require_authenticode_for_installer and not asset.authenticode_required:
         raise UpdateError(UpdateBlockReason.AUTHENTICODE_FAILED, "Rollback installer must require Authenticode")
     url = release.assets.get(asset.name)
     if not url:
@@ -77,7 +77,8 @@ def prepare_installed_rollback(
             url, installer, expected_sha256=asset.sha256, expected_size=asset.size,
             cancel_event=cancel_event, on_progress=on_progress, open_url=open_url,
         )
-        if not verify_windows_authenticode(installer, allowed_thumbprints=policy.allowed_thumbprints).verified:
+        if (policy.require_authenticode_for_installer or asset.authenticode_required) and (
+                not policy.allowed_thumbprints or not verify_windows_authenticode(installer, allowed_thumbprints=policy.allowed_thumbprints).verified):
             raise UpdateError(UpdateBlockReason.AUTHENTICODE_FAILED, "Rollback publisher check failed")
         (temp / "update-manifest.json").write_bytes(raw)
         (temp / "update-manifest.json.sig").write_bytes(sig_raw)

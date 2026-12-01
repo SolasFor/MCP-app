@@ -1204,12 +1204,13 @@ def _execute_verified_installed_tx(
     manifest: UpdateManifest,
     policy: TrustPolicy,
 ) -> UpdateTransaction | None:
-    if policy.require_authenticode_for_installer and not policy.allowed_thumbprints:
+    require_auth = policy.require_authenticode_for_installer or manifest.installer.authenticode_required
+    if require_auth and not policy.allowed_thumbprints:
         return None
     installer_path = updates_root / "downloads" / manifest.installer.name
     if not installer_path.is_file() or installer_path.stat().st_size != manifest.installer.size:
         return None
-    if policy.require_authenticode_for_installer:
+    if require_auth:
         if not verify_windows_authenticode(installer_path, allowed_thumbprints=policy.allowed_thumbprints).verified:
             return None
     rb_bundle = verify_cached_rollback_bundle(
@@ -1231,7 +1232,7 @@ def _execute_verified_installed_tx(
         data_dir=data_dir,
         expected_sha256=manifest.installer.sha256,
         rollback_expected_sha256=rb_sha,
-        require_authenticode=policy.require_authenticode_for_installer,
+        require_authenticode=require_auth,
         allowed_thumbprints=policy.allowed_thumbprints,
         _lock_already_held=True,
     )

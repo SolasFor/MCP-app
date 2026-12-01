@@ -27,6 +27,8 @@ from app.updater.models import (
 PRODUCTION_TRUST_ROOTS: tuple[TrustRootKey, ...] = ()
 PRODUCTION_REVOKED_KEY_IDS: frozenset[str] = frozenset()
 PRODUCTION_PUBLISHER_THUMBPRINTS: tuple[str, ...] = ()
+# Activation requires separately reviewed production keys and signed rollback acceptance.
+PRODUCTION_REQUIRE_AUTHENTICODE = True
 
 
 @dataclass(frozen=True)
@@ -43,7 +45,7 @@ class TrustPolicy:
         return cls(
             trust_roots=PRODUCTION_TRUST_ROOTS,
             revoked_key_ids=PRODUCTION_REVOKED_KEY_IDS,
-            require_authenticode_for_installer=True,
+            require_authenticode_for_installer=PRODUCTION_REQUIRE_AUTHENTICODE,
             allowed_thumbprints=PRODUCTION_PUBLISHER_THUMBPRINTS,
         )
 

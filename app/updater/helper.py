@@ -20,6 +20,7 @@ from typing import Any, Callable, Iterator
 
 import psutil
 
+from app import __version__
 from app.paths import APP_ID, automation_dir_path, tasks_db_path, user_data_dir
 from app.platform import get_platform
 from app.platform.base import ProcessIdentity
@@ -33,6 +34,7 @@ from app.updater.models import (
     UpdateTransaction,
     parse_semver,
 )
+from app.updater.rollback import verify_portable_source
 from app.updater.staging import (
     ensure_disk_headroom,
     is_reparse_or_symlink,
@@ -1100,6 +1102,17 @@ def _recover_under_lock(
 
     verifier = verify_callback or (lambda d, dd: verify_updated_binary(d, tx.source_version, dd))
     if tx.install_type == "portable":
+        if effective_policy.require_signed_portable_source:
+            original_verifier = verifier
+
+            def verified_source(target: Path, dd: Path | None) -> bool:
+                verify_portable_source(
+                    updates_root / "rollback" / "portable", target,
+                    expected_version=tx.source_version, policy=effective_policy,
+                )
+                return original_verifier(target, dd)
+
+            verifier = verified_source
         return _recover_portable_boot(tx, bound_dir, state_path, updates_root, verifier)
     return _recover_installed_tx(tx, bound_dir, updates_root, state_path, effective_policy, verifier)
 
@@ -1261,6 +1274,18 @@ def _execute_verified_cli_tx(
         return None
 
     if install_type == "portable":
+        rollback_verify = None
+        if policy.require_signed_portable_source:
+            def rollback_verify(target: Path, dd: Path | None) -> bool:
+                verify_portable_source(
+                    updates_root / "rollback" / "portable", target,
+                    expected_version=source_ver, policy=policy,
+                )
+                return verify_updated_binary(target, source_ver, dd)
+            verify_portable_source(
+                updates_root / "rollback" / "portable", install_dir,
+                expected_version=source_ver, policy=policy,
+            )
         dl_zip = updates_root / "downloads" / manifest.portable.name
         expected_hashes = verify_portable_zip_and_compute_map(
             dl_zip,
@@ -1272,6 +1297,7 @@ def _execute_verified_cli_tx(
             install_dir=install_dir,
             staged_dir=updates_root / "staged" / manifest.version,
             expected_hashes=expected_hashes,
+            rollback_verify_callback=rollback_verify,
             source_version=source_ver,
             target_version=manifest.version,
             state_path=updates_root / "state.json",
@@ -1325,11 +1351,21 @@ def _run_locked_cli_tx(
             return 3
         if check_active_operations(data_dir, install_dir, check_gui_mutex=(install_type == "installed")) != UpdateBlockReason.OK:
             return 5
-        actual_source = _query_binary_version(
-            install_dir / f"{APP_ID}.exe",
-            {**os.environ, "__COMPAT_LAYER": "RunAsInvoker"},
-            get_platform().subprocess_creation_flags(detached=False, hide_console=True),
-        )
+        if install_type == "portable" and policy.require_signed_portable_source:
+            actual_source = __version__
+            try:
+                verify_portable_source(
+                    updates_root / "rollback" / "portable", install_dir,
+                    expected_version=actual_source, policy=policy,
+                )
+            except (OSError, ValueError, UpdateError):
+                return 6
+        else:
+            actual_source = _query_binary_version(
+                install_dir / f"{APP_ID}.exe",
+                {**os.environ, "__COMPAT_LAYER": "RunAsInvoker"},
+                get_platform().subprocess_creation_flags(detached=False, hide_console=True),
+            )
         if not actual_source:
             return 6
         st = UpdaterPersistentState.load(state_path)
@@ -1355,7 +1391,24 @@ def _run_locked_cli_tx(
         )
         if tx is None:
             return 6
-    _maybe_restart_gui(plan, install_dir)
+    # A failed or unverified rollback must never auto-launch a possibly tampered executable.
+    if tx.state in (UpdateState.COMMITTED, UpdateState.ROLLED_BACK):
+        if install_type == "portable" and policy.require_signed_portable_source:
+            try:
+                if tx.state == UpdateState.ROLLED_BACK:
+                    verify_portable_source(
+                        updates_root / "rollback" / "portable", install_dir,
+                        expected_version=actual_source, policy=policy,
+                    )
+                else:
+                    hashes = verify_portable_zip_and_compute_map(
+                        updates_root / "downloads" / manifest.portable.name,
+                        expected_sha256=manifest.portable.sha256, expected_size=manifest.portable.size,
+                    )
+                    reverify_staged_bundle(install_dir, hashes)
+            except (OSError, ValueError, UpdateError):
+                return 6
+        _maybe_restart_gui(plan, install_dir)
     return 0 if tx.state == UpdateState.COMMITTED else 1
 
 

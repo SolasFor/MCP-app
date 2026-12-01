@@ -35,7 +35,7 @@ from app.updater.network import (
     fetch_latest_release_info,
     fetch_release_text_asset,
 )
-from app.updater.rollback import prepare_installed_rollback
+from app.updater.rollback import prepare_installed_rollback, prepare_portable_rollback, verify_portable_source
 from app.updater.staging import ensure_disk_headroom, extract_verified_portable_zip
 from app.updater.trust import TrustPolicy, verify_manifest_and_signature, verify_windows_authenticode
 
@@ -334,6 +334,17 @@ class UpdateManager:
             if reason != UpdateBlockReason.OK:
                 raise UpdateError(reason, "Update remains blocked after rollback preparation")
 
+        if env.install_type == "portable" and self._policy.require_signed_portable_source:
+            prepare_portable_rollback(
+                self._updates_dir / "rollback" / "portable", env.install_dir,
+                current_version=self._current_version, policy=self._policy,
+                cancel_event=self._cancel_event, fetch_bytes=fetch_bytes,
+                open_url=open_url, on_progress=on_progress,
+            )
+            reason = self.evaluate_block_reason()
+            if reason != UpdateBlockReason.OK:
+                raise UpdateError(reason, "Update remains blocked after source verification")
+
         asset = manifest.installer if env.install_type == "installed" else manifest.portable
         asset_url = self._latest_release_assets.get(asset.name, "")
         if not asset_url:
@@ -390,6 +401,11 @@ class UpdateManager:
         if block != UpdateBlockReason.OK:
             return False
 
+        if env_info.install_type == "portable" and self._policy.require_signed_portable_source:
+            verify_portable_source(
+                self._updates_dir / "rollback" / "portable", env_info.install_dir,
+                expected_version=self._current_version, policy=self._policy,
+            )
         tx_id = uuid.uuid4().hex[:12]
         helper_dir = self._updates_dir / "helper_run" / tx_id
         helper_dir.mkdir(parents=True, exist_ok=True)

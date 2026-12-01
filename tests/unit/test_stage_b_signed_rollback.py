@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from app.updater.detector import verify_cached_rollback_bundle
 from app.updater.models import TrustRootKey, UpdateBlockReason, UpdateError
-from app.updater.rollback import prepare_installed_rollback
+from app.updater.rollback import prepare_installed_rollback, prepare_portable_rollback, verify_portable_source
 from app.updater.trust import AuthenticodeResult, TrustPolicy, sign_manifest_bytes
 from tools.release_manifest import build_manifest_payload, main as release_manifest_main
 from tools.updater_keygen import create_keypair
@@ -204,3 +204,49 @@ class SignedRollbackPreparationTests(unittest.TestCase):
         ), patch("tools.release_manifest.getpass.getpass", return_value=password.decode("ascii")):
             self.assertEqual(release_manifest_main(args), 0)
             self.assertTrue(output.with_name("offline-manifest.json.sig").is_file())
+
+
+    def test_portable_rollback_requires_exact_signed_source_before_execution(self) -> None:
+        policy = TrustPolicy(
+            trust_roots=self.policy.trust_roots,
+            require_authenticode_for_installer=False,
+            require_signed_portable_source=True,
+        )
+        self.assets.append(self.portable.name)
+        source = self.root / "source"
+        source.mkdir()
+        (source / "MCPApp.exe").write_bytes(self.exe.read_bytes())
+        cache = self.cache / "portable"
+        kwargs = dict(current_version="1.2.2", policy=policy,
+                      cancel_event=threading.Event(), fetch_bytes=self.fetch,
+                      open_url=lambda *_a, **_kw: io.BytesIO(self.portable.read_bytes()))
+        prepare_portable_rollback(cache, source, **kwargs)
+        verify_portable_source(cache, source, expected_version="1.2.2", policy=policy)
+        # Extra executable or a modified byte must be rejected before any self-test.
+        (source / "extra.dll").write_bytes(b"unexpected")
+        with self.assertRaises(UpdateError):
+            verify_portable_source(cache, source, expected_version="1.2.2", policy=policy)
+        (source / "extra.dll").unlink()
+        (source / "MCPApp.exe").write_bytes(b"tampered")
+        with self.assertRaises(UpdateError):
+            prepare_portable_rollback(cache, source, **kwargs)
+        (source / "MCPApp.exe").write_bytes(self.exe.read_bytes())
+        (cache / "1.2.2" / self.portable.name).write_bytes(b"tampered archive")
+        with self.assertRaises(UpdateError):
+            verify_portable_source(cache, source, expected_version="1.2.2", policy=policy)
+
+    def test_portable_source_signature_cannot_be_omitted(self) -> None:
+        source = self.root / "source"
+        source.mkdir()
+        (source / "MCPApp.exe").write_bytes(self.exe.read_bytes())
+        policy = TrustPolicy(trust_roots=self.policy.trust_roots, require_authenticode_for_installer=False,
+                             require_signed_portable_source=True)
+        self.assets.remove("update-manifest.json.sig")
+        self.assets.append(self.portable.name)
+        with self.assertRaises(UpdateError) as missing:
+            prepare_portable_rollback(
+                self.cache / "portable", source, current_version="1.2.2", policy=policy,
+                cancel_event=threading.Event(), fetch_bytes=self.fetch,
+                open_url=lambda *_a, **_kw: io.BytesIO(self.portable.read_bytes()),
+            )
+        self.assertEqual(missing.exception.code, UpdateBlockReason.SIGNATURE_INVALID)

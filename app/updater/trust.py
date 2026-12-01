@@ -39,6 +39,7 @@ class TrustPolicy:
     revoked_key_ids: frozenset[str] = frozenset()
     require_authenticode_for_installer: bool = True
     allowed_thumbprints: tuple[str, ...] = ()
+    require_signed_portable_source: bool = False  # legacy injected test policies only
 
     @classmethod
     def production_default(cls) -> "TrustPolicy":
@@ -47,6 +48,7 @@ class TrustPolicy:
             revoked_key_ids=PRODUCTION_REVOKED_KEY_IDS,
             require_authenticode_for_installer=PRODUCTION_REQUIRE_AUTHENTICODE,
             allowed_thumbprints=PRODUCTION_PUBLISHER_THUMBPRINTS,
+            require_signed_portable_source=True,
         )
 
     def auto_install_permitted(self) -> bool:

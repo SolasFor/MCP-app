@@ -631,8 +631,16 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
                 self.assertFalse(hasattr(viewer, "auto_scroll_check"))
                 self.assertFalse(hasattr(viewer, "detail_panel"))
                 if width == 800:
+                    from PyQt6.QtWidgets import QPushButton
+
                     toggle_size = w._sidebar_toggle_btn.size()
                     self.assertIs(w._sidebar_toggle_btn.parentWidget(), w._topbar)
+                    self.assertNotIn(w._sidebar_toggle_btn, w.sidebar.findChildren(QPushButton))
+                    self.assertLessEqual(w._sidebar_toggle_btn.x(), 10)
+                    self.assertEqual(
+                        [b.objectName() for b in w.findChildren(QPushButton) if b.objectName() == "SidebarCollapse"],
+                        ["SidebarCollapse"],
+                    )
                     collapsed_before = w.sidebar.is_collapsed
                     QTest.mouseClick(w._sidebar_toggle_btn, Qt.MouseButton.LeftButton)
                     self.app.processEvents()
@@ -684,8 +692,17 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
             self.assertTrue(self.settings.start_services_on_launch)
         w.show()
         w.sidebar.set_collapsed(False)
-        self.assertTrue(w.sidebar._logo.isHidden())
-        self.assertTrue(w.sidebar._wordmark.isHidden())
+        from PyQt6.QtWidgets import QLabel
+
+        self.assertFalse(hasattr(w.sidebar, "_logo"))
+        self.assertFalse(hasattr(w.sidebar, "_wordmark"))
+        self.assertFalse(hasattr(w.sidebar, "_brand_layout"))
+        self.assertFalse(hasattr(w.sidebar, "_header_layout"))
+        self.assertLessEqual(w.sidebar._scroll.y(), 8)
+        self.assertEqual(
+            [lbl.objectName() for lbl in w.sidebar.findChildren(QLabel) if lbl.objectName() in ("ReferenceBrandMark", "Wordmark")],
+            [],
+        )
         self.assertTrue(w.home_page.toggle_btn.icon().isNull())
         self.assertTrue(w.security_page.mode_badge.isHidden())
         self.assertTrue(w.security_page.posture_badge.isHidden())
@@ -713,6 +730,111 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
                                     f"Nested Card found on {pid} ({lang}, {mode})",
                                 )
                                 parent = parent.parentWidget()
+
+    def test_sidebar_collapse_button_alignment_shortcuts_persistence_and_resize(self) -> None:
+        from PyQt6.QtCore import QPoint, QSize, Qt
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QPushButton, QScrollArea
+        from app.ui.i18n import tr
+
+        def _icon_center_x(img, y0: int, y1: int, x0: int, x1: int) -> float:  # noqa: ANN001
+            bg = img.pixelColor(x0, y0)
+            xs = [
+                x
+                for y in range(y0, y1)
+                for x in range(x0, x1)
+                if abs(img.pixelColor(x, y).red() - bg.red())
+                + abs(img.pixelColor(x, y).green() - bg.green())
+                + abs(img.pixelColor(x, y).blue() - bg.blue())
+                > 25
+            ]
+            self.assertTrue(xs, f"No icon pixels detected in [{x0}..{x1}]x[{y0}..{y1}]")
+            return (min(xs) + max(xs)) / 2.0
+
+        w = self.window
+        w.show()
+        btn = w.sidebar.collapse_button
+        self.assertIs(btn.parentWidget(), w._topbar)
+        self.assertNotIn(btn, w.sidebar.findChildren(QPushButton))
+        self.assertEqual(btn.size(), QSize(35, 28))
+        self.assertIn(btn.x(), (8, 9))
+        self.assertEqual(w.sidebar._scroll.y(), 6)
+
+        # Icon centers align in window coordinates across expanded/compact modes and all themes/langs.
+        for mode in theme.THEME_MODES:
+            w.set_theme_mode(mode)
+            for lang in (LANG_RU, LANG_EN):
+                w.set_language(lang)
+                for width, height, want_collapsed in ((1366, 768, False), (1366, 768, True), (800, 540, True)):
+                    w.resize(width, height)
+                    w.sidebar.set_collapsed(want_collapsed, emit=False)
+                    self.app.processEvents()
+                    self.assertEqual(btn.size(), QSize(35, 28), (mode, lang, width, want_collapsed))
+                    self.assertEqual(btn.x(), 8 if want_collapsed else 9)
+                    self.assertEqual(w.sidebar._scroll.y(), 6)
+                    expected_tip = tr("sidebar.expand" if want_collapsed else "sidebar.collapse")
+                    self.assertEqual(btn.toolTip(), expected_tip)
+                    self.assertEqual(btn.accessibleName(), expected_tip)
+                    img = w.grab().toImage()
+                    c_tl = btn.mapTo(w, QPoint(0, 0))
+                    c_center = _icon_center_x(
+                        img,
+                        c_tl.y() + 4,
+                        c_tl.y() + btn.height() - 4,
+                        c_tl.x() + 2,
+                        c_tl.x() + btn.width() - 2,
+                    )
+                    nav_btn = w.sidebar.button("workspaces")
+                    n_tl = nav_btn.mapTo(w, QPoint(0, 0))
+                    n_center = _icon_center_x(
+                        img,
+                        n_tl.y() + 4,
+                        n_tl.y() + nav_btn.height() - 4,
+                        n_tl.x(),
+                        n_tl.x() + (28 if not want_collapsed else nav_btn.width()),
+                    )
+                    self.assertLessEqual(
+                        abs(c_center - n_center),
+                        0.5,
+                        f"Icon center mismatch {c_center} vs {n_center} ({mode}, {lang}, {width}, collapsed={want_collapsed})",
+                    )
+                w.resize(960, 640)
+                w.sidebar.set_collapsed(False, emit=False)
+                self.app.processEvents()
+                sa = w.sidebar.findChild(QScrollArea)
+                self.assertIsNotNone(sa)
+                self.assertFalse(sa.verticalScrollBar().isVisible())
+
+        w.set_theme_mode(theme.THEME_DARK)
+        w.set_language(LANG_RU)
+        w.resize(1366, 768)
+        w.sidebar.set_collapsed(False, emit=True)
+        self.app.processEvents()
+        self.assertFalse(Settings.load().sidebar_collapsed)
+
+        # Click toggle persists preference without double-firing.
+        QTest.mouseClick(btn, Qt.MouseButton.LeftButton)
+        self.app.processEvents()
+        self.assertTrue(w.sidebar.is_collapsed)
+        self.assertTrue(w.settings.sidebar_collapsed)
+        self.assertTrue(Settings.load().sidebar_collapsed)
+
+        # Ctrl+B toggles back and persists.
+        QTest.keyClick(w, Qt.Key.Key_B, Qt.KeyboardModifier.ControlModifier)
+        self.app.processEvents()
+        self.assertFalse(w.sidebar.is_collapsed)
+        self.assertFalse(w.settings.sidebar_collapsed)
+        self.assertFalse(Settings.load().sidebar_collapsed)
+
+        # Responsive resize crosses 1000px cleanly without mutating preference or changing button size.
+        for width in (1366, 1001, 1000, 800, 1001, 1366):
+            w.resize(width, 640)
+            self.app.processEvents()
+            self.assertEqual(w.sidebar.is_collapsed, width <= 1000)
+            self.assertEqual(btn.size(), QSize(35, 28))
+            self.assertEqual(btn.x(), 8 if width <= 1000 else 9)
+            self.assertEqual(w.sidebar.findChild(QScrollArea).verticalScrollBar().maximum(), 0)
+            self.assertFalse(w.settings.sidebar_collapsed)
 
 
 if __name__ == "__main__":

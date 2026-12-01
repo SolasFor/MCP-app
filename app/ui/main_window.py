@@ -164,9 +164,11 @@ class MainWindow(QMainWindow):
         shell.setSpacing(0)
 
         self.sidebar = Sidebar(NAV_SPECS)
+        self._sidebar_toggle_btn = self.sidebar.collapse_button
         self.sidebar.page_selected.connect(self.show_page)
         self.sidebar.palette_requested.connect(self.open_command_palette)
         self.sidebar.collapse_toggled.connect(self._on_sidebar_collapsed)
+        self.sidebar.collapsed_state_changed.connect(self._sync_topbar_alignment)
         shell.addWidget(self.sidebar)
 
         right_col = QWidget()
@@ -317,6 +319,7 @@ class MainWindow(QMainWindow):
         self._desktop_poll.timeout.connect(self._refresh_desktop_indicator)
 
         self.sidebar.set_collapsed(settings.sidebar_collapsed, emit=False)
+        self._sync_topbar_alignment(self.sidebar.is_collapsed)
         self._refresh_mode()
         self._refresh_desktop_indicator()
         self._load_token_into_field()
@@ -339,7 +342,8 @@ class MainWindow(QMainWindow):
         bar.setObjectName("TopBar")
         bar.setFixedHeight(37)
         row = QHBoxLayout(bar)
-        row.setContentsMargins(12, 0, 12, 0)
+        self._topbar_layout = row
+        row.setContentsMargins(9, 0, 12, 0)
         row.setSpacing(8)
 
         # Kept hidden so page headers never duplicate in the top chrome
@@ -351,14 +355,8 @@ class MainWindow(QMainWindow):
         self._desktop_indicator_btn.setFixedHeight(26)
         self._desktop_indicator_btn.clicked.connect(lambda: self.show_page("security"))
         self._desktop_indicator_btn.hide()
+        row.addWidget(self._sidebar_toggle_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         row.addStretch(1)
-
-        self._sidebar_toggle_btn = self.sidebar.collapse_button
-        self._sidebar_toggle_btn.setFixedSize(28, 28)
-        self._sidebar_toggle_btn.clicked.connect(
-            lambda: self.sidebar.set_collapsed(not self.sidebar.is_collapsed, emit=True)
-        )
-        row.addWidget(self._sidebar_toggle_btn)
         row.addWidget(self._desktop_indicator_btn)
 
         self._palette_top_btn = QPushButton("")
@@ -699,6 +697,11 @@ class MainWindow(QMainWindow):
         self._refresh_mode()
         self._refresh_desktop_indicator()
         self._on_overall(self.manager.overall)
+
+    def _sync_topbar_alignment(self, collapsed: bool) -> None:
+        if hasattr(self, "_topbar_layout"):
+            # Align 35x28 TopBar toggle icon center (x+17) with Sidebar nav icon center (26px expanded / 25px collapsed).
+            self._topbar_layout.setContentsMargins(8 if collapsed else 9, 0, 12, 0)
 
     def _on_sidebar_collapsed(self, collapsed: bool) -> None:
         self.settings.sidebar_collapsed = collapsed

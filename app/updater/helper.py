@@ -1796,16 +1796,23 @@ def _run_locked_cli_tx(
         except (OSError, ValueError, UpdateError):
             _clear_recovery_if_no_active_tx(state_path, lock_already_held=True, ignore_tx_id=tx_id)
             return 7
-        tx = _execute_verified_cli_tx(
-            plan=plan,
-            data_dir=data_dir,
-            updates_root=updates_root,
-            install_dir=install_dir,
-            tx_id=tx_id,
-            source_ver=actual_source,
-            manifest=manifest,
-            policy=policy,
-        )
+        try:
+            tx = _execute_verified_cli_tx(
+                plan=plan,
+                data_dir=data_dir,
+                updates_root=updates_root,
+                install_dir=install_dir,
+                tx_id=tx_id,
+                source_ver=actual_source,
+                manifest=manifest,
+                policy=policy,
+            )
+        except (OSError, ValueError, UpdateError, subprocess.SubprocessError):
+            # Frozen windowed helpers must terminate on rejected bytes, not show
+            # an unhandled-exception dialog. If destructive work has started,
+            # retain the durable transaction and its recovery registration.
+            _clear_recovery_if_no_active_tx(state_path, lock_already_held=True, ignore_tx_id=tx_id)
+            return 6
         if tx is None:
             _clear_recovery_if_no_active_tx(state_path, lock_already_held=True, ignore_tx_id=tx_id)
             return 6

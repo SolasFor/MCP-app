@@ -36,6 +36,7 @@ from app.updater.models import (
 )
 from app.updater.rollback import (
     verify_installed_runtime_files,
+    verify_installed_runtime_from_zip,
     verify_portable_runtime_subset,
     verify_portable_source,
 )
@@ -780,7 +781,12 @@ def _run_installed_and_verify(
         )
         rb_rc = runner([str(rollback_installer_path), *silent_flags], env)
         rb_verifier = rollback_verify_callback or (lambda tgt, dd: verify_updated_binary(tgt, source_version, dd))
-        rb_ok = rb_rc == 0 and bool(rb_verifier(install_dir, data_dir))
+        rb_ok = False
+        if rb_rc == 0:
+            try:
+                rb_ok = bool(rb_verifier(install_dir, data_dir))
+            except Exception as exc:  # noqa: BLE001
+                tx.error = f"{tx.error}; rollback verification failed: {exc}" if tx.error else str(exc)
         tx.state = UpdateState.ROLLED_BACK if rb_ok else UpdateState.FAILED
         _finalize_tx(state_path, tx)
         return tx
@@ -1220,20 +1226,46 @@ def _wait_for_install_dir_quiescence(
         time.sleep(0.2)
 
 
-def _clear_recovery_if_no_active_tx(state_path: Path) -> None:
-    from app.updater.recovery_startup import clear_recovery_helper
+def _clear_recovery_if_no_active_tx(
+    state_path: Path,
+    *,
+    lock_already_held: bool = False,
+    ignore_tx_id: str = "",
+) -> None:
+    from app.updater.recovery_startup import clear_recovery_helper, has_live_pending_handoff
 
-    try:
-        st = UpdaterPersistentState.load(state_path)
-    except Exception:  # noqa: BLE001
+    updates_root = state_path.parent
+    lock_path = updates_root / ".updater.lock"
+    if not lock_already_held and (is_reparse_or_symlink(updates_root) or is_reparse_or_symlink(lock_path)):
         return
-    if st.active_transaction is None or st.active_transaction.state in (
-        UpdateState.COMMITTED,
-        UpdateState.ROLLED_BACK,
-        UpdateState.FAILED,
-        UpdateState.BLOCKED,
-    ):
-        clear_recovery_helper()
+    try:
+        lock_cm = nullcontext() if lock_already_held else acquire_updater_lock(lock_path)
+        with lock_cm:
+            try:
+                st = UpdaterPersistentState.load(state_path)
+            except Exception:  # noqa: BLE001
+                return
+            consumed = set(st.consumed_handoff_ids)
+            if (
+                (
+                    st.active_transaction is None
+                    or st.active_transaction.state
+                    in (
+                        UpdateState.COMMITTED,
+                        UpdateState.ROLLED_BACK,
+                        UpdateState.FAILED,
+                        UpdateState.BLOCKED,
+                    )
+                )
+                and not has_live_pending_handoff(
+                    updates_root,
+                    consumed_ids=consumed,
+                    ignore_tx_id=ignore_tx_id,
+                )
+            ):
+                clear_recovery_helper()
+    except UpdateError:
+        return
 
 
 def try_handoff_to_out_of_tree_recovery(updates_root: Path, install_dir: Path) -> bool:
@@ -1243,42 +1275,59 @@ def try_handoff_to_out_of_tree_recovery(updates_root: Path, install_dir: Path) -
     from app.updater.recovery_startup import clear_recovery_helper
 
     state_path = updates_root / "state.json"
-    st, early_blocked = _load_strict_boot_state(state_path)
-    if early_blocked is not None or st is None or st.active_transaction is None:
-        return False
-    tx = st.active_transaction
-    if tx.state == UpdateState.PREPARED or tx.install_type not in {"portable", "installed"}:
-        return False
-    if os.path.normcase(os.path.realpath(str(tx.install_dir))) != os.path.normcase(os.path.realpath(str(install_dir))):
-        return False
-    helper_root = updates_root / "helper_run"
-    runtime_dir = helper_root / tx.tx_id / "runtime"
-    helper_exe = runtime_dir / f"{APP_ID}.exe"
-    if not _TX_ID_RE.fullmatch(tx.tx_id) or not helper_exe.is_file():
-        return False
-    if any(is_reparse_or_symlink(p) for p in (updates_root, helper_root, runtime_dir.parent, runtime_dir, helper_exe)):
-        return False
-    policy = TrustPolicy.production_default()
-    if not policy.auto_install_permitted():
+    lock_path = updates_root / ".updater.lock"
+    if is_reparse_or_symlink(updates_root) or is_reparse_or_symlink(lock_path):
         return False
     try:
-        if tx.install_type == "portable":
-            verify_portable_source(
-                updates_root / "rollback" / "portable",
-                runtime_dir,
-                expected_version=tx.source_version,
-                policy=policy,
-            )
-        else:
-            verify_portable_runtime_subset(
-                updates_root / "rollback",
-                runtime_dir,
-                expected_version=tx.source_version,
-                policy=policy,
-            )
-    except (OSError, ValueError, UpdateError):
-        clear_recovery_helper()
-        return False
+        lock_cm = acquire_updater_lock(lock_path)
+        lock_cm.__enter__()
+    except UpdateError:
+        # Another recovery or apply-update helper already holds the lock; do not spawn a duplicate.
+        return True
+
+    helper_exe: Path | None = None
+    runtime_dir: Path | None = None
+    try:
+        st, early_blocked = _load_strict_boot_state(state_path)
+        if early_blocked is not None or st is None or st.active_transaction is None:
+            return False
+        tx = st.active_transaction
+        if tx.state == UpdateState.PREPARED or tx.install_type not in {"portable", "installed"}:
+            return False
+        if os.path.normcase(os.path.realpath(str(tx.install_dir))) != os.path.normcase(os.path.realpath(str(install_dir))):
+            return False
+        helper_root = updates_root / "helper_run"
+        runtime_dir = helper_root / tx.tx_id / "runtime"
+        helper_exe = runtime_dir / f"{APP_ID}.exe"
+        if not _TX_ID_RE.fullmatch(tx.tx_id) or not helper_exe.is_file():
+            return False
+        if any(is_reparse_or_symlink(p) for p in (updates_root, helper_root, runtime_dir.parent, runtime_dir, helper_exe)):
+            return False
+        policy = TrustPolicy.production_default()
+        if not policy.auto_install_permitted():
+            return False
+        try:
+            if tx.install_type == "portable":
+                verify_portable_source(
+                    updates_root / "rollback" / "portable",
+                    runtime_dir,
+                    expected_version=tx.source_version,
+                    policy=policy,
+                )
+            else:
+                verify_portable_runtime_subset(
+                    updates_root / "rollback",
+                    runtime_dir,
+                    expected_version=tx.source_version,
+                    policy=policy,
+                )
+        except (OSError, ValueError, UpdateError):
+            clear_recovery_helper()
+            return False
+    finally:
+        lock_cm.__exit__(None, None, None)
+
+    assert helper_exe is not None and runtime_dir is not None
     env = dict(os.environ)
     env["__COMPAT_LAYER"] = "RunAsInvoker"
     flags = get_platform().subprocess_creation_flags(detached=True, hide_console=True, breakaway_from_job=True)
@@ -1288,6 +1337,7 @@ def try_handoff_to_out_of_tree_recovery(updates_root: Path, install_dir: Path) -
             cwd=str(runtime_dir.parent),
             env=env,
             creationflags=flags,
+            close_fds=True,
         )
     except OSError:
         return False
@@ -1299,7 +1349,9 @@ def run_recover_update_cli() -> int:
     from app.paths import user_data_dir
     from app.updater.recovery_startup import (
         cleanup_stale_helper_runs,
+        cleanup_stale_helper_runs_under_lock,
         clear_recovery_helper,
+        has_live_pending_handoff,
         launch_recovered_app_if_autostart,
     )
 
@@ -1307,7 +1359,7 @@ def run_recover_update_cli() -> int:
     state_path = updates_root / "state.json"
     lock_path = updates_root / ".updater.lock"
     if not getattr(sys, "frozen", False):
-        clear_recovery_helper()
+        _clear_recovery_if_no_active_tx(state_path)
         return 6
     helper_exe = Path(sys.executable).resolve()
     helper_root = (updates_root / "helper_run").resolve()
@@ -1320,23 +1372,26 @@ def run_recover_update_cli() -> int:
     try:
         with acquire_updater_lock(lock_path):
             st, early_blocked = _load_strict_boot_state(state_path)
+            consumed = set(st.consumed_handoff_ids) if st else set()
+            if early_blocked is not None:
+                clear_recovery_helper()
+                cleanup_stale_helper_runs(updates_root, consumed_ids=consumed)
+                return 7
+            if st is None or st.active_transaction is None:
+                if has_live_pending_handoff(updates_root, consumed_ids=consumed):
+                    return 5
+                clear_recovery_helper()
+                cleanup_stale_helper_runs(updates_root, consumed_ids=consumed)
+                return 0
+            tx = st.active_transaction
+            if tx.install_type not in {"portable", "installed"} or tx.source_version != __version__:
+                clear_recovery_helper()
+                cleanup_stale_helper_runs(updates_root, active_tx_id=tx.tx_id, consumed_ids=consumed)
+                return 7
     except UpdateError:
         return 5
 
-    if early_blocked is not None:
-        clear_recovery_helper()
-        cleanup_stale_helper_runs(updates_root)
-        return 7
-    if st is None or st.active_transaction is None:
-        clear_recovery_helper()
-        cleanup_stale_helper_runs(updates_root)
-        return 0
-    tx = st.active_transaction
     policy = TrustPolicy.production_default()
-    if tx.install_type not in {"portable", "installed"} or tx.source_version != __version__:
-        clear_recovery_helper()
-        cleanup_stale_helper_runs(updates_root)
-        return 7
     try:
         if tx.install_type == "portable":
             verify_portable_source(
@@ -1358,12 +1413,15 @@ def run_recover_update_cli() -> int:
             state_path, updates_root, install_dir=target_dir, policy=policy,
         )
     except Exception:  # noqa: BLE001 - recovery CLI must fail closed without retrying a bad Run entry forever
-        clear_recovery_helper()
+        try:
+            with acquire_updater_lock(lock_path):
+                clear_recovery_helper()
+        except UpdateError:
+            return 5
         return 7
     if result is not None and result.state == "ACTIVE_EXTERNAL":
         return 5
-    clear_recovery_helper()
-    cleanup_stale_helper_runs(updates_root)
+    cleanup_stale_helper_runs_under_lock(updates_root, clear_run_entry=True)
     if result is not None and result.state in (UpdateState.COMMITTED, UpdateState.ROLLED_BACK):
         launch_recovered_app_if_autostart(Path(tx.install_dir))
     return 0 if result is None or result.state not in (UpdateState.BLOCKED, UpdateState.FAILED) else 7
@@ -1397,6 +1455,7 @@ def _maybe_restart_gui(plan: dict, install_dir: Path) -> None:
         [str(exe)],
         env=env,
         creationflags=adapter.subprocess_creation_flags(detached=True, hide_console=True),
+        close_fds=True,
     )
 
 
@@ -1454,8 +1513,28 @@ def _execute_verified_installed_tx(
     if rb_bundle is None:
         return None
     rb_exe, rb_sha = rb_bundle
+    target_verify = None
     rb_verify = None
     if policy.require_signed_portable_source:
+        target_portable_zip = updates_root / "downloads" / manifest.portable.name
+        try:
+            verify_portable_zip_and_compute_map(
+                target_portable_zip,
+                expected_sha256=manifest.portable.sha256,
+                expected_size=manifest.portable.size,
+            )
+        except (OSError, ValueError, UpdateError):
+            return None
+
+        def target_verify(target: Path, dd: Path | None) -> bool:
+            verify_installed_runtime_from_zip(
+                target_portable_zip,
+                target,
+                expected_sha256=manifest.portable.sha256,
+                expected_size=manifest.portable.size,
+            )
+            return verify_updated_binary(target, manifest.version, dd)
+
         def rb_verify(target: Path, dd: Path | None) -> bool:
             verify_installed_runtime_files(
                 updates_root / "rollback",
@@ -1477,6 +1556,7 @@ def _execute_verified_installed_tx(
         rollback_expected_sha256=rb_sha,
         require_authenticode=require_auth,
         allowed_thumbprints=policy.allowed_thumbprints,
+        verify_callback=target_verify,
         rollback_verify_callback=rb_verify,
         _lock_already_held=True,
     )
@@ -1564,6 +1644,82 @@ def _consume_single_use_plan(state_path: Path, tx_id: str, plan_path: Path) -> b
     return True
 
 
+def _verify_frozen_helper_runtime(
+    updates_root: Path,
+    *,
+    install_type: str,
+    expected_version: str,
+    policy: TrustPolicy,
+) -> None:
+    """Verify the running out-of-tree helper executable tree when executing inside a frozen bundle."""
+    if not getattr(sys, "frozen", False):
+        return
+    helper_exe = Path(sys.executable).resolve()
+    helper_root = (updates_root / "helper_run").resolve()
+    if not helper_exe.is_relative_to(helper_root) or any(
+        is_reparse_or_symlink(item) for item in (updates_root, helper_root, helper_exe, *helper_exe.parents)
+    ):
+        raise UpdateError(UpdateBlockReason.NO_ROLLBACK_CONTRACT, "Apply helper must execute from protected helper_run")
+    if install_type == "portable":
+        verify_portable_source(
+            updates_root / "rollback" / "portable",
+            helper_exe.parent,
+            expected_version=expected_version,
+            policy=policy,
+        )
+    else:
+        verify_portable_runtime_subset(
+            updates_root / "rollback",
+            helper_exe.parent,
+            expected_version=expected_version,
+            policy=policy,
+        )
+
+
+def _verify_pre_restart_install_dir(
+    *,
+    tx: UpdateTransaction,
+    install_type: str,
+    updates_root: Path,
+    install_dir: Path,
+    actual_source: str,
+    manifest: UpdateManifest,
+    policy: TrustPolicy,
+) -> None:
+    if not policy.require_signed_portable_source:
+        return
+    if install_type == "portable":
+        if tx.state == UpdateState.ROLLED_BACK:
+            verify_portable_source(
+                updates_root / "rollback" / "portable",
+                install_dir,
+                expected_version=actual_source,
+                policy=policy,
+            )
+            return
+        hashes = verify_portable_zip_and_compute_map(
+            updates_root / "downloads" / manifest.portable.name,
+            expected_sha256=manifest.portable.sha256,
+            expected_size=manifest.portable.size,
+        )
+        reverify_staged_bundle(install_dir, hashes)
+        return
+    if tx.state == UpdateState.ROLLED_BACK:
+        verify_installed_runtime_files(
+            updates_root / "rollback",
+            install_dir,
+            expected_version=actual_source,
+            policy=policy,
+        )
+        return
+    verify_installed_runtime_from_zip(
+        updates_root / "downloads" / manifest.portable.name,
+        install_dir,
+        expected_sha256=manifest.portable.sha256,
+        expected_size=manifest.portable.size,
+    )
+
+
 def _run_locked_cli_tx(
     *,
     plan: dict,
@@ -1577,21 +1733,47 @@ def _run_locked_cli_tx(
 ) -> int:
     state_path = updates_root / "state.json"
     install_type = str(plan.get("install_type") or "")
+    can_restart_gui = False
     with acquire_updater_lock(updates_root / ".updater.lock"):
         if not _consume_single_use_plan(state_path, tx_id, plan_path):
             return 3
+        if install_type not in {"portable", "installed"}:
+            _clear_recovery_if_no_active_tx(state_path, lock_already_held=True, ignore_tx_id=tx_id)
+            return 6
         if check_active_operations(data_dir, install_dir, check_gui_mutex=(install_type == "installed")) != UpdateBlockReason.OK:
-            _clear_recovery_if_no_active_tx(state_path)
+            _clear_recovery_if_no_active_tx(state_path, lock_already_held=True, ignore_tx_id=tx_id)
             return 5
-        if install_type == "portable" and policy.require_signed_portable_source:
+        if policy.require_signed_portable_source:
             actual_source = __version__
             try:
-                verify_portable_source(
-                    updates_root / "rollback" / "portable", install_dir,
-                    expected_version=actual_source, policy=policy,
+                _verify_frozen_helper_runtime(
+                    updates_root,
+                    install_type=install_type,
+                    expected_version=actual_source,
+                    policy=policy,
                 )
+                if install_type == "portable":
+                    verify_portable_source(
+                        updates_root / "rollback" / "portable",
+                        install_dir,
+                        expected_version=actual_source,
+                        policy=policy,
+                    )
+                else:
+                    if verify_cached_rollback_bundle(
+                        updates_root / "rollback",
+                        expected_version=actual_source,
+                        policy=policy,
+                    ) is None:
+                        raise UpdateError(UpdateBlockReason.NO_ROLLBACK_CONTRACT, "Signed rollback installer missing")
+                    verify_installed_runtime_files(
+                        updates_root / "rollback",
+                        install_dir,
+                        expected_version=actual_source,
+                        policy=policy,
+                    )
             except (OSError, ValueError, UpdateError):
-                _clear_recovery_if_no_active_tx(state_path)
+                _clear_recovery_if_no_active_tx(state_path, lock_already_held=True, ignore_tx_id=tx_id)
                 return 6
         else:
             actual_source = _query_binary_version(
@@ -1600,7 +1782,7 @@ def _run_locked_cli_tx(
                 get_platform().subprocess_creation_flags(detached=False, hide_console=True),
             )
         if not actual_source:
-            _clear_recovery_if_no_active_tx(state_path)
+            _clear_recovery_if_no_active_tx(state_path, lock_already_held=True, ignore_tx_id=tx_id)
             return 6
         st = UpdaterPersistentState.load(state_path)
         try:
@@ -1612,7 +1794,7 @@ def _run_locked_cli_tx(
                 policy=policy,
             )
         except (OSError, ValueError, UpdateError):
-            _clear_recovery_if_no_active_tx(state_path)
+            _clear_recovery_if_no_active_tx(state_path, lock_already_held=True, ignore_tx_id=tx_id)
             return 7
         tx = _execute_verified_cli_tx(
             plan=plan,
@@ -1625,31 +1807,28 @@ def _run_locked_cli_tx(
             policy=policy,
         )
         if tx is None:
-            _clear_recovery_if_no_active_tx(state_path)
+            _clear_recovery_if_no_active_tx(state_path, lock_already_held=True, ignore_tx_id=tx_id)
             return 6
-    # A failed or unverified rollback must never auto-launch a possibly tampered executable.
-    if tx.state in (UpdateState.COMMITTED, UpdateState.ROLLED_BACK):
-        if install_type == "portable" and policy.require_signed_portable_source:
+        # A failed or unverified commit/rollback must never auto-launch a possibly tampered executable.
+        if tx.state in (UpdateState.COMMITTED, UpdateState.ROLLED_BACK):
             try:
-                if tx.state == UpdateState.ROLLED_BACK:
-                    verify_portable_source(
-                        updates_root / "rollback" / "portable", install_dir,
-                        expected_version=actual_source, policy=policy,
-                    )
-                else:
-                    hashes = verify_portable_zip_and_compute_map(
-                        updates_root / "downloads" / manifest.portable.name,
-                        expected_sha256=manifest.portable.sha256, expected_size=manifest.portable.size,
-                    )
-                    reverify_staged_bundle(install_dir, hashes)
+                _verify_pre_restart_install_dir(
+                    tx=tx,
+                    install_type=install_type,
+                    updates_root=updates_root,
+                    install_dir=install_dir,
+                    actual_source=actual_source,
+                    manifest=manifest,
+                    policy=policy,
+                )
             except (OSError, ValueError, UpdateError):
-                from app.updater.recovery_startup import clear_recovery_helper
-                clear_recovery_helper()
+                _clear_recovery_if_no_active_tx(state_path, lock_already_held=True, ignore_tx_id=tx_id)
                 return 6
+            can_restart_gui = True
+        if tx.state in (UpdateState.COMMITTED, UpdateState.ROLLED_BACK, UpdateState.FAILED, UpdateState.BLOCKED):
+            _clear_recovery_if_no_active_tx(state_path, lock_already_held=True, ignore_tx_id=tx_id)
+    if can_restart_gui:
         _maybe_restart_gui(plan, install_dir)
-    if tx.state in (UpdateState.COMMITTED, UpdateState.ROLLED_BACK, UpdateState.FAILED, UpdateState.BLOCKED):
-        from app.updater.recovery_startup import clear_recovery_helper
-        clear_recovery_helper()
     return 0 if tx.state == UpdateState.COMMITTED else 1
 
 
@@ -1691,21 +1870,34 @@ def run_apply_update_cli(
     ):
         _clear_recovery_if_no_active_tx(state_path)
         return 3
+    plan_tx_id = str(plan.get("tx_id") or "")
     parent_id = _parse_parent_identity(plan.get("parent_identity"))
     if not wait_for_parent_exit(parent_id, timeout_s=20.0):
-        _clear_recovery_if_no_active_tx(state_path)
+        try:
+            plan_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        _clear_recovery_if_no_active_tx(state_path, ignore_tx_id=plan_tx_id)
         return 4
 
-    tx_id = str(plan.get("tx_id") or "")
+    tx_id = plan_tx_id
     install_dir = _try_sanitize(str(plan.get("install_dir") or ""), _allowed_install_roots(parent_id))
     if not re.fullmatch(r"[A-Za-z0-9_-]{3,48}", tx_id) or install_dir is None:
-        _clear_recovery_if_no_active_tx(state_path)
+        try:
+            plan_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        _clear_recovery_if_no_active_tx(state_path, ignore_tx_id=tx_id)
         return 6
     try:
         target_ver = parse_semver(str(plan.get("target_version") or "")).raw
         _validate_install_target(install_dir)
     except UpdateError:
-        _clear_recovery_if_no_active_tx(state_path)
+        try:
+            plan_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        _clear_recovery_if_no_active_tx(state_path, ignore_tx_id=tx_id)
         return 6
 
     return _run_locked_cli_tx(

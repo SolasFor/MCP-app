@@ -1,7 +1,8 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Release')]
 param(
-    [Parameter(Mandatory = $true)][ValidatePattern('^[0-9]+$')][string]$RunId,
-    [Parameter(Mandatory = $true)][ValidatePattern('^[0-9]+$')][string]$ArtifactId,
+    [Parameter(Mandatory = $true, ParameterSetName = 'Release')][ValidatePattern('^[0-9]+$')][string]$RunId,
+    [Parameter(Mandatory = $true, ParameterSetName = 'Release')][ValidatePattern('^[0-9]+$')][string]$ArtifactId,
+    [Parameter(Mandatory = $true, ParameterSetName = 'Refresh')][ValidatePattern('^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')][string]$RefreshReleaseTag,
     [string]$SigningKeyFile = "$env:LOCALAPPDATA\MCPAppSigning\mcpapp-update-private.pem",
     [string]$OutputDirectory = "$env:LOCALAPPDATA\MCPAppReleaseApprovals"
 )
@@ -30,6 +31,59 @@ if ($GitStatus.Count -gt 0) { throw "Working tree must be completely clean befor
 $HeadShaRaw = git rev-parse HEAD
 if ($LASTEXITCODE -ne 0 -or -not $HeadShaRaw) { throw "Cannot resolve HEAD" }
 $HeadSha = ([string]$HeadShaRaw).Trim()
+
+$Public = Get-Content -LiteralPath (Join-Path $Root "docs/releases/ed25519-public-key.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+$KeyId = [string]$Public.key_id
+if (-not $KeyId.StartsWith("mcpapp-ed25519-")) { throw "Unexpected pinned Ed25519 key ID" }
+
+if ($PSCmdlet.ParameterSetName -eq 'Refresh') {
+    $Stamp = [DateTime]::UtcNow.ToString("yyyyMMddTHHmmssZ")
+    $Out = [IO.Path]::GetFullPath((Join-Path $OutputDirectory "refresh-$RefreshReleaseTag-$Stamp"))
+    if ($Out.Equals($Root, [StringComparison]::OrdinalIgnoreCase) -or
+        $Out.StartsWith($Root + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Approval output must remain outside the source repository"
+    }
+    if (Test-Path -LiteralPath $Out) { throw "Approval output already exists; refusing to overwrite" }
+
+    $WorkDir = Join-Path ([IO.Path]::GetTempPath()) ("mcpapp-offline-refresh-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+    try {
+        $RefreshTemp = Join-Path $WorkDir "release-manifest-refresh.json"
+        Invoke-Checked $Python @(
+            "tools/offline_release.py", "refresh-sign", "--release-tag", $RefreshReleaseTag,
+            "--approval", $RefreshTemp, "--signing-key-file", $SigningKeyFile, "--key-id", $KeyId
+        ) "Owner-local Ed25519 manifest expiry refresh"
+
+        New-Item -ItemType Directory -Force -Path $Out | Out-Null
+        $RefreshOut = Join-Path $Out "release-manifest-refresh.json"
+        Copy-Item -LiteralPath $RefreshTemp -Destination $RefreshOut
+        $RefreshBytes = [IO.File]::ReadAllBytes($RefreshOut)
+        $RefreshB64 = [Convert]::ToBase64String($RefreshBytes)
+        if ($RefreshB64.Length -gt 65000) { throw "Refresh approval is too large for the GitHub workflow input" }
+        [IO.File]::WriteAllText(
+            (Join-Path $Out "refresh.b64.txt"), $RefreshB64,
+            [Text.UTF8Encoding]::new($false)
+        )
+        [ordered]@{
+            repository = $Repo
+            mode = "refresh_manifest"
+            release_tag = $RefreshReleaseTag
+            key_id = $KeyId
+            refresh_sha256 = (Get-FileHash -LiteralPath $RefreshOut -Algorithm SHA256).Hash.ToLowerInvariant()
+            signed_at_utc = [DateTime]::UtcNow.ToString("o")
+            publish = $false
+        } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Out "provenance.json") -Encoding UTF8
+        Write-Host "Public manifest refresh prepared: $Out" -ForegroundColor Green
+        Write-Host "No GitHub Release assets were modified."
+        Write-Host "Use Actions -> Publish offline-approved release -> Run workflow on main."
+        Write-Host "Set mode=refresh_manifest, release_tag=$RefreshReleaseTag, approval_b64 from refresh.b64.txt, and publish=false first."
+        Write-Host "Only set publish=true after reviewing the verified output and approving the release environment."
+    } finally {
+        Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    return
+}
+
 $VersionMatch = [regex]::Match((Get-Content "app/__init__.py" -Raw -Encoding UTF8), '__version__\s*=\s*"([^"]+)"')
 if (-not $VersionMatch.Success) { throw "Cannot read application version" }
 $Version = $VersionMatch.Groups[1].Value
@@ -43,10 +97,6 @@ if ($Run.workflowName -ne "Build" -or $Run.headBranch -ne "main" -or
     $Run.conclusion -ne "success" -or $Run.headSha -ne $HeadSha) {
     throw "Only a successful official main Build run for the exact clean local HEAD may be signed"
 }
-
-$Public = Get-Content -LiteralPath (Join-Path $Root "docs/releases/ed25519-public-key.json") -Raw -Encoding UTF8 | ConvertFrom-Json
-$KeyId = [string]$Public.key_id
-if (-not $KeyId.StartsWith("mcpapp-ed25519-")) { throw "Unexpected pinned Ed25519 key ID" }
 
 $Out = [IO.Path]::GetFullPath((Join-Path $OutputDirectory "$Version-$RunId"))
 if ($Out.Equals($Root, [StringComparison]::OrdinalIgnoreCase) -or

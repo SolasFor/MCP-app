@@ -169,8 +169,7 @@ def _run_boot_update_recovery(data_root, lm, *, minimized: bool = False) -> bool
     from app.updater.helper import recover_interrupted_update_on_boot, try_handoff_to_out_of_tree_recovery
     from app.updater.models import UpdateState
     from app.updater.recovery_startup import (
-        cleanup_stale_helper_runs,
-        clear_recovery_helper,
+        cleanup_stale_helper_runs_under_lock,
         launch_recovered_app_if_autostart,
     )
 
@@ -186,19 +185,17 @@ def _run_boot_update_recovery(data_root, lm, *, minimized: bool = False) -> bool
             install_dir=install_dir,
         )
         if recovered_tx is None:
-            clear_recovery_helper()
-            cleanup_stale_helper_runs(updates_root)
+            cleanup_stale_helper_runs_under_lock(updates_root, clear_run_entry=True)
             return True
         if recovered_tx.state == "ACTIVE_EXTERNAL":
             lm.warning("app", "Active updater transaction in progress; deferring GUI startup", event_code="updater_active_defer")
             return False
         if recovered_tx.state == UpdateState.FAILED and "before file swap" in (recovered_tx.error or ""):
-            clear_recovery_helper()
-            cleanup_stale_helper_runs(updates_root)
+            cleanup_stale_helper_runs_under_lock(updates_root, clear_run_entry=True)
             lm.warning("app", f"Cleared pre-swap interrupted update tx={recovered_tx.tx_id}", event_code="updater_boot_preswap_clear")
             return True
         if recovered_tx.state in (UpdateState.BLOCKED, UpdateState.FAILED):
-            clear_recovery_helper()
+            cleanup_stale_helper_runs_under_lock(updates_root, clear_run_entry=True)
             lm.error(
                 "app",
                 f"Boot update recovery halted (manual inspection required): {recovered_tx.error}",
@@ -213,8 +210,7 @@ def _run_boot_update_recovery(data_root, lm, *, minimized: bool = False) -> bool
                     detailed_text=recovered_tx.error or "",
                 )
             return False
-        clear_recovery_helper()
-        cleanup_stale_helper_runs(updates_root)
+        cleanup_stale_helper_runs_under_lock(updates_root, clear_run_entry=True)
         lm.warning(
             "app",
             f"Recovered interrupted update tx={recovered_tx.tx_id} state={recovered_tx.state}",

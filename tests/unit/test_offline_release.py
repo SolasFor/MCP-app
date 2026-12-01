@@ -8,15 +8,26 @@ import json
 import tempfile
 import unittest
 import zipfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from app.updater.models import OFFICIAL_REPO, TrustRootKey, UpdateError
-from app.updater.trust import TrustPolicy
-from tools.offline_release import bind_candidate, canonical, create_approval, unpack_candidate, verify_approval
+from app.updater.models import OFFICIAL_REPO, TrustRootKey, UpdateBlockReason, UpdateError
+from app.updater.trust import TrustPolicy, sign_manifest_bytes, verify_manifest_and_signature
+from tools.offline_release import (
+    bind_candidate,
+    bind_published_release,
+    canonical,
+    create_approval,
+    create_manifest_refresh_approval,
+    unpack_candidate,
+    verify_approval,
+    verify_manifest_refresh_approval,
+)
+from tools.release_manifest import build_manifest_payload
 
 
 class OfflineReleaseTests(unittest.TestCase):
@@ -170,6 +181,180 @@ class OfflineReleaseTests(unittest.TestCase):
         assert redirected is not None
         self.assertNotIn("Authorization", redirected.headers)
         self.assertNotIn("Cookie", redirected.headers)
+
+    def test_manifest_refresh_extends_expired_manifest_without_changing_binaries(self) -> None:
+        inst, port = unpack_candidate(self.archive, self.root / "pub", self.version)
+        old_published = (datetime.now(timezone.utc) - timedelta(days=95)).isoformat()
+        _, prev_raw = build_manifest_payload(
+            version=self.version,
+            installer_path=inst,
+            portable_path=port,
+            min_supported_version="1.2.2",
+            changelog="Stable 1.2.2",
+            published_at=old_published,
+            require_authenticode=False,
+            expires_days=90,
+        )
+        key_bytes = self.key.private_bytes(
+            serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption(),
+        )
+        prev_sig = json.dumps(
+            {"key_id": "fixture", "signature_b64": sign_manifest_bytes(prev_raw, key_bytes)},
+            sort_keys=True,
+        ).encode("utf-8")
+
+        # Expired original manifest is rejected for fresh installs before refresh.
+        with self.assertRaises(UpdateError) as exp_err:
+            verify_manifest_and_signature(
+                manifest_bytes=prev_raw,
+                key_id="fixture",
+                signature_b64=json.loads(prev_sig)["signature_b64"],
+                current_version="1.2.1",
+                highest_seen_version="1.2.1",
+                policy=self.policy,
+            )
+        self.assertEqual(exp_err.exception.code, UpdateBlockReason.MANIFEST_EXPIRED)
+
+        release = {
+            "id": 99,
+            "tag_name": f"v{self.version}",
+            "target_commitish": self.commit,
+            "draft": False,
+            "prerelease": False,
+            "assets": [
+                {"name": inst.name, "size": inst.stat().st_size, "digest": "sha256:" + hashlib.sha256(inst.read_bytes()).hexdigest()},
+                {"name": port.name, "size": port.stat().st_size, "digest": "sha256:" + hashlib.sha256(port.read_bytes()).hexdigest()},
+                {"name": "SBOM.cdx.json", "size": 10},
+                {"name": "update-manifest.json", "size": len(prev_raw)},
+                {"name": "update-manifest.json.sig", "size": len(prev_sig)},
+            ],
+        }
+        receipt, prev_manifest = bind_published_release(
+            release,
+            tag_commit=self.commit,
+            inst=inst,
+            port=port,
+            prev_manifest_bytes=prev_raw,
+            prev_sig_bytes=prev_sig,
+            policy=self.policy,
+        )
+        refresh_bytes = create_manifest_refresh_approval(
+            receipt, prev_manifest, inst, port, key=self.key, key_id="fixture", policy=self.policy,
+        )
+        new_raw, new_sig = verify_manifest_refresh_approval(
+            refresh_bytes, receipt, prev_manifest, inst, port, policy=self.policy,
+        )
+        new_sig_obj = json.loads(new_sig)
+        verified = verify_manifest_and_signature(
+            manifest_bytes=new_raw,
+            key_id=new_sig_obj["key_id"],
+            signature_b64=new_sig_obj["signature_b64"],
+            current_version="1.2.2",
+            highest_seen_version="1.2.2",
+            policy=self.policy,
+        )
+        self.assertEqual(verified.installer, prev_manifest.installer)
+        self.assertEqual(verified.portable, prev_manifest.portable)
+        self.assertEqual(verified.min_supported_version, "1.2.2")
+        self.assertEqual(verified.changelog, "Stable 1.2.2")
+
+    def test_manifest_refresh_rejects_binary_substitution_metadata_tamper_and_revoked_key(self) -> None:
+        inst, port = unpack_candidate(self.archive, self.root / "pub2", self.version)
+        old_published = (datetime.now(timezone.utc) - timedelta(days=95)).isoformat()
+        _, prev_raw = build_manifest_payload(
+            version=self.version,
+            installer_path=inst,
+            portable_path=port,
+            min_supported_version="1.2.2",
+            changelog="Stable 1.2.2",
+            published_at=old_published,
+            require_authenticode=False,
+            expires_days=90,
+        )
+        key_bytes = self.key.private_bytes(
+            serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption(),
+        )
+        prev_sig = json.dumps(
+            {"key_id": "fixture", "signature_b64": sign_manifest_bytes(prev_raw, key_bytes)},
+            sort_keys=True,
+        ).encode("utf-8")
+        release = {
+            "id": 100,
+            "tag_name": f"v{self.version}",
+            "target_commitish": self.commit,
+            "draft": False,
+            "prerelease": False,
+        }
+        receipt, prev_manifest = bind_published_release(
+            release,
+            tag_commit=self.commit,
+            inst=inst,
+            port=port,
+            prev_manifest_bytes=prev_raw,
+            prev_sig_bytes=prev_sig,
+            policy=self.policy,
+        )
+        refresh_bytes = create_manifest_refresh_approval(
+            receipt, prev_manifest, inst, port, key=self.key, key_id="fixture", policy=self.policy,
+        )
+
+        # Revoked key must be rejected even on previous expired manifest bind or refresh verify.
+        revoked = TrustPolicy(
+            trust_roots=self.policy.trust_roots,
+            revoked_key_ids=frozenset({"fixture"}),
+            require_authenticode_for_installer=False,
+            require_manifest_expiry=True,
+            require_signed_portable_source=True,
+        )
+        with self.assertRaises(UpdateError):
+            bind_published_release(
+                release,
+                tag_commit=self.commit,
+                inst=inst,
+                port=port,
+                prev_manifest_bytes=prev_raw,
+                prev_sig_bytes=prev_sig,
+                policy=revoked,
+            )
+
+        # Binary substitution on disk must fail verify_manifest_refresh_approval.
+        orig_inst = inst.read_bytes()
+        inst.write_bytes(b"REPLACED-INSTALLER")
+        with self.assertRaises(ValueError):
+            verify_manifest_refresh_approval(
+                refresh_bytes, receipt, prev_manifest, inst, port, policy=self.policy,
+            )
+        inst.write_bytes(orig_inst)
+
+        # Forging a refreshed manifest that mutates changelog/min_supported fails immutability check.
+        _, altered_raw = build_manifest_payload(
+            version=self.version,
+            installer_path=inst,
+            portable_path=port,
+            min_supported_version="1.0.0",
+            changelog="Altered",
+            require_authenticode=False,
+            expires_days=90,
+        )
+        altered_sig = sign_manifest_bytes(altered_raw, key_bytes)
+        altered_payload = {
+            "receipt": receipt,
+            "manifest_b64": base64.b64encode(altered_raw).decode("ascii"),
+            "key_id": "fixture",
+            "manifest_signature_b64": altered_sig,
+        }
+        altered_refresh = canonical(
+            {
+                "payload": altered_payload,
+                "refresh_signature_b64": base64.b64encode(
+                    self.key.sign(b"MCPApp offline manifest refresh v1\x00" + canonical(altered_payload))
+                ).decode("ascii"),
+            }
+        )
+        with self.assertRaises(ValueError):
+            verify_manifest_refresh_approval(
+                altered_refresh, receipt, prev_manifest, inst, port, policy=self.policy,
+            )
 
 
 if __name__ == "__main__":

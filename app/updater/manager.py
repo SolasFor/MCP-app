@@ -21,7 +21,12 @@ from app.core.atomic_io import atomic_write_json
 from app.paths import tasks_db_path
 from app.platform import get_platform
 from app.updater.detector import InstallEnvironment, detect_install_environment
-from app.updater.helper import check_active_operations, has_active_tasks
+from app.updater.helper import (
+    _load_strict_boot_state,
+    acquire_updater_lock,
+    check_active_operations,
+    has_active_tasks,
+)
 from app.updater.models import (
     UpdateBlockReason,
     UpdateError,
@@ -37,17 +42,23 @@ from app.updater.network import (
     fetch_release_text_asset,
 )
 from app.updater.rollback import (
-    prepare_installed_rollback, prepare_portable_rollback, verify_portable_source, verify_portable_runtime_subset,
+    prepare_installed_rollback,
+    prepare_portable_rollback,
+    verify_installed_runtime_files,
+    verify_portable_runtime_subset,
+    verify_portable_source,
 )
 from app.updater.recovery_startup import (
     cleanup_stale_helper_runs,
     clear_recovery_helper,
+    has_live_pending_handoff,
     register_recovery_helper,
 )
 from app.updater.staging import (
     ensure_disk_headroom,
     extract_verified_portable_zip,
     is_reparse_or_symlink,
+    verify_portable_zip_and_compute_map,
 )
 from app.updater.trust import TrustPolicy, verify_manifest_and_signature, verify_windows_authenticode
 
@@ -388,10 +399,17 @@ class UpdateManager:
         asset_url = self._latest_release_assets.get(asset.name, "")
         if not asset_url:
             raise UpdateError(UpdateBlockReason.NETWORK_POLICY, f"Release asset missing: {asset.name}")
+        target_portable_url = ""
+        need_target_portable = env.install_type == "installed" and self._policy.require_signed_portable_source
+        if need_target_portable:
+            target_portable_url = self._latest_release_assets.get(manifest.portable.name, "")
+            if not target_portable_url:
+                raise UpdateError(UpdateBlockReason.NETWORK_POLICY, f"Release asset missing: {manifest.portable.name}")
 
         self._updates_dir.mkdir(parents=True, exist_ok=True)
         get_platform().restrict_path_acl(self._updates_dir, is_dir=True)
-        ensure_disk_headroom(self._updates_dir, asset.size * 2)
+        required_bytes = asset.size * 2 + (manifest.portable.size if need_target_portable else 0)
+        ensure_disk_headroom(self._updates_dir, required_bytes)
 
         dl_path = self._updates_dir / "downloads" / asset.name
         download_verified_asset(
@@ -403,6 +421,26 @@ class UpdateManager:
             on_progress=on_progress,
             open_url=open_url,
         )
+        if need_target_portable:
+            target_portable_path = self._updates_dir / "downloads" / manifest.portable.name
+            download_verified_asset(
+                target_portable_url,
+                target_portable_path,
+                expected_sha256=manifest.portable.sha256,
+                expected_size=manifest.portable.size,
+                cancel_event=self._cancel_event,
+                on_progress=on_progress,
+                open_url=open_url,
+            )
+            try:
+                verify_portable_zip_and_compute_map(
+                    target_portable_path,
+                    expected_sha256=manifest.portable.sha256,
+                    expected_size=manifest.portable.size,
+                )
+            except Exception:
+                target_portable_path.unlink(missing_ok=True)
+                raise
 
         staged, expected = self._stage_verified_asset(dl_path, asset, manifest, env)
         reason = self.evaluate_block_reason(env)
@@ -440,109 +478,137 @@ class UpdateManager:
         if block != UpdateBlockReason.OK:
             return False
 
-        if env_info.install_type == "portable" and self._policy.require_signed_portable_source:
-            verify_portable_source(
-                self._updates_dir / "rollback" / "portable", env_info.install_dir,
-                expected_version=self._current_version, policy=self._policy,
-            )
-        tx_id = uuid.uuid4().hex[:12]
+        helper_root = self._updates_dir / "helper_run"
+        if any(is_reparse_or_symlink(p) for p in (self._updates_dir, *self._updates_dir.parents, helper_root)):
+            raise UpdateError(UpdateBlockReason.NO_ROLLBACK_CONTRACT, "Unsafe updates/helper_run directory")
         recovery_required = (
             env_info.install_type in {"installed", "portable"}
             and self._policy.require_signed_portable_source
         )
-        helper_root = self._updates_dir / "helper_run"
-        self._updates_dir.mkdir(parents=True, exist_ok=True)
-        helper_root.mkdir(parents=True, exist_ok=True)
-        adapter = get_platform()
-        updates_acl_ok = adapter.restrict_path_acl(self._updates_dir, is_dir=True)
-        root_acl_ok = adapter.restrict_path_acl(helper_root, is_dir=True)
-        if any(is_reparse_or_symlink(p) for p in (self._updates_dir, *self._updates_dir.parents, helper_root)):
-            raise UpdateError(UpdateBlockReason.NO_ROLLBACK_CONTRACT, "Unsafe updates/helper_run directory")
-        if recovery_required and not (updates_acl_ok and root_acl_ok):
-            raise UpdateError(UpdateBlockReason.NO_ROLLBACK_CONTRACT, "Cannot protect updates/helper_run directory")
-        cleanup_stale_helper_runs(self._updates_dir)
+        lock_path = self._updates_dir / ".updater.lock"
+        if is_reparse_or_symlink(lock_path):
+            raise UpdateError(UpdateBlockReason.NO_ROLLBACK_CONTRACT, "Unsafe updater lock path")
+        try:
+            lock_cm = acquire_updater_lock(lock_path)
+            lock_cm.__enter__()
+        except UpdateError:
+            return False
 
-        helper_dir = helper_root / tx_id
-        helper_dir.mkdir(parents=True, exist_ok=False)
-        helper_acl_ok = adapter.restrict_path_acl(helper_dir, is_dir=True)
-        if recovery_required and not helper_acl_ok:
-            shutil.rmtree(helper_dir, ignore_errors=True)
-            raise UpdateError(UpdateBlockReason.NO_ROLLBACK_CONTRACT, "Cannot protect out-of-tree recovery helper directory")
+        try:
+            st, early_blocked = _load_strict_boot_state(self._state_path)
+            if early_blocked is not None or (st is not None and st.active_transaction is not None):
+                return False
+            consumed = set(st.consumed_handoff_ids) if st else set()
+            if has_live_pending_handoff(self._updates_dir, consumed_ids=consumed):
+                return False
 
-        # Keep a complete, signed, out-of-tree runtime so recovery still launches if the
-        # Portable install directory is absent after power loss during the directory swap.
-        helper_exe = Path(sys.executable)
-        recovery_registered = False
-        if recovery_required:
-            runtime_dir = helper_dir / "runtime"
+            if env_info.install_type == "portable" and self._policy.require_signed_portable_source:
+                verify_portable_source(
+                    self._updates_dir / "rollback" / "portable", env_info.install_dir,
+                    expected_version=self._current_version, policy=self._policy,
+                )
+            elif env_info.install_type == "installed" and self._policy.require_signed_portable_source:
+                verify_installed_runtime_files(
+                    self._updates_dir / "rollback", env_info.install_dir,
+                    expected_version=self._current_version, policy=self._policy,
+                )
+
+            tx_id = uuid.uuid4().hex[:12]
+            self._updates_dir.mkdir(parents=True, exist_ok=True)
+            helper_root.mkdir(parents=True, exist_ok=True)
+            adapter = get_platform()
+            updates_acl_ok = adapter.restrict_path_acl(self._updates_dir, is_dir=True)
+            root_acl_ok = adapter.restrict_path_acl(helper_root, is_dir=True)
+            if any(is_reparse_or_symlink(p) for p in (self._updates_dir, *self._updates_dir.parents, helper_root)):
+                raise UpdateError(UpdateBlockReason.NO_ROLLBACK_CONTRACT, "Unsafe updates/helper_run directory")
+            if recovery_required and not (updates_acl_ok and root_acl_ok):
+                raise UpdateError(UpdateBlockReason.NO_ROLLBACK_CONTRACT, "Cannot protect updates/helper_run directory")
+            cleanup_stale_helper_runs(self._updates_dir, consumed_ids=consumed)
+
+            helper_dir = helper_root / tx_id
+            helper_dir.mkdir(parents=True, exist_ok=False)
+            helper_acl_ok = adapter.restrict_path_acl(helper_dir, is_dir=True)
+            if recovery_required and not helper_acl_ok:
+                shutil.rmtree(helper_dir, ignore_errors=True)
+                raise UpdateError(UpdateBlockReason.NO_ROLLBACK_CONTRACT, "Cannot protect out-of-tree recovery helper directory")
+
+            # Keep a complete, signed, out-of-tree runtime so recovery still launches if the
+            # Portable install directory is absent after power loss during the directory swap.
+            helper_exe = Path(sys.executable)
+            recovery_registered = False
+            if recovery_required:
+                runtime_dir = helper_dir / "runtime"
+                try:
+                    if env_info.install_type == "portable":
+                        shutil.copytree(env_info.install_dir, runtime_dir)
+                        verify_portable_source(
+                            self._updates_dir / "rollback" / "portable", runtime_dir,
+                            expected_version=self._current_version, policy=self._policy,
+                        )
+                    else:
+                        runtime_dir.mkdir()
+                        shutil.copy2(env_info.install_dir / f"{APP_ID}.exe", runtime_dir / f"{APP_ID}.exe")
+                        shutil.copytree(env_info.install_dir / "_internal", runtime_dir / "_internal")
+                        verify_portable_runtime_subset(
+                            self._updates_dir / "rollback", runtime_dir,
+                            expected_version=self._current_version, policy=self._policy,
+                        )
+                    if not get_platform().restrict_path_acl(runtime_dir, is_dir=True):
+                        raise UpdateError(UpdateBlockReason.NO_ROLLBACK_CONTRACT, "Cannot protect copied recovery runtime")
+                except Exception:
+                    shutil.rmtree(helper_dir, ignore_errors=True)
+                    raise
+                helper_exe = runtime_dir / f"{APP_ID}.exe"
+            elif env_info.install_dir.exists() and (env_info.install_dir / "MCPApp.exe").is_file():
+                shutil.copy2(env_info.install_dir / "MCPApp.exe", helper_dir / "MCPApp.exe")
+                internal_src = env_info.install_dir / "_internal"
+                if internal_src.is_dir():
+                    shutil.copytree(internal_src, helper_dir / "_internal", dirs_exist_ok=True)
+                helper_exe = helper_dir / "MCPApp.exe"
+
+            token = secrets.token_urlsafe(32)
+            parent_id = adapter.capture_process_identity(os.getpid())
+            if parent_id is None:
+                shutil.rmtree(helper_dir, ignore_errors=True)
+                return False
+            plan_path = helper_dir / "plan.json"
+            plan = {
+                "tx_id": tx_id,
+                "install_type": staged.install_type,
+                "install_dir": str(env_info.install_dir),
+                "target_version": staged.manifest.version,
+                "expected_token": token,
+                "issued_at": time.time(),
+                "parent_identity": {
+                    "pid": parent_id.pid,
+                    "create_time": parent_id.create_time,
+                    "executable": parent_id.executable,
+                    "captured_at": parent_id.captured_at,
+                },
+                "restart_gui": restart_gui,
+            }
+            proc_env = dict(os.environ)
+            proc_env["__COMPAT_LAYER"] = "RunAsInvoker"
+            proc_env["MCP_UPDATER_HANDOFF_TOKEN"] = token
+            flags = adapter.subprocess_creation_flags(detached=True, hide_console=True, breakaway_from_job=True)
             try:
-                if env_info.install_type == "portable":
-                    shutil.copytree(env_info.install_dir, runtime_dir)
-                    verify_portable_source(
-                        self._updates_dir / "rollback" / "portable", runtime_dir,
-                        expected_version=self._current_version, policy=self._policy,
-                    )
-                else:
-                    runtime_dir.mkdir()
-                    shutil.copy2(env_info.install_dir / f"{APP_ID}.exe", runtime_dir / f"{APP_ID}.exe")
-                    shutil.copytree(env_info.install_dir / "_internal", runtime_dir / "_internal")
-                    verify_portable_runtime_subset(
-                        self._updates_dir / "rollback", runtime_dir,
-                        expected_version=self._current_version, policy=self._policy,
-                    )
-                if not get_platform().restrict_path_acl(runtime_dir, is_dir=True):
-                    raise UpdateError(UpdateBlockReason.NO_ROLLBACK_CONTRACT, "Cannot protect copied recovery runtime")
+                atomic_write_json(plan_path, plan, restrict_acl=True)
+                if recovery_required:
+                    register_recovery_helper(helper_exe, self._updates_dir)
+                    recovery_registered = True
+                subprocess.Popen(
+                    [str(helper_exe), "--apply-update", "--plan", str(plan_path)],
+                    cwd=str(helper_dir),
+                    env=proc_env,
+                    creationflags=flags,
+                    close_fds=True,
+                )
             except Exception:
+                plan_path.unlink(missing_ok=True)
+                if recovery_registered:
+                    clear_recovery_helper()
                 shutil.rmtree(helper_dir, ignore_errors=True)
                 raise
-            helper_exe = runtime_dir / f"{APP_ID}.exe"
-        elif env_info.install_dir.exists() and (env_info.install_dir / "MCPApp.exe").is_file():
-            shutil.copy2(env_info.install_dir / "MCPApp.exe", helper_dir / "MCPApp.exe")
-            internal_src = env_info.install_dir / "_internal"
-            if internal_src.is_dir():
-                shutil.copytree(internal_src, helper_dir / "_internal", dirs_exist_ok=True)
-            helper_exe = helper_dir / "MCPApp.exe"
-
-        token = secrets.token_urlsafe(32)
-        parent_id = get_platform().capture_process_identity(os.getpid())
-        if parent_id is None:
-            shutil.rmtree(helper_dir, ignore_errors=True)
-            return False
-        plan_path = helper_dir / "plan.json"
-        plan = {
-            "tx_id": tx_id,
-            "install_type": staged.install_type,
-            "install_dir": str(env_info.install_dir),
-            "target_version": staged.manifest.version,
-            "expected_token": token,
-            "issued_at": time.time(),
-            "parent_identity": {
-                "pid": parent_id.pid,
-                "create_time": parent_id.create_time,
-                "executable": parent_id.executable,
-                "captured_at": parent_id.captured_at,
-            },
-            "restart_gui": restart_gui,
-        }
-        proc_env = dict(os.environ)
-        proc_env["__COMPAT_LAYER"] = "RunAsInvoker"
-        proc_env["MCP_UPDATER_HANDOFF_TOKEN"] = token
-        adapter = get_platform()
-        flags = adapter.subprocess_creation_flags(detached=True, hide_console=True, breakaway_from_job=True)
-        try:
-            atomic_write_json(plan_path, plan, restrict_acl=True)
-            if recovery_required:
-                register_recovery_helper(helper_exe, self._updates_dir)
-                recovery_registered = True
-            subprocess.Popen(
-                [str(helper_exe), "--apply-update", "--plan", str(plan_path)],
-                cwd=str(helper_dir),
-                env=proc_env,
-                creationflags=flags,
-            )
-        except Exception:
-            if recovery_registered:
-                clear_recovery_helper()
-            shutil.rmtree(helper_dir, ignore_errors=True)
-            raise
-        return True
+            return True
+        finally:
+            lock_cm.__exit__(None, None, None)

@@ -178,6 +178,36 @@ def prepare_portable_rollback(
 
 _ALLOWED_PORTABLE_LEGAL_FILES = frozenset({"LICENSE"})
 _ALLOWED_PORTABLE_LEGAL_PREFIX = "licenses-and-source/"
+_FORBIDDEN_INSTALLED_EXTS = (
+    ".exe",
+    ".dll",
+    ".pyd",
+    ".ocx",
+    ".scr",
+    ".com",
+    ".cpl",
+    ".drv",
+    ".sys",
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".vbs",
+    ".vbe",
+    ".js",
+    ".jse",
+    ".wsf",
+    ".wsh",
+    ".msi",
+    ".msp",
+    ".local",
+    ".manifest",
+    ".pth",
+    "._pth",
+    ".py",
+    ".pyc",
+    ".pyo",
+    ".pyw",
+)
 
 
 def _extract_verified_runtime_hashes(hashes: dict[str, str], *, error_msg: str) -> dict[str, str]:
@@ -209,20 +239,21 @@ def verify_portable_runtime_subset(
     reverify_staged_bundle(runtime, runtime_hashes)
 
 
-def verify_installed_runtime_files(
-    cache: Path, install_dir: Path, *, expected_version: str, policy: TrustPolicy,
-) -> None:
-    """Verify an Installed directory's executable and `_internal/` tree against the signed Portable archive."""
-    hashes = verify_cached_portable_rollback(cache, expected_version=expected_version, policy=policy)
-    if not hashes:
-        raise UpdateError(UpdateBlockReason.NO_ROLLBACK_CONTRACT, "Signed Portable archive missing for installed verification")
+def _verify_installed_runtime_against_hashes(install_dir: Path, hashes: dict[str, str]) -> None:
+    """Verify an Installed directory's executable and `_internal/` tree against verified runtime hashes."""
     runtime_hashes = _extract_verified_runtime_hashes(
         hashes, error_msg="Signed Portable archive contains unexpected root files",
     )
     if not install_dir.is_dir() or is_reparse_or_symlink(install_dir):
         raise UpdateError(UpdateBlockReason.NO_ROLLBACK_CONTRACT, "Installed directory missing or unsafe")
-    actual = _collect_actual_stage_files(install_dir)
     app_exe_name = f"{APP_ID}.exe"
+    dotlocal = install_dir / f"{app_exe_name}.local"
+    if dotlocal.exists() or is_reparse_or_symlink(dotlocal):
+        raise UpdateError(
+            UpdateBlockReason.FOREIGN_FILES_IN_INSTALL_DIR,
+            f"Unexpected DotLocal redirection in install directory: {dotlocal.name}",
+        )
+    actual = _collect_actual_stage_files(install_dir)
     expected_internal = {k: v for k, v in runtime_hashes.items() if k.startswith("_internal/")}
     actual_internal = {k: v for k, v in actual.items() if k.startswith("_internal/")}
     if set(actual_internal.keys()) != set(expected_internal.keys()):
@@ -235,5 +266,30 @@ def verify_installed_runtime_files(
         if compute_file_sha256(actual_internal[rel]) != digest:
             raise UpdateError(UpdateBlockReason.HASH_MISMATCH, f"Installed runtime file hash mismatch: {rel}")
     for rel in actual:
-        if "/" not in rel and rel.lower().endswith((".exe", ".dll", ".pyd")) and rel not in (app_exe_name, "unins000.exe"):
-            raise UpdateError(UpdateBlockReason.FOREIGN_FILES_IN_INSTALL_DIR, f"Unexpected executable/library in install root: {rel}")
+        if rel == app_exe_name or rel.startswith("_internal/") or rel.lower() == "unins000.exe":
+            continue
+        if rel.lower().endswith(_FORBIDDEN_INSTALLED_EXTS):
+            raise UpdateError(
+                UpdateBlockReason.FOREIGN_FILES_IN_INSTALL_DIR,
+                f"Unexpected executable/library in install directory: {rel}",
+            )
+
+
+def verify_installed_runtime_files(
+    cache: Path, install_dir: Path, *, expected_version: str, policy: TrustPolicy,
+) -> None:
+    """Verify an Installed directory's executable and `_internal/` tree against the signed Portable archive."""
+    hashes = verify_cached_portable_rollback(cache, expected_version=expected_version, policy=policy)
+    if not hashes:
+        raise UpdateError(UpdateBlockReason.NO_ROLLBACK_CONTRACT, "Signed Portable archive missing for installed verification")
+    _verify_installed_runtime_against_hashes(install_dir, hashes)
+
+
+def verify_installed_runtime_from_zip(
+    zip_path: Path, install_dir: Path, *, expected_sha256: str, expected_size: int,
+) -> None:
+    """Verify an Installed directory directly against the signed target Portable ZIP before executing it."""
+    hashes = verify_portable_zip_and_compute_map(
+        zip_path, expected_sha256=expected_sha256, expected_size=expected_size,
+    )
+    _verify_installed_runtime_against_hashes(install_dir, hashes)

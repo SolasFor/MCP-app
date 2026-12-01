@@ -679,6 +679,7 @@ class UpdaterLifecycleIntegrationTests(unittest.TestCase):
             self.assertEqual(installed_staged.state, UpdateState.READY_TO_INSTALL)
             self.assertTrue((installed_cache / "1.0.2" / source_setup.name).is_file())
             self.assertTrue((installed_cache / "1.0.2" / source_port.name).is_file())
+            self.assertTrue((installed_data / "updates" / "downloads" / port.name).is_file())
             fake_platform.capture_process_identity.return_value = ProcessIdentity(
                 pid=12345, create_time=1.0, executable=str(installed_dir / "MCPApp.exe"),
                 captured_at=time.time(),

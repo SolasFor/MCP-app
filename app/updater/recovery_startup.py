@@ -1,10 +1,13 @@
 """Temporary per-user recovery launcher for interrupted Installed/Portable updates."""
 from __future__ import annotations
 
+import json
+import math
 import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from app import APP_ID
@@ -13,6 +16,7 @@ from app.updater.staging import is_reparse_or_symlink
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 VALUE_NAME = f"{APP_ID}UpdaterRecovery"
+_LIVE_HANDOFF_TTL_S = 150.0
 
 
 def register_recovery_helper(helper_exe: Path, updates_root: Path) -> None:
@@ -53,7 +57,62 @@ def clear_recovery_helper() -> None:
         pass
 
 
-def cleanup_stale_helper_runs(updates_root: Path, *, active_tx_id: str = "") -> int:
+def _is_live_pending_handoff_dir(
+    child: Path,
+    *,
+    consumed_ids: set[str] | frozenset[str] = frozenset(),
+    now: float | None = None,
+) -> bool:
+    """Return True only for a fresh, unconsumed `helper_run/<tx_id>` directory with a valid `plan.json`."""
+    if not child.is_dir() or is_reparse_or_symlink(child):
+        return False
+    plan_path = child / "plan.json"
+    if not plan_path.is_file() or is_reparse_or_symlink(plan_path):
+        return False
+    try:
+        raw = json.loads(plan_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    tx_id = raw.get("tx_id")
+    issued_at = raw.get("issued_at")
+    if not isinstance(tx_id, str) or tx_id != child.name or tx_id in consumed_ids:
+        return False
+    if isinstance(issued_at, bool) or not isinstance(issued_at, (int, float)) or not math.isfinite(float(issued_at)):
+        return False
+    cur = time.time() if now is None else now
+    return (cur - _LIVE_HANDOFF_TTL_S) <= float(issued_at) <= (cur + 5.0)
+
+
+def has_live_pending_handoff(
+    updates_root: Path,
+    *,
+    consumed_ids: set[str] | frozenset[str] = frozenset(),
+    ignore_tx_id: str = "",
+) -> bool:
+    """Return True if a freshly registered, unconsumed out-of-tree handoff awaits startup."""
+    helper_root = updates_root / "helper_run"
+    if not helper_root.is_dir() or is_reparse_or_symlink(updates_root) or is_reparse_or_symlink(helper_root):
+        return False
+    try:
+        entries = list(helper_root.iterdir())
+    except OSError:
+        return False
+    for child in entries:
+        if ignore_tx_id and child.name == ignore_tx_id:
+            continue
+        if _is_live_pending_handoff_dir(child, consumed_ids=consumed_ids):
+            return True
+    return False
+
+
+def cleanup_stale_helper_runs(
+    updates_root: Path,
+    *,
+    active_tx_id: str = "",
+    consumed_ids: set[str] | frozenset[str] = frozenset(),
+) -> int:
     """Best-effort cleanup of finished out-of-tree helper directories under `updates/helper_run`."""
     helper_root = updates_root / "helper_run"
     if not helper_root.is_dir() or is_reparse_or_symlink(updates_root) or is_reparse_or_symlink(helper_root):
@@ -68,6 +127,8 @@ def cleanup_stale_helper_runs(updates_root: Path, *, active_tx_id: str = "") -> 
         if is_reparse_or_symlink(child):
             continue
         if active_tx_id and child.name == active_tx_id:
+            continue
+        if _is_live_pending_handoff_dir(child, consumed_ids=consumed_ids):
             continue
         if current_exe is not None:
             try:
@@ -86,6 +147,52 @@ def cleanup_stale_helper_runs(updates_root: Path, *, active_tx_id: str = "") -> 
         except OSError:
             continue
     return removed
+
+
+def cleanup_stale_helper_runs_under_lock(
+    updates_root: Path,
+    *,
+    clear_run_entry: bool = False,
+    active_tx_id: str = "",
+    ignore_tx_id: str = "",
+) -> int:
+    """Acquire `.updater.lock` non-blocking before cleaning stale `helper_run` dirs and `HKCU Run`."""
+    from app.updater.helper import _load_strict_boot_state, acquire_updater_lock
+    from app.updater.models import UpdateError, UpdateState
+
+    lock_path = updates_root / ".updater.lock"
+    if is_reparse_or_symlink(updates_root) or is_reparse_or_symlink(lock_path):
+        return 0
+    try:
+        with acquire_updater_lock(lock_path):
+            st, early_blocked = _load_strict_boot_state(updates_root / "state.json")
+            if early_blocked is not None:
+                return 0
+            consumed = set(st.consumed_handoff_ids) if st else set()
+            effective_active_tx = active_tx_id or (
+                st.active_transaction.tx_id if st and st.active_transaction is not None else ""
+            )
+            removed = cleanup_stale_helper_runs(
+                updates_root,
+                active_tx_id=effective_active_tx,
+                consumed_ids=consumed,
+            )
+            if clear_run_entry:
+                has_active = st is not None and st.active_transaction is not None and st.active_transaction.state not in (
+                    UpdateState.COMMITTED,
+                    UpdateState.ROLLED_BACK,
+                    UpdateState.FAILED,
+                    UpdateState.BLOCKED,
+                )
+                if not has_active and not has_live_pending_handoff(
+                    updates_root,
+                    consumed_ids=consumed,
+                    ignore_tx_id=ignore_tx_id,
+                ):
+                    clear_recovery_helper()
+            return removed
+    except UpdateError:
+        return 0
 
 
 def _extract_autostart_exe(command: str) -> str:

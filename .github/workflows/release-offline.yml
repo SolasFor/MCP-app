@@ -3,16 +3,31 @@ name: Publish offline-approved release
 on:
   workflow_dispatch:
     inputs:
-      run_id:
-        description: Successful main Build run ID
+      mode:
+        description: Workflow mode (release or refresh_manifest)
         required: true
+        default: release
+        type: choice
+        options:
+          - release
+          - refresh_manifest
+      run_id:
+        description: Successful main Build run ID (required for mode=release)
+        required: false
+        default: ''
         type: string
       artifact_id:
-        description: Exact candidate artifact ID
-        required: true
+        description: Exact candidate artifact ID (required for mode=release)
+        required: false
+        default: ''
+        type: string
+      release_tag:
+        description: Existing published tag vX.Y.Z (required for mode=refresh_manifest)
+        required: false
+        default: ''
         type: string
       approval_b64:
-        description: Base64 of public release-approval.json (not a secret)
+        description: Base64 of public release-approval.json or release-manifest-refresh.json (not a secret)
         required: true
         type: string
       publish:
@@ -41,21 +56,34 @@ jobs:
           python-version: '3.12'
       - name: Install pinned dependencies
         run: python -m pip install -r requirements.lock
-      - name: Fetch exact candidate and public owner approval
+      - name: Verify exact candidate or manifest refresh approval
         env:
           GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.mode }}
           RUN_ID: ${{ inputs.run_id }}
           ARTIFACT_ID: ${{ inputs.artifact_id }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
           APPROVAL_B64: ${{ inputs.approval_b64 }}
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$RUN_ID" =~ ^[0-9]+$ && "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
           test "${#APPROVAL_B64}" -le 65000
-          printf '%s' "$APPROVAL_B64" | tr -d ' \t\r\n' | base64 --decode > "$RUNNER_TEMP/approval.json"
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/candidate.zip"
-          python tools/offline_release.py verify --archive "$RUNNER_TEMP/candidate.zip" --run-id "$RUN_ID" --artifact-id "$ARTIFACT_ID" --approval "$RUNNER_TEMP/approval.json" --output "$RUNNER_TEMP/verified"
+          if [[ "$MODE" == "release" ]]; then
+            [[ "$RUN_ID" =~ ^[0-9]+$ && "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
+            test -z "$RELEASE_TAG"
+            printf '%s' "$APPROVAL_B64" | tr -d ' \t\r\n' | base64 --decode > "$RUNNER_TEMP/approval.json"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/candidate.zip"
+            python tools/offline_release.py verify --archive "$RUNNER_TEMP/candidate.zip" --run-id "$RUN_ID" --artifact-id "$ARTIFACT_ID" --approval "$RUNNER_TEMP/approval.json" --output "$RUNNER_TEMP/verified"
+          elif [[ "$MODE" == "refresh_manifest" ]]; then
+            [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+            test -z "$RUN_ID" -a -z "$ARTIFACT_ID"
+            printf '%s' "$APPROVAL_B64" | tr -d ' \t\r\n' | base64 --decode > "$RUNNER_TEMP/refresh.json"
+            python tools/offline_release.py refresh-verify --release-tag "$RELEASE_TAG" --approval "$RUNNER_TEMP/refresh.json" --output "$RUNNER_TEMP/verified"
+          else
+            echo "Unsupported mode: $MODE"; exit 1
+          fi
       - name: Check compliance and acceptance records
+        if: inputs.mode == 'release'
         env:
           REQUIRE_VERIFIED_DOCS: ${{ inputs.publish }}
         shell: bash
@@ -112,21 +140,34 @@ jobs:
           python-version: '3.12'
       - name: Install pinned dependencies
         run: python -m pip install -r requirements.lock
-      - name: Reverify exact candidate immediately before publication
+      - name: Reverify exact target immediately before publication
         env:
           GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.mode }}
           RUN_ID: ${{ inputs.run_id }}
           ARTIFACT_ID: ${{ inputs.artifact_id }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
           APPROVAL_B64: ${{ inputs.approval_b64 }}
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$RUN_ID" =~ ^[0-9]+$ && "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
           test "${#APPROVAL_B64}" -le 65000
-          printf '%s' "$APPROVAL_B64" | tr -d ' \t\r\n' | base64 --decode > "$RUNNER_TEMP/approval.json"
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/candidate.zip"
-          python tools/offline_release.py verify --archive "$RUNNER_TEMP/candidate.zip" --run-id "$RUN_ID" --artifact-id "$ARTIFACT_ID" --approval "$RUNNER_TEMP/approval.json" --output "$RUNNER_TEMP/verified"
+          if [[ "$MODE" == "release" ]]; then
+            [[ "$RUN_ID" =~ ^[0-9]+$ && "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
+            test -z "$RELEASE_TAG"
+            printf '%s' "$APPROVAL_B64" | tr -d ' \t\r\n' | base64 --decode > "$RUNNER_TEMP/approval.json"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/candidate.zip"
+            python tools/offline_release.py verify --archive "$RUNNER_TEMP/candidate.zip" --run-id "$RUN_ID" --artifact-id "$ARTIFACT_ID" --approval "$RUNNER_TEMP/approval.json" --output "$RUNNER_TEMP/verified"
+          elif [[ "$MODE" == "refresh_manifest" ]]; then
+            [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+            test -z "$RUN_ID" -a -z "$ARTIFACT_ID"
+            printf '%s' "$APPROVAL_B64" | tr -d ' \t\r\n' | base64 --decode > "$RUNNER_TEMP/refresh.json"
+            python tools/offline_release.py refresh-verify --release-tag "$RELEASE_TAG" --approval "$RUNNER_TEMP/refresh.json" --output "$RUNNER_TEMP/verified"
+          else
+            echo "Unsupported mode: $MODE"; exit 1
+          fi
       - name: Create draft and publish verified assets
+        if: inputs.mode == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -200,3 +241,83 @@ jobs:
             test "$?" -eq 2
           fi
           gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$rid" -F draft=false
+      - name: Refresh only signed manifest assets on existing release
+        if: inputs.mode == 'refresh_manifest'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > "$RUNNER_TEMP/release-before.json"
+          rid=$(python -c 'import json,os; from pathlib import Path; r=json.loads((Path(os.environ["RUNNER_TEMP"])/"release-before.json").read_bytes()); assert r["draft"] is False and r["prerelease"] is False and r["tag_name"]==os.environ["RELEASE_TAG"]; print(r["id"])')
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$rid/assets?per_page=100" > "$RUNNER_TEMP/assets-before.json"
+          python - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          before = json.loads((root / "assets-before.json").read_bytes())
+          replaceable = {"update-manifest.json", "update-manifest.json.sig", "release-manifest-refresh.json", "SHA256SUMS.txt"}
+          immutable = {
+              a["name"]: (a["id"], a.get("digest"), a["size"])
+              for a in before
+              if a["name"] not in replaceable
+          }
+          (root / "immutable-before.json").write_text(json.dumps(immutable, sort_keys=True), encoding="utf-8")
+          for a in before:
+              if a["name"] in replaceable:
+                  subprocess.run(
+                      ["gh", "api", "-X", "DELETE", f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/assets/{a['id']}"],
+                      check=True,
+                  )
+          PY
+          python - <<'PY'
+          import json, os, urllib.parse, urllib.request
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          rel = json.loads((root / "release-before.json").read_bytes())
+          upload_base = rel["upload_url"].split("{", 1)[0]
+          parsed = urllib.parse.urlparse(upload_base)
+          if parsed.scheme != "https" or (parsed.hostname or "").lower() != "uploads.github.com":
+              raise SystemExit(f"Unexpected release upload URL: {upload_base}")
+          token = os.environ["GH_TOKEN"]
+          expected_names = {"update-manifest.json", "update-manifest.json.sig", "release-manifest-refresh.json", "SHA256SUMS.txt"}
+          files = sorted((root / "verified").iterdir())
+          assert {p.name for p in files} == expected_names
+          for p in files:
+              url = f"{upload_base}?name={urllib.parse.quote(p.name)}"
+              req = urllib.request.Request(
+                  url,
+                  data=p.read_bytes(),
+                  method="POST",
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "Content-Type": "application/octet-stream",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=180) as resp:
+                  if resp.status not in (200, 201):
+                      raise SystemExit(f"Upload failed for {p.name}: HTTP {resp.status}")
+          PY
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$rid/assets?per_page=100" > "$RUNNER_TEMP/assets-after.json"
+          python - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          immutable_before = json.loads((root / "immutable-before.json").read_text(encoding="utf-8"))
+          after = json.loads((root / "assets-after.json").read_bytes())
+          replaceable = {"update-manifest.json", "update-manifest.json.sig", "release-manifest-refresh.json", "SHA256SUMS.txt"}
+          immutable_after = {
+              a["name"]: [a["id"], a.get("digest"), a["size"]]
+              for a in after
+              if a["name"] not in replaceable
+          }
+          assert immutable_after == immutable_before, "Immutable release binaries/SBOM changed during manifest refresh"
+          expected_updated = {}
+          for p in (root / "verified").iterdir():
+              with p.open("rb") as fh:
+                  expected_updated[p.name] = ("sha256:" + hashlib.file_digest(fh, "sha256").hexdigest(), p.stat().st_size)
+          actual_updated = {a["name"]: (a.get("digest"), a["size"]) for a in after if a["name"] in replaceable}
+          assert actual_updated == expected_updated, "Uploaded refreshed manifest assets differ from verified files"
+          PY

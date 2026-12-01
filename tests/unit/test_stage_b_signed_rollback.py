@@ -4,8 +4,10 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 import tempfile
 import threading
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -14,6 +16,7 @@ from unittest.mock import patch
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from app import __version__
 from app.updater.detector import detect_install_environment, verify_cached_rollback_bundle
 from app.updater.models import (
     DEFAULT_MANIFEST_LIFETIME_DAYS, MAX_MANIFEST_LIFETIME_DAYS,
@@ -21,9 +24,10 @@ from app.updater.models import (
 )
 from app.updater.rollback import (
     prepare_installed_rollback, prepare_portable_rollback, verify_portable_source,
-    verify_cached_portable_rollback, verify_installed_runtime_files, verify_portable_runtime_subset,
+    verify_cached_portable_rollback, verify_installed_runtime_files,
+    verify_installed_runtime_from_zip, verify_portable_runtime_subset,
 )
-from app.updater.helper import recover_interrupted_update_on_boot, _recover_installed_tx
+from app.updater.helper import recover_interrupted_update_on_boot, _recover_installed_tx, run_apply_update_cli
 from app.updater.trust import (
     AuthenticodeResult, TrustPolicy, sign_manifest_bytes, verify_manifest_and_signature,
     verify_release_manifest_signature,
@@ -665,3 +669,294 @@ class SignedRollbackPreparationTests(unittest.TestCase):
             )
         with self.assertRaises(UpdateError):
             verify_portable_runtime_subset(bad_cache, runtime, expected_version="1.2.2", policy=policy)
+
+    def _setup_installed_cli_fixture(
+        self, name: str = "default",
+    ) -> tuple[Path, Path, Path, TrustPolicy, bytes, bytes, Path, Path]:
+        src_ver = __version__
+        tgt_ver = "99.0.0"
+        policy = TrustPolicy(
+            trust_roots=self.policy.trust_roots,
+            require_authenticode_for_installer=False,
+            require_signed_portable_source=True,
+            require_manifest_expiry=True,
+        )
+        case_root = self.root / f"cli-{name}"
+        data_dir = case_root / "installed-cli-data"
+        updates = data_dir / "updates"
+        install_dir = case_root / "InstalledTargetDir"
+        install_dir.mkdir(parents=True)
+
+        src_exe = b"MZ-SOURCE-EXE"
+        src_core = b"CORE-SOURCE-DLL"
+        src_setup = case_root / f"MCPApp-Setup-{src_ver}.exe"
+        src_setup.write_bytes(b"SETUP-SOURCE")
+        src_port = case_root / f"MCPApp-{src_ver}-portable.zip"
+        with zipfile.ZipFile(src_port, "w") as zf:
+            zf.writestr("MCPApp/MCPApp.exe", src_exe)
+            zf.writestr("MCPApp/_internal/core.dll", src_core)
+            zf.writestr("MCPApp/LICENSE", b"GPL-3.0")
+            zf.writestr("MCPApp/licenses-and-source/NOTICE-INVENTORY.json", b"{}")
+        src_raw = build_manifest_payload(
+            version=src_ver, installer_path=src_setup, portable_path=src_port, require_authenticode=False,
+        )[1]
+        src_sig = json.dumps({
+            "key_id": "fixture", "signature_b64": sign_manifest_bytes(src_raw, self.key_bytes),
+        }).encode("utf-8")
+
+        rb_ver_dir = updates / "rollback" / src_ver
+        rb_ver_dir.mkdir(parents=True)
+        (rb_ver_dir / src_setup.name).write_bytes(src_setup.read_bytes())
+        (rb_ver_dir / src_port.name).write_bytes(src_port.read_bytes())
+        (rb_ver_dir / "update-manifest.json").write_bytes(src_raw)
+        (rb_ver_dir / "update-manifest.json.sig").write_bytes(src_sig)
+
+        tgt_exe = b"MZ-TARGET-EXE"
+        tgt_core = b"CORE-TARGET-DLL"
+        tgt_setup = updates / "downloads" / f"MCPApp-Setup-{tgt_ver}.exe"
+        tgt_setup.parent.mkdir(parents=True, exist_ok=True)
+        tgt_setup.write_bytes(b"SETUP-TARGET")
+        tgt_port = updates / "downloads" / f"MCPApp-{tgt_ver}-portable.zip"
+        with zipfile.ZipFile(tgt_port, "w") as zf:
+            zf.writestr("MCPApp/MCPApp.exe", tgt_exe)
+            zf.writestr("MCPApp/_internal/core.dll", tgt_core)
+            zf.writestr("MCPApp/LICENSE", b"GPL-3.0")
+            zf.writestr("MCPApp/licenses-and-source/NOTICE-INVENTORY.json", b"{}")
+        tgt_raw = build_manifest_payload(
+            version=tgt_ver, installer_path=tgt_setup, portable_path=tgt_port, require_authenticode=False,
+        )[1]
+        tgt_sig = json.dumps({
+            "key_id": "fixture", "signature_b64": sign_manifest_bytes(tgt_raw, self.key_bytes),
+        }).encode("utf-8")
+        manifest_dir = updates / "manifests" / tgt_ver
+        manifest_dir.mkdir(parents=True)
+        (manifest_dir / "update-manifest.json").write_bytes(tgt_raw)
+        (manifest_dir / "update-manifest.json.sig").write_bytes(tgt_sig)
+
+        (install_dir / "MCPApp.exe").write_bytes(src_exe)
+        (install_dir / "unins000.exe").write_bytes(b"UNINS")
+        (install_dir / "unins000.dat").write_bytes(b"DAT")
+        (install_dir / "_internal").mkdir()
+        (install_dir / "_internal" / "core.dll").write_bytes(src_core)
+        (install_dir / "LICENSE").write_bytes(b"GPL-3.0")
+        (install_dir / "licenses-and-source").mkdir()
+        (install_dir / "licenses-and-source" / "NOTICE-INVENTORY.json").write_bytes(b"{}")
+        return data_dir, updates, install_dir, policy, src_exe, tgt_exe, src_setup, tgt_setup
+
+    def _write_cli_plan(self, updates: Path, install_dir: Path, tx_id: str, *, target_ver: str = "99.0.0") -> Path:
+        h_dir = updates / "helper_run" / tx_id
+        h_dir.mkdir(parents=True, exist_ok=True)
+        plan_path = h_dir / "plan.json"
+        plan_path.write_text(
+            json.dumps({
+                "tx_id": tx_id,
+                "install_type": "installed",
+                "install_dir": str(install_dir),
+                "target_version": target_ver,
+                "expected_token": "tok-inst",
+                "issued_at": time.time(),
+                "parent_identity": {
+                    "pid": 99999999,
+                    "create_time": 1000.0,
+                    "executable": str(install_dir / "MCPApp.exe"),
+                    "captured_at": 1000.0,
+                },
+                "restart_gui": True,
+            }),
+            encoding="utf-8",
+        )
+        return plan_path
+
+    def test_installed_cli_tx_never_executes_source_exe_before_crypto_verification(self) -> None:
+        data_dir, updates, install_dir, policy, src_exe, _tgt_exe, _src_setup, _tgt_setup = (
+            self._setup_installed_cli_fixture()
+        )
+        # 1) Tampered source MCPApp.exe must fail with exit 6 and NEVER invoke _query_binary_version/subprocess.
+        (install_dir / "MCPApp.exe").write_bytes(b"TROJAN-SOURCE-EXE")
+        p1 = self._write_cli_plan(updates, install_dir, "tx-src-tamper")
+        with (
+            patch.dict(os.environ, {"MCP_UPDATER_HANDOFF_TOKEN": "tok-inst"}),
+            patch("app.updater.helper._is_gui_mutex_held", return_value=False),
+            patch("app.updater.helper._query_binary_version") as query_ver,
+            patch("app.updater.helper.verify_updated_binary") as selftest_bin,
+            patch("app.updater.helper._maybe_restart_gui") as restart_gui,
+            patch("app.updater.helper.subprocess.Popen") as popen,
+        ):
+            rc = run_apply_update_cli(["--plan", str(p1)], _policy_override=policy, _data_dir_override=data_dir)
+        self.assertEqual(rc, 6)
+        query_ver.assert_not_called()
+        selftest_bin.assert_not_called()
+        restart_gui.assert_not_called()
+        popen.assert_not_called()
+
+        # 2) Restore EXE but plant extra DLL inside _internal and root -> still never executes source binary.
+        (install_dir / "MCPApp.exe").write_bytes(src_exe)
+        (install_dir / "extra.dll").write_bytes(b"SIDELOAD")
+        p2 = self._write_cli_plan(updates, install_dir, "tx-src-dll")
+        with (
+            patch.dict(os.environ, {"MCP_UPDATER_HANDOFF_TOKEN": "tok-inst"}),
+            patch("app.updater.helper._is_gui_mutex_held", return_value=False),
+            patch("app.updater.helper._query_binary_version") as query_ver,
+            patch("app.updater.helper.verify_updated_binary") as selftest_bin,
+            patch("app.updater.helper.subprocess.Popen") as popen,
+        ):
+            rc2 = run_apply_update_cli(["--plan", str(p2)], _policy_override=policy, _data_dir_override=data_dir)
+        self.assertEqual(rc2, 6)
+        query_ver.assert_not_called()
+        selftest_bin.assert_not_called()
+        popen.assert_not_called()
+
+    def test_installed_cli_tx_verifies_target_runtime_before_selftest_and_rejects_tampered_exe_or_dll(self) -> None:
+        src_ver = __version__
+        tgt_ver = "99.0.0"
+
+        def _write_clean_tree(install_dir: Path, exe_bytes: bytes, core_bytes: bytes) -> None:
+            (install_dir / "MCPApp.exe").write_bytes(exe_bytes)
+            (install_dir / "_internal").mkdir(exist_ok=True)
+            (install_dir / "_internal" / "core.dll").write_bytes(core_bytes)
+            (install_dir / "unins000.exe").write_bytes(b"UNINS")
+            (install_dir / "unins000.dat").write_bytes(b"DAT")
+
+        for mode in ("tampered_target_exe", "tampered_target_dll", "extra_root_dll", "nested_notice_dll"):
+            data_dir, updates, install_dir, policy, src_exe, tgt_exe, src_setup, tgt_setup = (
+                self._setup_installed_cli_fixture(mode)
+            )
+            plan_path = self._write_cli_plan(updates, install_dir, f"tx-{mode}")
+
+            def _installer_runner(cmd: list[str], _env: dict[str, str], _m: str = mode,
+                                  _s_exe: bytes = src_exe, _t_exe: bytes = tgt_exe,
+                                  _t_setup: str = tgt_setup.name, _inst: Path = install_dir) -> int:
+                exe_name = Path(cmd[0]).name
+                if exe_name == _t_setup:
+                    _write_clean_tree(
+                        _inst,
+                        b"TROJAN-TARGET" if _m == "tampered_target_exe" else _t_exe,
+                        b"TROJAN-CORE" if _m == "tampered_target_dll" else b"CORE-TARGET-DLL",
+                    )
+                    if _m == "extra_root_dll":
+                        (_inst / "version.dll").write_bytes(b"HIJACK")
+                    elif _m == "nested_notice_dll":
+                        (_inst / "licenses-and-source" / "hijack.dll").write_bytes(b"HIJACK")
+                    return 0
+                (_inst / "licenses-and-source" / "hijack.dll").unlink(missing_ok=True)
+                (_inst / "version.dll").unlink(missing_ok=True)
+                _write_clean_tree(_inst, _s_exe, b"CORE-SOURCE-DLL")
+                return 0
+
+            with (
+                patch.dict(os.environ, {"MCP_UPDATER_HANDOFF_TOKEN": "tok-inst"}),
+                patch("app.updater.helper._is_gui_mutex_held", return_value=False),
+                patch("app.updater.helper._query_binary_version") as query_ver,
+                patch("app.updater.helper._default_run_installer", side_effect=_installer_runner),
+                patch("app.updater.helper.verify_updated_binary", return_value=True) as verify_bin,
+                patch("app.updater.helper._maybe_restart_gui") as restart_gui,
+            ):
+                rc = run_apply_update_cli(["--plan", str(plan_path)], _policy_override=policy, _data_dir_override=data_dir)
+            self.assertEqual(rc, 1, msg=f"mode={mode}")
+            query_ver.assert_not_called()
+            # Target binary must NEVER be executed for --selftest when runtime is tampered/extra DLL exists.
+            called_versions = [call.args[1] for call in verify_bin.call_args_list]
+            self.assertNotIn(tgt_ver, called_versions, msg=f"mode={mode}")
+            self.assertEqual(called_versions, [src_ver], msg=f"mode={mode}")
+            restart_gui.assert_called_once_with(
+                {
+                    "tx_id": f"tx-{mode}",
+                    "install_type": "installed",
+                    "install_dir": str(install_dir),
+                    "target_version": tgt_ver,
+                    "expected_token": "tok-inst",
+                    "issued_at": restart_gui.call_args.args[0]["issued_at"],
+                    "parent_identity": {
+                        "pid": 99999999,
+                        "create_time": 1000.0,
+                        "executable": str(install_dir / "MCPApp.exe"),
+                        "captured_at": 1000.0,
+                    },
+                    "restart_gui": True,
+                },
+                install_dir,
+            )
+
+        # If BOTH target and rollback deposit an unexpected DLL, neither binary may EVER be executed.
+        data_dir, updates, install_dir, policy, src_exe, tgt_exe, src_setup, tgt_setup = (
+            self._setup_installed_cli_fixture("both-bad")
+        )
+        plan_both = self._write_cli_plan(updates, install_dir, "tx-both-tampered")
+
+        def _both_bad(cmd: list[str], _env: dict[str, str]) -> int:
+            if Path(cmd[0]).name == tgt_setup.name:
+                _write_clean_tree(install_dir, tgt_exe, b"CORE-TARGET-DLL")
+            else:
+                _write_clean_tree(install_dir, src_exe, b"CORE-SOURCE-DLL")
+            (install_dir / "evil.dll").write_bytes(b"EVIL")
+            return 0
+
+        with (
+            patch.dict(os.environ, {"MCP_UPDATER_HANDOFF_TOKEN": "tok-inst"}),
+            patch("app.updater.helper._is_gui_mutex_held", return_value=False),
+            patch("app.updater.helper._query_binary_version") as query_ver,
+            patch("app.updater.helper._default_run_installer", side_effect=_both_bad),
+            patch("app.updater.helper.verify_updated_binary") as verify_bin,
+            patch("app.updater.helper._maybe_restart_gui") as restart_gui,
+        ):
+            rc_bad = run_apply_update_cli(["--plan", str(plan_both)], _policy_override=policy, _data_dir_override=data_dir)
+        self.assertEqual(rc_bad, 1)
+        query_ver.assert_not_called()
+        verify_bin.assert_not_called()
+        restart_gui.assert_not_called()
+        st = UpdaterPersistentState.load(updates / "state.json")
+        self.assertIsNone(st.active_transaction)
+        self.assertIsNotNone(st.last_completed_tx)
+        assert st.last_completed_tx is not None
+        self.assertEqual(st.last_completed_tx["state"], UpdateState.FAILED)
+
+    def test_installed_cli_tx_pre_restart_guard_blocks_gui_launch_on_post_commit_tamper(self) -> None:
+        data_dir, updates, install_dir, policy, _src_exe, tgt_exe, _src_setup, _tgt_setup = (
+            self._setup_installed_cli_fixture("post-commit-tamper")
+        )
+        plan_path = self._write_cli_plan(updates, install_dir, "tx-post-commit-tamper")
+
+        def _clean_install(_cmd: list[str], _env: dict[str, str]) -> int:
+            (install_dir / "MCPApp.exe").write_bytes(tgt_exe)
+            (install_dir / "_internal" / "core.dll").write_bytes(b"CORE-TARGET-DLL")
+            return 0
+
+        def _tamper_after_selftest(tgt: Path, _ver: str, _dd: Path | None) -> bool:
+            (tgt / "_internal" / "late.dll").write_bytes(b"LATE-INJECTION")
+            return True
+
+        with (
+            patch.dict(os.environ, {"MCP_UPDATER_HANDOFF_TOKEN": "tok-inst"}),
+            patch("app.updater.helper._is_gui_mutex_held", return_value=False),
+            patch("app.updater.helper._default_run_installer", side_effect=_clean_install),
+            patch("app.updater.helper.verify_updated_binary", side_effect=_tamper_after_selftest),
+            patch("app.updater.helper._maybe_restart_gui") as restart_gui,
+        ):
+            rc = run_apply_update_cli(["--plan", str(plan_path)], _policy_override=policy, _data_dir_override=data_dir)
+        self.assertEqual(rc, 6)
+        restart_gui.assert_not_called()
+
+    def test_verify_installed_runtime_from_zip_rejects_nested_executables_and_dotlocal(self) -> None:
+        data_dir, updates, install_dir, _policy, _src_exe, tgt_exe, _src_setup, _tgt_setup = (
+            self._setup_installed_cli_fixture("dotlocal")
+        )
+        zip_path = updates / "downloads" / "MCPApp-99.0.0-portable.zip"
+        from app.updater.staging import compute_file_sha256
+
+        sha = compute_file_sha256(zip_path)
+        size = zip_path.stat().st_size
+        (install_dir / "MCPApp.exe").write_bytes(tgt_exe)
+        (install_dir / "_internal" / "core.dll").write_bytes(b"CORE-TARGET-DLL")
+        verify_installed_runtime_from_zip(zip_path, install_dir, expected_sha256=sha, expected_size=size)
+
+        (install_dir / "licenses-and-source" / "helper.ps1").write_bytes(b"evil")
+        with self.assertRaises(UpdateError) as nested_err:
+            verify_installed_runtime_from_zip(zip_path, install_dir, expected_sha256=sha, expected_size=size)
+        self.assertEqual(nested_err.exception.code, UpdateBlockReason.FOREIGN_FILES_IN_INSTALL_DIR)
+        (install_dir / "licenses-and-source" / "helper.ps1").unlink()
+
+        dotlocal = install_dir / "MCPApp.exe.local"
+        dotlocal.mkdir()
+        with self.assertRaises(UpdateError) as dotlocal_err:
+            verify_installed_runtime_from_zip(zip_path, install_dir, expected_sha256=sha, expected_size=size)
+        self.assertEqual(dotlocal_err.exception.code, UpdateBlockReason.FOREIGN_FILES_IN_INSTALL_DIR)

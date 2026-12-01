@@ -2,6 +2,7 @@
 
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -9,13 +10,27 @@ from unittest.mock import Mock, patch
 from app.updater.recovery_startup import (
     VALUE_NAME,
     cleanup_stale_helper_runs,
+    cleanup_stale_helper_runs_under_lock,
     clear_recovery_helper,
     launch_recovered_app_if_autostart,
     register_recovery_helper,
 )
 from app import __version__
-from app.updater.helper import run_apply_update_cli, run_recover_update_cli
-from app.updater.models import UpdateError, UpdateState, UpdateTransaction, UpdaterPersistentState
+from app.updater.helper import (
+    _clear_recovery_if_no_active_tx,
+    acquire_updater_lock,
+    run_apply_update_cli,
+    run_recover_update_cli,
+    try_handoff_to_out_of_tree_recovery,
+)
+from app.updater.models import (
+    ManifestAsset,
+    UpdateError,
+    UpdateManifest,
+    UpdateState,
+    UpdateTransaction,
+    UpdaterPersistentState,
+)
 
 
 class _Registry:
@@ -283,4 +298,148 @@ class RecoveryStartupTests(unittest.TestCase):
                 with self.assertRaises(OSError):
                     register_recovery_helper(helper, root)
 
+    def test_try_handoff_does_not_spawn_duplicate_when_updater_lock_is_held(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            updates = root / "updates"
+            install_dir = root / "PortableApp"
+            updates.mkdir()
+            install_dir.mkdir()
+            with acquire_updater_lock(updates / ".updater.lock"), patch.object(
+                sys, "frozen", True, create=True,
+            ), patch("app.updater.helper.subprocess.Popen") as popen:
+                self.assertTrue(try_handoff_to_out_of_tree_recovery(updates, install_dir))
+                popen.assert_not_called()
 
+    def test_cleanup_stale_helper_runs_under_lock_skips_when_locked_or_live_or_active(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            updates = root / "updates"
+            stale_dir = updates / "helper_run" / "stale-tx"
+            live_dir = updates / "helper_run" / "live-tx"
+            stale_dir.mkdir(parents=True)
+            live_dir.mkdir(parents=True)
+            (stale_dir / "plan.json").write_text("{}", encoding="utf-8")
+            (live_dir / "plan.json").write_text(
+                f'{{"tx_id": "live-tx", "issued_at": {time.time()}}}',
+                encoding="utf-8",
+            )
+            registry = _Registry()
+            registry.values[VALUE_NAME] = "keep-me"
+            with patch.dict(sys.modules, {"winreg": registry}), patch(
+                "app.updater.recovery_startup.sys.platform", "win32",
+            ):
+                # Locked -> skip cleanup and keep Run entry.
+                with acquire_updater_lock(updates / ".updater.lock"):
+                    self.assertEqual(cleanup_stale_helper_runs_under_lock(updates, clear_run_entry=True), 0)
+                self.assertTrue(stale_dir.exists())
+                self.assertTrue(live_dir.exists())
+                self.assertIn(VALUE_NAME, registry.values)
+
+                # Unlocked with live unconsumed handoff -> removes stale_dir only and keeps live_dir + Run entry.
+                self.assertEqual(cleanup_stale_helper_runs_under_lock(updates, clear_run_entry=True), 1)
+                self.assertFalse(stale_dir.exists())
+                self.assertTrue(live_dir.exists())
+                self.assertIn(VALUE_NAME, registry.values)
+
+                # Unlocked with no live handoff (plan burned) and active transaction -> keeps Run entry.
+                (live_dir / "plan.json").unlink()
+                UpdaterPersistentState(
+                    active_transaction=UpdateTransaction(
+                        tx_id="live-tx", state=UpdateState.INSTALLING, install_type="installed",
+                        source_version="1.2.1", target_version="1.2.2", install_dir=str(root / "App"),
+                    )
+                ).save(updates / "state.json")
+                self.assertEqual(cleanup_stale_helper_runs_under_lock(updates, clear_run_entry=True), 0)
+                self.assertTrue(live_dir.exists())
+                self.assertIn(VALUE_NAME, registry.values)
+
+                # Once transaction reaches terminal state -> clears Run entry and removes finished helper dir.
+                UpdaterPersistentState(
+                    active_transaction=UpdateTransaction(
+                        tx_id="live-tx", state=UpdateState.COMMITTED, install_type="installed",
+                        source_version="1.2.1", target_version="1.2.2", install_dir=str(root / "App"),
+                    )
+                ).save(updates / "state.json")
+                self.assertEqual(cleanup_stale_helper_runs_under_lock(updates, clear_run_entry=True), 0)
+                # Empty active_tx_id parameter still protects active_transaction.tx_id until state clears;
+                # clearing state allows full cleanup and Run entry removal.
+                self.assertNotIn(VALUE_NAME, registry.values)
+                UpdaterPersistentState().save(updates / "state.json")
+                self.assertEqual(cleanup_stale_helper_runs_under_lock(updates, clear_run_entry=True), 1)
+                self.assertFalse(live_dir.exists())
+
+    def test_clear_recovery_if_no_active_tx_preserves_run_when_locked_or_live_handoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            updates = root / "updates"
+            live_dir = updates / "helper_run" / "live-tx"
+            live_dir.mkdir(parents=True)
+            (live_dir / "plan.json").write_text(
+                f'{{"tx_id": "live-tx", "issued_at": {time.time()}}}',
+                encoding="utf-8",
+            )
+            state_path = updates / "state.json"
+            UpdaterPersistentState().save(state_path)
+            registry = _Registry()
+            registry.values[VALUE_NAME] = "keep-me"
+            with patch.dict(sys.modules, {"winreg": registry}), patch(
+                "app.updater.recovery_startup.sys.platform", "win32",
+            ):
+                with acquire_updater_lock(updates / ".updater.lock"):
+                    _clear_recovery_if_no_active_tx(state_path)
+                self.assertIn(VALUE_NAME, registry.values)
+                _clear_recovery_if_no_active_tx(state_path)
+                self.assertIn(VALUE_NAME, registry.values)
+                _clear_recovery_if_no_active_tx(state_path, ignore_tx_id="live-tx")
+                self.assertNotIn(VALUE_NAME, registry.values)
+
+    def test_launch_staged_install_handoff_refuses_when_locked_or_active_tx_exists(self) -> None:
+        from app.config import Settings
+        from app.updater.detector import InstallEnvironment
+        from app.updater.manager import UpdateManager, _StagedArtifact
+        from app.updater.models import UpdateBlockReason
+        from app.updater.trust import TrustPolicy
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            install_dir = root / "PortableApp"
+            install_dir.mkdir()
+            (install_dir / "MCPApp.exe").write_bytes(b"APP")
+            updates = data_dir / "updates"
+            updates.mkdir(parents=True)
+            env = InstallEnvironment(
+                install_type="portable", install_dir=install_dir, exe_path=install_dir / "MCPApp.exe",
+                uninstall_exe=None, writable=True, has_rollback_contract=True, rollback_installer=None,
+            )
+            mgr = UpdateManager(
+                Settings(), data_dir,
+                policy=TrustPolicy(require_authenticode_for_installer=False),
+                current_version="1.2.1", environment=env,
+            )
+            manifest = UpdateManifest(
+                schema_version=2, version="1.2.2", channel="stable",
+                published_at="2026-12-01T00:00:00Z", min_supported_version="1.0.0",
+                changelog="",
+                installer=ManifestAsset("MCPApp-Setup-1.2.2.exe", "0" * 64, 10, False),
+                portable=ManifestAsset("MCPApp-1.2.2-portable.zip", "0" * 64, 10, False),
+                expires_at="2027-03-01T00:00:00Z",
+            )
+            mgr._staged = _StagedArtifact(
+                manifest=manifest, install_type="portable", staged_path=updates / "staged" / "1.2.2",
+                expected_hashes={"MCPApp.exe": "0" * 64},
+            )
+            with patch.object(mgr, "evaluate_block_reason", return_value=UpdateBlockReason.OK), patch(
+                "app.updater.manager.subprocess.Popen",
+            ) as popen:
+                with acquire_updater_lock(updates / ".updater.lock"):
+                    self.assertFalse(mgr.launch_staged_install_handoff())
+                UpdaterPersistentState(
+                    active_transaction=UpdateTransaction(
+                        tx_id="tx-existing", state=UpdateState.SWAPPING, install_type="portable",
+                        source_version="1.2.1", target_version="1.2.2", install_dir=str(install_dir),
+                    )
+                ).save(updates / "state.json")
+                self.assertFalse(mgr.launch_staged_install_handoff())
+                popen.assert_not_called()

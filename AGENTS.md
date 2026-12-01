@@ -126,3 +126,4 @@ Owner approved GPL-3.0-only, merge of PR #47/#48 after green CI, and public v1.2
 
 ## CI platform policy (2026-12-01)
 - Windows 10/11 is the sole supported target. Regular transport and Build test jobs run on Windows only; retain the complete unit/integration, lint, typing, license, SBOM and dependency audit checks as previously configured. The Ubuntu runner used by the separate offline release workflow is not a product test job; retain its cryptographic and publication gates. SonarCloud remains required for release acceptance.
+- Keep requirements-release.lock synchronized with requirements.lock; offline release jobs require hashes and non-yanked wheel packages only. Do not weaken signature or dependency verification.

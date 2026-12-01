@@ -8,6 +8,7 @@ A backup survives runner termination for explicit owner-operated restoration.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -19,13 +20,17 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from app.updater.models import OFFICIAL_REPO  # noqa: E402
+from app.updater.models import OFFICIAL_REPO, UpdateManifest  # noqa: E402
 from app.updater.staging import is_reparse_or_symlink  # noqa: E402
 from app.updater.trust import TrustPolicy, verify_release_manifest_signature  # noqa: E402
-from tools.offline_release import _download_release_asset, _resolve_tag_commit, metadata  # noqa: E402
+from tools.offline_release import (  # noqa: E402
+    DOMAIN_REFRESH, _download_release_asset, _resolve_tag_commit, canonical, metadata,
+)
 
 MUTABLE = frozenset({
     "update-manifest.json", "update-manifest.json.sig",
@@ -75,7 +80,7 @@ def immutable_map(items: dict[str, dict]) -> dict[str, dict]:
     return {name: item for name, item in items.items() if name not in MUTABLE}
 
 
-def signed_manifest(raw: bytes, sig: bytes):
+def signed_manifest(raw: bytes, sig: bytes) -> UpdateManifest:
     obj = json.loads(sig)
     return verify_release_manifest_signature(
         manifest_bytes=raw, key_id=obj["key_id"], signature_b64=obj["signature_b64"],
@@ -92,6 +97,65 @@ def get_release(tag: str) -> dict:
     return rel
 
 
+def validate_metadata_set(source: Path, items: dict[str, dict], *, tag: str,
+                          release_id: int, commit: str, previous_sha: str | None = None) -> UpdateManifest:
+    """Authenticate metadata bytes, exact binary identities, checksum list and refresh receipt."""
+    raw = file_bytes(source / "update-manifest.json")
+    sig = file_bytes(source / "update-manifest.json.sig")
+    manifest = signed_manifest(raw, sig)
+    if manifest.version != tag[1:]:
+        raise ValueError("Manifest version mismatch")
+    for entry in (manifest.installer, manifest.portable):
+        item = items[entry.name]
+        if (item["digest"], item["size"]) != ("sha256:" + entry.sha256, entry.size):
+            raise ValueError("Signed manifest does not bind unchanged binary")
+    sums: dict[str, str] = {}
+    for line in file_bytes(source / "SHA256SUMS.txt").decode("ascii").splitlines():
+        if not line.strip():
+            continue
+        match = re.fullmatch(r"([a-f0-9]{64})  ([^\r\n]+)", line)
+        if not match or match[2] in sums:
+            raise ValueError("Invalid or duplicate checksum line")
+        sums[match[2]] = "sha256:" + match[1]
+    if sums != {name: item["digest"] for name, item in items.items() if name != "SHA256SUMS.txt"}:
+        raise ValueError("Checksum inventory does not bind exact release assets")
+    receipt_name = "release-manifest-refresh.json"
+    if previous_sha is not None and receipt_name not in items:
+        raise ValueError("Missing new refresh approval")
+    if receipt_name in items:
+        approval_raw = file_bytes(source / receipt_name)
+        approval = json.loads(approval_raw)
+        if canonical(approval) != approval_raw or set(approval) != {"payload", "refresh_signature_b64"}:
+            raise ValueError("Invalid refresh approval envelope")
+        payload = approval["payload"]
+        if set(payload) != {"receipt", "manifest_b64", "key_id", "manifest_signature_b64"}:
+            raise ValueError("Invalid refresh approval payload")
+        sig_obj = json.loads(sig)
+        if (base64.b64decode(payload["manifest_b64"], validate=True) != raw
+                or payload["key_id"] != sig_obj["key_id"]
+                or payload["manifest_signature_b64"] != sig_obj["signature_b64"]):
+            raise ValueError("Refresh approval and signed manifest disagree")
+        root = next(root for root in TrustPolicy.production_default().trust_roots
+                    if root.key_id == payload["key_id"])
+        Ed25519PublicKey.from_public_bytes(base64.b64decode(root.public_key_b64, validate=True)).verify(
+            base64.b64decode(approval["refresh_signature_b64"], validate=True),
+            DOMAIN_REFRESH + canonical(payload),
+        )
+        receipt = payload["receipt"]
+        expected = {"repository": OFFICIAL_REPO, "release_id": release_id, "tag": tag,
+                    "commit": commit, "version": manifest.version,
+                    "installer_name": manifest.installer.name, "installer_sha256": manifest.installer.sha256,
+                    "installer_size": manifest.installer.size, "portable_name": manifest.portable.name,
+                    "portable_sha256": manifest.portable.sha256, "portable_size": manifest.portable.size}
+        if any(receipt.get(name) != value for name, value in expected.items()):
+            raise ValueError("Refresh approval belongs to another release")
+        if not re.fullmatch(r"[a-f0-9]{64}", str(receipt.get("previous_manifest_sha256"))):
+            raise ValueError("Invalid prior manifest receipt digest")
+        if previous_sha is not None and receipt["previous_manifest_sha256"] != previous_sha:
+            raise ValueError("Refresh approval does not bind prior manifest")
+    return manifest
+
+
 def validate_backup(backup: Path, tag: str, release: dict) -> dict:
     snapshot = json.loads(file_bytes(backup / "before.json"))
     if (snapshot["tag"] != tag or snapshot["release_id"] != release["id"]
@@ -105,14 +169,7 @@ def validate_backup(backup: Path, tag: str, release: dict) -> dict:
     for name, expected in content_map(old).items():
         if digest(file_bytes(backup / name)) != expected:
             raise ValueError(f"Backup digest mismatch: {name}")
-    manifest = signed_manifest(file_bytes(backup / "update-manifest.json"),
-                               file_bytes(backup / "update-manifest.json.sig"))
-    if manifest.version != tag[1:]:
-        raise ValueError("Backup manifest version mismatch")
-    for entry in (manifest.installer, manifest.portable):
-        item = old[entry.name]
-        if (item["digest"], item["size"]) != ("sha256:" + entry.sha256, entry.size):
-            raise ValueError("Backup manifest does not bind unchanged binary")
+    validate_metadata_set(backup, old, tag=tag, release_id=release["id"], commit=snapshot["commit"])
     return old
 
 
@@ -257,12 +314,23 @@ def main() -> None:
                 or os.environ.get("GITHUB_REF") != "refs/heads/main"
                 or os.environ.get("GITHUB_ACTOR") != OFFICIAL_REPO.split("/")[0]):
             raise ValueError("Replacement requires the owner-dispatched main workflow")
-        new = signed_manifest(file_bytes(args.verified / "update-manifest.json"),
-                              file_bytes(args.verified / "update-manifest.json.sig"))
+        items = immutable_map(old)
+        for name in MUTABLE:
+            sha, size = digest(file_bytes(args.verified / name))
+            items[name] = {"id": 0, "digest": sha, "size": size}
+        new = validate_metadata_set(
+            args.verified, items, tag=args.tag, release_id=rel["id"],
+            commit=_resolve_tag_commit(args.tag),
+            previous_sha=digest(file_bytes(args.backup / "update-manifest.json"))[0][7:],
+        )
         prev = signed_manifest(file_bytes(args.backup / "update-manifest.json"),
                                file_bytes(args.backup / "update-manifest.json.sig"))
-        if (new.version != prev.version or new.installer != prev.installer or new.portable != prev.portable):
-            raise ValueError("Refresh changes immutable signed fields")
+        if (new.version != prev.version or new.installer != prev.installer or new.portable != prev.portable
+                or new.channel != prev.channel or new.min_supported_version != prev.min_supported_version
+                or new.changelog != prev.changelog or new.publisher_thumbprints != prev.publisher_thumbprints
+                or new.schema_version != prev.schema_version or not new.expires_at or not prev.expires_at
+                or new.expires_at <= prev.expires_at or new.published_at < prev.published_at):
+            raise ValueError("Refresh changes immutable signed fields or does not extend expiry")
         replace_with_restore(old, args.backup, args.verified, current, upload, delete)
         print("Refreshed metadata and unchanged binary identities verified.")
     else:

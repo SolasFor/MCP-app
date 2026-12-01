@@ -19,7 +19,7 @@
 powershell -ExecutionPolicy Bypass -File tools\prepare_offline_release.ps1 -RunId RUN_ID -ArtifactId ARTIFACT_ID
 ```
 
-3. `tools/download_ci_artifact.py` downloads and verifies the run status/conclusion/branch/workflow, artifact ID/digest/size, and commit SHA. `tools/offline_release.py sign` displays the receipt, asks you to type `SIGN`, and prompts locally for the encrypted PKCS8 passphrase. Public outputs (`release-approval.json`, `approval.b64.txt`, `provenance.json`) are written under `%LOCALAPPDATA%\MCPAppReleaseApprovals\<Version>-<RunId>\`. Never upload or paste the private PEM or passphrase.
+3. `tools/download_ci_artifact.py` downloads and verifies the run status/conclusion/branch/workflow, artifact ID/digest/size, and commit SHA. `tools/offline_release.py sign` displays the receipt, asks you to type `SIGN`, and prompts locally for the encrypted PKCS8 passphrase. Public outputs (`release-approval.json`, `approval.b64.txt`, `provenance.json`) are written under `%LOCALAPPDATA%\MCPAppReleaseApprovals\<Version>-<RunId>`. Never upload or paste the private PEM or passphrase.
 4. In GitHub Actions, dispatch **Publish offline-approved release** on `main` (`mode=release`) with `run_id`, `artifact_id`, and the contents of `approval.b64.txt` — first with `publish=false` (dry-run verification).
 5. Only after verifying `publish=false` output and ensuring all release/acceptance gates are `VERIFIED` and explicitly authorized by the owner, run the workflow again with `publish=true` and approve the `release` environment.
 
@@ -34,7 +34,7 @@ Confirm with `REFRESH` + encrypted PEM passphrase, then dispatch **Publish offli
 ## Status / gates
 
 - `PRODUCTION_TRUST_ROOTS` is pinned to `mcpapp-ed25519-c5b9470032d03c5dab38889a`; offline scripts and tests are verified locally with ephemeral test keys.
-- GitHub `release` environment prerequisite: `SolasFor/MCP-app` is a public repository (GitHub Free supports Environments with required reviewers and branch protection), and currently has **0 configured environments**. Owner must create the `release` environment with required reviewer protection in GitHub Settings before running `publish=true`.
+- GitHub `release` environment prerequisite: `SolasFor/MCP-app` is a public repository (GitHub Free supports Environments with required reviewers and branch protection), and the protected `release` environment requires the owner reviewer, main-only deployment, and no administrator bypass (verified during v1.2.2 preparation).
 - Remaining release gates before `v1.2.2` publication: CI run on pushed branch, real `Setup.exe` Inno Setup build in Windows CI, live `publish=false` dry-run and real two-consecutive-build Installed/Portable acceptance tests.
 - Do not generate a replacement production key, access the encrypted PEM remotely, enable unsigned updates, or start N08.
 
@@ -42,7 +42,7 @@ Confirm with `REFRESH` + encrypted PEM passphrase, then dispatch **Publish offli
 
 The protected refresh job verifies the signed approval against the current published
 release, downloads and hashes all previous mutable metadata, and stores
-\`refresh-metadata-backup\` as a durable Actions artifact **before** replacing any
+`refresh-metadata-backup` as a durable Actions artifact **before** replacing any
 remote file. Only the four named metadata assets may be replaced. Installer,
 Portable, SBOM and other immutable asset IDs, SHA-256 digests and sizes must stay
 unchanged. On upload or post-upload verification failure the job reconciles the
@@ -53,13 +53,13 @@ GitHub release assets do not support a multi-file atomic transaction. During a
 replacement or persistent outage clients may temporarily see missing or mismatched
 metadata; strict signature checking rejects it. The durable backup is retained
 for 30 days. If the runner is killed or automatic recovery fails, the owner
-must download the \`refresh-metadata-backup\` artifact from the failed refresh run
+must download the `refresh-metadata-backup` artifact from the failed refresh run
 into a new subdirectory of the local temporary directory, confirm no refresh is
 running, and restore interactively from a reviewed checkout:
 
-\`\`\`powershell
+```powershell
 .\.venv\Scripts\python.exe tools\refresh_release_assets.py restore --tag vX.Y.Z --backup "$env:TEMP\mcpapp-refresh-backup"
-\`\`\`
+```
 
 This verifies the original signed manifest, tag/commit, immutable asset identities
 and backup digests before changing metadata. It requires the authenticated owner
@@ -68,7 +68,7 @@ No real published release is modified during the fault-injection tests.
 
 ### Isolated signed updater acceptance
 
-\`Signed updater acceptance (isolated Windows)\` builds two consecutive versions
+`Signed updater acceptance (isolated Windows)` builds two consecutive versions
 from a detached temporary worktree on a disposable GitHub-hosted Windows runner.
 Only the test copy has a generated test trust root; never ship its binaries.
 The workflow exercises actual frozen helper processes and Inno Setup, version/

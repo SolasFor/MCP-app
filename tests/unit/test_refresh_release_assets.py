@@ -1,11 +1,22 @@
 """Simulate GitHub asset replacement failures, including delete-then-upload."""
 from __future__ import annotations
 
+import base64
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
-from tools.refresh_release_assets import MUTABLE, assets, confined_dir, content_map, digest, replace_with_restore
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from app.updater.models import OFFICIAL_REPO, TrustRootKey
+from app.updater.trust import TrustPolicy
+from tools.offline_release import DOMAIN_REFRESH, canonical
+from tools.release_manifest import build_manifest_payload
+
+from tools.refresh_release_assets import (
+    MUTABLE, assets, confined_dir, content_map, digest, replace_with_restore, validate_metadata_set,
+)
 
 
 class RefreshAssetTests(unittest.TestCase):
@@ -118,3 +129,60 @@ class RefreshAssetTests(unittest.TestCase):
                                  retry_pause=lambda _: None)
         self.assertTrue((self.backup / "update-manifest.json").exists())
         self.assertEqual(self.remote["MCPApp.exe"], self.old["MCPApp.exe"])
+
+
+class SignedMetadataTests(unittest.TestCase):
+    def test_authenticate_backup_and_receipt_before_remote_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            inst = root / "MCPApp-Setup-1.2.2.exe"
+            port = root / "MCPApp-1.2.2-portable.zip"
+            inst.write_bytes(b"fixture installer")
+            port.write_bytes(b"fixture portable")
+            manifest, raw = build_manifest_payload(
+                version="1.2.2", installer_path=inst, portable_path=port, require_authenticode=False,
+            )
+            key = Ed25519PrivateKey.generate()
+            policy = TrustPolicy(
+                trust_roots=(TrustRootKey("fixture", base64.b64encode(key.public_key().public_bytes_raw()).decode()),),
+                require_authenticode_for_installer=False, require_manifest_expiry=True,
+                require_signed_portable_source=True,
+            )
+            signature = base64.b64encode(key.sign(raw)).decode()
+            (root / "update-manifest.json").write_bytes(raw)
+            (root / "update-manifest.json.sig").write_bytes(canonical({
+                "key_id": "fixture", "signature_b64": signature,
+            }))
+            receipt = {"repository": OFFICIAL_REPO, "release_id": 1, "tag": "v1.2.2",
+                       "commit": "a" * 40, "version": "1.2.2",
+                       "previous_manifest_sha256": "b" * 64,
+                       "installer_name": inst.name, "installer_sha256": manifest.installer.sha256,
+                       "installer_size": manifest.installer.size, "portable_name": port.name,
+                       "portable_sha256": manifest.portable.sha256, "portable_size": manifest.portable.size}
+            payload = {"receipt": receipt, "manifest_b64": base64.b64encode(raw).decode(),
+                       "key_id": "fixture", "manifest_signature_b64": signature}
+            approval = root / "release-manifest-refresh.json"
+            approval.write_bytes(canonical({"payload": payload, "refresh_signature_b64":
+                                            base64.b64encode(key.sign(DOMAIN_REFRESH + canonical(payload))).decode()}))
+
+            def items():
+                sums = root / "SHA256SUMS.txt"
+                sums.write_text("".join(f"{digest(f.read_bytes())[0][7:]}  {f.name}\n"
+                                        for f in sorted(root.iterdir()) if f != sums), encoding="ascii")
+                return {f.name: {"id": i, "digest": digest(f.read_bytes())[0], "size": f.stat().st_size}
+                        for i, f in enumerate(root.iterdir(), 1)}
+
+            with patch.object(TrustPolicy, "production_default", return_value=policy):
+                original = items()
+                self.assertEqual(validate_metadata_set(root, original, tag="v1.2.2", release_id=1,
+                                                       commit="a" * 40, previous_sha="b" * 64), manifest)
+                with self.assertRaises(ValueError):
+                    validate_metadata_set(root, original, tag="v1.2.2", release_id=2, commit="a" * 40)
+                (root / "SHA256SUMS.txt").write_text("0" * 64 + "  MCPApp-Setup-1.2.2.exe\n", encoding="ascii")
+                with self.assertRaises(ValueError):
+                    validate_metadata_set(root, original, tag="v1.2.2", release_id=1, commit="a" * 40)
+                payload["receipt"]["commit"] = "c" * 40
+                approval.write_bytes(canonical({"payload": payload, "refresh_signature_b64":
+                                                base64.b64encode(key.sign(DOMAIN_REFRESH + canonical(payload))).decode()}))
+                with self.assertRaises(ValueError):
+                    validate_metadata_set(root, items(), tag="v1.2.2", release_id=1, commit="a" * 40)

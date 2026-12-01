@@ -317,7 +317,9 @@ def main() -> None:
             and os.environ.get("RUNNER_TEMP"), "Requires disposable GitHub-hosted Windows runner")
     root = Path(tempfile.mkdtemp(prefix="mcpapp-signed-acceptance-", dir=os.environ["RUNNER_TEMP"]))
     report = Path(os.environ["RUNNER_TEMP"]) / "signed-updater-acceptance.json"
-    evidence: dict = {"commit": os.environ.get("GITHUB_SHA"), "source": SOURCE,
+    evidence: dict = {"commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                      "tree": subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip(),
+                      "source": SOURCE,
                       "target": TARGET, "os": sys.getwindowsversion().build,
                       "test_root_only": True, "scenarios": []}
     try:

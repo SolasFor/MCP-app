@@ -25,10 +25,15 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install pinned acceptance dependencies
-        run: python -m pip install -r requirements.lock
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements-release.lock
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress
       - name: Build two disposable versions and exercise real update and recovery
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          TMPDIR: ${{ runner.temp }}
         run: python tools/accept_signed_update.py
       - uses: actions/upload-artifact@v4
         if: always()

@@ -122,4 +122,4 @@ Owner approved GPL-3.0-only, merge of PR #47/#48 after green CI, and public v1.2
 ## Current Ed25519 implementation state (2026-12-01)
 - Owner key fingerprint: c5b9470032d03c5dab38889a9cedeb69a6bb23c04074c6d543bdb91ac812a63c; key ID mcpapp-ed25519-c5b9470032d03c5dab38889a. Only public metadata is committed. The encrypted private PEM remains in %LOCALAPPDATA%\MCPAppSigning.
 - Out-of-tree Installed/Portable recovery uses a verified runtime copy under %APPDATA%\MCPApp\updates\helper_run; Run registration is temporary and separate from normal app autostart.
-- Current public release remains v1.2.1. Local work is not pushed. No v1.2.2 release has been created. N08 remains TODO.
+- Current public release remains v1.2.1. PR #51 (release/v1.2.2) is open; publication is blocked pending CI and acceptance. No v1.2.2 release has been created. N08 remains TODO.

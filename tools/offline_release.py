@@ -581,11 +581,20 @@ def _sign_interactively_and_write(
 
 
 def _read_approval_file(path: Path) -> bytes:
-    if not path.is_file() or is_reparse_or_symlink(path):
+    absolute = Path(os.path.abspath(path))
+    if any(is_reparse_or_symlink(p) for p in (absolute, *absolute.parents)):
         raise ValueError("Invalid approval file path")
-    if path.stat().st_size > MAX_APPROVAL:
+    path = absolute.resolve(strict=True)
+    roots = [ROOT.resolve(), Path(tempfile.gettempdir()).resolve()]
+    if os.environ.get("LOCALAPPDATA"):
+        roots.append((Path(os.environ["LOCALAPPDATA"]) / "MCPAppReleaseApprovals").resolve())
+    if path.suffix.lower() != ".json" or not path.is_file() or not any(path.is_relative_to(root) for root in roots):
+        raise ValueError("Approval must be a JSON file in the project, temp or release approvals directory")
+    with path.open("rb") as fh:
+        data = fh.read(MAX_APPROVAL + 1)
+    if len(data) > MAX_APPROVAL:
         raise ValueError("Approval exceeds size limit")
-    return path.read_bytes()
+    return data
 
 
 def main() -> int:

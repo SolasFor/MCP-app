@@ -46,7 +46,6 @@ def _safe_cli_path(raw: Path, *, expected_suffix: str) -> Path:
         raise ValueError(f"Unexpected extension for {resolved}; expected {expected_suffix}")
     allowed_roots = (
         os.path.realpath(str(ROOT)),
-        os.path.realpath(str(Path.cwd())),
         os.path.realpath(tempfile.gettempdir()),
     )
     resolved_nc = os.path.normcase(resolved)
@@ -61,6 +60,7 @@ def _safe_cli_path(raw: Path, *, expected_suffix: str) -> Path:
 
 
 def _sha256_and_size(path: Path) -> tuple[str, int]:
+    path = _safe_cli_path(path, expected_suffix=path.suffix.lower())
     h = hashlib.sha256()
     size = 0
     with path.open("rb") as fh:
@@ -204,9 +204,9 @@ def main(argv: list[str] | None = None) -> int:
         if digest != _sha256_and_size(app_exe)[0]:
             raise ValueError("Portable bundle does not contain the verified executable")
 
+    sig_path = _safe_cli_path(output_path.with_name(f"{output_path.name}.sig"), expected_suffix=".json.sig")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_bytes(raw)
-    sig_path = output_path.with_name(f"{output_path.name}.sig")
     if sig_b64:
         sig_path.write_text(
             json.dumps({"key_id": args.key_id, "signature_b64": sig_b64}, indent=2) + "\n",

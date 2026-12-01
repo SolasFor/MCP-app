@@ -12,6 +12,17 @@ from tools.download_ci_artifact import _SafeRedirect, download_and_extract, extr
 
 
 class DownloadCiArtifactTests(unittest.TestCase):
+    def test_artifact_output_rejects_path_outside_authorized_roots(self) -> None:
+        from tools.download_ci_artifact import ROOT, _safe_output_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("tools.download_ci_artifact.tempfile.gettempdir", return_value=tmp):
+                self.assertEqual(_safe_output_path(Path(tmp) / "new.zip"), (Path(tmp) / "new.zip").resolve())
+                with self.assertRaises(ValueError):
+                    _safe_output_path(ROOT.parent.parent / "outside-artifact.zip")
+                with self.assertRaises(ValueError):
+                    _safe_output_path(Path(tmp))
+
     def _archive(self, *, unsafe_name: str = "") -> bytes:
         out = io.BytesIO()
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:

@@ -31,6 +31,27 @@ from tools.release_manifest import build_manifest_payload
 
 
 class OfflineReleaseTests(unittest.TestCase):
+    def test_approval_reader_rejects_non_json_and_outside_roots(self) -> None:
+        from unittest.mock import patch
+        from tools.offline_release import _read_approval_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            allowed = root / "allowed"
+            allowed.mkdir()
+            good = allowed / "approval.json"
+            good.write_bytes(b"{}")
+            wrong_type = allowed / "approval.txt"
+            wrong_type.write_bytes(b"{}")
+            outside = root / "outside.json"
+            outside.write_bytes(b"{}")
+            with patch("tools.offline_release.tempfile.gettempdir", return_value=str(allowed)):
+                self.assertEqual(_read_approval_file(good), b"{}")
+                with self.assertRaises(ValueError):
+                    _read_approval_file(wrong_type)
+                with self.assertRaises(ValueError):
+                    _read_approval_file(outside)
+
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

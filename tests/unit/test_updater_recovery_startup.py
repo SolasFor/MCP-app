@@ -1,5 +1,6 @@
 ﻿from __future__ import annotations
 
+import subprocess
 import sys
 import tempfile
 import time
@@ -80,7 +81,7 @@ class RecoveryStartupTests(unittest.TestCase):
                 self.assertIn(VALUE_NAME, registry.values)
                 command = registry.values[VALUE_NAME]
                 self.assertIn("--recover-update", command)
-                self.assertIn(str(exe), command)
+                self.assertEqual(command, subprocess.list2cmdline([str(exe.resolve()), "--recover-update"]))
                 clear_recovery_helper()
                 self.assertNotIn(VALUE_NAME, registry.values)
 
@@ -127,7 +128,7 @@ class RecoveryStartupTests(unittest.TestCase):
                 self.assertEqual(run_recover_update_cli(), 0)
                 restart.assert_called_once_with(install_dir)
                 verify.assert_called_once()
-                self.assertEqual(verify.call_args.args[1], runtime)
+                self.assertEqual(verify.call_args.args[1], runtime.resolve())
                 recover.assert_called_once()
                 self.assertEqual(recover.call_args.kwargs["install_dir"], install_dir)
                 self.assertNotIn(VALUE_NAME, registry.values)
@@ -165,7 +166,7 @@ class RecoveryStartupTests(unittest.TestCase):
                 self.assertEqual(run_recover_update_cli(), 0)
                 restart.assert_called_once_with(install_dir)
                 verify.assert_called_once()
-                self.assertEqual(verify.call_args.args[1], runtime)
+                self.assertEqual(verify.call_args.args[1], runtime.resolve())
                 self.assertEqual(verify.call_args.args[0], updates / "rollback")
                 recover.assert_called_once()
                 self.assertEqual(recover.call_args.kwargs["install_dir"], install_dir)

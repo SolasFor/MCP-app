@@ -874,7 +874,7 @@ class SignedRollbackPreparationTests(unittest.TestCase):
                     },
                     "restart_gui": True,
                 },
-                install_dir,
+                install_dir.resolve(),
             )
 
         # If BOTH target and rollback deposit an unexpected DLL, neither binary may EVER be executed.

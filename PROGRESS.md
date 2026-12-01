@@ -1292,3 +1292,10 @@ Rebuilt common Qt geometry from original reference CSS and copied all 19 origina
 - Accepted Neon fcf323a locally: 60 targeted tests, Ruff, mypy and branch diff check independently passed. Previous worktree source changes preserved in local-only commit d779659; squash merge review found only two redundant/unsafe old fragments, excluded in favor of Neon. No user changes discarded.
 - Release branch release/v1.2.2 bumps application and project metadata, adds pending compliance/acceptance records, and prepares RC migration from actual v1.2.1 pinned installer and source with synthetic OAuth profile verification.
 - GitHub release environment configured: main only, owner required reviewer, admin bypass disabled, owner self-review permitted (single maintainer). Release publication remains prohibited. N08 remains TODO.
+
+
+### PR #51 first CI review (2026-12-01)
+- RC Windows run 46684371496 SUCCESS: built installer and portable package, actual published v1.2.1 -> v1.2.2 manual migration, synthetic OAuth client/token/approval/policy preservation, selftest/headless/ACL/uninstall. This is not signed in-app upgrade acceptance.
+- Transport run 46684371531 FAILED: Ubuntu mypy reported 10 winreg attribute errors; Windows unit tests ran 380 with four failures caused by short vs canonical Windows paths. Corrected platform guards and assertions against resolved runtime paths, preserving tamper/no-execution assertions.
+- SonarCloud PR 51 FAILED security rating C (10 reported issues). Narrowed offline CLI paths to project/temp (approval reads also allow default owner approval directory); checked detached signature path; restricted workflow permissions and wheel-only pinned dependency installation. New negative tests exercise path boundaries. No Sonar findings dismissed and no quality gate disabled. New CI/Sonar results pending.
+- Local focused regression: 56 PASS; Ruff PASS, mypy --platform linux PASS (94 source files), git diff --check PASS. Protected release environment remains main-only, owner approval required, no admin bypass. No merge, release tag, publish or N08 work.

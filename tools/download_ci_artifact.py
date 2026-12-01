@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 import urllib.request
 import zipfile
@@ -140,12 +141,21 @@ def _validate_artifact_metadata(artifact: dict[str, Any], *, run_id: int, repo: 
     return digest.removeprefix("sha256:").lower(), archive_url, size
 
 
+def _safe_output_path(path: Path) -> Path:
+    absolute = Path(os.path.abspath(path))
+    if any(is_reparse_or_symlink(p) for p in (absolute, *absolute.parents)):
+        raise ValueError("Output path must not contain symlinks or reparse points")
+    resolved = absolute.resolve()
+    roots = (ROOT.resolve(), Path(tempfile.gettempdir()).resolve())
+    if not any(resolved != root and resolved.is_relative_to(root) for root in roots):
+        raise ValueError("Artifact output must be within the project or temporary directory")
+    return resolved
+
+
 def extract_verified_artifact(archive_bytes: bytes, output_dir: Path) -> None:
     if not archive_bytes or len(archive_bytes) > MAX_ARCHIVE_BYTES:
         raise ValueError("Invalid GitHub artifact archive size")
-    output_dir = Path(os.path.abspath(output_dir))
-    if any(is_reparse_or_symlink(p) for p in (output_dir, *output_dir.parents)):
-        raise ValueError("Refusing extraction into symlink or reparse directory")
+    output_dir = _safe_output_path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=False)
     seen: set[str] = set()
     total = 0
@@ -256,9 +266,7 @@ def download_and_extract(*, run_id: int, repo: str, artifact_name: str,
     if actual_digest != expected_digest:
         raise ValueError("GitHub artifact archive SHA-256 does not match GitHub metadata")
     if archive_output is not None:
-        target = Path(os.path.abspath(archive_output))
-        if any(is_reparse_or_symlink(p) for p in (target, *target.parents)):
-            raise ValueError("Archive output path must not contain symlinks or reparse points")
+        target = _safe_output_path(archive_output)
         if not target.parent.is_dir() or target.exists():
             raise ValueError("Archive output parent must exist and target must be new")
         with target.open("xb") as fh:

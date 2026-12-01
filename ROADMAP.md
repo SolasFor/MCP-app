@@ -78,4 +78,4 @@ Windows/Linux: capability-based OS detection, реальные метрики/с
 
 ## Ed25519 current release gate (2026-12-01)
 - Pinned production key ID: mcpapp-ed25519-c5b9470032d03c5dab38889a; public metadata: docs/releases/ed25519-public-key.json. No private material in Git.
-- First migration from v1.2.1 remains manual. Current remote release is v1.2.1. Local branch changes are not pushed and v1.2.2 is not published.
+- First migration from v1.2.1 remains manual. Current remote release is v1.2.1. PR #51 is open and v1.2.2 is not published.

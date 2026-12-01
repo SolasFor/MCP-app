@@ -88,11 +88,20 @@ def _sample_manifest_dict(
 
 
 class UpdaterTrustAndManifestTests(unittest.TestCase):
-    def test_production_trust_roots_never_contain_test_keys(self) -> None:
-        self.assertEqual(PRODUCTION_TRUST_ROOTS, ())
+    def test_production_trust_root_is_owner_pinned_ed25519_only(self) -> None:
+        self.assertEqual(len(PRODUCTION_TRUST_ROOTS), 1)
+        root = PRODUCTION_TRUST_ROOTS[0]
+        self.assertEqual(root.key_id, "mcpapp-ed25519-c5b9470032d03c5dab38889a")
+        self.assertEqual(len(base64.b64decode(root.public_key_b64, validate=True)), 32)
+        public_metadata = json.loads((Path(__file__).resolve().parents[2] / "docs/releases/ed25519-public-key.json").read_text(encoding="utf-8"))
+        self.assertEqual(root.key_id, public_metadata["key_id"])
+        self.assertEqual(root.public_key_b64, public_metadata["public_key_b64"])
         policy = TrustPolicy.production_default()
-        self.assertFalse(policy.auto_install_permitted())
-        self.assertEqual(policy.block_reason(), UpdateBlockReason.MISSING_TRUST_ROOTS)
+        self.assertTrue(policy.auto_install_permitted())
+        self.assertFalse(policy.require_authenticode_for_installer)
+        self.assertTrue(policy.require_manifest_expiry)
+        self.assertTrue(policy.require_signed_portable_source)
+        self.assertEqual(policy.allowed_thumbprints, ())
 
     def test_manifest_rejects_self_signed_key_injection_and_unknown_fields(self) -> None:
         base = _sample_manifest_dict()

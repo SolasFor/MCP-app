@@ -82,10 +82,8 @@ class Sidebar(QFrame):
 
         self._collapse_btn = QPushButton("")
         self._collapse_btn.setObjectName("SidebarCollapse")
-        self._collapse_btn.setFixedSize(30, 24)
+        self._collapse_btn.setFixedSize(28, 28)
         self._collapse_btn.setIconSize(QSize(17, 17))
-        self._collapse_btn.clicked.connect(lambda: self.set_collapsed(not self._collapsed, emit=True))
-        brand.addWidget(self._collapse_btn)
         root.addLayout(brand)
 
         # Scrollable nav items
@@ -159,6 +157,11 @@ class Sidebar(QFrame):
     def is_collapsed(self) -> bool:
         return self._collapsed
 
+    @property
+    def collapse_button(self) -> QPushButton:
+        """Shared top-bar control for expanding/collapsing navigation."""
+        return self._collapse_btn
+
     def set_current(self, page_id: str) -> None:
         if page_id in self._buttons:
             self._current_id = page_id
@@ -169,9 +172,6 @@ class Sidebar(QFrame):
         self.setFixedWidth(self.COLLAPSED_WIDTH if collapsed else self.EXPANDED_WIDTH)
         self.layout().setContentsMargins(*( (5, 8, 5, 8) if collapsed else (9, 12, 9, 8)))
         self._brand_layout.setContentsMargins(*( (0, 0, 0, 2) if collapsed else (7, 7, 2, 13)))
-        self._brand_layout.setAlignment(self._collapse_btn, Qt.AlignmentFlag.AlignCenter if collapsed else Qt.AlignmentFlag.AlignVCenter)
-        self._collapse_btn.setFixedSize(self.COLLAPSED_WIDTH - 11 if collapsed else 26, 34 if collapsed else 24)
-        self._brand_layout.setStretch(2, 0 if collapsed else 1)
         self._nav_layout.setContentsMargins(0, 2, 0, 0 if collapsed else 2)
         self._chip.layout().setContentsMargins(*( (0, 9, 0, 0) if collapsed else (7, 12, 4, 2)))
         self._chip.layout().setAlignment(Qt.AlignmentFlag.AlignCenter if collapsed else Qt.AlignmentFlag(0))

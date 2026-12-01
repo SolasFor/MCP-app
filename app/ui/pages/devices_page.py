@@ -1,4 +1,4 @@
-"""Devices GUI page: SSH/SFTP profiles, ~/.ssh/config import, strict host keys, health, metrics & SFTP."""
+"""Devices GUI page: SSH/SFTP profiles, strict host keys, health, metrics & SFTP."""
 from __future__ import annotations
 
 import json
@@ -27,7 +27,7 @@ from app.paths import user_data_dir
 from app.ui.components.cards import EmptyState, SectionHeader
 from app.ui.components.context_menu import MenuActionSpec
 from app.ui.components.management_layout import (
-    compact_management_button, ManagementPanel, ManagementTabs, ReferenceFilterStrip, SelectionSummary, management_guide_button, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
+    compact_management_button, ManagementPanel, ManagementTabs, SelectionSummary, management_guide_button, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
 )
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.safe_spin import SafeSpinBox
@@ -38,8 +38,8 @@ from app.ui.pages.base import PageScaffold
 from app.ui.ssh_device_dialogs import HostKeyRotationDialog, SSHSetupGuideDialog
 from app.ui.ssh_device_wizard import SSHDeviceWizardDialog
 from backend.remote.manager import RemoteManager
-from backend.remote.models import DevicePermissions, DeviceProfile, canonical_endpoint_key
-from backend.remote.store import DeviceStore, import_ssh_config
+from backend.remote.models import DevicePermissions, DeviceProfile
+from backend.remote.store import DeviceStore
 
 
 def _parse_csv(raw: str) -> tuple[str, ...]:
@@ -255,12 +255,10 @@ class DevicesPage(PageScaffold):
         self.store = DeviceStore(config_path or (user_data_dir() / "remote" / "devices.json"), secret_store=sec_store)
         self.manager = RemoteManager(self.store, redactor=self._redactor)
         self._devices: list[dict[str, Any]] = []
-        self._device_scope = "all"
 
         self.set_header(tr("devices.title"), tr("devices.lead"))
 
         self.guide_btn = management_guide_button("devices", self)
-        self.header_actions.addWidget(self.guide_btn)
 
         self.search_input = QLineEdit()
         self.search_input.setObjectName("UiInput")
@@ -270,25 +268,15 @@ class DevicesPage(PageScaffold):
         self.add_btn = QPushButton(tr("devices.btn.add"))
         self.add_btn.setObjectName("Accent")
         self.add_btn.clicked.connect(self.add_device)
-        self.manual_add_btn = QPushButton(tr("devices.btn.manual_add"))
-        self.manual_add_btn.setObjectName("Ghost")
-        self.manual_add_btn.clicked.connect(self.add_device_manual)
-        self.import_btn = QPushButton(tr("devices.btn.import"))
-        self.import_btn.setObjectName("Ghost")
-        self.import_btn.clicked.connect(lambda: self.import_from_ssh_config(None))
-        self.setup_guide_btn = QPushButton(tr("devices.btn.setup_guide"))
-        self.setup_guide_btn.setObjectName("Ghost")
-        self.setup_guide_btn.clicked.connect(self.open_ssh_setup_guide)
         self.refresh_btn = QPushButton(tr("devices.btn.refresh"))
         self.refresh_btn.setObjectName("Ghost")
         self.refresh_btn.clicked.connect(self.refresh_all)
         compact_management_button(self.add_btn, primary=True)
         self.header_actions.addWidget(self.add_btn)
+        self.header_actions.addWidget(self.guide_btn)
         self.collection_toolbar = management_toolbar(
-            self.search_input, (self.manual_add_btn, self.import_btn, self.setup_guide_btn, self.refresh_btn), compact=True, reference=True,
+            self.search_input, (self.refresh_btn,), compact=True, reference=True, show_filter_button=False,
         )
-        self.filter_strip = ReferenceFilterStrip((("all", "management.reference.all"), ("local", "reference.local"), ("remote", "reference.remote")), self._set_device_scope)
-        self.collection_toolbar.body.addWidget(self.filter_strip)
         self.corrupt_banner = QLabel(tr("devices.corrupt_banner"))
         self.corrupt_banner.setObjectName("Hint")
         self.corrupt_banner.setWordWrap(True)
@@ -354,10 +342,6 @@ class DevicesPage(PageScaffold):
         haystack = (dev["device_id"], dev["name"], dev["host"], dev["group"])
         return any(query in field.lower() for field in haystack)
 
-    def _set_device_scope(self, scope: str) -> None:
-        self._device_scope = scope
-        self.refresh_all()
-
     def refresh_all(self) -> None:
         q = self.search_input.text().strip().lower()
         try:
@@ -366,11 +350,8 @@ class DevicesPage(PageScaffold):
         except ValueError:
             all_rows = []
             self.corrupt_banner.show()
-        self._devices = [d for d in all_rows if self._device_scope != "local" and self._matches_device_filter(d, q)]
-        if self._device_scope == "local":
-            self.empty_state.set_content(tr("reference.local"), tr("reference.local_devices_note"))
-        else:
-            self.empty_state.set_content(tr("devices.empty.title"), tr("devices.empty.desc"))
+        self._devices = [d for d in all_rows if self._matches_device_filter(d, q)]
+        self.empty_state.set_content(tr("devices.empty.title"), tr("devices.empty.desc"))
         has_rows = bool(self._devices)
         self.table.setVisible(has_rows)
         self.empty_state.setVisible(not has_rows)
@@ -523,29 +504,6 @@ class DevicesPage(PageScaffold):
         if dev_id:
             self._edit_device(dev_id)
 
-    def import_from_ssh_config(self, config_path: Path | None = None) -> int:
-        try:
-            existing = self.store.load_all(strict=True)
-            self.corrupt_banner.hide()
-        except ValueError:
-            self.corrupt_banner.show()
-            return 0
-        seen_ids = {k.casefold() for k in existing}
-        seen_endpoints = {canonical_endpoint_key(d.host, d.port, d.username) for d in existing.values()}
-        imported = import_ssh_config(config_path)
-        count = 0
-        for prof in imported:
-            ep = canonical_endpoint_key(prof.host, prof.port, prof.username)
-            if prof.device_id.casefold() in seen_ids or ep in seen_endpoints:
-                continue
-            self.store.upsert(prof)
-            seen_ids.add(prof.device_id.casefold())
-            seen_endpoints.add(ep)
-            count += 1
-        self.toast_requested.emit(tr("devices.toast.imported", count=count))
-        self.refresh_all()
-        return count
-
     def _check_device_health(self, dev_id: str) -> None:
         try:
             res = self.manager.device_health(dev_id)
@@ -588,9 +546,6 @@ class DevicesPage(PageScaffold):
         self.guide_btn.setText(tr("management.guide.open"))
         self.search_input.setPlaceholderText(tr("devices.search"))
         self.add_btn.setText(tr("devices.btn.add"))
-        self.manual_add_btn.setText(tr("devices.btn.manual_add"))
-        self.import_btn.setText(tr("devices.btn.import"))
-        self.setup_guide_btn.setText(tr("devices.btn.setup_guide"))
         self.refresh_btn.setText(tr("devices.btn.refresh"))
         self.corrupt_banner.setText(tr("devices.corrupt_banner"))
         self._table_hdr.set_texts(tr("devices.table.title"))
@@ -606,6 +561,5 @@ class DevicesPage(PageScaffold):
             tr("reference.status"),
             "",
         ])
-        self.filter_strip.retranslate()
         self.detail_tabs.retranslate()
         self.refresh_all()

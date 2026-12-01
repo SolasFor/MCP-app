@@ -256,7 +256,8 @@ class AcceptanceGuiFixesTests(unittest.TestCase):
         sb = area.verticalScrollBar()
         self.assertIsNotNone(sb)
         self.window.resize(800, 540)
-        self.window.settings_page.show_category("updates")
+        # Updates now fits in the minimum-size viewport; use the longer logging form to test scroll preservation.
+        self.window.settings_page.show_category("logging")
         self.window.show()
         self.app.processEvents()
         self.assertGreater(sb.maximum(), 0)
@@ -277,7 +278,7 @@ class AcceptanceGuiFixesTests(unittest.TestCase):
         self.assertLess(elapsed_ms, 200.0)
         self.assertEqual(self.window._current_page_id, "settings")
         self.assertEqual(sb.value(), position)
-        self.assertEqual(self.window.settings_page.current_category, "updates")
+        self.assertEqual(self.window.settings_page.current_category, "logging")
         # Hidden pages are themed lazily upon visiting them
         self.assertIsNone(self.window.logs_page.property("_mcp_theme_version"))
         self.window.show_page("logs")

@@ -33,6 +33,11 @@ def main() -> int:
 
         return run_apply_update_cli(args)
 
+    if "--recover-update" in args:
+        from app.updater.helper import run_recover_update_cli
+
+        return run_recover_update_cli()
+
     if "--run-extension" in args:
         idx = args.index("--run-extension")
         if idx + 1 >= len(args):

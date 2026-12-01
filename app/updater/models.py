@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -15,6 +16,8 @@ UPDATER_MUTEX_NAME = "Local\\MCPApp-Updater"
 INSTALLER_MUTEX_NAME = "MCPApp-Running"
 MAX_MANIFEST_BYTES = 1024 * 1024
 DEFAULT_DISK_RESERVE_BYTES = 150 * 1024 * 1024
+DEFAULT_MANIFEST_LIFETIME_DAYS = 90
+MAX_MANIFEST_LIFETIME_DAYS = 180
 
 InstallType = Literal["dev", "installed", "portable"]
 
@@ -31,6 +34,7 @@ _ALLOWED_MANIFEST_KEYS = frozenset(
         "installer",
         "portable",
         "publisher_thumbprints",
+        "expires_at",
     }
 )
 _ALLOWED_ASSET_KEYS = frozenset({"name", "sha256", "size", "authenticode_required"})
@@ -52,6 +56,7 @@ class UpdateBlockReason:
     DOWNGRADE_BLOCKED = "downgrade_blocked"
     KEY_REVOKED = "key_revoked"
     KEY_EXPIRED = "key_expired"
+    MANIFEST_EXPIRED = "manifest_expired"
     SIGNATURE_INVALID = "signature_invalid"
     HASH_MISMATCH = "hash_mismatch"
     AUTHENTICODE_FAILED = "authenticode_failed"
@@ -169,7 +174,8 @@ def _parse_manifest_payload(payload: Any) -> UpdateManifest:
     extra = set(payload.keys()) - _ALLOWED_MANIFEST_KEYS
     if extra:
         raise UpdateError(UpdateBlockReason.SIGNATURE_INVALID, f"Manifest contains disallowed fields: {sorted(extra)}")
-    if payload.get("schema_version") != 1:
+    schema_version = payload.get("schema_version")
+    if isinstance(schema_version, bool) or not isinstance(schema_version, int) or schema_version not in (1, 2):
         raise UpdateError(UpdateBlockReason.SIGNATURE_INVALID, "Unsupported manifest schema_version")
     channel = str(payload.get("channel") or "")
     if channel != CHANNEL_STABLE:
@@ -179,11 +185,25 @@ def _parse_manifest_payload(payload: Any) -> UpdateManifest:
     published_at = str(payload.get("published_at") or "").strip()
     if not published_at:
         raise UpdateError(UpdateBlockReason.SIGNATURE_INVALID, "Manifest missing published_at")
-    raw_thumbs = payload.get("publisher_thumbprints") or []
+    expires_at: str | None = None
+    if schema_version == 2:
+        expires_at = str(payload.get("expires_at") or "").strip()
+        if not expires_at:
+            raise UpdateError(UpdateBlockReason.SIGNATURE_INVALID, "Manifest schema v2 requires expires_at")
+        try:
+            pub_dt = datetime.fromisoformat(published_at.replace("Z", "+00:00"))
+            exp_dt = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+            if pub_dt.tzinfo is None or exp_dt.tzinfo is None or exp_dt <= pub_dt:
+                raise ValueError("Invalid manifest validity interval")
+        except ValueError as exc:
+            raise UpdateError(UpdateBlockReason.SIGNATURE_INVALID, "Invalid manifest published_at/expires_at") from exc
+    elif "expires_at" in payload:
+        raise UpdateError(UpdateBlockReason.SIGNATURE_INVALID, "Manifest schema v1 cannot contain expires_at")
+    raw_thumbs = payload.get("publisher_thumbprints", [])
     if not isinstance(raw_thumbs, list) or not all(isinstance(x, str) and x.strip() for x in raw_thumbs):
         raise UpdateError(UpdateBlockReason.SIGNATURE_INVALID, "Invalid publisher_thumbprints list")
     return UpdateManifest(
-        schema_version=1,
+        schema_version=int(schema_version),
         version=ver,
         channel=CHANNEL_STABLE,
         published_at=published_at,
@@ -192,12 +212,13 @@ def _parse_manifest_payload(payload: Any) -> UpdateManifest:
         installer=_parse_asset(payload.get("installer"), expected_name=f"MCPApp-Setup-{ver}.exe"),
         portable=_parse_asset(payload.get("portable"), expected_name=f"MCPApp-{ver}-portable.zip"),
         publisher_thumbprints=tuple(x.strip().upper() for x in raw_thumbs),
+        expires_at=expires_at,
     )
 
 
 @dataclass(frozen=True)
 class UpdateManifest:
-    """Canonical signed update manifest (schema_version=1, stable channel only)."""
+    """Canonical signed update manifest (schema_version 1 or 2, stable channel only)."""
 
     schema_version: int
     version: str
@@ -208,6 +229,7 @@ class UpdateManifest:
     installer: ManifestAsset
     portable: ManifestAsset
     publisher_thumbprints: tuple[str, ...] = ()
+    expires_at: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -220,6 +242,7 @@ class UpdateManifest:
             "installer": self.installer.to_dict(),
             "portable": self.portable.to_dict(),
             "publisher_thumbprints": list(self.publisher_thumbprints),
+            **({"expires_at": self.expires_at} if self.schema_version >= 2 and self.expires_at else {}),
         }
 
     def canonical_bytes(self) -> bytes:

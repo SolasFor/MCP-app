@@ -130,10 +130,11 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
     def test_single_update_manager_startup_autocheck_cancel_and_clean_shutdown(self) -> None:
         self.assertIs(self.window.update_manager, self.window.settings_page.update_manager)
         self.assertIs(self.window.update_controller, self.window.settings_page.update_controller)
-        self.assertEqual(PRODUCTION_TRUST_ROOTS, ())
+        self.assertEqual(len(PRODUCTION_TRUST_ROOTS), 1)
         self.assertEqual(PRODUCTION_PUBLISHER_THUMBPRINTS, ())
+        self.assertFalse(self.window.update_manager._policy.require_authenticode_for_installer)
 
-        # Auto-install stays strictly blocked without trust roots
+        # Updates remain user-triggered; legacy automatic flags cannot be enabled.
         ok = self.window.update_controller.set_auto_flags(
             auto_check=True,
             auto_download=False,
@@ -141,16 +142,16 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         )
         self.assertFalse(ok)
         self.assertFalse(self.settings.update_auto_install)
-        self.assertFalse(self.window.settings_page.updater_auto_install_toggle.isChecked())
+        self.assertFalse(hasattr(self.window.settings_page, "updater_auto_install_toggle"))
 
-        # Startup auto-check runs even when SettingsPage was never opened
+        # Startup never checks, even with legacy settings. Explicit click checks once.
         fake_snap = UpdateCheckSnapshot(
             state=UpdateState.AVAILABLE,
             current_version="1.1.0",
             latest_version="1.1.1",
             changelog="Security & UI polish",
             install_type="portable",
-            block_reason=UpdateBlockReason.MISSING_TRUST_ROOTS,
+            block_reason=UpdateBlockReason.OK,
         )
 
         def _fake_check(*, force: bool = True, fetch_bytes=None) -> UpdateCheckSnapshot:  # noqa: ANN001
@@ -162,7 +163,13 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
             "check_for_updates",
             side_effect=_fake_check,
         ) as check_mock:
+            self.settings.update_auto_check = True
+            self.settings.update_auto_download = True
+            self.window.schedule_startup_auto_check(0)
             self.window.maybe_run_startup_auto_check()
+            self.app.processEvents()
+            check_mock.assert_not_called()
+            self.window.settings_page.updater_check_btn.click()
             deadline = time.monotonic() + 3.0
             while check_mock.call_count == 0 and time.monotonic() < deadline:
                 self.app.processEvents()
@@ -172,7 +179,7 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
             snap = self.window.update_manager.snapshot()
             self.assertEqual(snap.latest_version, "1.1.1")
             self.assertIn("1.1.1", self.window.settings_page.updater_version_lbl.text())
-            self.assertIn("Security & UI polish", self.window.settings_page.updater_changelog.toPlainText())
+            self.assertFalse(hasattr(self.window.settings_page, "updater_changelog"))
 
         # Cancel & shutdown must unblock active worker cleanly with no post-shutdown emissions
         started = threading.Event()
@@ -512,9 +519,10 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         self.assertEqual(fields[tr("reference.status")], tr("reference.disabled"))
         self.assertEqual(page.detail_tabs.count(), 3)
         self.assertIn("ssh", page.capability_info.toPlainText())
-        page.filter_strip.buttons["local"].click()
+        self.assertFalse(hasattr(page, "filter_strip"))
+        page.search_input.setText("no-such-device")
         self.assertEqual(page.table.rowCount(), 0)
-        page.filter_strip.buttons["remote"].click()
+        page.search_input.clear()
         self.assertEqual(page.table.rowCount(), 1)
         self.assertFalse(page.store.get("ref_device").enabled)
 
@@ -623,7 +631,13 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
                 self.assertFalse(hasattr(viewer, "auto_scroll_check"))
                 self.assertFalse(hasattr(viewer, "detail_panel"))
                 if width == 800:
-                    self.assertEqual(w.sidebar._collapse_btn.size(), w.sidebar.button("home").size())
+                    toggle_size = w._sidebar_toggle_btn.size()
+                    self.assertIs(w._sidebar_toggle_btn.parentWidget(), w._topbar)
+                    collapsed_before = w.sidebar.is_collapsed
+                    QTest.mouseClick(w._sidebar_toggle_btn, Qt.MouseButton.LeftButton)
+                    self.app.processEvents()
+                    self.assertNotEqual(w.sidebar.is_collapsed, collapsed_before)
+                    self.assertEqual(w._sidebar_toggle_btn.size(), toggle_size)
         w.resize(800, 540)
         w.show_page("clients")
         bar = w.clients_page.detail_tabs.tabBar()

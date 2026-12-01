@@ -49,15 +49,24 @@ class ManagementPanel(QFrame):
 
 
 class ReferenceToolbar(ManagementPanel):
-    """Reference search/filter row; existing actions remain in its real menu."""
+    """Reference search row with optional filter menu or directly visible actions."""
 
-    def __init__(self, search: QLineEdit, actions: Sequence[QWidget], filters: Sequence[QWidget] = (), *, compact: bool = False) -> None:
+    def __init__(
+        self,
+        search: QLineEdit,
+        actions: Sequence[QWidget],
+        filters: Sequence[QWidget] = (),
+        *,
+        compact: bool = False,
+        show_filter_button: bool = True,
+    ) -> None:
         super().__init__()
         self.setObjectName("ReferenceToolbar")
         self.body.setContentsMargins(0, 0, 0, 0)
         self.body.setSpacing(13)
         self._actions = tuple(actions)
         self._filters = tuple(filters)
+        self.filter_button: QPushButton | None = None
         row = QHBoxLayout()
         row.setSpacing(8)
         search.setClearButtonEnabled(True)
@@ -66,28 +75,39 @@ class ReferenceToolbar(ManagementPanel):
         self.search_action = QAction(search)
         search.addAction(self.search_action, QLineEdit.ActionPosition.LeadingPosition)
         row.addWidget(search, 1)
-        self.filter_button = QPushButton()
-        self.filter_button.setObjectName("ReferenceFilterButton")
-        self.filter_button.setFixedHeight(34)
-        self.filter_button.setMinimumWidth(76)
-        self.filter_button.clicked.connect(self._open)
-        row.addWidget(self.filter_button)
+        if show_filter_button:
+            self.filter_button = QPushButton()
+            self.filter_button.setObjectName("ReferenceFilterButton")
+            self.filter_button.setFixedHeight(34)
+            self.filter_button.setMinimumWidth(76)
+            self.filter_button.clicked.connect(self._open)
+            row.addWidget(self.filter_button)
+        else:
+            for control in (*self._actions, *self._filters):
+                control.setParent(self)
+                if compact and isinstance(control, QPushButton):
+                    compact_management_button(control, primary=control.objectName() == "Accent")
+                row.addWidget(control)
         self.body.addLayout(row)
-        for control in (*self._actions, *self._filters):
-            control.setParent(self)
-            control.hide()
-            if compact and isinstance(control, QPushButton):
-                compact_management_button(control, primary=control.objectName() == "Accent")
+        if show_filter_button:
+            for control in (*self._actions, *self._filters):
+                control.setParent(self)
+                control.hide()
+                if compact and isinstance(control, QPushButton):
+                    compact_management_button(control, primary=control.objectName() == "Accent")
         self.retranslate()
         self.apply_theme()
 
     def retranslate(self) -> None:
-        self.filter_button.setText(tr("management.reference.filter"))
+        if self.filter_button is not None:
+            self.filter_button.setText(tr("management.reference.filter"))
 
     def apply_theme(self) -> None:
         self.search_action.setIcon(icons.vector_icon("search", theme.TEXT_MUTED, 15))
 
     def _open(self) -> None:
+        if self.filter_button is None:
+            return
         menu = QMenu(self.filter_button)
         for control in self._filters:
             if isinstance(control, QComboBox):
@@ -145,10 +165,13 @@ def management_toolbar(
     filters: Sequence[QWidget] = (),
     compact: bool = False,
     reference: bool = False,
+    show_filter_button: bool = True,
 ) -> ManagementPanel:
-    """Separate searching/filtering from actions; wrap actions on narrow windows."""
+    """Build a compact search row with either a filter menu or directly visible actions."""
     if reference:
-        return ReferenceToolbar(search, actions, filters, compact=compact)
+        return ReferenceToolbar(
+            search, actions, filters, compact=compact, show_filter_button=show_filter_button,
+        )
     panel = ManagementPanel()
     panel.setObjectName("ReferenceToolbar")
     panel.body.setContentsMargins(0, 0, 0, 0)

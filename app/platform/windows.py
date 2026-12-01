@@ -313,7 +313,7 @@ class WindowsPlatformAdapter(PlatformAdapter):
         flags = 0
         if detached:
             flags |= _CREATE_NEW_PROCESS_GROUP
-        elif hide_console:
+        if hide_console:
             flags |= _CREATE_NO_WINDOW
         if breakaway_from_job:
             flags |= _CREATE_BREAKAWAY_FROM_JOB

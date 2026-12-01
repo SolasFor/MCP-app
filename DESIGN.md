@@ -149,3 +149,39 @@ Use existing green application emblem in all app branding. Sidebar compact prefe
 Keep the green app icon and name in the native window title only; internal toolbar and sidebar do not repeat the identity. Home start/stop uses text only. Security omits redundant status/profile badges while retaining corruption and full-access warnings. Gateway client import supports Antigravity configuration discovery; AI Clients remains an OAuth-client manager. The live terminal is session-only and chronologically ordered; search/source/severity are the only filters, clear affects the display only, and historical files/audit remain separate. Common modal shells use compact spacing and existing policy-safe confirmation semantics.
 
 Updater hotfix v1.2.1: distinguish reported stable release version (informational) from signed staging authority. Current/latest/manual update states are localized; link only to official GitHub release page. Keep installation controls unavailable when trust is missing and retain all trust and rollback gates.
+
+
+
+
+## Current shell UI clarification (2026-12-01)
+- The sidebar expand/collapse control belongs in the shared top bar beside command palette/search and theme selection, not in the sidebar brand row.
+- Keep the control's geometry and hit area stable when navigation changes between collapsed and expanded states; only navigation state and accessible tooltip/name should change.
+- The toolbar Filter button opens a dropdown. Its page-specific contents may include filter selectors and secondary actions passed to `management_toolbar`. Do not remove these actions without checking their purpose, callback and alternative access path.
+
+
+## Stage A toolbar decisions (2026-12-01)
+- AI Clients, Devices, Extensions, MCP Gateway and Workspaces do not show the generic Filter dropdown. Their useful page actions remain available through the intended primary/header or list-row context-menu paths.
+- Devices: remove the standalone `Import ~/.ssh/config` action and the SSH-config source from the Add Device wizard. Manual/CIDR/Tailscale onboarding and the Devices `All/Local/Remote` scope tabs remain. Backend SSH-config parsing helpers remain separate from the UI and retain their security/unit coverage.
+- Extensions: remove the top-level `Install from Catalog` button. Catalog installation remains available from each catalog row context menu; ZIP installation remains a primary header action.
+- MCP Gateway: remove the page-specific `All/Connected/Disconnected` strip and its predicate callback as well as the Filter dropdown. Search, Refresh and the separate list menu (Add, Import, SolidWorks, Manual, Export) remain.
+- Tasks retains its actual status filter; do not remove shared filtering infrastructure needed by Tasks or other pages.
+
+## Stage B updates and toolbar decisions (2026-12-01)
+- Settings / Updates: one main action Check for Update -> Update, concise current/new version and status; Cancel and progress are visible only during explicit downloading. No startup/periodic checks, background prefetch, automatic-update toggles or changelog panel. If trust is unavailable, Update opens the official releases page for manual installation.
+- Security / Clients: remove the generic Filter menu that contains actions rather than predicates; row context menu retains temporary grant, permissions, reset and revoke. Keep explicit navigation and permissions. Preserve actual task, audit, tool and log filters.
+- Devices: supersede the Stage A scope-strip decision; All and Remote were identical, Local only displayed an informational empty state. Remove the strip and keep functional search.
+
+## Ed25519-only trust design (implemented locally; release not published)
+- Updater trust and Windows publisher reputation are separate. The production updater pins the owner-generated Ed25519 public key; Authenticode is not required for in-app update verification. Windows may still show SmartScreen warnings for unsigned binaries.
+- New releases use schema-v2 canonical manifests with signed published_at and expires_at (90-day default, 180-day maximum). Fresh update/handoff paths enforce expiry (`MANIFEST_EXPIRED`), key validity, revocation, anti-downgrade and SHA-256/size, with manual GitHub Releases fallback on expired/untrusted manifests. Exact-source rollback and interrupted-transaction recovery may verify an expired manifest but still reject revoked/unknown keys and >180-day intervals.
+- The owner signs a successful, exact-commit CI artifact locally with encrypted PKCS8. CI never receives the private key. Only public metadata and detached signature are distributed.
+- Installed rollback caches the signed source installer and Portable archive, then verifies the executable plus _internal runtime subset before launching its out-of-tree helper. Portable updates verify the complete signed source tree before handoff and before any rollback executable/self-test. A temporary HKCU Run helper outside the installation folder can recover a missing Installed or Portable install after power loss. Restore is idempotent across both directory renames. This is update transaction recovery, not a new backup feature.
+- v1.2.1 -> first Ed25519 release is a manual installation. CI candidate generation and offline signing are prepared; actual Windows acceptance and publication remain pending.
+
+## Offline release workflow
+- GitHub Actions uploads `MCPApp-X.Y.Z` only after all CI and distribution smoke tests. No release job publishes automatically.
+- `tools/prepare_offline_release.ps1 -RunId <Build run> -ArtifactId <artifact ID>` downloads and verifies the GitHub artifact digest, then calls `tools/offline_release.py sign` to create a public owner-approval file. The `release-offline.yml` workflow verifies the exact artifact and approval again. `publish=false` verifies only; `publish=true` additionally requires `VERIFIED` compliance/acceptance records and protected `release`-environment approval.
+- After the 90-day manifest validity window expires, `-RefreshReleaseTag vX.Y.Z` (`release-offline.yml` `mode=refresh_manifest`) re-signs and republishes only canonical `update-manifest.json`, `.sig`, `release-manifest-refresh.json`, and `SHA256SUMS.txt` bound to the exact published binaries without rebuild or binary substitution.
+
+## CI platform policy (2026-12-01)
+- Windows 10/11 is the sole supported target. Regular transport and Build test jobs run on Windows only; retain the complete unit/integration, lint, typing, license, SBOM and dependency audit checks as previously configured. The Ubuntu runner used by the separate offline release workflow is not a product test job; retain its cryptographic and publication gates. SonarCloud remains required for release acceptance.

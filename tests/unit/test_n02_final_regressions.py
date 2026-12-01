@@ -208,11 +208,12 @@ class N02FinalRegressionsTests(unittest.TestCase):
             )
             UpdaterPersistentState(active_transaction=tx).save(state_path)
 
-            # Empty production trust roots must refuse automatic boot recovery
+            # An explicitly empty trust policy must refuse automatic boot recovery
             res_prod = recover_interrupted_update_on_boot(
                 state_path,
                 updates,
                 install_dir=app_dir,
+                policy=TrustPolicy(),
                 verify_callback=lambda _d, _dd: True,
             )
             self.assertIsNotNone(res_prod)
@@ -411,6 +412,64 @@ class N02FinalRegressionsTests(unittest.TestCase):
             self.assertEqual(res_ok.state, UpdateState.ROLLED_BACK)
             self.assertEqual((app_dir / "MCPApp.exe").read_bytes(), b"BACKUP_COPY")
             self.assertFalse((root / ".MCPApp-displaced-tx-verify").exists())
+
+    def test_n02_portable_boot_recovery_resumes_after_first_directory_rename(self) -> None:
+        priv_raw, pub_b64 = _gen_keypair()
+        policy = TrustPolicy(trust_roots=(TrustRootKey("rel-final", pub_b64),), require_authenticode_for_installer=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            updates = root / "updates"
+            state_path = updates / "state.json"
+            _write_signed_manifest(updates, "1.0.3", priv_raw)
+            app_dir = root / "MCPApp"
+            backup_dir = root / ".MCPApp-old-tx-resume1"
+            displaced = root / ".MCPApp-displaced-tx-resume1"
+            _make_portable_dir(backup_dir, b"SIGNED_OLD")
+            _make_portable_dir(displaced, b"INTERRUPTED_NEW")
+            tx = UpdateTransaction(
+                tx_id="tx-resume1", state=UpdateState.ROLLING_BACK, install_type="portable",
+                source_version="1.0.2", target_version="1.0.3", install_dir=str(app_dir),
+                backup_dir=str(backup_dir),
+            )
+            UpdaterPersistentState(active_transaction=tx).save(state_path)
+            result = recover_interrupted_update_on_boot(
+                state_path, updates, install_dir=app_dir, policy=policy,
+                verify_callback=lambda d, _dd: (d / "MCPApp.exe").read_bytes() == b"SIGNED_OLD",
+            )
+            self.assertIsNotNone(result)
+            assert result is not None
+            self.assertEqual(result.state, UpdateState.ROLLED_BACK)
+            self.assertEqual((app_dir / "MCPApp.exe").read_bytes(), b"SIGNED_OLD")
+            self.assertFalse(displaced.exists())
+
+    def test_n02_portable_boot_recovery_is_idempotent_after_second_directory_rename(self) -> None:
+        priv_raw, pub_b64 = _gen_keypair()
+        policy = TrustPolicy(trust_roots=(TrustRootKey("rel-final", pub_b64),), require_authenticode_for_installer=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            updates = root / "updates"
+            state_path = updates / "state.json"
+            _write_signed_manifest(updates, "1.0.3", priv_raw)
+            app_dir = root / "MCPApp"
+            backup_dir = root / ".MCPApp-old-tx-resume2"
+            displaced = root / ".MCPApp-displaced-tx-resume2"
+            _make_portable_dir(app_dir, b"SIGNED_OLD")
+            _make_portable_dir(displaced, b"INTERRUPTED_NEW")
+            tx = UpdateTransaction(
+                tx_id="tx-resume2", state=UpdateState.ROLLING_BACK, install_type="portable",
+                source_version="1.0.2", target_version="1.0.3", install_dir=str(app_dir),
+                backup_dir=str(backup_dir),
+            )
+            UpdaterPersistentState(active_transaction=tx).save(state_path)
+            result = recover_interrupted_update_on_boot(
+                state_path, updates, install_dir=app_dir, policy=policy,
+                verify_callback=lambda d, _dd: (d / "MCPApp.exe").read_bytes() == b"SIGNED_OLD",
+            )
+            self.assertIsNotNone(result)
+            assert result is not None
+            self.assertEqual(result.state, UpdateState.ROLLED_BACK)
+            self.assertEqual((app_dir / "MCPApp.exe").read_bytes(), b"SIGNED_OLD")
+            self.assertFalse(displaced.exists())
 
 
 if __name__ == "__main__":

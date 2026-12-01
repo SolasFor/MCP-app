@@ -96,6 +96,8 @@ def _validate_zip_entry(info: zipfile.ZipInfo) -> str:
     # Reject DOS reparse point attribute bit in lower external_attr byte/word
     if (info.external_attr & 0xFFFF) & _FILE_ATTRIBUTE_REPARSE_POINT:
         raise UpdateError(UpdateBlockReason.ZIP_SECURITY, f"Reparse entry forbidden in archive: {raw_name!r}")
+    if info.flag_bits & 1:
+        raise UpdateError(UpdateBlockReason.ZIP_SECURITY, f"Encrypted entry forbidden in archive: {raw_name!r}")
 
     norm = posixpath.normpath(raw_name.rstrip("/"))
     if norm in ("", ".") or norm.startswith("..") or "/../" in f"/{norm}/":
@@ -173,6 +175,8 @@ def _write_zip_entry(
         while True:
             chunk = src.read(65536)
             if not chunk:
+                if written != entry_info.file_size:
+                    raise UpdateError(UpdateBlockReason.ZIP_SECURITY, f"ZIP entry truncated compared to header: {rel}")
                 return hasher.hexdigest().lower()
             written += len(chunk)
             if written > entry_info.file_size:
@@ -183,8 +187,10 @@ def _write_zip_entry(
 
 def extract_verified_portable_zip(zip_path: Path, stage_dir: Path) -> dict[str, str]:
     """Safely extract portable ZIP into a clean private staging directory and return `{rel_path: sha256}`."""
-    if not zip_path.is_file():
-        raise UpdateError(UpdateBlockReason.ZIP_SECURITY, f"Portable archive not found: {zip_path}")
+    if not zip_path.is_file() or is_reparse_or_symlink(zip_path):
+        raise UpdateError(UpdateBlockReason.ZIP_SECURITY, f"Portable archive not found or unsafe: {zip_path}")
+    if any(is_reparse_or_symlink(p) for p in (stage_dir, *stage_dir.parents)):
+        raise UpdateError(UpdateBlockReason.ZIP_SECURITY, f"Unsafe staging path: {stage_dir}")
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         validated, total_uncompressed = _scan_zip_infos(zf.infolist())
@@ -193,6 +199,8 @@ def extract_verified_portable_zip(zip_path: Path, stage_dir: Path) -> dict[str, 
         _check_rel_collisions(rel_map)
 
         stage_tmp = stage_dir.with_name(f".{stage_dir.name}.extracting")
+        if is_reparse_or_symlink(stage_tmp):
+            raise UpdateError(UpdateBlockReason.ZIP_SECURITY, f"Unsafe temporary staging dir: {stage_tmp}")
         if stage_tmp.exists():
             shutil.rmtree(stage_tmp, ignore_errors=True)
         stage_tmp.mkdir(parents=True, exist_ok=True)
@@ -204,6 +212,8 @@ def extract_verified_portable_zip(zip_path: Path, stage_dir: Path) -> dict[str, 
         try:
             for entry_info, rel in rel_map.items():
                 extracted_hashes[rel] = _write_zip_entry(zf, entry_info, rel, stage_tmp, stage_root_resolved)
+            if is_reparse_or_symlink(stage_dir):
+                raise UpdateError(UpdateBlockReason.ZIP_SECURITY, f"Unsafe staging dir: {stage_dir}")
             if stage_dir.exists():
                 shutil.rmtree(stage_dir)
             stage_tmp.replace(stage_dir)
@@ -224,6 +234,8 @@ def _hash_zip_entry(zf: zipfile.ZipFile, entry_info: zipfile.ZipInfo, rel: str) 
             if written > entry_info.file_size:
                 raise UpdateError(UpdateBlockReason.ZIP_SECURITY, f"ZIP entry expanded past size: {rel}")
             h.update(chunk)
+    if written != entry_info.file_size:
+        raise UpdateError(UpdateBlockReason.ZIP_SECURITY, f"ZIP entry truncated compared to header: {rel}")
     return h.hexdigest().lower()
 
 

@@ -295,7 +295,7 @@ class N05SSHDeviceWizardE2ETests(unittest.TestCase):
         finally:
             page.shutdown()
 
-    def test_host_key_changed_hard_fail_ssh_config_tab_windows_unknown_and_corrupt_banner(self) -> None:
+    def test_host_key_changed_hard_fail_windows_unknown_and_corrupt_banner(self) -> None:
         # Seed conflicting key in managed known_hosts -> Step 1 must hard-fail even with matching checkbox
         old_key = paramiko_generate_rsa_or_ed()
         upsert_managed_known_host_entry(
@@ -311,6 +311,7 @@ class N05SSHDeviceWizardE2ETests(unittest.TestCase):
         )
         wiz_hk = SSHDeviceWizardDialog(self.store, redactor=self.redactor)
         try:
+            self.assertEqual(set(wiz_hk._src_btns), {"manual", "cidr", "tailscale"})
             wiz_hk.host_edit.setText(self.srv.host)
             wiz_hk.port_spin.setValue(self.srv.port)
             wiz_hk.user_edit.setText("opsuser")
@@ -328,13 +329,7 @@ class N05SSHDeviceWizardE2ETests(unittest.TestCase):
             wiz_hk.close()
         self.store.managed_known_hosts_path.unlink(missing_ok=True)
 
-        # OpenSSH Config import tab + stale preview rejection + Windows & Unknown OS flows
-        cfg_file = self.root / "ssh_config_test"
-        cfg_file.write_text(
-            f"Host lab-alias\n  HostName {self.srv.host}\n  Port {self.srv.port}\n  User opsuser\n  ProxyCommand evil\n"
-            f"Match host *\n  User bad\n",
-            encoding="utf-8",
-        )
+        # Windows & Unknown OS flows, including stale preview rejection.
         win_srv = LocalSSHServer(
             self.sftp_root,
             username="opsuser",
@@ -350,17 +345,9 @@ class N05SSHDeviceWizardE2ETests(unittest.TestCase):
             enable_sftp=False,
         ).start()
         try:
-            wiz_win = SSHDeviceWizardDialog(self.store, redactor=self.redactor, initial_source="ssh_config")
+            wiz_win = SSHDeviceWizardDialog(self.store, redactor=self.redactor)
             try:
-                wiz_win.ssh_cfg_path_edit.setText(str(cfg_file))
-                wiz_win.load_ssh_config_candidates()
-                self.assertEqual(wiz_win.ssh_cfg_list.count(), 1)
-                self.assertIn("ProxyCommand", wiz_win.ssh_cfg_diag.toPlainText())
-                wiz_win.ssh_cfg_list.setCurrentRow(0)
-                wiz_win.apply_selected_ssh_config()
-                self.assertEqual(wiz_win.host_edit.text(), self.srv.host)
-
-                # Switch endpoint to win_srv and verify Windows OS probe + stale preview block
+                # Verify Windows OS probe + stale preview block.
                 wiz_win.id_edit.setText("win_lab")
                 wiz_win.host_edit.setText(win_srv.host)
                 wiz_win.port_spin.setValue(win_srv.port)
@@ -431,7 +418,7 @@ class N05SSHDeviceWizardE2ETests(unittest.TestCase):
             bad_page.show()
             self.app.processEvents()
             self.assertFalse(bad_page.corrupt_banner.isHidden())
-            self.assertEqual(bad_page.import_from_ssh_config(cfg_file), 0)
+            bad_page.refresh_all()
         finally:
             bad_page.shutdown()
 

@@ -13,7 +13,6 @@ from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
-    QPlainTextEdit,
     QProgressBar,
     QVBoxLayout,
     QPushButton,
@@ -27,7 +26,7 @@ from app.core import autostart
 from app.core.logging_manager import get_logging_manager
 from app.core.redaction import SecretRedactor
 from app.paths import automation_dir_path, user_data_dir
-from app.ui import icons, theme, tokens
+from app.ui import icons, theme
 from app.ui.components.cards import Divider, FlowLayout, Section, SettingRow
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.safe_spin import SafeSpinBox
@@ -287,55 +286,17 @@ class SettingsPage(PageScaffold):
 
         u_actions = FlowLayout(spacing=6)
         self.updater_check_btn = QPushButton()
-        self.updater_check_btn.setObjectName("Ghost")
-        self.updater_check_btn.clicked.connect(self.check_for_updates)
+        self.updater_check_btn.setObjectName("Accent")
+        self.updater_check_btn.clicked.connect(self._on_update_action)
         u_actions.addWidget(self.updater_check_btn)
-
-        self.updater_releases_btn = QPushButton()
-        self.updater_releases_btn.setObjectName("ManagementAction")
-        self.updater_releases_btn.clicked.connect(
-            lambda: QDesktopServices.openUrl(QUrl(f"https://github.com/{OFFICIAL_REPO}/releases/latest"))
-        )
-        u_actions.addWidget(self.updater_releases_btn)
-
-        self.updater_download_btn = QPushButton()
-        self.updater_download_btn.setObjectName("Accent")
-        self.updater_download_btn.setEnabled(False)
-        self.updater_download_btn.clicked.connect(self.download_staged_update)
-        u_actions.addWidget(self.updater_download_btn)
-
-        self.updater_install_btn = QPushButton()
-        self.updater_install_btn.setObjectName("Accent")
-        self.updater_install_btn.setEnabled(False)
-        self.updater_install_btn.clicked.connect(self.restart_and_install_update)
-        u_actions.addWidget(self.updater_install_btn)
 
         self.updater_cancel_btn = QPushButton()
         self.updater_cancel_btn.setObjectName("Ghost")
         self.updater_cancel_btn.setEnabled(False)
+        self.updater_cancel_btn.hide()
         self.updater_cancel_btn.clicked.connect(self.cancel_update_download)
         u_actions.addWidget(self.updater_cancel_btn)
         u_sec.body.addLayout(u_actions)
-
-        self.updater_auto_check_toggle = ToggleSwitch()
-        self.updater_auto_check_toggle.setChecked(self.settings.update_auto_check)
-        self.updater_auto_check_toggle.toggled.connect(self._on_updater_toggles_changed)
-        self._updater_row_check = SettingRow("", self.updater_auto_check_toggle, subtitle=" ")
-        u_sec.body.addWidget(self._updater_row_check)
-        u_sec.body.addWidget(Divider())
-
-        self.updater_auto_download_toggle = ToggleSwitch()
-        self.updater_auto_download_toggle.setChecked(self.settings.update_auto_download)
-        self.updater_auto_download_toggle.toggled.connect(self._on_updater_toggles_changed)
-        self._updater_row_download = SettingRow("", self.updater_auto_download_toggle, subtitle=" ")
-        u_sec.body.addWidget(self._updater_row_download)
-        u_sec.body.addWidget(Divider())
-
-        self.updater_auto_install_toggle = ToggleSwitch()
-        self.updater_auto_install_toggle.setChecked(self.settings.update_auto_install)
-        self.updater_auto_install_toggle.toggled.connect(self._on_updater_toggles_changed)
-        self._updater_row_install = SettingRow("", self.updater_auto_install_toggle, subtitle=" ")
-        u_sec.body.addWidget(self._updater_row_install)
 
         self.updater_progress = QProgressBar()
         self.updater_progress.setRange(0, 100)
@@ -353,10 +314,6 @@ class SettingsPage(PageScaffold):
         self.updater_block_lbl.setWordWrap(True)
         u_sec.body.addWidget(self.updater_block_lbl)
 
-        self.updater_changelog = QPlainTextEdit()
-        self.updater_changelog.setReadOnly(True)
-        self.updater_changelog.setFixedHeight(88)
-        u_sec.body.addWidget(self.updater_changelog)
         return u_sec
 
     def _build_backups_section(self) -> Section:
@@ -468,11 +425,13 @@ class SettingsPage(PageScaffold):
         cf_row.setSpacing(10)
         cf_lbl = QLabel("cloudflared")
         cf_lbl.setObjectName("FieldLabel")
-        cf_val = QLabel(cloudflared_path or "not found")
+        self._cf_found_path = cloudflared_path or ""
+        cf_val = QLabel(self._cf_found_path or tr("settings.components.not_found"))
         cf_val.setObjectName("ServiceDetail")
         cf_val.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        cf_val.setToolTip(cloudflared_path or "not found")
+        cf_val.setToolTip(self._cf_found_path or tr("settings.components.not_found"))
         cf_val.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._cf_val = cf_val
         cf_row.addWidget(cf_lbl, 0)
         cf_row.addWidget(cf_val, 1)
         comp_sec.body.addLayout(cf_row)
@@ -512,12 +471,15 @@ class SettingsPage(PageScaffold):
         if self._shutting_down:
             return
         self.updater_check_btn.setEnabled(False)
+        self._updater_busy = True
         self.updater_status.setText(tr("automation.updater.checking"))
 
     def _on_download_started(self) -> None:
         if self._shutting_down:
             return
-        self.updater_download_btn.setEnabled(False)
+        self.updater_check_btn.setEnabled(False)
+        self._updater_busy = True
+        self.updater_cancel_btn.show()
         self.updater_cancel_btn.setEnabled(True)
         self.updater_progress.setVisible(True)
         self.updater_progress.setValue(0)
@@ -529,7 +491,7 @@ class SettingsPage(PageScaffold):
         self._update_controller.check_for_updates(force=True)
 
     def download_staged_update(self) -> None:
-        self._update_controller.download_staged_update()
+        self._update_controller.download_staged_update(install_after=True)
 
     def cancel_update_download(self) -> None:
         self._update_controller.cancel_download()
@@ -538,16 +500,21 @@ class SettingsPage(PageScaffold):
     def restart_and_install_update(self) -> None:
         self._update_controller.request_restart_and_install()
 
-    def _on_updater_toggles_changed(self, _checked: bool) -> None:
-        ok = self._update_controller.set_auto_flags(
-            auto_check=self.updater_auto_check_toggle.isChecked(),
-            auto_download=self.updater_auto_download_toggle.isChecked(),
-            want_auto_install=self.updater_auto_install_toggle.isChecked(),
-        )
-        if not ok:
-            self.updater_auto_install_toggle.blockSignals(True)
-            self.updater_auto_install_toggle.setChecked(False)
-            self.updater_auto_install_toggle.blockSignals(False)
+    def _on_update_action(self) -> None:
+        if getattr(self, "_updater_busy", False):
+            return
+        snap = getattr(self, "_updater_display_snapshot", self._update_controller.snapshot())
+        if snap.state == UpdateState.MANUAL_AVAILABLE:
+            QDesktopServices.openUrl(QUrl(f"https://github.com/{OFFICIAL_REPO}/releases/latest"))
+        elif (snap.manifest is not None and snap.state == UpdateState.READY_TO_INSTALL
+              and self._update_controller.evaluate_block_reason() == UpdateBlockReason.OK):
+            self.restart_and_install_update()
+        elif self.update_manager.can_prepare_update(snap):
+            self.download_staged_update()
+        elif snap.state == UpdateState.AVAILABLE:
+            QDesktopServices.openUrl(QUrl(f"https://github.com/{OFFICIAL_REPO}/releases/latest"))
+        else:
+            self.check_for_updates()
 
     def _on_updater_progress(self, done: int, total: int) -> None:
         if self._shutting_down or total <= 0:
@@ -559,10 +526,12 @@ class SettingsPage(PageScaffold):
     def _format_updater_status(snap: UpdateCheckSnapshot) -> str:
         if snap.state == UpdateState.AVAILABLE:
             return tr("automation.updater.available", version=snap.latest_version)
-        if snap.state == UpdateState.READY_TO_INSTALL:
+        if snap.state in (UpdateState.READY_TO_INSTALL, UpdateState.STAGED):
             return tr("automation.updater.staged", version=snap.latest_version)
         if snap.state == UpdateState.MANUAL_AVAILABLE:
             return tr("automation.updater.manual_available", version=snap.reported_version)
+        if snap.state == UpdateState.BLOCKED:
+            return tr("automation.updater.blocked_status")
         if snap.state == UpdateState.FAILED:
             return tr("automation.updater.failed", detail=tr(f"automation.updater.reason.{snap.block_reason}"))
         if snap.state == UpdateState.CHECKING:
@@ -579,38 +548,62 @@ class SettingsPage(PageScaffold):
     def _apply_updater_snapshot(self, snap: object) -> None:
         if self._shutting_down or not isinstance(snap, UpdateCheckSnapshot):
             return
+        self._updater_busy = False
+        self._updater_display_snapshot = snap
         self.updater_check_btn.setEnabled(True)
         self.updater_cancel_btn.setEnabled(False)
+        self.updater_cancel_btn.hide()
         self.updater_progress.setVisible(False)
-        can_dl = snap.manifest is not None and snap.state == UpdateState.AVAILABLE and snap.block_reason in {
-            UpdateBlockReason.OK,
-            UpdateBlockReason.NO_AUTHENTICODE_POLICY,
-        }
-        self.updater_download_btn.setEnabled(can_dl)
-        self.updater_install_btn.setEnabled(snap.state == UpdateState.READY_TO_INSTALL and snap.manifest is not None)
         policy_reason = self._update_controller.evaluate_block_reason()
-        trust_unavailable = policy_reason in {
-            UpdateBlockReason.MISSING_TRUST_ROOTS,
-            UpdateBlockReason.NO_AUTHENTICODE_POLICY,
-        }
-        self.updater_auto_install_toggle.setEnabled(not trust_unavailable)
-        with QSignalBlocker(self.updater_auto_install_toggle):
-            # Temporary environmental blocks must not misrepresent the persisted opt-in.
-            self.updater_auto_install_toggle.setChecked(self.settings.update_auto_install and not trust_unavailable)
+        can_prepare = self.update_manager.can_prepare_update(snap)
+        can_update = (
+            snap.state in (UpdateState.MANUAL_AVAILABLE, UpdateState.AVAILABLE)
+            or can_prepare
+            or (snap.manifest is not None and snap.state == UpdateState.READY_TO_INSTALL
+                and policy_reason == UpdateBlockReason.OK)
+        )
+        self.updater_check_btn.setText(tr(
+            "automation.updater.action_update" if can_update else "automation.updater.check"
+        ))
 
         avail = snap.reported_version or snap.latest_version or "—"
         self.updater_version_lbl.setText(
             tr("settings.updates.version_line", current=snap.current_version, available=avail)
         )
-        self.updater_changelog.setPlainText(snap.changelog)
         self.updater_status.setText(self._format_updater_status(snap))
 
-        auto_block_reason = policy_reason if policy_reason != UpdateBlockReason.OK else snap.block_reason
-        has_block = auto_block_reason != UpdateBlockReason.OK
+        snap_priority_reasons = {
+            UpdateBlockReason.KEY_REVOKED,
+            UpdateBlockReason.KEY_EXPIRED,
+            UpdateBlockReason.DOWNGRADE_BLOCKED,
+            UpdateBlockReason.SIGNATURE_INVALID,
+            UpdateBlockReason.MANIFEST_EXPIRED,
+            UpdateBlockReason.MISSING_TRUST_ROOTS,
+            UpdateBlockReason.HASH_MISMATCH,
+            UpdateBlockReason.AUTHENTICODE_FAILED,
+            UpdateBlockReason.ZIP_SECURITY,
+            UpdateBlockReason.NETWORK_POLICY,
+            UpdateBlockReason.CANCELLED,
+        }
+        if snap.state in (UpdateState.MANUAL_AVAILABLE, UpdateState.BLOCKED, UpdateState.FAILED) and snap.block_reason in snap_priority_reasons:
+            auto_block_reason = snap.block_reason
+        elif snap.state == UpdateState.IDLE and snap.block_reason in snap_priority_reasons:
+            auto_block_reason = snap.block_reason
+        else:
+            auto_block_reason = policy_reason if policy_reason != UpdateBlockReason.OK else snap.block_reason
+        show_duplicate_failed = snap.state == UpdateState.FAILED and auto_block_reason == snap.block_reason
+        has_block = auto_block_reason != UpdateBlockReason.OK and not show_duplicate_failed
         self.updater_block_lbl.setVisible(has_block)
         if has_block:
-            reason_text = tr(f"automation.updater.reason.{auto_block_reason}")
-            self.updater_block_lbl.setText(tr("automation.updater.blocked", reason=reason_text))
+            if (
+                snap.state == UpdateState.AVAILABLE
+                and auto_block_reason == UpdateBlockReason.NO_ROLLBACK_CONTRACT
+                and can_prepare
+            ):
+                self.updater_block_lbl.setText(tr("automation.updater.rollback_prepare"))
+            else:
+                reason_text = tr(f"automation.updater.reason.{auto_block_reason}")
+                self.updater_block_lbl.setText(tr("automation.updater.blocked", reason=reason_text))
 
     # ------------------------------------------------------------------ backups
     def create_backup_to(self, dest_zip: Path) -> dict[str, Any]:
@@ -757,24 +750,13 @@ class SettingsPage(PageScaffold):
 
         self._updater_hdr.set_texts(
             tr("settings.updates.title"),
-            tr("automation.updater.notice", version=__version__),
+            "",
         )
-        self.updater_check_btn.setText(tr("automation.updater.check"))
-        self.updater_releases_btn.setText(tr("automation.updater.releases"))
-        self.updater_download_btn.setText(tr("automation.updater.download"))
-        self.updater_install_btn.setText(tr("automation.updater.install"))
         self.updater_cancel_btn.setText(tr("automation.updater.cancel"))
-        self._updater_row_check.set_texts(
-            tr("automation.updater.auto_check"), tr("automation.updater.auto_check_hint")
-        )
-        self._updater_row_download.set_texts(
-            tr("automation.updater.auto_download"), tr("automation.updater.auto_download_hint")
-        )
-        self._updater_row_install.set_texts(
-            tr("automation.updater.auto_install"), tr("automation.updater.auto_install_hint")
-        )
-        self.updater_changelog.setPlaceholderText(tr("automation.updater.changelog_empty"))
-        self._apply_updater_snapshot(self._update_controller.snapshot())
+        if not getattr(self, "_updater_busy", False):
+            self._apply_updater_snapshot(getattr(
+                self, "_updater_display_snapshot", self._update_controller.snapshot()
+            ))
 
         self._backup_hdr.set_texts(
             tr("settings.backups.title"),
@@ -798,6 +780,9 @@ class SettingsPage(PageScaffold):
         self.open_logs_folder_btn.setText(tr("logs.open_folder"))
 
         self.components_title.setText(tr("settings.components.title"))
+        cf_display = self._cf_found_path or tr("settings.components.not_found")
+        self._cf_val.setText(cf_display)
+        self._cf_val.setToolTip(cf_display)
         self.open_folder_btn.setText(tr("settings.open_folder"))
 
     def apply_theme(self) -> None:
@@ -809,12 +794,8 @@ class SettingsPage(PageScaffold):
             self.start_on_launch,
             self.minimize,
             self.auto_restart,
-            self.updater_auto_check_toggle,
-            self.updater_auto_download_toggle,
-            self.updater_auto_install_toggle,
             self.logging_enabled,
             self.logging_auto_rotate,
             self.logging_archive_enabled,
         ):
             sw.apply_theme()
-        self.updater_changelog.setStyleSheet(f"font-family: {tokens.FONT_MONO}; font-size: 11px;")

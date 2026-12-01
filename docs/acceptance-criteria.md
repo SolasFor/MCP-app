@@ -1,6 +1,7 @@
 # Критерии приёмки N00–N13
 
 Все критерии дополняют AGENTS.md, docs/maintenance-audit.md и ROADMAP.md. Для каждого этапа: baseline SHA, изменённые файлы, команды/exit codes, negative tests, реальные результаты, остаточный риск, статус TODO/IN_PROGRESS/BLOCKED/VERIFIED/MERGED/RELEASED. Непроведённое = NOT_RUN. Не изменять тесты ради зелёного статуса.
+Current status: N07A-N07D MERGED (PR #45-#48); latest release v1.2.1 (PR #50). This does not claim pixel-perfect parity or completion of external smoke tests not yet run; see PROGRESS.md and docs/deferred-review.md. N08 remains TODO and must not start without separate owner approval.
 
 | Этап | Минимальное доказательство |
 |---|---|
@@ -51,7 +52,7 @@ N06A: каждый кандидат — pinned commit/tag, LICENSE/NOTICE, ко�
 - Connections read-only refresh/theme/retranslate, RU/EN parity, demo rendering Dark/Light/System, DPI 100–200%; скриншоты явно демонстрационные, не доказательство live provider.
 - Полные unit/integration/E2E, static/licenses/audit, isolated frozen version/selftest/headless health/401 и CI/RC ссылки: PROGRESS.md. Независимая приёмка, физический sleep/network и real external providers не заменяются этими тестами.
 
-## N07A–N07D — будущие gates
+## N07A-N07D acceptance criteria (completed stages; PR #45-#48 merged; exact pixel parity not claimed)
 - N07A: scheduler прекращает запуск; UI не содержит расписаний, Playground и старой панели мониторинга. Данные не удалены; legacy endpoints/tool callers проверены на совместимый понятный отказ. TaskManager, security audit, N02 BackupManager/updater и N07 recovery не регрессируют; новые функции резервного копирования запрещены.
 - N07B–D: реальные Qt-снимки всех 11 экранов и сравнение с [референсами](design-reference/README.md); RU/EN, Dark/Light/System, 1366×768 и 800×540, DPI 100–200%, keyboard/focus, длинные данные/ошибки/empty states. Не добавлять ложные live-метрики и доступы. Проверить переходы, отсутствие горизонтального overflow и сохранение разрешений. Браузерные макеты не засчитывать за реальные Qt-тесты.
 - Не реализовывать N08–N11 в рамках дизайна. Каждый этап — согласованный scope, проверка diff, актуальный CI и независимое ревью. Реальные внешние тесты с отдельным разрешением. N12 исключён.

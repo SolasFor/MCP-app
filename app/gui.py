@@ -162,37 +162,63 @@ def _run_startup_acl_recovery(data_root, lm) -> None:  # noqa: ANN001
     )
 
 
-def _run_boot_update_recovery(data_root, lm) -> bool:  # noqa: ANN001
+def _run_boot_update_recovery(data_root, lm, *, minimized: bool = False) -> bool:  # noqa: ANN001
     if not getattr(sys, "frozen", False):
         return True
     from pathlib import Path
-    from app.updater.helper import recover_interrupted_update_on_boot
+    from app.updater.helper import recover_interrupted_update_on_boot, try_handoff_to_out_of_tree_recovery
     from app.updater.models import UpdateState
+    from app.updater.recovery_startup import (
+        cleanup_stale_helper_runs_under_lock,
+        launch_recovered_app_if_autostart,
+    )
 
+    updates_root = data_root / "updates"
     install_dir = Path(os.path.realpath(sys.executable)).parent
     try:
+        if try_handoff_to_out_of_tree_recovery(updates_root, install_dir):
+            lm.warning("app", "Handed off interrupted update recovery to out-of-tree helper", event_code="updater_boot_handoff")
+            return False
         recovered_tx = recover_interrupted_update_on_boot(
-            data_root / "updates" / "state.json",
-            data_root / "updates",
+            updates_root / "state.json",
+            updates_root,
             install_dir=install_dir,
         )
         if recovered_tx is None:
+            cleanup_stale_helper_runs_under_lock(updates_root, clear_run_entry=True)
             return True
         if recovered_tx.state == "ACTIVE_EXTERNAL":
             lm.warning("app", "Active updater transaction in progress; deferring GUI startup", event_code="updater_active_defer")
             return False
-        if recovered_tx.state == UpdateState.BLOCKED:
-            lm.warning(
+        if recovered_tx.state == UpdateState.FAILED and "before file swap" in (recovered_tx.error or ""):
+            cleanup_stale_helper_runs_under_lock(updates_root, clear_run_entry=True)
+            lm.warning("app", f"Cleared pre-swap interrupted update tx={recovered_tx.tx_id}", event_code="updater_boot_preswap_clear")
+            return True
+        if recovered_tx.state in (UpdateState.BLOCKED, UpdateState.FAILED):
+            cleanup_stale_helper_runs_under_lock(updates_root, clear_run_entry=True)
+            lm.error(
                 "app",
-                f"Boot update recovery blocked (manual inspection required): {recovered_tx.error}",
+                f"Boot update recovery halted (manual inspection required): {recovered_tx.error}",
                 event_code="updater_boot_recovery_blocked",
             )
-            return True
+            if not minimized and QApplication.instance() is not None:
+                SilentMessageBox.critical(
+                    None,
+                    APP_NAME,
+                    "Update recovery could not verify the installation. Please reinstall MCP App manually.",
+                    informative_text=f"Logs: {lm.base_dir}",
+                    detailed_text=recovered_tx.error or "",
+                )
+            return False
+        cleanup_stale_helper_runs_under_lock(updates_root, clear_run_entry=True)
         lm.warning(
             "app",
             f"Recovered interrupted update tx={recovered_tx.tx_id} state={recovered_tx.state}",
             event_code="updater_boot_recovery",
         )
+        if recovered_tx.state == UpdateState.ROLLED_BACK:
+            launch_recovered_app_if_autostart(install_dir)
+            return False
     except Exception as exc:  # noqa: BLE001
         lm.warning("app", f"Boot update recovery check skipped: {exc}", event_code="updater_boot_recovery_err")
     return True
@@ -258,15 +284,14 @@ def run_gui(argv: list[str]) -> int:
         lm.info("app", "Activated already-running instance", event_code="single_instance")
         lm.shutdown(timeout=1.0)
         return 0
-    _create_installer_mutex()
 
     data_root = user_data_dir()
     theme.apply(app, "dark")
     _run_startup_acl_recovery(data_root, lm)
-    if not _run_boot_update_recovery(data_root, lm):
-        _close_installer_mutex()
+    if not _run_boot_update_recovery(data_root, lm, minimized=minimized):
         lm.shutdown(timeout=1.0)
         return 0
+    _create_installer_mutex()
 
     migration_notes = migrate.run()  # данные SouronMCP -> MCP app, до чтения настроек
 
@@ -333,6 +358,5 @@ def run_gui(argv: list[str]) -> int:
     QTimer.singleShot(0, window.workspaces_page.start_autostart_servers)
     if settings.start_services_on_launch and settings.active_provider != PROVIDER_NONE:
         QTimer.singleShot(0, manager.start_all)
-    window.schedule_startup_auto_check(4000)
 
     return app.exec()

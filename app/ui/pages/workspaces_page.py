@@ -640,14 +640,15 @@ class WorkspacesPage(PageScaffold):
         self.search_edit.textChanged.connect(self._apply_search_filter)
 
         self.add_btn = self._make_btn(self.add_workspace, obj="Accent")
-        self.add_server_btn = self._make_btn(self.add_server)
+        self.add_server_btn = self._make_btn(self.add_server_for_selected_workspace)
         self.run_task_btn = self._make_btn(self.run_selected_task, obj="Accent")
         self.refresh_btn = self._make_btn(self.reload)
         self.list_menu_btn = make_toolbar_menu_button(tr("common.actions"), parent=self)
         self.list_menu_btn.clicked.connect(self._open_list_menu)
         self.header_actions.addWidget(self.add_btn)
+        self.header_actions.addWidget(self.add_server_btn)
         self.collection_toolbar = management_toolbar(
-            self.search_edit, (self.add_server_btn, self.refresh_btn, self.list_menu_btn), reference=True,
+            self.search_edit, (self.refresh_btn, self.list_menu_btn), reference=True, show_filter_button=False,
         )
 
         self.corrupt_banner = QLabel()

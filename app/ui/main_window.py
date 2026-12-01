@@ -321,6 +321,10 @@ class MainWindow(QMainWindow):
         self._refresh_desktop_indicator()
         self._load_token_into_field()
         self._on_overall(manager.overall)
+        # Prepare both styles and their DPI-aware toggle images at startup, rather
+        # than generating PNGs and QSS during the first user-triggered theme change.
+        theme.stylesheet(tokens.LIGHT_TOKENS)
+        theme.stylesheet(tokens.DARK_TOKENS)
         self.show_page("home")
         self._apply_theme()
         self.sidebar.button("home").setFocus()
@@ -348,6 +352,13 @@ class MainWindow(QMainWindow):
         self._desktop_indicator_btn.clicked.connect(lambda: self.show_page("security"))
         self._desktop_indicator_btn.hide()
         row.addStretch(1)
+
+        self._sidebar_toggle_btn = self.sidebar.collapse_button
+        self._sidebar_toggle_btn.setFixedSize(28, 28)
+        self._sidebar_toggle_btn.clicked.connect(
+            lambda: self.sidebar.set_collapsed(not self.sidebar.is_collapsed, emit=True)
+        )
+        row.addWidget(self._sidebar_toggle_btn)
         row.addWidget(self._desktop_indicator_btn)
 
         self._palette_top_btn = QPushButton("")
@@ -398,7 +409,6 @@ class MainWindow(QMainWindow):
         c.stop_requested.connect(self.manager.stop_all)
 
         cl = self.clients_page
-        cl.allowlist_requested.connect(self._open_allowlist)
         cl.status_message.connect(self.toasts.show_toast)
 
         gw = self.gateway_page
@@ -593,13 +603,17 @@ class MainWindow(QMainWindow):
     def set_theme_mode(self, mode: str) -> None:
         normalized = mode if mode in theme.THEME_MODES else theme.THEME_DARK
         self.settings.theme_mode = normalized
-        chosen = theme.manager().set_mode(
+        tm = theme.manager()
+        previous_version = tm.version
+        chosen = tm.set_mode(
             normalized,
             QApplication.instance() if isinstance(QApplication.instance(), QApplication) else None,
         )
         self.settings.theme_mode = chosen
         self._save_settings()
-        self._sync_theme_controls()
+        # theme_changed synchronously refreshes the controls on an actual change.
+        if tm.version == previous_version:
+            self._sync_theme_controls()
 
     def _on_theme_combo_changed(self, _index: int) -> None:
         mode = str(self._theme_combo.currentData() or theme.THEME_DARK)

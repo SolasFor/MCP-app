@@ -30,6 +30,8 @@ def is_supported() -> bool:
 
 
 def _read() -> str | None:
+    if sys.platform != "win32":
+        return None
     import winreg
 
     try:
@@ -45,7 +47,7 @@ def is_enabled() -> bool:
 
 
 def set_enabled(enabled: bool) -> None:
-    if not is_supported():
+    if sys.platform != "win32":
         return
     import winreg
 

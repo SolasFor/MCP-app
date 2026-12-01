@@ -99,3 +99,31 @@ Owner approved GPL-3.0-only, merge of PR #47/#48 after green CI, and public v1.2
 2026-11-30: owner authorized v1.2.1 updater status hotfix and release only after green CI and technical compliance review. Keep production trust and rollback requirements unchanged; release metadata is informational and cannot authorize staging. N08 remains TODO. No Croli.
 
 2026-11-30: PR #50 merged cac0daf after all four checks; v1.2.1 technical distribution review VERIFIED. Publish only via gated release workflow. N08 remains TODO; no unsigned auto-install.
+
+
+## Current project state (2026-12-01; supersedes older active-stage notes above)
+- `main` baseline: `088849450be88a5b3ab75ec6f54dacb637823b83`; latest public release: `v1.2.1` (2026-11-30), PR #50 merged. Root license: `GPL-3.0-only`; distribution compliance is VERIFIED in `docs/releases/v1.2.1-compliance.md`.
+- N07A-N07D are MERGED (PR #45-#48). Older sections above describing N07 as active, not started, or awaiting merge are historical and must not override this current status.
+- Current maintenance boundary: Stage A post-release audit/documentation/UX maintenance. N08 remains TODO and MUST NOT start without a separate explicit owner instruction. Do not create a release or change version/tags without authorization.
+- Updater trust is Ed25519-only: the owner-generated public root is pinned in app/updater/trust.py and docs/releases/ed25519-public-key.json. Authenticode is not required for in-app update trust. Require schema-v2 expiring manifests, Ed25519 signature, SHA-256/size, anti-downgrade, current key window, revocation and signed exact-source Portable rollback. Never allow unsigned updates. The first transition from v1.2.1 is manual because that release does not contain this root/schema.
+- Filter toolbar behavior is intentional and page-specific: the Filter dropdown can contain actual filter selectors and secondary actions passed by that page. Audit every page's controls and callbacks before moving/removing anything; never remove a working Filter button merely because its dropdown contains add/import/export/refresh actions.
+- Sidebar collapse control belongs in the shared top bar beside command search/palette and theme selection; its geometry must not change when navigation expands/collapses. Keep keyboard shortcut, accessibility name, RU/EN and themes.
+- A transient startup window/process has not yet been conclusively identified. Trace its actual process/parent/launch path and reproduce before changing startup behavior. Do not suppress errors, hide diagnostic output indiscriminately, or disable security checks as a workaround.
+- Stale PRs #21-#32 were closed after confirming each head had `ahead_by=0` versus current `main`; do not delete their branches automatically.
+
+## Stage B updater policy (2026-12-01; current)
+- Update checks and downloads require explicit user action. No periodic checks or background downloads. The one primary action transitions Check for Update -> Update.
+- Production updater trust is owner-pinned Ed25519-only. Authenticode may be absent; Windows SmartScreen/publisher reputation is a separate concern. Unsigned release metadata is informational/manual only and can never authorize in-app installation.
+- Production manifests use schema v2 with published_at and expires_at, 90-day default lifetime (180-day maximum). New update/handoff validation enforces expiry (`MANIFEST_EXPIRED`) and current key validity fail-closed, with a manual fallback to official GitHub Releases. Exact-source rollback/recovery verifies the Ed25519 signature even after manifest expiry; revocation, unknown keys, and >180-day intervals still block it.
+- Installed and Portable updates require the signed exact-source Portable archive to authenticate the out-of-tree recovery runtime; Portable swaps additionally verify the full source tree. A temporary HKCU Run recovery helper is registered outside the install directory before swapping; it is removed after terminal recovery/update. No new backup feature is introduced.
+- CI builds and tests unsigned release candidates only. The owner signs the exact successful CI artifact locally with the encrypted PKCS8 key using tools/prepare_offline_release.ps1, which creates the public approval consumed by .github/workflows/release-offline.yml. The workflow publishes only after explicit publish=true and release-environment approval. First transition from v1.2.1 is manual.
+- Never store private keys/passphrases in the repository, chat, logs or GitHub environment secrets. Never use fixture keys in production. No push/merge/release without explicit owner approval. N08 remains TODO.
+
+## Current Ed25519 implementation state (2026-12-01)
+- Owner key fingerprint: c5b9470032d03c5dab38889a9cedeb69a6bb23c04074c6d543bdb91ac812a63c; key ID mcpapp-ed25519-c5b9470032d03c5dab38889a. Only public metadata is committed. The encrypted private PEM remains in %LOCALAPPDATA%\MCPAppSigning.
+- Out-of-tree Installed/Portable recovery uses a verified runtime copy under %APPDATA%\MCPApp\updates\helper_run; Run registration is temporary and separate from normal app autostart.
+- Current public release remains v1.2.1. PR #51 (release/v1.2.2) is open; publication is blocked pending CI and acceptance. No v1.2.2 release has been created. N08 remains TODO.
+
+## CI platform policy (2026-12-01)
+- Windows 10/11 is the sole supported target. Regular transport and Build test jobs run on Windows only; retain the complete unit/integration, lint, typing, license, SBOM and dependency audit checks as previously configured. The Ubuntu runner used by the separate offline release workflow is not a product test job; retain its cryptographic and publication gates. SonarCloud remains required for release acceptance.
+- Keep requirements-release.lock synchronized with requirements.lock; offline release jobs require hashes and non-yanked wheel packages only. Do not weaken signature or dependency verification.

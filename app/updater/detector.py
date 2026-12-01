@@ -26,6 +26,8 @@ _ALLOWED_PORTABLE_ENTRIES = frozenset(
         "assets",
         "extensions_official",
         "cloudflared.exe",
+        "license",
+        "licenses-and-source",
     }
 )
 
@@ -84,6 +86,8 @@ def _verify_rollback_manifest_file(manifest_path: Path, sig_path: Path, expected
         return None
     try:
         sig_raw = json.loads(sig_path.read_text(encoding="utf-8"))
+        if not isinstance(sig_raw, dict):
+            return None
         manifest = verify_release_manifest_signature(
             manifest_bytes=manifest_path.read_bytes(),
             key_id=str(sig_raw.get("key_id") or ""),
@@ -105,7 +109,11 @@ def verify_cached_rollback_bundle(
     if rollback_cache_dir is None or not expected_version or not _rollback_policy_ready(policy):
         return None
     ver_dir = rollback_cache_dir / expected_version
+    if is_reparse_or_symlink(ver_dir):
+        return None
     base = ver_dir if ver_dir.is_dir() else rollback_cache_dir
+    if any(is_reparse_or_symlink(p) for p in (base, *base.parents)):
+        return None
     exe_path = base / f"{APP_ID}-Setup-{expected_version}.exe"
     if not exe_path.is_file() or is_reparse_or_symlink(exe_path):
         return None
@@ -119,10 +127,11 @@ def verify_cached_rollback_bundle(
         return None
     if exe_path.stat().st_size != manifest.installer.size or compute_file_sha256(exe_path) != manifest.installer.sha256:
         return None
-    if policy.require_authenticode_for_installer and not verify_windows_authenticode(
-        exe_path, allowed_thumbprints=policy.allowed_thumbprints
-    ).verified:
-        return None
+    if policy.require_authenticode_for_installer or manifest.installer.authenticode_required:
+        if not policy.allowed_thumbprints or not verify_windows_authenticode(
+            exe_path, allowed_thumbprints=policy.allowed_thumbprints
+        ).verified:
+            return None
     return exe_path, manifest.installer.sha256
 
 

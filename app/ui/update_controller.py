@@ -1,15 +1,14 @@
-"""Qt coordinator owning the single UpdateManager, startup auto-check timer, and worker cleanup."""
+"""Qt coordinator owning the single UpdateManager, manual update actions and worker cleanup."""
 from __future__ import annotations
 
 import threading
 from pathlib import Path
 from typing import Callable
 
-from PyQt6.QtCore import QObject, QTimer, pyqtSignal
+from PyQt6.QtCore import QObject, pyqtSignal
 
 from app.config import Settings
 from app.paths import user_data_dir
-from app.ui.i18n import tr
 from app.updater.manager import UpdateCheckSnapshot, UpdateManager
 from app.updater.models import UpdateBlockReason, UpdateState
 
@@ -45,9 +44,7 @@ class UpdateUiController(QObject):
         self._shutting_down = False
         self._in_flight = False
 
-        self._startup_timer = QTimer(self)
-        self._startup_timer.setSingleShot(True)
-        self._startup_timer.timeout.connect(self.maybe_run_startup_auto_check)
+        self._install_after_download = False
 
         self._snapshot_ready.connect(self._on_worker_snapshot)
         self._progress_ready.connect(self._on_worker_progress)
@@ -63,41 +60,41 @@ class UpdateUiController(QObject):
         return self.update_manager.evaluate_block_reason()
 
     def schedule_startup_auto_check(self, delay_ms: int = 4000) -> None:
-        if self._shutting_down:
-            return
-        self._startup_timer.start(max(0, int(delay_ms)))
+        """Compatibility no-op: updates require an explicit user action."""
 
     def maybe_run_startup_auto_check(self) -> None:
-        if self._shutting_down:
-            return
-        if self.update_manager.should_auto_check():
-            self.checking_started.emit()
-            self._spawn_worker(lambda: self.update_manager.check_for_updates(force=False))
+        """Compatibility no-op: never check on startup."""
 
     def check_for_updates(self, *, force: bool = True) -> bool:
-        if self._shutting_down:
+        if self._shutting_down or not force or self._in_flight:
             return False
         self.checking_started.emit()
-        return self._spawn_worker(lambda: self.update_manager.check_for_updates(force=force))
+        return self._spawn_worker(lambda: self.update_manager.check_for_updates(force=True))
 
-    def download_staged_update(self) -> bool:
-        if self._shutting_down:
+    def download_staged_update(self, *, install_after: bool = False) -> bool:
+        if self._shutting_down or self._in_flight:
             return False
+        self._install_after_download = install_after
         self.download_started.emit()
-        return self._spawn_worker(
+        started = self._spawn_worker(
             lambda: self.update_manager.download_and_stage(
                 on_progress=self._emit_progress_from_worker,
             )
         )
+        if not started:
+            self._install_after_download = False
+        return started
 
     def cancel_download(self) -> None:
+        self._install_after_download = False
         self.update_manager.cancel()
 
     def request_restart_and_install(self) -> bool:
-        if self._shutting_down or self._quit_for_update_callback is None:
+        if self._shutting_down or self._in_flight or self._quit_for_update_callback is None:
             return False
         snap = self.update_manager.snapshot()
-        if snap.state != UpdateState.READY_TO_INSTALL:
+        if (snap.state != UpdateState.READY_TO_INSTALL or snap.manifest is None
+                or self.evaluate_block_reason() != UpdateBlockReason.OK):
             return False
         self._quit_for_update_callback()
         return True
@@ -109,26 +106,11 @@ class UpdateUiController(QObject):
         auto_download: bool,
         want_auto_install: bool,
     ) -> bool:
-        """Persist auto-update flags while enforcing N02 fail-closed trust gate on auto-install."""
-        self._settings.update_auto_check = bool(auto_check)
-        self._settings.update_auto_download = bool(auto_download)
-        reason = self.update_manager.evaluate_block_reason()
-        rejected = bool(want_auto_install) and reason != UpdateBlockReason.OK
-        if rejected:
-            self._settings.update_auto_install = False
-            self.status_message.emit(
-                tr("automation.updater.blocked", reason=tr(f"automation.updater.reason.{reason}")),
-                "warn",
-            )
-        else:
-            self._settings.update_auto_install = bool(want_auto_install)
-        try:
-            self._settings.save()
-        except OSError:
-            pass
-        if not self._shutting_down:
-            self.snapshot_changed.emit(self.update_manager.snapshot())
-        return not rejected
+        """Legacy entry point; automatic updates are no longer supported."""
+        self._settings.update_auto_check = False
+        self._settings.update_auto_download = False
+        self._settings.update_auto_install = False
+        return not (auto_check or auto_download or want_auto_install)
 
     def _emit_progress_from_worker(self, done: int, total: int) -> None:
         if not self._shutting_down:
@@ -148,12 +130,15 @@ class UpdateUiController(QObject):
                 snap = UpdateCheckSnapshot(
                     state=UpdateState.FAILED,
                     current_version=cur.current_version,
+                    latest_version=cur.latest_version,
+                    changelog=cur.changelog,
                     install_type=cur.install_type,
                     block_reason=getattr(exc, "code", UpdateBlockReason.NETWORK_POLICY),
                     block_detail=str(exc),
+                    manifest=cur.manifest,
+                    reported_version=cur.reported_version,
                 )
             with self._lock:
-                self._in_flight = False
                 self._pending_threads.discard(threading.current_thread())
                 should_emit = not self._shutting_down
             if should_emit:
@@ -172,22 +157,22 @@ class UpdateUiController(QObject):
     def _on_worker_snapshot(self, snap: object) -> None:
         if self._shutting_down or not isinstance(snap, UpdateCheckSnapshot):
             return
+        with self._lock:
+            self._in_flight = False
+            install = self._install_after_download
+            self._install_after_download = False
         self.snapshot_changed.emit(snap)
-        if (
-            snap.state == UpdateState.AVAILABLE
-            and self._settings.update_auto_download
-            and snap.block_reason == UpdateBlockReason.OK
-        ):
-            self.download_staged_update()
+        if install and snap.state == UpdateState.READY_TO_INSTALL:
+            self.request_restart_and_install()
 
     def shutdown(self, timeout: float = 1.5) -> None:
-        """Stop timers, cancel any in-flight HTTP download, and wait for workers cleanly."""
+        """Cancel any in-flight HTTP download and wait for workers cleanly."""
         with self._lock:
             if self._shutting_down and not self._pending_threads:
                 return
             self._shutting_down = True
             threads = list(self._pending_threads)
-        self._startup_timer.stop()
+        self._install_after_download = False
         self.update_manager.cancel()
         for th in threads:
             if th.is_alive():

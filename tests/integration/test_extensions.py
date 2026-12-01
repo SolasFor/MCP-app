@@ -233,7 +233,12 @@ class ExtensionsIntegrationTests(unittest.TestCase):
         try:
             self.assertGreaterEqual(page.catalog_table.rowCount(), 4)
             page.catalog_table.selectRow(0)
-            page.install_selected_catalog()
+            self.assertFalse(hasattr(page, "install_official_btn"))
+            install_action = next(
+                action for action in page._build_catalog_row_menu(0) if action.key == "install"
+            )
+            self.assertTrue(install_action.enabled)
+            install_action.callback()
             self.assertEqual(page.installed_table.rowCount(), 1)
             page.installed_table.selectRow(0)
             page.toggle_selected()

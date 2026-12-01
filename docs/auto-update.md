@@ -1,21 +1,92 @@
-# Безопасное автообновление — N02
+# MCP App updater and offline release process
 
-## Реализованная архитектура (`app/updater/`)
-- **`app/updater/models.py`**: строгий SemVer (`X.Y.Z`, prerelease/dev отклоняются на `stable`), канонический JSON-манифест `schema_version=1` без лишних полей (`public_key`, `trusted_keys`, `url`, `download_url` строго отвергаются), журнал транзакций `UpdateTransaction` (`PREPARED` -> `BACKING_UP` -> `SWAPPING` / `INSTALLING` -> `VERIFYING_NEW` -> `COMMITTED` | `ROLLING_BACK` -> `ROLLED_BACK` | `FAILED`), персистентное состояние `UpdaterPersistentState` (`highest_seen_version` против downgrade/replay в `%APPDATA%\MCPApp\updates\state.json` через `atomic_write_json(..., restrict_acl=True)`).
-- **`app/updater/trust.py`**: встроенные корни доверия `PRODUCTION_TRUST_ROOTS`, список отзыва `PRODUCTION_REVOKED_KEY_IDS`, ротация с окнами `not_before`/`not_after`, проверка отсоединённой подписи Ed25519 по каноническим UTF-8 байтам манифеста и нативная Windows-проверка Authenticode через `wintrust!WinVerifyTrust` + `crypt32!CryptQueryObject` (SHA-1 отпечаток подписанта). Пока `PRODUCTION_TRUST_ROOTS` пуст, автоустановка строго заблокирована (`MISSING_TRUST_ROOTS`); тестовые ключи никогда не поставляются в продакшн.
-- **`app/updater/network.py`**: обращения разрешены строго по HTTPS к официальному репозиторию `SolasFor/MCP-app` и pinned-хостам GitHub (`api.github.com`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`), не более 3 редиректов со сбросом `Authorization` между хостами, лимит 1 МиБ на метаданные, запрет `draft`/`prerelease`, запрет парсинга URL из Markdown-тела релиза, потоковая загрузка с отменой и удалением временного файла при несовпадении размера/SHA-256.
-- **`app/updater/staging.py`**: проверка свободного места (`DEFAULT_DISK_RESERVE_BYTES = 150 МиБ`), жёсткая распаковка portable ZIP (zip-slip, UNC/drive-пути, NUL-байты, POSIX-symlink, DOS reparse point `0x400`, NTFS case-collision дубликаты, zip-bomb по числу файлов/размеру/степени сжатия, запрет `token.json`/`settings.json`/`schedules.json`/`oauth/`/`secrets/` и корневых скриптов), private ACL, прямая привязка ожидаемой карты хешей к проверенному подписанному ZIP (`verify_portable_zip_and_compute_map`) и строгая биекция без пропущенных или лишних файлов (`reverify_staged_bundle`, отклоняет `None`/`{}`/reparse точки) на `staged_dir` и на `candidate_dir` непосредственно перед заменой.
-- **`app/updater/detector.py`**: раздельное определение режимов `dev` (`DEV_MODE`), `installed` (`unins000.exe`+`.dat` или `HKCU` Uninstall, проверка доступности записи без elevation и криптографически проверенного кэша отката через `verify_cached_rollback_bundle` — подписанный манифест + размер/SHA-256 + Authenticode-отпечаток, иначе `installed` автообновление остаётся `BLOCKED` с `NO_ROLLBACK_CONTRACT`), и `portable` (проверка прав на каталог и родителя, блокировка при посторонних файлах `FOREIGN_FILES_IN_INSTALL_DIR`).
-- **`app/updater/helper.py`**: внедеревый процесс `MCPApp.exe --apply-update` из `%APPDATA%\MCPApp\updates\helper_run\<tx_id>` с `__COMPAT_LAYER=RunAsInvoker`. Helper не доверяет `plan.json` в части хешей, отпечатков, отключения Authenticode или `highest_seen_version`: он самостоятельно проверяет `TrustPolicy` (немедленный выход `7` при пустом `PRODUCTION_TRUST_ROOTS`), подписанный `update-manifest.json` + `.sig`, срок и отзыв ключа, защиту от downgrade по `state.json` и реальной версии `MCPApp.exe` в `install_dir`, одноразовый handoff-токен (`hmac.compare_digest` + TTL), одноразовость `tx_id` в `consumed_handoff_ids` с удалением `plan.json` под `.updater.lock`, обязательный завершённый `parent_identity`, допустимость целевой директории (запрет UNC/системных/корневых/home/data/reparse-путей) и единый fail-closed контроль активных операций по `app.paths` (`tasks/tasks.sqlite3`, `.automation.lock`, живые запуски `automation/active_runs.json` по PID+`create_time`, строгая валидация схемы `{"version": 1, "runs": [...]}` в `automation/history.json`, мьютекс `MCPApp-Running` для `installed`, процессы внутри `install_dir`). Для portable-замены `COMMITTED` финализируется до удаления `.MCPApp-old-<tx_id>`; для `installed` проверяются хеш/Authenticode установщика отката и версия после отката (`FAILED` при сбое).
-  - **Безопасный boot-recovery (`recover_interrupted_update_on_boot` и `app/gui.py`)**: в dev-режиме (`not frozen`) пропускается; в frozen-режиме привязывается строго к `install_dir = parent(realpath(sys.executable))`, блокируется (`UpdateState.BLOCKED` без удаления данных) при пустом `PRODUCTION_TRUST_ROOTS`, отсутствии/ошибке подписанного манифеста, повреждённом `state.json`, некорректном состоянии транзакции, несовпадении `install_dir`, несоответствии имени `.MCPApp-old-<tx_id>` или наличии symlink/reparse-точек; перед присвоением `ROLLED_BACK` восстанавливает через временное переименование `.MCPApp-displaced-<tx_id>` и проверяет `--version`/`--selftest`/`--headless /health == 200` восстановленного пакета (при провале возвращает исходную рабочую копию и сохраняет резервную копию). Физическое ограничение: при потере питания ровно в момент переименования, когда `install_dir` временно отсутствует до `candidate_dir.replace(install_dir)`, основной `MCPApp.exe` не может стартовать из `install_dir` до ручного переименования `.MCPApp-old-<tx_id>` → `MCPApp` (или внедеревого helper).
-- **Сборка и манифест (`tools/release_manifest.py`, `packaging/build.ps1`, CI)**: канонический `update-manifest.json` генерируется на Windows-сборке и валидируется в `.github/workflows/rc-windows.yml` и `build.yml`; подпись `.sig` создаётся только при наличии защищённых секретов релиза.
-- **Совместимость**: `backend/automation/backup_updater.py` (`BackupManager`, `StagedUpdater`) сохранён без расширения функций резервного копирования.
+This document is the current source of truth for updater trust and release signing.
 
-## Процедура включения продакшн-доверия (для владельца)
-1. Сгенерировать root/release пару Ed25519 в защищённом offline/CI-окружении (приватный ключ хранить только в secrets protected release environment, никогда не коммитить).
-2. Добавить `TrustRootKey(key_id, public_key_b64, not_before, not_after)` в `PRODUCTION_TRUST_ROOTS` и отпечатки сертификата Authenticode в `PRODUCTION_PUBLISHER_THUMBPRINTS` внутри `app/updater/trust.py`.
-3. Для ротации добавить новый `TrustRootKey` с перекрывающимся окном `not_before`/`not_after`, а при компрометации перенести скомпрометированный `key_id` в `PRODUCTION_REVOKED_KEY_IDS`.
-4. Первый переход с неподписанной сборки `1.0.2` в подписанную ветку выполняется вручную владельцем (доверие никогда не инициализируется из загруженного манифеста).
+## 1. Trust model
 
-## Обязательный production gate после merge N02
-N02 MERGED (PR #38, 4b9bedb) означает приёмку кода, не допуск автоустановки. PRODUCTION_TRUST_ROOTS и PRODUCTION_PUBLISHER_THUMBPRINTS остаются пустыми до отдельного решения владельца; production auto-install и автоматический boot-recovery BLOCKED (MISSING_TRUST_ROOTS), installed без криптографически проверенного rollback — BLOCKED (NO_ROLLBACK_CONTRACT). До включения production требуется отдельная приёмка инфраструктуры Ed25519/Authenticode, проверка криптографической целостности именно восстанавливаемого portable-пакета до запуска его бинарника, проверка rollback при прерывании и потере питания (включая отсутствие install_dir между rename). Самопроверка/health не заменяют криптографическую проверку. Первый переход с неподписанной 1.0.2 — вручную в доверенную сборку. Не включать production-ключи/автоустановку в N03–N13 без отдельной авторизации и успешной приёмки этих gates; не выдавать BLOCKED/NOT_RUN за PASS.
+- The updater uses the owner-pinned Ed25519 root mcpapp-ed25519-c5b9470032d03c5dab38889a.
+- Public key metadata is committed in docs/releases/ed25519-public-key.json and pinned in app/updater/trust.py.
+- Authenticode is not required for MCP App updater trust. Windows SmartScreen and publisher reputation are separate; unsigned EXE/installer files can still produce Windows warnings.
+- Every in-app update requires a canonical schema-v2 manifest, detached Ed25519 signature, SHA-256 and size checks, a valid non-revoked key, a fresh manifest, exact version/tag matching and anti-downgrade checks.
+- Manifest validity defaults to **90 days** (`DEFAULT_MANIFEST_LIFETIME_DAYS`) and is capped at **180 days** (`MAX_MANIFEST_LIFETIME_DAYS`). Fresh update requests reject expired manifests fail-closed with `UpdateBlockReason.MANIFEST_EXPIRED` (no expiry bypass) and surface a manual fallback link to the official GitHub Releases page. An already-started transaction may still use its signed exact-source manifest for rollback/recovery after expiry; revoked keys, unknown keys, and >180-day intervals are always rejected.
+  - **Rationale**: MCP App performs manual-only checks without background polling, and manifests are signed offline by a single maintainer. A 14-day window caused routine monthly/quarterly manual checks to fail unnecessarily, whereas 90 days (180 days max) remains practical for desktop manual updates while still bounding replay/freeze attacks and keeping expiry strictly fail-closed.
+  - **Post-90-day manifest refresh without rebuild**: After the 90-day validity window expires on an already-published release `vX.Y.Z`, the owner may refresh ONLY `update-manifest.json`, `update-manifest.json.sig`, `release-manifest-refresh.json`, and `SHA256SUMS.txt` using `tools/prepare_offline_release.ps1 -RefreshReleaseTag vX.Y.Z` (`tools/offline_release.py refresh-sign` / `refresh-verify`) and `.github/workflows/release-offline.yml` (`mode=refresh_manifest`). The refresh flow verifies the prior signed manifest (rejecting revoked/unknown keys), binds cryptographically to the exact published binaries on GitHub Releases (`MCPApp-Setup-X.Y.Z.exe`, `MCPApp-X.Y.Z-portable.zip`, `SBOM.cdx.json`), keeps `version`, `min_supported_version`, `changelog`, and artifact digests/sizes immutable, and asserts asset IDs/SHA-256 of immutable binaries remain untouched.
+- No unsigned manifest or unsigned update package may authorize in-app installation. Missing/invalid trust falls back to the official release page for manual installation.
+
+## 2. Update and rollback
+
+### Installed
+
+- On explicit Update, the app verifies the current release's detached signature and downloads both the signed rollback installer and the signed target/rollback Portable ZIP assets.
+- The installer is verified by the signed manifest's hash/size. The Portable ZIPs authenticate both the source out-of-tree recovery runtime (`MCPApp.exe` + complete `_internal/` tree) and the Installed source/target directories (`verify_installed_runtime_files`, `verify_installed_runtime_from_zip`), rejecting modified executables, modified `_internal/` files, `.exe.local` DotLocal redirection, and unexpected executables/DLLs/scripts anywhere outside verified `_internal/` (except `MCPApp.exe` and `unins000.exe` at root).
+- Before running any binary inside the Installed folder, the out-of-tree helper verifies the source runtime using its own verified version (`__version__`) and the signed rollback bundle without executing `install_dir\MCPApp.exe`. After running the target installer and before executing target `--selftest` or restarting the GUI, the helper verifies the new Installed runtime against the signed target Portable ZIP (`verify_installed_runtime_from_zip`); failures immediately roll back without executing unverified target binaries.
+- Before launching the helper, under `.updater.lock`, the app copies and verifies the out-of-tree runtime outside the installation directory, cleans stale non-live `helper_run` entries, restricts the helper directory ACL, writes `plan.json`, and registers a temporary `HKCU Run` recovery entry. Handoff, `try_handoff_to_out_of_tree_recovery`, and `cleanup_stale_helper_runs_under_lock` coordinate via `.updater.lock` and live-handoff checks so concurrent startup does not spawn duplicate recovery processes or remove an active handoff/`Run` entry.
+- If power is lost while the installer is changing the installation, the out-of-tree helper can restore the exact source version even if the installation directory is missing. It removes the Run entry after terminal recovery.
+
+### Portable
+
+- On explicit Update, the app verifies and caches the exact signed source Portable ZIP and derives a complete file hash map.
+- The full source installation tree is verified before handoff. The out-of-tree helper re-verifies the source and target trees before swap, rollback and post-rollback self-test.
+- The temporary HKCU Run helper can resume recovery after power loss between either directory rename, including when the installation directory is absent. Recovery is idempotent and refuses extra, missing, changed or reparse-point files.
+- The helper does not automatically launch the GUI after recovery; normal app startup preferences remain respected.
+- These caches and transaction files are part of the existing update rollback contract, not a new user backup feature.
+
+## 3. First migration
+
+The current public release v1.2.1 does not contain the pinned Ed25519 root or schema-v2 trust. The first Ed25519 release must therefore be installed manually from the official GitHub Release. Verify that the downloaded release is the official MCP App release; Windows may show SmartScreen because the EXE/installer is not Authenticode-signed.
+
+After the first Ed25519 release is installed, subsequent signed updates can be installed from inside MCP App. Unsigned packages remain blocked.
+
+## 4. Offline release approval
+
+GitHub Actions Build creates and tests an unsigned candidate artifact named MCPApp-X.Y.Z. It does not publish a Release.
+
+1. Wait for the official Build workflow on main to finish successfully for the exact commit to be released.
+2. On a clean local checkout of that same commit, run:
+   tools/prepare_offline_release.ps1 -RunId RUN_ID -ArtifactId ARTIFACT_ID
+3. The helper downloads the exact GitHub Actions artifact. tools/download_ci_artifact.py verifies the server-provided archive SHA-256 digest, size, run ID and commit before saving the archive.
+4. tools/offline_release.py sign independently validates the official repository, workflow path, run, artifact ID/name/digest, commit, exact archive contents and self-test. It asks the owner to type SIGN, then prompts locally for the encrypted PKCS8 passphrase.
+5. The helper writes release-approval.json, approval.b64.txt and provenance.json under %LOCALAPPDATA%\\MCPAppReleaseApprovals. The private key never enters CI, GitHub Secrets, the repository or chat.
+6. In GitHub Actions, run Publish offline-approved release with the same run ID, artifact ID and the contents of approval.b64.txt; first set publish=false. Review the verification output.
+7. Only after explicit owner authorization, run the workflow again with publish=true and approve the protected release environment. The workflow re-downloads and verifies the exact artifact and approval before creating and publishing the Release.
+
+The offline workflow is the only supported publication path. The local helper only prepares a public approval; it never creates or publishes a GitHub Release. Do not bypass the workflow or publish without explicit owner authorization.
+
+## 5. Key custody, rotation and revocation
+
+- The encrypted private PKCS8 key stays outside the repository at `%LOCALAPPDATA%\MCPAppSigning\mcpapp-update-private.pem`. Keep its passphrase separately and preserve a secure offline copy.
+- Never commit, upload or paste the private PEM or passphrase. Do not put the key in CI variables, GitHub Secrets or process arguments.
+- For planned rotation, add the new public root with a validity window while retaining the old root. Ship an application version that trusts both roots before signing releases with the new key. Revoke the old key only after supported installations have migrated.
+- **Revocation limitation in already-released binaries**: `PRODUCTION_REVOKED_KEY_IDS` is compiled/embedded statically inside `app/updater/trust.py` of each build; there is no online CRL/OCSP endpoint. Consequently, an already-installed binary cannot learn that its pinned key was compromised after release until the user installs a newer build with updated `PRODUCTION_REVOKED_KEY_IDS`. Mitigations: (1) the private key is encrypted PKCS8 kept offline on the owner's workstation and never stored in CI/GitHub; (2) download origins are pinned to `SolasFor/MCP-app` on official GitHub HTTPS hosts; (3) planned rotation uses overlapping dual-root bridge releases; (4) emergency key compromise blocks both new updates and rollbacks once the replacement build is installed, with manual reinstall from the official GitHub Release serving as the recovery path.
+- Fixture/test keys must never be added to production trust roots.
+
+## 6. Two-consecutive Ed25519-signed Windows builds test plan (pre-v1.2.2 acceptance)
+
+To validate real Windows 10/11 Installed and Portable upgrades, rollbacks, and power-loss recovery end-to-end **without** publishing fake public releases and **without** pinning test keys in production code:
+
+1. **Test builds with an ephemeral test key (isolated local/disposable CI artifacts only)**:
+   - Use an ephemeral in-memory/temp Ed25519 key pair (NEVER the owner's production key, and NEVER committed to `main` or `app/updater/trust.py` on release commits).
+   - Build two consecutive Windows builds (`build A`, e.g. `1.2.2-test1` -> `build B`, e.g. `1.2.2-test2` on a disposable local test branch with `TrustPolicy` pointing to the ephemeral test public key, plus Inno Setup `Setup.exe` + `portable.zip` + signed `update-manifest.json` + `.sig`). Serve them via a local test HTTP server / `open_url` + `fetch_bytes` harness (never publishing to GitHub Releases).
+2. **Installed scenario (isolated `LOCALAPPDATA` / `APPDATA`)**:
+   - Install build A silently (`/VERYSILENT /CURRENTUSER /DIR=<isolated>`). Run `--selftest` and `--headless` (`/health == 200`, `/mcp == 401`).
+   - Trigger explicit Check -> Update to build B: verify rollback cache downloads both signed `MCPApp-Setup-A.exe` and `MCPApp-A-portable.zip`, verifies out-of-tree `helper_run/<tx_id>/runtime`, registers temporary `HKCU\...\Run\MCPAppUpdaterRecovery`, launches helper, upgrades cleanly to build B, verifies `--version`/`--selftest`/`--headless`, cleans up `HKCU Run`, and preserves `token.json`/`settings.json`/`secrets.vault.enc`.
+   - Repeat with a deliberately broken build B (or failing post-install check): verify automatic rollback to build A, `verify_installed_runtime_files` hash check before executing A, `ROLLED_BACK` state, and removal of `MCPAppUpdaterRecovery`.
+   - Simulate power loss during Installed update by deleting/truncating `install_dir` while `state.json` has `INSTALLING`/`ROLLING_BACK` and invoking `helper_run/<tx_id>/runtime/MCPApp.exe --recover-update`: verify missing `install_dir` is recreated cleanly and `MCPAppUpdaterRecovery` is removed.
+3. **Portable scenario (isolated temp directory)**:
+   - Extract signed build A `portable.zip` (including `LICENSE` and `licenses-and-source/`). Verify `detect_install_environment` returns `portable` with zero block reasons.
+   - Upgrade A -> B cleanly via out-of-tree helper; verify `COMMITTED`, `highest_seen_version == B`, old backup removed, `MCPAppUpdaterRecovery` removed, user data untouched.
+   - Simulate failed post-swap verification -> verify automatic rollback to A + post-rollback `verify_portable_source`.
+   - Simulate power loss at **both** Portable rename boundaries (state `BACKING_UP`/`SWAPPING`/`ROLLING_BACK` with `install_dir` missing and `.displaced` present/absent) by invoking `helper_run/<tx_id>/runtime/MCPApp.exe --recover-update`: verify idempotent recovery across repeated interruptions, preservation of normal `MCPApp` autostart setting, and refusal to launch GUI if recovery fails/blocks.
+4. **Clean up**: delete all temporary test branches/builds/registry entries and confirm `PRODUCTION_TRUST_ROOTS` contains only `mcpapp-ed25519-c5b9470032d03c5dab38889a`.
+
+## 7. Release gates
+
+Before the first Ed25519 release:
+- Full unit/integration/static/license/dependency checks pass.
+- GitHub Build CI passes on the exact release commit.
+- Installed and Portable update, rollback and interrupted-transaction recovery are tested on Windows 10/11.
+- Power-loss recovery is tested at both Portable rename boundaries and with a missing installation directory.
+- Release compliance (`docs/releases/vX.Y.Z-compliance.md`) and updater acceptance (`docs/releases/vX.Y.Z-updater-acceptance.md`) documents are `VERIFIED`.
+- The owner explicitly authorizes publication through the protected `release` environment workflow (`publish=false` dry-run first, then `publish=true`).
+
+N08 remains out of scope until separately authorized.

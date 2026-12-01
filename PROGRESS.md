@@ -1305,3 +1305,8 @@ Rebuilt common Qt geometry from original reference CSS and copied all 19 origina
 - SonarCloud closed eight of ten prior vulnerabilities; two release_manifest path findings remained open. Changed canonical path containment checks to explicit resolved Path.is_relative_to with root exclusion and suffix validation; added negative path tests.
 - Isolated simulated Windows registry module platform/executable in recovery tests; native OS locking remains real. Fixed YAML plain-scalar colon in the wheel-only pip command using block scalars. No security gates removed. Actual Linux rerun and Sonar reanalysis required.
 - No release publication, merge, or N08 work.
+
+### Windows-only CI (owner decision, 2026-12-01)
+- a5d5807 completed: Windows transport and Windows packaging PASS; Ubuntu transport FAIL; SonarCloud FAIL. The remaining SonarCloud findings are two githubactions:S8544 issues in release-offline.yml. No finding was suppressed.
+- Removed the Ubuntu test matrix entries and Linux Qt setup from transport-checks.yml and build.yml as explicitly requested by the owner. All existing Windows test commands, static checks and security gates are retained. Offline release verification/publication still runs on Ubuntu; it is not a product test matrix. Existing tests are not deleted or weakened.
+- New Windows-only CI results pending. PR #51 remains draft; no merge, tag, publication or N08 work.

@@ -123,3 +123,6 @@ Owner approved GPL-3.0-only, merge of PR #47/#48 after green CI, and public v1.2
 - Owner key fingerprint: c5b9470032d03c5dab38889a9cedeb69a6bb23c04074c6d543bdb91ac812a63c; key ID mcpapp-ed25519-c5b9470032d03c5dab38889a. Only public metadata is committed. The encrypted private PEM remains in %LOCALAPPDATA%\MCPAppSigning.
 - Out-of-tree Installed/Portable recovery uses a verified runtime copy under %APPDATA%\MCPApp\updates\helper_run; Run registration is temporary and separate from normal app autostart.
 - Current public release remains v1.2.1. PR #51 (release/v1.2.2) is open; publication is blocked pending CI and acceptance. No v1.2.2 release has been created. N08 remains TODO.
+
+## CI platform policy (2026-12-01)
+- Windows 10/11 is the sole supported target. Regular transport and Build test jobs run on Windows only; retain the complete unit/integration, lint, typing, license, SBOM and dependency audit checks as previously configured. The Ubuntu runner used by the separate offline release workflow is not a product test job; retain its cryptographic and publication gates. SonarCloud remains required for release acceptance.

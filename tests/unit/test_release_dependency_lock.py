@@ -28,4 +28,4 @@ class ReleaseDependencyLockTests(unittest.TestCase):
         self.assertEqual(entries, runtime)
         self.assertIn("--only-binary=:all:", release)
         workflow = (ROOT / ".github/workflows/release-offline.yml").read_text(encoding="utf-8")
-        self.assertEqual(workflow.count("pip install --require-hashes --no-deps -r requirements-release.lock"), 2)
+        self.assertEqual(workflow.count("pip install --require-hashes --only-binary=:all: --no-deps -r requirements-release.lock"), 2)

@@ -21,6 +21,11 @@ on:
         required: false
         default: ''
         type: string
+      verify_only_run_id:
+        description: Successful prior verify-only run for this exact release (required when publishing)
+        required: false
+        default: ''
+        type: string
       release_tag:
         description: Existing published tag vX.Y.Z (required for mode=refresh_manifest)
         required: false
@@ -120,6 +125,31 @@ jobs:
           else:
               print(f"All v{__version__} compliance and acceptance docs are VERIFIED.")
           PY
+      - name: Review final distribution and bind verify-only evidence
+        if: inputs.mode == 'release'
+        env:
+          TMPDIR: ${{ runner.temp }}
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+          VERIFY_ONLY_RUN_ID: ${{ inputs.verify_only_run_id }}
+          PUBLISH: ${{ inputs.publish }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$PUBLISH" == "true" ]]; then
+            [[ "$VERIFY_ONLY_RUN_ID" =~ ^[0-9]+$ ]]
+            python tools/release_preflight.py --verified "$RUNNER_TEMP/verified" --run-id "$RUN_ID" --artifact-id "$ARTIFACT_ID" --verify-only-run-id "$VERIFY_ONLY_RUN_ID" --publish
+          else
+            test -z "$VERIFY_ONLY_RUN_ID"
+            python tools/release_preflight.py --verified "$RUNNER_TEMP/verified" --run-id "$RUN_ID" --artifact-id "$ARTIFACT_ID"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: inputs.mode == 'release' && inputs.publish == false
+        with:
+          name: release-preflight
+          path: ${{ runner.temp }}/release-preflight.json
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: offline-verified-release

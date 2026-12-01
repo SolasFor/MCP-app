@@ -21,7 +21,7 @@ powershell -ExecutionPolicy Bypass -File tools\prepare_offline_release.ps1 -RunI
 
 3. `tools/download_ci_artifact.py` downloads and verifies the run status/conclusion/branch/workflow, artifact ID/digest/size, and commit SHA. `tools/offline_release.py sign` displays the receipt, asks you to type `SIGN`, and prompts locally for the encrypted PKCS8 passphrase. Public outputs (`release-approval.json`, `approval.b64.txt`, `provenance.json`) are written under `%LOCALAPPDATA%\MCPAppReleaseApprovals\<Version>-<RunId>`. Never upload or paste the private PEM or passphrase.
 4. In GitHub Actions, dispatch **Publish offline-approved release** on `main` (`mode=release`) with `run_id`, `artifact_id`, and the contents of `approval.b64.txt` — first with `publish=false` (dry-run verification).
-5. Only after verifying `publish=false` output and ensuring all release/acceptance gates are `VERIFIED` and explicitly authorized by the owner, run the workflow again with `publish=true` and approve the `release` environment.
+5. Only after the verify-only run succeeds, pass its numeric run ID as `verify_only_run_id` in the `publish=true` release dispatch. The workflow validates the prior run, exact main commit, owner identity, skipped publication job and the digest-bound receipt of every verified file (including the owner approval). The protected `release` environment still requires explicit owner approval.
 
 ### Refreshing an expired 90-day manifest (without rebuild)
 
@@ -35,7 +35,7 @@ Confirm with `REFRESH` + encrypted PEM passphrase, then dispatch **Publish offli
 
 - `PRODUCTION_TRUST_ROOTS` is pinned to `mcpapp-ed25519-c5b9470032d03c5dab38889a`; offline scripts and tests are verified locally with ephemeral test keys.
 - GitHub `release` environment prerequisite: `SolasFor/MCP-app` is a public repository (GitHub Free supports Environments with required reviewers and branch protection), and the protected `release` environment requires the owner reviewer, main-only deployment, and no administrator bypass (verified during v1.2.2 preparation).
-- Remaining release gates before `v1.2.2` publication: CI run on pushed branch, real `Setup.exe` Inno Setup build in Windows CI, live `publish=false` dry-run and real two-consecutive-build Installed/Portable acceptance tests.
+- Source readiness evidence: PR 53 Windows RC and real signed Installed/Portable acceptance run 46750911701 passed. Source records are VERIFIED within their stated scope; exact final main Build, fresh offline approval, distribution review, prior successful verify-only receipt and protected publication approval remain mandatory.
 - Do not generate a replacement production key, access the encrypted PEM remotely, enable unsigned updates, or start N08.
 
 ### Refresh failure recovery
@@ -82,3 +82,17 @@ The acceptance and compliance records must reflect measured results, not merely
 the existence of the test workflow. After release-related source changes, a new
 successful main Build and new owner-local signature are mandatory. Old approvals
 remain valid only for their original candidate and are never reused for a new commit.
+
+### Source acceptance versus exact artifact acceptance
+
+Source and RC evidence is committed before the final Build so the approved commit
+does not change after signing. The final verification job independently checks
+all seven output files, checksum inventory, SBOM version, Portable license and
+native notices. A verify-only run creates a small release-preflight artifact
+binding the exact candidate and its seven file hashes. A publish dispatch must
+supply the ID of a successful owner-dispatched verify-only run on the same main
+commit. Its publish job must have been skipped, and its unexpired receipt must
+match the new verification exactly. The original cryptographic candidate
+verification, VERIFIED source records, protected release environment and
+reverification immediately before publication are retained. Documentation cannot
+claim a future artifact has passed review merely by using VERIFIED.

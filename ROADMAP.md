@@ -78,5 +78,5 @@ Windows/Linux: capability-based OS detection, реальные метрики/с
 
 ## Ed25519 current release gate (2026-12-01)
 - Pinned production key ID: mcpapp-ed25519-c5b9470032d03c5dab38889a; public metadata: docs/releases/ed25519-public-key.json. No private material in Git.
-- First migration from v1.2.1 remains manual. Current remote release is v1.2.1. PR #51 and sidebar correction PR #52 are merged; v1.2.2 is not published. Signed updater acceptance and recoverable manifest refresh remain release blockers.
+- First migration from v1.2.1 remains manual. Current remote release is v1.2.1. PR #51 and sidebar correction PR #52 are merged; v1.2.2 is not published. Real signed updater acceptance passed (46750911701); metadata refresh recovery and final preflight are in PR #53. Final main build, exact artifact review, fresh signing, verify-only and owner publication approval remain gates.
 - Owner decision: Windows-only regular CI test jobs; retain all existing Windows tests and security/release gates. Linux is not a supported product target.

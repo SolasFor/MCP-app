@@ -1,19 +1,10 @@
-# Unified gated build and release workflow for MCP app.
-# - Push to main: verifies tests, lint/types, security audit, and builds Windows artifacts (NO publish).
-# - Tag push v* or workflow_dispatch(publish=true): gated release publication after verify + build-windows.
+# Build and test an unsigned candidate; publication requires offline owner approval.
 name: Build
 
 on:
   workflow_dispatch:
-    inputs:
-      publish:
-        description: "Publish GitHub Release for current app/__init__.py version"
-        required: false
-        default: false
-        type: boolean
   push:
     branches: [main]
-    tags: ["v*"]
 
 permissions:
   contents: read
@@ -58,8 +49,6 @@ jobs:
     name: Build Windows
     needs: verify
     runs-on: windows-latest
-    # Owner must configure the release environment with protected refs and required approval.
-    environment: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && 'release' || 'ci' }}
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -78,30 +67,6 @@ jobs:
       - name: Build and selftest unsigned candidate
         shell: pwsh
         run: ./packaging/build.ps1 -Python python
-      - name: Build signed release
-        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)
-        shell: pwsh
-        env:
-          MCPAPP_UPDATER_KEY_ID: ${{ secrets.MCPAPP_UPDATER_KEY_ID }}
-          MCPAPP_UPDATER_ED25519_PRIV_B64: ${{ secrets.MCPAPP_UPDATER_ED25519_PRIV_B64 }}
-          MCP_SIGN_PFX_B64: ${{ secrets.MCP_SIGN_PFX_B64 }}
-          MCP_SIGN_PFX_PASSWORD: ${{ secrets.MCP_SIGN_PFX_PASSWORD }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          if (-not $env:MCP_SIGN_PFX_B64 -or -not $env:MCPAPP_UPDATER_KEY_ID -or -not $env:MCPAPP_UPDATER_ED25519_PRIV_B64) {
-            throw "Release signing credentials not provisioned"
-          }
-          $pfx = Join-Path $env:RUNNER_TEMP "mcpapp-release-signing.pfx"
-          try {
-            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:MCP_SIGN_PFX_B64))
-            Remove-Item Env:MCP_SIGN_PFX_B64
-            $env:MCP_SIGN_PFX_PATH = $pfx
-            ./packaging/build.ps1 -Python python -SigningOnly -RequireTrustedRelease
-            if ($LASTEXITCODE -ne 0) { throw "Trusted release build failed" }
-          } finally {
-            Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue
-            Remove-Item Env:MCP_SIGN_PFX_PATH -ErrorAction SilentlyContinue
-          }
       - name: Verify build outputs
         shell: pwsh
         run: |
@@ -117,7 +82,7 @@ jobs:
           foreach ($file in $files) {
             if (-not (Test-Path $file)) { throw "Missing $file" }
           }
-          ./.venv-build/Scripts/python.exe -c "from pathlib import Path; from app.updater.models import UpdateManifest; m = UpdateManifest.from_json_bytes(Path('dist/update-manifest.json').read_bytes()); assert m.version == '$v'"
+          ./.venv-build/Scripts/python.exe -c "from pathlib import Path; from app.updater.models import UpdateManifest; m = UpdateManifest.from_json_bytes(Path('dist/update-manifest.json').read_bytes()); assert m.version == '$v' and m.schema_version == 2 and m.expires_at"
           if ($LASTEXITCODE -ne 0) { throw "Invalid update-manifest.json schema" }
       - name: Test MCPApp-Setup installer, upgrade, and uninstall in clean environment
         shell: pwsh
@@ -299,74 +264,15 @@ jobs:
             Remove-Item -Recurse -Force $WorkDir -ErrorAction SilentlyContinue
           }
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: success()
         with:
-          name: MCPApp-${{ steps.version.outputs.version }}
+          name: MCPApp-candidate-${{ steps.version.outputs.version }}
+          if-no-files-found: error
           path: |
             dist/*.exe
             dist/*.zip
-            dist/update-manifest.json*
+            dist/MCPApp/**
+            dist/update-manifest.json
             dist/SBOM.cdx.json
             dist/SHA256SUMS.txt
             build/selftest.txt
-
-  release:
-    name: Publish gated release
-    needs: build-windows
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)
-    permissions:
-      contents: write
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: MCPApp-${{ needs.build-windows.outputs.version }}
-          path: .
-      - name: Require completed distribution compliance review
-        shell: pwsh
-        run: |
-          $v = "${{ needs.build-windows.outputs.version }}"
-          $review = "docs/releases/v$v-compliance.md"
-          if (-not (Test-Path $review)) { throw "Missing distribution compliance review: $review" }
-          $text = Get-Content $review -Raw -Encoding UTF8
-          if ($text -notmatch '(?m)^Status: \*\*VERIFIED\*\*' -or $text -match '(?m)^- \[ \]') {
-            throw "Public binary distribution compliance is not verified. No release published."
-          }
-      - name: Prevent overwriting existing release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $v = "${{ needs.build-windows.outputs.version }}"
-          if (Test-Path "build") { Remove-Item "build" -Recurse -Force }
-          foreach ($f in @("dist/MCPApp-Setup-$v.exe", "dist/MCPApp-$v-portable.zip", "dist/SBOM.cdx.json", "dist/SHA256SUMS.txt", "dist/update-manifest.json", "dist/update-manifest.json.sig")) {
-            if (-not (Test-Path $f)) { throw "Missing release file: $f" }
-          }
-          gh release view "v$v" --repo "${{ github.repository }}" *> $null
-          if ($LASTEXITCODE -eq 0) { throw "Release v$v already exists - refusing to overwrite" }
-          $global:LASTEXITCODE = 0
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ needs.build-windows.outputs.version }}
-          target_commitish: ${{ github.sha }}
-          name: MCP app ${{ needs.build-windows.outputs.version }}
-          generate_release_notes: true
-          body: |
-            **Установка:** скачайте `MCPApp-Setup-${{ needs.build-windows.outputs.version }}.exe` и запустите. Права администратора не нужны.
-            **Без установки:** `MCPApp-${{ needs.build-windows.outputs.version }}-portable.zip` — распакуйте и запустите `MCPApp.exe`.
-
-            **Исходный код (GPL-3.0-only):** https://github.com/${{ github.repository }}/tree/v${{ needs.build-windows.outputs.version }}
-            **Соответствующие исходники зависимостей и лицензии:** https://github.com/${{ github.repository }}/blob/v${{ needs.build-windows.outputs.version }}/docs/releases/v${{ needs.build-windows.outputs.version }}-compliance.md
-
-            Требуется установленный Microsoft Visual C++ Redistributable x64 v14.44 или новее: https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist
-
-            Authenticode-signed Windows binaries, detached Ed25519 manifest signature, SHA-256 checksums and SBOM are required for this release.
-          fail_on_unmatched_files: true
-          files: |
-            dist/*.exe
-            dist/*.zip
-            dist/update-manifest.json*
-            dist/SBOM.cdx.json
-            dist/SHA256SUMS.txt

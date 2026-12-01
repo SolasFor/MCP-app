@@ -1,0 +1,133 @@
+name: Publish offline-approved release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful main Build run ID
+        required: true
+        type: string
+      artifact_id:
+        description: Exact candidate artifact ID
+        required: true
+        type: string
+      approval_b64:
+        description: Base64 of public release-approval.json (not a secret)
+        required: true
+        type: string
+      publish:
+        description: Publish after verification (false = verify only)
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: offline-release
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned dependencies
+        run: python -m pip install -r requirements.lock
+      - name: Fetch exact candidate and public owner approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+          APPROVAL_B64: ${{ inputs.approval_b64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ && "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          test "${#APPROVAL_B64}" -le 90000
+          printf '%s' "$APPROVAL_B64" | base64 --decode > "$RUNNER_TEMP/approval.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/candidate.zip"
+          python tools/offline_release.py verify --archive "$RUNNER_TEMP/candidate.zip" --run-id "$RUN_ID" --artifact-id "$ARTIFACT_ID" --approval "$RUNNER_TEMP/approval.json" --output "$RUNNER_TEMP/verified"
+      - name: Require compliance and acceptance records
+        if: inputs.publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          v=$(python -c 'from app import __version__; print(__version__)')
+          for doc in "docs/releases/v$v-compliance.md" "docs/releases/v$v-updater-acceptance.md"; do
+            grep -Fxq 'Status: **VERIFIED**' "$doc"
+            if grep -Eq '^[-] \[ \]' "$doc"; then exit 1; fi
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: offline-verified-release
+          path: ${{ runner.temp }}/verified/*
+          if-no-files-found: error
+
+  publish:
+    if: inputs.publish && github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned dependencies
+        run: python -m pip install -r requirements.lock
+      - name: Reverify exact candidate immediately before publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+          APPROVAL_B64: ${{ inputs.approval_b64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ && "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          test "${#APPROVAL_B64}" -le 90000
+          printf '%s' "$APPROVAL_B64" | base64 --decode > "$RUNNER_TEMP/approval.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/candidate.zip"
+          python tools/offline_release.py verify --archive "$RUNNER_TEMP/candidate.zip" --run-id "$RUN_ID" --artifact-id "$ARTIFACT_ID" --approval "$RUNNER_TEMP/approval.json" --output "$RUNNER_TEMP/verified"
+      - name: Create draft and publish verified assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          v=$(python -c 'from app import __version__; print(__version__)')
+          tag="v$v"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Refusing to overwrite existing release"; exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "Refusing to reuse existing tag"; exit 1
+          else
+            test "$?" -eq 2
+          fi
+          gh release create "$tag" "$RUNNER_TEMP/verified/"* --target "$GITHUB_SHA" --draft --title "MCP App $v" --notes "Windows installer and portable package. The update manifest is signed with Ed25519; the Windows executables do not claim Authenticode publisher trust. First transition from v1.2.1 requires manual installation. GPL-3.0-only; source and distribution compliance: https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/docs/releases."
+          gh release view "$tag" --json databaseId,isDraft,targetCommitish,tagName > "$RUNNER_TEMP/draft.json"
+          python -c 'import json,os; from pathlib import Path; d=json.loads((Path(os.environ["RUNNER_TEMP"])/"draft.json").read_bytes()); assert d["isDraft"] and d["targetCommitish"]==os.environ["GITHUB_SHA"]'
+          rid=$(python -c 'import json,os; from pathlib import Path; print(json.loads((Path(os.environ["RUNNER_TEMP"])/"draft.json").read_bytes())["databaseId"])')
+          gh api "repos/$GITHUB_REPOSITORY/releases/$rid/assets" > "$RUNNER_TEMP/assets.json"
+          python -c 'import hashlib,json,os; from pathlib import Path; root=Path(os.environ["RUNNER_TEMP"]); assets=json.loads((root/"assets.json").read_bytes()); expected={p.name:("sha256:"+hashlib.file_digest(p.open("rb"),"sha256").hexdigest(),p.stat().st_size) for p in (root/"verified").iterdir()}; actual={a["name"]:(a.get("digest"),a["size"]) for a in assets}; assert len(assets)==len(expected) and actual==expected, "Uploaded assets differ from verified files"'
+          # Never publish a draft if a tag appeared unexpectedly between the initial check and upload.
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" > "$RUNNER_TEMP/tag-check.txt"; then
+            test "$(cut -f1 "$RUNNER_TEMP/tag-check.txt")" = "$GITHUB_SHA"
+          else
+            test "$?" -eq 2
+          fi
+          gh release edit "$tag" --draft=false

@@ -270,18 +270,12 @@ QFrame#TopBar {
 QFrame#ReferenceFooter { background: $SIDEBAR; border-top: 1px solid $HAIRLINE; }
 QFrame#ReferenceFooter QLabel { color: $TEXT_MUTED; font-size: 10px; }
 QLabel#TopBarBrand { color: $TEXT_STRONG; font-size: 12px; }
-QLabel#ReferenceBrandMark { background: transparent; border: none; }
 QPushButton#DesktopIndicator { background: transparent; border: 1px solid transparent; border-radius: 5px; padding: 3px 7px; min-height: 0; color: $TEXT_MUTED; font-size: 11px; }
 QPushButton#DesktopIndicator[desktopState="active"], QPushButton#DesktopIndicator[desktopState="blocked"] { color: $ERR; border-color: $ERR; }
 QPushButton#DesktopIndicator[desktopState="control"] { color: $WARN; }
 QPushButton#DesktopIndicator[desktopState="view"] { color: $OK; }
 QPushButton#DesktopIndicator:hover { background: $CONTROL; border-color: $BORDER; }
 QWidget#ReferenceCategories { border-right: 1px solid $HAIRLINE; }
-QLabel#Wordmark {
-    color: $TEXT_STRONG;
-    font-size: 13px;
-    font-weight: 600;
-}
 QPushButton#Nav {
     background: transparent;
     border: none;
@@ -711,7 +705,7 @@ QPushButton#Ghost:disabled {
     background: transparent;
 }
 
-QPushButton#SidebarCollapse { background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 0; min-height: 0; min-width: 0; }
+QPushButton#SidebarCollapse { background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 0; min-width: 33px; max-width: 33px; min-height: 32px; max-height: 32px; }
 QPushButton#SidebarCollapse:hover { background: $CONTROL; border-color: $HAIRLINE; }
 QPushButton#SidebarCollapse:pressed { background: $CONTROL_PRESSED; }
 QPushButton#SidebarCollapse:focus { border-color: $TEXT_MUTED; }

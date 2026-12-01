@@ -14,7 +14,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from app import APP_NAME, __version__
+from app import __version__
 from app.ui import icons, theme, tokens
 from app.ui.components.cards import Divider
 from app.ui.i18n import tr
@@ -61,38 +61,32 @@ class Sidebar(QFrame):
 
         self.setFixedWidth(self.EXPANDED_WIDTH)
         root = QVBoxLayout(self)
-        root.setContentsMargins(9, 12, 9, 8)
+        root.setContentsMargins(9, 8, 9, 8)
         root.setSpacing(0)
 
-        # Brand + collapse toggle
-        brand = QHBoxLayout()
-        brand.setContentsMargins(7, 7, 2, 13)
-        self._brand_layout = brand
-        brand.setSpacing(8)
-        self._logo = QLabel()
-        self._logo.setPixmap(icons.app_icon().pixmap(24, 24))
-        self._logo.setObjectName("ReferenceBrandMark")
-        self._logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._logo.setFixedSize(24, 24)
-        brand.addWidget(self._logo)
-        self._wordmark = QLabel(APP_NAME)
-        self._wordmark.setObjectName("Wordmark")
-        brand.addWidget(self._wordmark)
-        brand.addStretch(1)
-
+        # Top collapse toggle aligned with nav icons
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 2)
+        header.setSpacing(0)
+        header.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        self._header_layout = header
         self._collapse_btn = QPushButton("")
         self._collapse_btn.setObjectName("SidebarCollapse")
-        self._collapse_btn.setFixedSize(28, 28)
+        self._collapse_btn.setFixedSize(35, 34)
         self._collapse_btn.setIconSize(QSize(17, 17))
-        root.addLayout(brand)
+        self._collapse_btn.clicked.connect(lambda: self.set_collapsed(not self._collapsed, emit=True))
+        header.addWidget(self._collapse_btn)
+        root.addLayout(header)
 
         # Scrollable nav items
         scroll = QScrollArea()
+        self._scroll = scroll
         scroll.setObjectName("NavScroll")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         nav_host = QWidget()
+        self._nav_host = nav_host
         nav_col = QVBoxLayout(nav_host)
         self._nav_layout = nav_col
         nav_col.setContentsMargins(0, 2, 0, 2)
@@ -105,7 +99,7 @@ class Sidebar(QFrame):
                 continue
             label = QLabel(tr(key))
             label.setObjectName("NavGroup")
-            label.setContentsMargins(10, 13, 0, 5)
+            label.setContentsMargins(10, 4 if not self._group_labels else 12, 0, 4)
             self._group_labels[key] = label
             nav_col.addWidget(label)
             for spec in members:
@@ -159,7 +153,7 @@ class Sidebar(QFrame):
 
     @property
     def collapse_button(self) -> QPushButton:
-        """Shared top-bar control for expanding/collapsing navigation."""
+        """Top sidebar control for expanding/collapsing navigation."""
         return self._collapse_btn
 
     def set_current(self, page_id: str) -> None:
@@ -170,13 +164,12 @@ class Sidebar(QFrame):
     def set_collapsed(self, collapsed: bool, *, emit: bool = False) -> None:
         self._collapsed = collapsed
         self.setFixedWidth(self.COLLAPSED_WIDTH if collapsed else self.EXPANDED_WIDTH)
-        self.layout().setContentsMargins(*( (5, 8, 5, 8) if collapsed else (9, 12, 9, 8)))
-        self._brand_layout.setContentsMargins(*( (0, 0, 0, 2) if collapsed else (7, 7, 2, 13)))
+        self.layout().setContentsMargins(*((5, 8, 5, 8) if collapsed else (9, 8, 9, 8)))
+        self._header_layout.setContentsMargins(0, 0, 0, 2)
+        self._header_layout.setAlignment(Qt.AlignmentFlag.AlignHCenter if collapsed else Qt.AlignmentFlag.AlignLeft)
         self._nav_layout.setContentsMargins(0, 2, 0, 0 if collapsed else 2)
-        self._chip.layout().setContentsMargins(*( (0, 9, 0, 0) if collapsed else (7, 12, 4, 2)))
+        self._chip.layout().setContentsMargins(*((0, 9, 0, 0) if collapsed else (7, 12, 4, 2)))
         self._chip.layout().setAlignment(Qt.AlignmentFlag.AlignCenter if collapsed else Qt.AlignmentFlag(0))
-        self._wordmark.hide()
-        self._logo.hide()
         for label in self._group_labels.values():
             label.setVisible(not collapsed)
         self._chip_text.setVisible(not collapsed)
@@ -186,6 +179,10 @@ class Sidebar(QFrame):
         self._collapse_btn.setAccessibleName(tip)
         for btn in self._buttons.values():
             btn.set_collapsed(collapsed)
+        if collapsed:
+            self._scroll.verticalScrollBar().setValue(0)
+        self._nav_host.updateGeometry()
+        self._scroll.updateGeometry()
         if emit:
             self.collapse_toggled.emit(collapsed)
 

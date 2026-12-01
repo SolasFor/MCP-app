@@ -1317,3 +1317,17 @@ Rebuilt common Qt geometry from original reference CSS and copied all 19 origina
 - Prewarm both theme QSS/toggle assets during window initialization and avoid redundant theme control refresh. Preserve synchronous persistence, 200 ms acceptance threshold, and no-toast behavior. Focused tests 26 PASS; Ruff, mypy, license check (38 components), pip-audit (no known vulnerabilities), git diff check PASS.
 - Full new CI/Sonar reanalysis, exact main candidate, real signed acceptance and manifest-refresh failure recovery remain pending. No publication, tag, merge or N08 work.
 - Full local regression on 7202d40: unit 384 run (383 PASS, 1 SKIP); integration 159 run (158 PASS, 1 SKIP). No failures. SonarCloud closed both S8544 issues but raised S8541 because the wheel-only option was in the lock file. Explicitly specify --only-binary=:all: at both workflow call sites in addition to the lock-file option and --require-hashes. Reanalysis required.
+
+## Fix: Sidebar Collapse Button & Layout (`fix/sidebar-layout`, 2026-12-01)
+- База: актуальный `main` (`cffee4e`, версия `1.2.2`), отдельная ветка `fix/sidebar-layout`; `D:\Coding\MCP App`, система обновлений, OAuth/безопасность, ключи, пользовательские настройки и `N08` не затрагивались.
+- Исправлено:
+  - [`app/ui/components/sidebar.py`](app/ui/components/sidebar.py): кнопка сворачивания `SidebarCollapse` размещена в верхней части `Sidebar` с фиксированным размером `35×34` (`iconSize 17×17`) и подключением `clicked` в `Sidebar.__init__`; удалены скрытый контейнер логотипа (`_brand_layout`, `_logo`, `_wordmark`) и лишние верхние отступы; добавлены сброс скролла и обновление геометрии при сворачивании.
+  - [`app/ui/main_window.py`](app/ui/main_window.py): удалено размещение кнопки сворачивания из `TopBar` с сохранением алиаса `self._sidebar_toggle_btn = self.sidebar.collapse_button`, горячей клавиши `Ctrl+B`, команды палитры `sidebar.toggle`, сохранения `settings.sidebar_collapsed` и адаптивного сворачивания `<= 1000 px` в `resizeEvent`.
+  - [`app/ui/theme.py`](app/ui/theme.py): удалены неиспользуемые правила `ReferenceBrandMark` и `Wordmark`; для `QPushButton#SidebarCollapse` зафиксированы `min/max-width: 33px` и `min/max-height: 32px` (+ `1 px` border = `35×34`), исключающие сжатие кнопки при `apply_theme()`.
+  - [`DESIGN.md`](DESIGN.md) и [`tests/integration/test_n06b_navigation_simplification.py`](tests/integration/test_n06b_navigation_simplification.py): обновлена документация и интеграционные проверки (размещение в `Sidebar`, отсутствие дубликата в `TopBar` и удалённого бренд-контейнера, выравнивание центров иконок в обоих режимах для Dark/Light/System и RU/EN, `Ctrl+B`, сохранение состояния, ресайз `1366 <-> 1001 <-> 1000 <-> 800`).
+- Проверки (Windows 11 Pro 26H2 x64, `.venv` Python 3.13.15):
+  - `compileall`, `ruff check`: **PASS** (`0` замечаний); `mypy`: **PASS** (`94` файла); `git diff --check`: **PASS**.
+  - DPI `100%`, `125%`, `150%`, `175%`, `200%` (`tools/capture_ui_screenshots.py --dpi-worker` + попиксельная проверка центров иконок): **PASS** (`Δx = 0.00 px` при `100%`/`200%`, `<= 0.80` лог. px / `<= 1` физ. px на дробных DPI).
+  - Скриншоты раскрытого и компактного состояний (`Dark/RU`, `Light/EN`, `System/800×540`): сняты в изолированном профиле без Qt offscreen-tofu, визуально подтверждены.
+  - Полный `tests/unit` (`QT_QPA_PLATFORM=offscreen`): **384 run (383 PASS, 1 SKIP)** за `50.372s`.
+  - Полный `tests/integration` (`QT_QPA_PLATFORM=offscreen`): **160 run (159 PASS, 1 SKIP)** за `101.740s`.

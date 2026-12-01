@@ -154,8 +154,9 @@ Updater hotfix v1.2.1: distinguish reported stable release version (informationa
 
 
 ## Current shell UI clarification (2026-12-01)
-- The sidebar expand/collapse control belongs in the shared top bar beside command palette/search and theme selection, not in the sidebar brand row.
-- Keep the control's geometry and hit area stable when navigation changes between collapsed and expanded states; only navigation state and accessible tooltip/name should change.
+- The sidebar expand/collapse control (`SidebarCollapse`) belongs in the top header row of `Sidebar` (not in `TopBar`), directly above the navigation list, without any hidden brand logo/wordmark container.
+- The collapse button keeps stable compact `35×34` geometry and aligns its `17 px` icon center horizontally with the navigation item icons in both expanded (`184 px`) and collapsed (`52 px`) modes; only navigation state, layout alignment, and accessible tooltip/name (`sidebar.collapse` / `sidebar.expand`, `Ctrl+B`) change.
+- `TopBar` retains only the desktop indicator, command palette search button, and theme selector (`Light`/`Dark`/`System`) without duplicating the collapse control.
 - The toolbar Filter button opens a dropdown. Its page-specific contents may include filter selectors and secondary actions passed to `management_toolbar`. Do not remove these actions without checking their purpose, callback and alternative access path.
 
 

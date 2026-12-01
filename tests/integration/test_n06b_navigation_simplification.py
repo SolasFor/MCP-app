@@ -634,8 +634,9 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
                     from PyQt6.QtWidgets import QPushButton
 
                     toggle_size = w._sidebar_toggle_btn.size()
-                    self.assertIs(w._sidebar_toggle_btn.parentWidget(), w.sidebar)
-                    self.assertNotIn(w._sidebar_toggle_btn, w._topbar.findChildren(QPushButton))
+                    self.assertIs(w._sidebar_toggle_btn.parentWidget(), w._topbar)
+                    self.assertNotIn(w._sidebar_toggle_btn, w.sidebar.findChildren(QPushButton))
+                    self.assertLessEqual(w._sidebar_toggle_btn.x(), 10)
                     self.assertEqual(
                         [b.objectName() for b in w.findChildren(QPushButton) if b.objectName() == "SidebarCollapse"],
                         ["SidebarCollapse"],
@@ -696,6 +697,8 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         self.assertFalse(hasattr(w.sidebar, "_logo"))
         self.assertFalse(hasattr(w.sidebar, "_wordmark"))
         self.assertFalse(hasattr(w.sidebar, "_brand_layout"))
+        self.assertFalse(hasattr(w.sidebar, "_header_layout"))
+        self.assertLessEqual(w.sidebar._scroll.y(), 8)
         self.assertEqual(
             [lbl.objectName() for lbl in w.sidebar.findChildren(QLabel) if lbl.objectName() in ("ReferenceBrandMark", "Wordmark")],
             [],
@@ -751,12 +754,13 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         w = self.window
         w.show()
         btn = w.sidebar.collapse_button
-        self.assertIs(btn.parentWidget(), w.sidebar)
-        self.assertNotIn(btn, w._topbar.findChildren(QPushButton))
-        self.assertEqual(btn.size(), QSize(35, 34))
-        self.assertEqual(btn.y(), 8)
+        self.assertIs(btn.parentWidget(), w._topbar)
+        self.assertNotIn(btn, w.sidebar.findChildren(QPushButton))
+        self.assertEqual(btn.size(), QSize(35, 28))
+        self.assertIn(btn.x(), (8, 9))
+        self.assertEqual(w.sidebar._scroll.y(), 6)
 
-        # Icon centers align in both expanded (1366x768) and compact (800x540 & manual collapsed) across themes/langs.
+        # Icon centers align in window coordinates across expanded/compact modes and all themes/langs.
         for mode in theme.THEME_MODES:
             w.set_theme_mode(mode)
             for lang in (LANG_RU, LANG_EN):
@@ -765,12 +769,14 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
                     w.resize(width, height)
                     w.sidebar.set_collapsed(want_collapsed, emit=False)
                     self.app.processEvents()
-                    self.assertEqual(btn.size(), QSize(35, 34), (mode, lang, width, want_collapsed))
+                    self.assertEqual(btn.size(), QSize(35, 28), (mode, lang, width, want_collapsed))
+                    self.assertEqual(btn.x(), 8 if want_collapsed else 9)
+                    self.assertEqual(w.sidebar._scroll.y(), 6)
                     expected_tip = tr("sidebar.expand" if want_collapsed else "sidebar.collapse")
                     self.assertEqual(btn.toolTip(), expected_tip)
                     self.assertEqual(btn.accessibleName(), expected_tip)
-                    img = w.sidebar.grab().toImage()
-                    c_tl = btn.mapTo(w.sidebar, QPoint(0, 0))
+                    img = w.grab().toImage()
+                    c_tl = btn.mapTo(w, QPoint(0, 0))
                     c_center = _icon_center_x(
                         img,
                         c_tl.y() + 4,
@@ -779,7 +785,7 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
                         c_tl.x() + btn.width() - 2,
                     )
                     nav_btn = w.sidebar.button("workspaces")
-                    n_tl = nav_btn.mapTo(w.sidebar, QPoint(0, 0))
+                    n_tl = nav_btn.mapTo(w, QPoint(0, 0))
                     n_center = _icon_center_x(
                         img,
                         n_tl.y() + 4,
@@ -825,7 +831,8 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
             w.resize(width, 640)
             self.app.processEvents()
             self.assertEqual(w.sidebar.is_collapsed, width <= 1000)
-            self.assertEqual(btn.size(), QSize(35, 34))
+            self.assertEqual(btn.size(), QSize(35, 28))
+            self.assertEqual(btn.x(), 8 if width <= 1000 else 9)
             self.assertEqual(w.sidebar.findChild(QScrollArea).verticalScrollBar().maximum(), 0)
             self.assertFalse(w.settings.sidebar_collapsed)
 

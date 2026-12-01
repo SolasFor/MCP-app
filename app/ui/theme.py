@@ -705,7 +705,7 @@ QPushButton#Ghost:disabled {
     background: transparent;
 }
 
-QPushButton#SidebarCollapse { background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 0; min-width: 33px; max-width: 33px; min-height: 32px; max-height: 32px; }
+QPushButton#SidebarCollapse { background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 0; min-width: 33px; max-width: 33px; min-height: 26px; max-height: 26px; }
 QPushButton#SidebarCollapse:hover { background: $CONTROL; border-color: $HAIRLINE; }
 QPushButton#SidebarCollapse:pressed { background: $CONTROL_PRESSED; }
 QPushButton#SidebarCollapse:focus { border-color: $TEXT_MUTED; }

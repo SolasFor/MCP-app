@@ -45,6 +45,7 @@ class Sidebar(QFrame):
     page_selected = pyqtSignal(str)
     palette_requested = pyqtSignal()
     collapse_toggled = pyqtSignal(bool)
+    collapsed_state_changed = pyqtSignal(bool)
 
     EXPANDED_WIDTH = tokens.SIDEBAR_WIDTH
     COLLAPSED_WIDTH = tokens.SIDEBAR_COLLAPSED_WIDTH
@@ -61,22 +62,14 @@ class Sidebar(QFrame):
 
         self.setFixedWidth(self.EXPANDED_WIDTH)
         root = QVBoxLayout(self)
-        root.setContentsMargins(9, 8, 9, 8)
+        root.setContentsMargins(9, 6, 9, 8)
         root.setSpacing(0)
 
-        # Top collapse toggle aligned with nav icons
-        header = QHBoxLayout()
-        header.setContentsMargins(0, 0, 0, 2)
-        header.setSpacing(0)
-        header.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        self._header_layout = header
         self._collapse_btn = QPushButton("")
         self._collapse_btn.setObjectName("SidebarCollapse")
-        self._collapse_btn.setFixedSize(35, 34)
+        self._collapse_btn.setFixedSize(35, 28)
         self._collapse_btn.setIconSize(QSize(17, 17))
         self._collapse_btn.clicked.connect(lambda: self.set_collapsed(not self._collapsed, emit=True))
-        header.addWidget(self._collapse_btn)
-        root.addLayout(header)
 
         # Scrollable nav items
         scroll = QScrollArea()
@@ -89,7 +82,7 @@ class Sidebar(QFrame):
         self._nav_host = nav_host
         nav_col = QVBoxLayout(nav_host)
         self._nav_layout = nav_col
-        nav_col.setContentsMargins(0, 2, 0, 2)
+        nav_col.setContentsMargins(0, 0, 0, 2)
         nav_col.setSpacing(2)
 
         remaining = {spec.page_id: spec for spec in specs}
@@ -153,7 +146,7 @@ class Sidebar(QFrame):
 
     @property
     def collapse_button(self) -> QPushButton:
-        """Top sidebar control for expanding/collapsing navigation."""
+        """Top-left bar control for expanding/collapsing navigation."""
         return self._collapse_btn
 
     def set_current(self, page_id: str) -> None:
@@ -164,10 +157,8 @@ class Sidebar(QFrame):
     def set_collapsed(self, collapsed: bool, *, emit: bool = False) -> None:
         self._collapsed = collapsed
         self.setFixedWidth(self.COLLAPSED_WIDTH if collapsed else self.EXPANDED_WIDTH)
-        self.layout().setContentsMargins(*((5, 8, 5, 8) if collapsed else (9, 8, 9, 8)))
-        self._header_layout.setContentsMargins(0, 0, 0, 2)
-        self._header_layout.setAlignment(Qt.AlignmentFlag.AlignHCenter if collapsed else Qt.AlignmentFlag.AlignLeft)
-        self._nav_layout.setContentsMargins(0, 2, 0, 0 if collapsed else 2)
+        self.layout().setContentsMargins(*((5, 6, 5, 8) if collapsed else (9, 6, 9, 8)))
+        self._nav_layout.setContentsMargins(0, 2 if collapsed else 0, 0, 0 if collapsed else 2)
         self._chip.layout().setContentsMargins(*((0, 9, 0, 0) if collapsed else (7, 12, 4, 2)))
         self._chip.layout().setAlignment(Qt.AlignmentFlag.AlignCenter if collapsed else Qt.AlignmentFlag(0))
         for label in self._group_labels.values():
@@ -183,6 +174,7 @@ class Sidebar(QFrame):
             self._scroll.verticalScrollBar().setValue(0)
         self._nav_host.updateGeometry()
         self._scroll.updateGeometry()
+        self.collapsed_state_changed.emit(collapsed)
         if emit:
             self.collapse_toggled.emit(collapsed)
 

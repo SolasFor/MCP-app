@@ -154,9 +154,9 @@ Updater hotfix v1.2.1: distinguish reported stable release version (informationa
 
 
 ## Current shell UI clarification (2026-12-01)
-- The sidebar expand/collapse control (`SidebarCollapse`) belongs in the top header row of `Sidebar` (not in `TopBar`), directly above the navigation list, without any hidden brand logo/wordmark container.
-- The collapse button keeps stable compact `35×34` geometry and aligns its `17 px` icon center horizontally with the navigation item icons in both expanded (`184 px`) and collapsed (`52 px`) modes; only navigation state, layout alignment, and accessible tooltip/name (`sidebar.collapse` / `sidebar.expand`, `Ctrl+B`) change.
-- `TopBar` retains only the desktop indicator, command palette search button, and theme selector (`Light`/`Dark`/`System`) without duplicating the collapse control.
+- The sidebar expand/collapse control (`SidebarCollapse`) sits at the far left of `TopBar` directly above the `Sidebar` navigation icon column, without any duplicate button in `Sidebar` and without any hidden brand logo/wordmark container or empty top header strip inside `Sidebar`.
+- `SidebarCollapse` keeps stable compact `35×28` geometry matching `TopBar` controls and aligns its `17 px` icon center horizontally with `Sidebar` navigation icons in both expanded (`184 px`, `TopBar` left margin `9 px`) and collapsed (`52 px`, `TopBar` left margin `8 px`) modes; only navigation state, `TopBar` left margin, and accessible tooltip/name (`sidebar.collapse` / `sidebar.expand`, `Ctrl+B`) change.
+- The rest of `TopBar` retains only the desktop indicator, command palette search button, and theme selector (`Light`/`Dark`/`System`).
 - The toolbar Filter button opens a dropdown. Its page-specific contents may include filter selectors and secondary actions passed to `management_toolbar`. Do not remove these actions without checking their purpose, callback and alternative access path.
 
 

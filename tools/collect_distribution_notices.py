@@ -14,6 +14,10 @@ from importlib import metadata
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from app import __version__  # noqa: E402
 
 
 def pinned_packages() -> list[tuple[str, str]]:
@@ -127,7 +131,10 @@ def collect() -> dict:
     (output / "NOTICE-INVENTORY.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     shutil.copyfile(ROOT / "packaging/license-sources.json", output / "SOURCE-LOCATIONS.json")
     shutil.copyfile(ROOT / "docs/third-party-licenses.md", output / "THIRD-PARTY-LICENSES.md")
-    shutil.copyfile(ROOT / "docs/releases/v1.2.1-compliance.md", output / "CORRESPONDING-SOURCE.md")
+    compliance_doc = ROOT / "docs/releases" / f"v{__version__}-compliance.md"
+    if not compliance_doc.is_file():
+        raise ValueError(f"Missing release compliance document: {compliance_doc.relative_to(ROOT)}")
+    shutil.copyfile(compliance_doc, output / "CORRESPONDING-SOURCE.md")
     return report
 
 

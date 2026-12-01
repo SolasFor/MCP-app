@@ -202,6 +202,20 @@ class ProcessRunnerTests(unittest.TestCase):
                 independent.process.kill()
                 independent.process.wait(timeout=3)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows process creation flags")
+    def test_windows_detached_hide_console_preserves_create_no_window(self) -> None:
+        from app.platform.windows import WindowsPlatformAdapter
+
+        adapter = WindowsPlatformAdapter()
+        flags = adapter.subprocess_creation_flags(detached=True, hide_console=True, breakaway_from_job=True)
+        self.assertTrue(flags & subprocess.CREATE_NEW_PROCESS_GROUP)
+        self.assertTrue(flags & subprocess.CREATE_NO_WINDOW)
+        self.assertTrue(flags & subprocess.CREATE_BREAKAWAY_FROM_JOB)
+
+        flags_visible = adapter.subprocess_creation_flags(detached=True, hide_console=False)
+        self.assertTrue(flags_visible & subprocess.CREATE_NEW_PROCESS_GROUP)
+        self.assertFalse(flags_visible & subprocess.CREATE_NO_WINDOW)
+
 
 if __name__ == "__main__":
     unittest.main()

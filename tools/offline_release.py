@@ -5,12 +5,14 @@ import argparse
 import base64
 import getpass
 import json
+import os
 import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -24,8 +26,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app import __version__  # noqa: E402
-from app.updater.models import OFFICIAL_REPO, parse_semver  # noqa: E402
-from app.updater.staging import verify_portable_zip_and_compute_map  # noqa: E402
+from app.updater.models import DEFAULT_MANIFEST_LIFETIME_DAYS, OFFICIAL_REPO, parse_semver  # noqa: E402
+from app.updater.staging import is_reparse_or_symlink, verify_portable_zip_and_compute_map  # noqa: E402
 from app.platform import get_platform  # noqa: E402
 from app.updater.trust import TrustPolicy, verify_manifest_and_signature  # noqa: E402
 from tools.release_manifest import build_manifest_payload, _sha256_and_size  # noqa: E402
@@ -33,6 +35,23 @@ from tools.release_manifest import build_manifest_payload, _sha256_and_size  # n
 DOMAIN = b"MCPApp offline release approval v1\x00"
 MAX_ARCHIVE = 2 * 1024**3
 MAX_APPROVAL = 64 * 1024
+MAX_METADATA_BYTES = 1024 * 1024
+_DOS_REPARSE_ATTR = 0x0400
+
+
+class _MetadataRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: urllib.request.Request, fp: Any, code: int, msg: str,
+                         headers: Any, newurl: str) -> urllib.request.Request | None:
+        resolved = urllib.parse.urljoin(req.full_url, str(newurl))
+        parsed = urllib.parse.urlparse(resolved)
+        if parsed.scheme != "https":
+            raise ValueError("Non-HTTPS redirect rejected")
+        redirected = super().redirect_request(req, fp, code, msg, headers, resolved)
+        if redirected is not None and (parsed.hostname or "").lower() != "api.github.com":
+            for sensitive in ("Authorization", "Cookie"):
+                redirected.remove_header(sensitive)
+                redirected.unredirected_hdrs.pop(sensitive, None)
+        return redirected
 
 
 def canonical(data: dict[str, Any]) -> bytes:
@@ -40,13 +59,20 @@ def canonical(data: dict[str, Any]) -> bytes:
 
 
 def metadata(path: str) -> dict[str, Any]:
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "MCPApp-offline-release"}
+    token = (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(
         "https://api.github.com/repos/" + OFFICIAL_REPO + path,
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "MCPApp-offline-release"},
+        headers=headers,
     )
-    # Public metadata only; no access token is needed or read here.
-    with urllib.request.urlopen(request, timeout=30) as response:
-        data = json.loads(response.read(1024 * 1024))
+    opener = urllib.request.build_opener(_MetadataRedirect())
+    with opener.open(request, timeout=30) as response:
+        raw = response.read(MAX_METADATA_BYTES + 1)
+    if len(raw) > MAX_METADATA_BYTES:
+        raise ValueError("GitHub metadata response exceeds size limit")
+    data = json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError("Expected GitHub metadata object")
     return data
@@ -69,7 +95,7 @@ def bind_candidate(
         or run.get("event") not in ("push", "workflow_dispatch")
         or repo.get("full_name", "").casefold() != OFFICIAL_REPO.casefold()
         or head.get("full_name", "").casefold() != OFFICIAL_REPO.casefold()
-        or not isinstance(repo.get("id"), int) or not isinstance(head.get("id"), int)
+        or type(repo.get("id")) is not int or type(head.get("id")) is not int
         or artifact.get("id") != artifact_id or artifact.get("expired") is not False
         or artifact.get("name") != f"MCPApp-{version}"
         or workflow.get("id") != run_id or workflow.get("head_sha") != commit
@@ -77,7 +103,7 @@ def bind_candidate(
         or workflow.get("repository_id") != repo.get("id") or workflow.get("head_repository_id") != head.get("id")
     ):
         raise ValueError("Artifact is not from the successful official main Build for this commit")
-    if not archive.is_file() or archive.is_symlink() or not 0 < archive.stat().st_size <= MAX_ARCHIVE:
+    if not archive.is_file() or is_reparse_or_symlink(archive) or not 0 < archive.stat().st_size <= MAX_ARCHIVE:
         raise ValueError("Invalid candidate archive")
     digest, size = _sha256_and_size(archive)
     if artifact.get("digest") != "sha256:" + digest or artifact.get("size_in_bytes") != size:
@@ -97,21 +123,45 @@ def unpack_candidate(archive: Path, output: Path, version: str) -> tuple[Path, P
         entries = [i for i in zf.infolist() if not i.is_dir()]
         if len(entries) != len(names) or {i.filename for i in entries} != names:
             raise ValueError("Unexpected or duplicate CI artifact entries")
-        if sum(i.file_size for i in entries) > MAX_ARCHIVE:
+        if sum(max(0, i.file_size) for i in entries) > MAX_ARCHIVE:
             raise ValueError("Candidate exceeds extraction limit")
+        total_written = 0
         for info in entries:
-            if stat.S_ISLNK(info.external_attr >> 16) or info.flag_bits & 1:
+            if (
+                stat.S_ISLNK(info.external_attr >> 16)
+                or ((info.external_attr & 0xFFFF) & _DOS_REPARSE_ATTR)
+                or info.flag_bits & 1
+            ):
                 raise ValueError("Unsafe candidate ZIP member")
+            written = 0
             with zf.open(info) as src, (output / Path(info.filename).name).open("xb") as dst:
-                shutil.copyfileobj(src, dst, length=1024 * 1024)
-    if "RESULT OK" not in (output / "selftest.txt").read_text(encoding="utf-8-sig"):
+                while chunk := src.read(1024 * 1024):
+                    written += len(chunk)
+                    total_written += len(chunk)
+                    if written > info.file_size or total_written > MAX_ARCHIVE:
+                        raise ValueError("Candidate member exceeded declared/archive extraction limit")
+                    dst.write(chunk)
+            if written != info.file_size:
+                raise ValueError("Candidate member truncated")
+    selftest_path = output / "selftest.txt"
+    if selftest_path.stat().st_size > 1024 * 1024:
+        raise ValueError("Candidate selftest report exceeds size limit")
+    if "RESULT OK" not in selftest_path.read_text(encoding="utf-8-sig"):
         raise ValueError("CI candidate selftest not successful")
+    sbom_path = output / "SBOM.cdx.json"
+    if sbom_path.stat().st_size > 16 * 1024 * 1024:
+        raise ValueError("Candidate SBOM exceeds size limit")
+    sbom = json.loads(sbom_path.read_text(encoding="utf-8"))
+    comp_ver = (((sbom.get("metadata") or {}).get("component") or {}).get("version") if isinstance(sbom, dict) else None)
+    if comp_ver != version:
+        raise ValueError("Candidate SBOM component version mismatch")
     return output / setup, output / portable
 
 
 def require_policy(policy: TrustPolicy) -> None:
-    if not policy.trust_roots or policy.require_authenticode_for_installer:
-        raise ValueError("Ed25519-only production policy has not been activated")
+    if (not policy.trust_roots or policy.require_authenticode_for_installer
+            or not policy.require_manifest_expiry or not policy.require_signed_portable_source):
+        raise ValueError("Ed25519-only production policy has not been fully activated")
 
 
 def create_approval(
@@ -122,6 +172,7 @@ def create_approval(
     manifest, raw = build_manifest_payload(
         version=receipt["version"], installer_path=inst, portable_path=port,
         min_supported_version="1.2.2", require_authenticode=False,
+        expires_days=DEFAULT_MANIFEST_LIFETIME_DAYS,
     )
     verify_portable_zip_and_compute_map(port, expected_sha256=manifest.portable.sha256,
                                         expected_size=manifest.portable.size)
@@ -142,9 +193,15 @@ def verify_approval(
     if len(approval) > MAX_APPROVAL:
         raise ValueError("Approval too large")
     obj = json.loads(approval)
+    if not isinstance(obj, dict) or set(obj.keys()) != {"payload", "approval_signature_b64"}:
+        raise ValueError("Unexpected approval envelope structure")
     if canonical(obj) != approval:
         raise ValueError("Approval is not canonical")
     payload = obj["payload"]
+    if not isinstance(payload, dict) or set(payload.keys()) != {
+        "receipt", "manifest_b64", "key_id", "manifest_signature_b64",
+    }:
+        raise ValueError("Unexpected approval payload structure")
     if payload["receipt"] != receipt:
         raise ValueError("Approval belongs to another candidate")
     raw = base64.b64decode(payload["manifest_b64"], validate=True)
@@ -181,10 +238,10 @@ def main() -> int:
     policy = TrustPolicy.production_default()
     require_policy(policy)
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT, text=True).strip():
-        raise ValueError("Tracked source tree must be clean")
+    if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], cwd=ROOT, text=True).strip():
+        raise ValueError("Source tree must be completely clean, including untracked files")
     # Copy first, verify the private snapshot, then unpack that same snapshot. No signing of a mutable external file.
-    if not args.archive.is_file() or args.archive.is_symlink() or not 0 < args.archive.stat().st_size <= MAX_ARCHIVE:
+    if not args.archive.is_file() or is_reparse_or_symlink(args.archive) or not 0 < args.archive.stat().st_size <= MAX_ARCHIVE:
         raise ValueError("Invalid candidate archive")
     with tempfile.TemporaryDirectory(prefix="mcpapp-offline-") as temp:
         private_dir = Path(temp)
@@ -210,9 +267,17 @@ def main() -> int:
                 raise ValueError("Owner must sign interactively with encrypted PEM and pinned key ID")
             if args.approval.exists():
                 raise ValueError("Approval already exists")
-            key_file = args.signing_key_file.resolve(strict=True)
-            if ROOT in key_file.parents:
+            raw_key_file = args.signing_key_file.absolute()
+            if any(is_reparse_or_symlink(item) for item in (raw_key_file, *raw_key_file.parents)):
+                raise ValueError("Private key path must not contain symlinks/reparse points")
+            key_file = raw_key_file.resolve(strict=True)
+            if ROOT == key_file or ROOT in key_file.parents:
                 raise ValueError("Private key must remain outside repository")
+            approval_path = Path(os.path.normpath(os.path.abspath(args.approval)))
+            if (ROOT == approval_path or ROOT in approval_path.parents
+                    or not approval_path.parent.is_dir()
+                    or any(is_reparse_or_symlink(item) for item in (approval_path, *approval_path.parents))):
+                raise ValueError("Public approval output must be a new safe path outside repository")
             pem = key_file.read_bytes()
             if not pem.startswith(b"-----BEGIN ENCRYPTED PRIVATE KEY-----"):
                 raise ValueError("Encrypted PKCS8 required")
@@ -223,22 +288,25 @@ def main() -> int:
             if not isinstance(key, Ed25519PrivateKey):
                 raise ValueError("Ed25519 key required")
             approval = create_approval(receipt, inst, port, key=key, key_id=args.key_id, policy=policy)
-            with args.approval.open("xb") as fh:
+            with approval_path.open("xb") as fh:
                 fh.write(approval)
             print("Public approval file saved; no private material included.")
         else:
             if args.signing_key_file or args.key_id or not args.output:
                 raise ValueError("Verification requires output directory and no private key")
+            if not args.approval.is_file() or is_reparse_or_symlink(args.approval):
+                raise ValueError("Invalid approval file path")
             if args.approval.stat().st_size > MAX_APPROVAL:
                 raise ValueError("Approval exceeds size limit")
-            raw, sig = verify_approval(args.approval.read_bytes(), receipt, inst, port, policy=policy)
+            approval_bytes = args.approval.read_bytes()
+            raw, sig = verify_approval(approval_bytes, receipt, inst, port, policy=policy)
             output = args.output
             output.mkdir(parents=True, exist_ok=False)
             for path in (inst, port, candidate / "SBOM.cdx.json"):
                 shutil.copy2(path, output / path.name)
             (output / "update-manifest.json").write_bytes(raw)
             (output / "update-manifest.json.sig").write_bytes(sig)
-            shutil.copy2(args.approval, output / "release-approval.json")
+            (output / "release-approval.json").write_bytes(approval_bytes)
             lines = [f"{_sha256_and_size(f)[0]}  {f.name}" for f in sorted(output.iterdir())]
             (output / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="ascii")
             print("Verified exact successful CI candidate and owner signature.")

@@ -26,6 +26,8 @@ _ALLOWED_PORTABLE_ENTRIES = frozenset(
         "assets",
         "extensions_official",
         "cloudflared.exe",
+        "license",
+        "licenses-and-source",
     }
 )
 
@@ -107,6 +109,8 @@ def verify_cached_rollback_bundle(
     if rollback_cache_dir is None or not expected_version or not _rollback_policy_ready(policy):
         return None
     ver_dir = rollback_cache_dir / expected_version
+    if is_reparse_or_symlink(ver_dir):
+        return None
     base = ver_dir if ver_dir.is_dir() else rollback_cache_dir
     if any(is_reparse_or_symlink(p) for p in (base, *base.parents)):
         return None

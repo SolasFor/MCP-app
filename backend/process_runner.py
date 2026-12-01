@@ -328,7 +328,7 @@ class ProcessRunner:
             child_env = sanitize_child_env(extra_env=env)
             flags = self.platform.subprocess_creation_flags(
                 detached=(lifecycle == "independent"),
-                hide_console=(lifecycle == "controlled"),
+                hide_console=True,
                 breakaway_from_job=(lifecycle == "independent"),
             )
             launcher = spawn_fn or asyncio.create_subprocess_exec
@@ -360,7 +360,7 @@ class ProcessRunner:
                     raise
                 # Parent host job (e.g. CI runner) may forbid CREATE_BREAKAWAY_FROM_JOB.
                 fallback_flags = self.platform.subprocess_creation_flags(
-                    detached=True, hide_console=False, breakaway_from_job=False
+                    detached=True, hide_console=True, breakaway_from_job=False
                 )
                 process = await launcher(
                     *argv,
@@ -509,7 +509,7 @@ class ProcessRunner:
         child_env = sanitize_child_env(extra_env=env)
         flags = self.platform.subprocess_creation_flags(
             detached=(lifecycle == "independent"),
-            hide_console=(lifecycle == "controlled"),
+            hide_console=True,
             breakaway_from_job=(lifecycle == "independent"),
         )
         if os.name == "nt":
@@ -529,7 +529,7 @@ class ProcessRunner:
                     raise
                 # Parent host job (e.g. CI runner) may forbid CREATE_BREAKAWAY_FROM_JOB.
                 fallback_flags = self.platform.subprocess_creation_flags(
-                    detached=True, hide_console=False, breakaway_from_job=False
+                    detached=True, hide_console=True, breakaway_from_job=False
                 )
                 proc = subprocess.Popen(
                     argv,

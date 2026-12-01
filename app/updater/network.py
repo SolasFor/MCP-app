@@ -9,10 +9,11 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from app.platform import get_platform
 from app.updater.models import MAX_MANIFEST_BYTES, OFFICIAL_REPO, UpdateBlockReason, UpdateError, parse_semver
+from app.updater.staging import is_reparse_or_symlink
 
 ALLOWED_GITHUB_HOSTS = frozenset(
     {
@@ -46,15 +47,18 @@ class _StrictGitHubRedirectHandler(urllib.request.HTTPRedirectHandler):
         self._redirect_count = 0
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        validate_github_url(newurl)
+        resolved_url = urljoin(req.full_url, str(newurl))
+        validate_github_url(resolved_url)
         self._redirect_count += 1
         if self._redirect_count > MAX_REDIRECTS:
             raise UpdateError(UpdateBlockReason.NETWORK_POLICY, "Too many update HTTP redirects")
-        next_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        next_req = super().redirect_request(req, fp, code, msg, headers, resolved_url)
         if next_req is None:
             return None
-        if urlparse(req.full_url).hostname != urlparse(newurl).hostname:
-            next_req.headers.pop("Authorization", None)
+        if (urlparse(req.full_url).hostname or "").lower() != (urlparse(resolved_url).hostname or "").lower():
+            for sensitive in ("Authorization", "Cookie"):
+                next_req.remove_header(sensitive)
+                next_req.unredirected_hdrs.pop(sensitive, None)
         return next_req
 
 
@@ -157,7 +161,12 @@ def fetch_release_text_asset(
     """Download bounded release metadata/signature asset strictly over pinned GitHub HTTPS."""
     validate_github_url(url)
     reader = fetch_bytes or (lambda target: _fetch_bounded_bytes(target, max_bytes=max_bytes))
-    data = reader(url)
+    try:
+        data = reader(url)
+    except UpdateError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise UpdateError(UpdateBlockReason.NETWORK_POLICY, f"GitHub asset request failed: {exc}") from exc
     if len(data) > max_bytes:
         raise UpdateError(UpdateBlockReason.NETWORK_POLICY, "Downloaded metadata exceeds maximum size")
     return data
@@ -207,6 +216,9 @@ def download_verified_asset(
     validate_github_url(url)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest.with_name(f".{dest.name}.part")
+    if any(is_reparse_or_symlink(p) for p in (dest, *dest.parents, tmp_path)):
+        raise UpdateError(UpdateBlockReason.ZIP_SECURITY, "Refusing download into symlink or reparse path")
+    get_platform().restrict_path_acl(dest.parent, is_dir=True)
     req = urllib.request.Request(url, headers={"User-Agent": "MCPApp-Updater/1.0"})
     opener = open_url or _default_open_url
 

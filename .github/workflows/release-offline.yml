@@ -30,7 +30,7 @@ concurrency:
 
 jobs:
   verify:
-    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -51,20 +51,44 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$RUN_ID" =~ ^[0-9]+$ && "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
-          test "${#APPROVAL_B64}" -le 90000
-          printf '%s' "$APPROVAL_B64" | base64 --decode > "$RUNNER_TEMP/approval.json"
+          test "${#APPROVAL_B64}" -le 65000
+          printf '%s' "$APPROVAL_B64" | tr -d ' \t\r\n' | base64 --decode > "$RUNNER_TEMP/approval.json"
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/candidate.zip"
           python tools/offline_release.py verify --archive "$RUNNER_TEMP/candidate.zip" --run-id "$RUN_ID" --artifact-id "$ARTIFACT_ID" --approval "$RUNNER_TEMP/approval.json" --output "$RUNNER_TEMP/verified"
-      - name: Require compliance and acceptance records
-        if: inputs.publish
+      - name: Check compliance and acceptance records
+        env:
+          REQUIRE_VERIFIED_DOCS: ${{ inputs.publish }}
         shell: bash
         run: |
           set -euo pipefail
-          v=$(python -c 'from app import __version__; print(__version__)')
-          for doc in "docs/releases/v$v-compliance.md" "docs/releases/v$v-updater-acceptance.md"; do
-            grep -Fxq 'Status: **VERIFIED**' "$doc"
-            if grep -Eq '^[-] \[ \]' "$doc"; then exit 1; fi
-          done
+          python - <<'PY'
+          import os, re
+          from pathlib import Path
+          from app import __version__
+          require = os.environ.get("REQUIRE_VERIFIED_DOCS", "false").lower() == "true"
+          errors = []
+          for suffix in ("compliance", "updater-acceptance"):
+              path = Path(f"docs/releases/v{__version__}-{suffix}.md")
+              if not path.is_file():
+                  errors.append(f"Missing {path}")
+                  continue
+              text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+              if not re.search(r"(?m)^Status:\s+\*\*VERIFIED\*\*(?:\s|$)", text):
+                  errors.append(f"{path}: missing 'Status: **VERIFIED**'")
+              if re.search(r"(?m)^Status:\s+\*\*(?:BLOCKED|TODO|NOT_RUN|DRAFT)\*\*", text):
+                  errors.append(f"{path}: still contains non-verified status")
+              if re.search(r"(?m)^\s*[-*]\s+\[\s\]", text):
+                  errors.append(f"{path}: contains unchecked task boxes")
+              if f"v{__version__}" not in text:
+                  errors.append(f"{path}: does not reference v{__version__}")
+          if errors:
+              for err in errors:
+                  print(f"DOC_GATE: {err}")
+              if require:
+                  raise SystemExit(1)
+          else:
+              print(f"All v{__version__} compliance and acceptance docs are VERIFIED.")
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: offline-verified-release
@@ -72,7 +96,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: inputs.publish && github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    if: inputs.publish && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     needs: verify
     runs-on: ubuntu-latest
     environment: release
@@ -98,8 +122,8 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$RUN_ID" =~ ^[0-9]+$ && "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
-          test "${#APPROVAL_B64}" -le 90000
-          printf '%s' "$APPROVAL_B64" | base64 --decode > "$RUNNER_TEMP/approval.json"
+          test "${#APPROVAL_B64}" -le 65000
+          printf '%s' "$APPROVAL_B64" | tr -d ' \t\r\n' | base64 --decode > "$RUNNER_TEMP/approval.json"
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/candidate.zip"
           python tools/offline_release.py verify --archive "$RUNNER_TEMP/candidate.zip" --run-id "$RUN_ID" --artifact-id "$ARTIFACT_ID" --approval "$RUNNER_TEMP/approval.json" --output "$RUNNER_TEMP/verified"
       - name: Create draft and publish verified assets
@@ -109,25 +133,70 @@ jobs:
         run: |
           set -euo pipefail
           v=$(python -c 'from app import __version__; print(__version__)')
-          tag="v$v"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "Refusing to overwrite existing release"; exit 1
-          fi
+          export TAG="v$v"
+          tag="$TAG"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/existing-releases.json"
+          python -c 'import json,os; from pathlib import Path; tag=os.environ["TAG"]; rels=json.loads((Path(os.environ["RUNNER_TEMP"])/"existing-releases.json").read_bytes()); assert not any(r.get("tag_name")==tag for r in rels), f"Refusing to overwrite existing release/draft for {tag}"'
           if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
             echo "Refusing to reuse existing tag"; exit 1
           else
             test "$?" -eq 2
           fi
-          gh release create "$tag" "$RUNNER_TEMP/verified/"* --target "$GITHUB_SHA" --draft --title "MCP App $v" --notes "Windows installer and portable package. The update manifest is signed with Ed25519; the Windows executables do not claim Authenticode publisher trust. First transition from v1.2.1 requires manual installation. GPL-3.0-only; source and distribution compliance: https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/docs/releases."
-          gh release view "$tag" --json databaseId,isDraft,targetCommitish,tagName > "$RUNNER_TEMP/draft.json"
-          python -c 'import json,os; from pathlib import Path; d=json.loads((Path(os.environ["RUNNER_TEMP"])/"draft.json").read_bytes()); assert d["isDraft"] and d["targetCommitish"]==os.environ["GITHUB_SHA"]'
-          rid=$(python -c 'import json,os; from pathlib import Path; print(json.loads((Path(os.environ["RUNNER_TEMP"])/"draft.json").read_bytes())["databaseId"])')
-          gh api "repos/$GITHUB_REPOSITORY/releases/$rid/assets" > "$RUNNER_TEMP/assets.json"
-          python -c 'import hashlib,json,os; from pathlib import Path; root=Path(os.environ["RUNNER_TEMP"]); assets=json.loads((root/"assets.json").read_bytes()); expected={p.name:("sha256:"+hashlib.file_digest(p.open("rb"),"sha256").hexdigest(),p.stat().st_size) for p in (root/"verified").iterdir()}; actual={a["name"]:(a.get("digest"),a["size"]) for a in assets}; assert len(assets)==len(expected) and actual==expected, "Uploaded assets differ from verified files"'
-          # Never publish a draft if a tag appeared unexpectedly between the initial check and upload.
-          if git ls-remote --exit-code --tags origin "refs/tags/$tag" > "$RUNNER_TEMP/tag-check.txt"; then
-            test "$(cut -f1 "$RUNNER_TEMP/tag-check.txt")" = "$GITHUB_SHA"
+          notes="Windows installer and portable package. The update manifest is signed with Ed25519; the Windows executables do not claim Authenticode publisher trust. First transition from v1.2.1 requires manual installation. GPL-3.0-only; source and distribution compliance: https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/docs/releases."
+          gh api -X POST "repos/$GITHUB_REPOSITORY/releases" \
+            -f tag_name="$tag" \
+            -f target_commitish="$GITHUB_SHA" \
+            -f name="MCP App $v" \
+            -f body="$notes" \
+            -F draft=true \
+            -F prerelease=false > "$RUNNER_TEMP/draft.json"
+          rid=$(python -c 'import json,os; from pathlib import Path; d=json.loads((Path(os.environ["RUNNER_TEMP"])/"draft.json").read_bytes()); assert d["draft"] is True and d["target_commitish"]==os.environ["GITHUB_SHA"] and d["tag_name"]==os.environ["TAG"]; print(d["id"])')
+          python - <<'PY'
+          import json, os, urllib.parse, urllib.request
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          draft = json.loads((root / "draft.json").read_bytes())
+          upload_base = draft["upload_url"].split("{", 1)[0]
+          parsed = urllib.parse.urlparse(upload_base)
+          if parsed.scheme != "https" or (parsed.hostname or "").lower() != "uploads.github.com":
+              raise SystemExit(f"Unexpected release upload URL: {upload_base}")
+          token = os.environ["GH_TOKEN"]
+          for p in sorted((root / "verified").iterdir()):
+              url = f"{upload_base}?name={urllib.parse.quote(p.name)}"
+              req = urllib.request.Request(
+                  url,
+                  data=p.read_bytes(),
+                  method="POST",
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "Content-Type": "application/octet-stream",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=180) as resp:
+                  if resp.status not in (200, 201):
+                      raise SystemExit(f"Upload failed for {p.name}: HTTP {resp.status}")
+          PY
+          gh api "repos/$GITHUB_REPOSITORY/releases/$rid" > "$RUNNER_TEMP/draft-check.json"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$rid/assets?per_page=100" > "$RUNNER_TEMP/assets.json"
+          python - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          d = json.loads((root / "draft-check.json").read_bytes())
+          assert d["draft"] is True and d["target_commitish"] == os.environ["GITHUB_SHA"] and d["tag_name"] == os.environ["TAG"]
+          assets = json.loads((root / "assets.json").read_bytes())
+          expected = {}
+          for p in (root / "verified").iterdir():
+              with p.open("rb") as fh:
+                  expected[p.name] = ("sha256:" + hashlib.file_digest(fh, "sha256").hexdigest(), p.stat().st_size)
+          actual = {a["name"]: (a.get("digest"), a["size"]) for a in assets}
+          assert len(assets) == len(expected) and actual == expected, "Uploaded assets differ from verified files"
+          PY
+          # Never publish a draft if any tag appeared between initial check and upload.
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "Refusing to publish: tag appeared during draft upload"; exit 1
           else
             test "$?" -eq 2
           fi
-          gh release edit "$tag" --draft=false
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$rid" -F draft=false

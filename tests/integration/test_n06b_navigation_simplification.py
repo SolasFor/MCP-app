@@ -130,10 +130,11 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
     def test_single_update_manager_startup_autocheck_cancel_and_clean_shutdown(self) -> None:
         self.assertIs(self.window.update_manager, self.window.settings_page.update_manager)
         self.assertIs(self.window.update_controller, self.window.settings_page.update_controller)
-        self.assertEqual(PRODUCTION_TRUST_ROOTS, ())
+        self.assertEqual(len(PRODUCTION_TRUST_ROOTS), 1)
         self.assertEqual(PRODUCTION_PUBLISHER_THUMBPRINTS, ())
+        self.assertFalse(self.window.update_manager._policy.require_authenticode_for_installer)
 
-        # Auto-install stays strictly blocked without trust roots
+        # Updates remain user-triggered; legacy automatic flags cannot be enabled.
         ok = self.window.update_controller.set_auto_flags(
             auto_check=True,
             auto_download=False,
@@ -150,7 +151,7 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
             latest_version="1.1.1",
             changelog="Security & UI polish",
             install_type="portable",
-            block_reason=UpdateBlockReason.MISSING_TRUST_ROOTS,
+            block_reason=UpdateBlockReason.OK,
         )
 
         def _fake_check(*, force: bool = True, fetch_bytes=None) -> UpdateCheckSnapshot:  # noqa: ANN001

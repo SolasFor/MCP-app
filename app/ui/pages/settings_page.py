@@ -425,11 +425,13 @@ class SettingsPage(PageScaffold):
         cf_row.setSpacing(10)
         cf_lbl = QLabel("cloudflared")
         cf_lbl.setObjectName("FieldLabel")
-        cf_val = QLabel(cloudflared_path or "not found")
+        self._cf_found_path = cloudflared_path or ""
+        cf_val = QLabel(self._cf_found_path or tr("settings.components.not_found"))
         cf_val.setObjectName("ServiceDetail")
         cf_val.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        cf_val.setToolTip(cloudflared_path or "not found")
+        cf_val.setToolTip(self._cf_found_path or tr("settings.components.not_found"))
         cf_val.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._cf_val = cf_val
         cf_row.addWidget(cf_lbl, 0)
         cf_row.addWidget(cf_val, 1)
         comp_sec.body.addLayout(cf_row)
@@ -509,6 +511,8 @@ class SettingsPage(PageScaffold):
             self.restart_and_install_update()
         elif self.update_manager.can_prepare_update(snap):
             self.download_staged_update()
+        elif snap.state == UpdateState.AVAILABLE:
+            QDesktopServices.openUrl(QUrl(f"https://github.com/{OFFICIAL_REPO}/releases/latest"))
         else:
             self.check_for_updates()
 
@@ -522,10 +526,12 @@ class SettingsPage(PageScaffold):
     def _format_updater_status(snap: UpdateCheckSnapshot) -> str:
         if snap.state == UpdateState.AVAILABLE:
             return tr("automation.updater.available", version=snap.latest_version)
-        if snap.state == UpdateState.READY_TO_INSTALL:
+        if snap.state in (UpdateState.READY_TO_INSTALL, UpdateState.STAGED):
             return tr("automation.updater.staged", version=snap.latest_version)
         if snap.state == UpdateState.MANUAL_AVAILABLE:
             return tr("automation.updater.manual_available", version=snap.reported_version)
+        if snap.state == UpdateState.BLOCKED:
+            return tr("automation.updater.blocked_status")
         if snap.state == UpdateState.FAILED:
             return tr("automation.updater.failed", detail=tr(f"automation.updater.reason.{snap.block_reason}"))
         if snap.state == UpdateState.CHECKING:
@@ -549,9 +555,10 @@ class SettingsPage(PageScaffold):
         self.updater_cancel_btn.hide()
         self.updater_progress.setVisible(False)
         policy_reason = self._update_controller.evaluate_block_reason()
+        can_prepare = self.update_manager.can_prepare_update(snap)
         can_update = (
-            snap.state == UpdateState.MANUAL_AVAILABLE
-            or self.update_manager.can_prepare_update(snap)
+            snap.state in (UpdateState.MANUAL_AVAILABLE, UpdateState.AVAILABLE)
+            or can_prepare
             or (snap.manifest is not None and snap.state == UpdateState.READY_TO_INSTALL
                 and policy_reason == UpdateBlockReason.OK)
         )
@@ -565,11 +572,34 @@ class SettingsPage(PageScaffold):
         )
         self.updater_status.setText(self._format_updater_status(snap))
 
-        auto_block_reason = policy_reason if policy_reason != UpdateBlockReason.OK else snap.block_reason
-        has_block = auto_block_reason != UpdateBlockReason.OK
+        snap_priority_reasons = {
+            UpdateBlockReason.KEY_REVOKED,
+            UpdateBlockReason.KEY_EXPIRED,
+            UpdateBlockReason.DOWNGRADE_BLOCKED,
+            UpdateBlockReason.SIGNATURE_INVALID,
+            UpdateBlockReason.MANIFEST_EXPIRED,
+            UpdateBlockReason.MISSING_TRUST_ROOTS,
+            UpdateBlockReason.HASH_MISMATCH,
+            UpdateBlockReason.AUTHENTICODE_FAILED,
+            UpdateBlockReason.ZIP_SECURITY,
+            UpdateBlockReason.NETWORK_POLICY,
+            UpdateBlockReason.CANCELLED,
+        }
+        if snap.state in (UpdateState.MANUAL_AVAILABLE, UpdateState.BLOCKED, UpdateState.FAILED) and snap.block_reason in snap_priority_reasons:
+            auto_block_reason = snap.block_reason
+        elif snap.state == UpdateState.IDLE and snap.block_reason in snap_priority_reasons:
+            auto_block_reason = snap.block_reason
+        else:
+            auto_block_reason = policy_reason if policy_reason != UpdateBlockReason.OK else snap.block_reason
+        show_duplicate_failed = snap.state == UpdateState.FAILED and auto_block_reason == snap.block_reason
+        has_block = auto_block_reason != UpdateBlockReason.OK and not show_duplicate_failed
         self.updater_block_lbl.setVisible(has_block)
         if has_block:
-            if auto_block_reason == UpdateBlockReason.NO_ROLLBACK_CONTRACT and can_update:
+            if (
+                snap.state == UpdateState.AVAILABLE
+                and auto_block_reason == UpdateBlockReason.NO_ROLLBACK_CONTRACT
+                and can_prepare
+            ):
                 self.updater_block_lbl.setText(tr("automation.updater.rollback_prepare"))
             else:
                 reason_text = tr(f"automation.updater.reason.{auto_block_reason}")
@@ -750,6 +780,9 @@ class SettingsPage(PageScaffold):
         self.open_logs_folder_btn.setText(tr("logs.open_folder"))
 
         self.components_title.setText(tr("settings.components.title"))
+        cf_display = self._cf_found_path or tr("settings.components.not_found")
+        self._cf_val.setText(cf_display)
+        self._cf_val.setToolTip(cf_display)
         self.open_folder_btn.setText(tr("settings.open_folder"))
 
     def apply_theme(self) -> None:

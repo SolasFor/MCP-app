@@ -130,9 +130,13 @@ class UpdateUiController(QObject):
                 snap = UpdateCheckSnapshot(
                     state=UpdateState.FAILED,
                     current_version=cur.current_version,
+                    latest_version=cur.latest_version,
+                    changelog=cur.changelog,
                     install_type=cur.install_type,
                     block_reason=getattr(exc, "code", UpdateBlockReason.NETWORK_POLICY),
                     block_detail=str(exc),
+                    manifest=cur.manifest,
+                    reported_version=cur.reported_version,
                 )
             with self._lock:
                 self._pending_threads.discard(threading.current_thread())

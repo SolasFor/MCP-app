@@ -491,12 +491,14 @@ class N03WorkspaceServersMigrationAndPermissionsTests(unittest.TestCase):
             mgr.close()
             runner.close()
 
-    def test_n02_production_trust_gates_remain_strictly_blocked(self) -> None:
-        self.assertEqual(PRODUCTION_TRUST_ROOTS, ())
+    def test_n02_production_ed25519_policy_still_requires_signed_rollback_contract(self) -> None:
+        self.assertEqual(len(PRODUCTION_TRUST_ROOTS), 1)
         self.assertEqual(PRODUCTION_PUBLISHER_THUMBPRINTS, ())
         policy = TrustPolicy.production_default()
-        self.assertFalse(policy.auto_install_permitted())
-        self.assertEqual(policy.block_reason(), UpdateBlockReason.MISSING_TRUST_ROOTS)
+        self.assertTrue(policy.auto_install_permitted())
+        self.assertFalse(policy.require_authenticode_for_installer)
+        self.assertTrue(policy.require_manifest_expiry)
+        self.assertTrue(policy.require_signed_portable_source)
 
         install_dir = self.root / "installed_app"
         install_dir.mkdir(parents=True)

@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app.core.secret_store import SecretStore
-from app.updater.trust import PRODUCTION_PUBLISHER_THUMBPRINTS, PRODUCTION_TRUST_ROOTS
+from app.updater.trust import PRODUCTION_PUBLISHER_THUMBPRINTS, PRODUCTION_TRUST_ROOTS, TrustPolicy
 from backend.process_runner import ProcessRunner
 from backend.servers.models import ServerProfile
 from backend.servers.store import ServerConfigStore
@@ -521,9 +521,12 @@ class N04DiscoveryAndSecurityUnitTests(unittest.TestCase):
         task_res = asyncio.run(self.ws_manager.run_workspace_task("atomic_proj", "ping", client_id="owner"))
         self.assertEqual(task_res["exit_code"], 0)
 
-    def test_n02_production_trust_roots_remain_empty(self) -> None:
-        self.assertEqual(PRODUCTION_TRUST_ROOTS, ())
+    def test_n02_production_trust_uses_pinned_ed25519_without_authenticode(self) -> None:
+        self.assertEqual(len(PRODUCTION_TRUST_ROOTS), 1)
         self.assertEqual(PRODUCTION_PUBLISHER_THUMBPRINTS, ())
+        policy = TrustPolicy.production_default()
+        self.assertTrue(policy.auto_install_permitted())
+        self.assertFalse(policy.require_authenticode_for_installer)
 
 
 if __name__ == "__main__":

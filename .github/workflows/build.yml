@@ -23,6 +23,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -53,6 +55,8 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Version
         id: version
         shell: pwsh
@@ -82,7 +86,7 @@ jobs:
           foreach ($file in $files) {
             if (-not (Test-Path $file)) { throw "Missing $file" }
           }
-          ./.venv-build/Scripts/python.exe -c "from pathlib import Path; from app.updater.models import UpdateManifest; m = UpdateManifest.from_json_bytes(Path('dist/update-manifest.json').read_bytes()); assert m.version == '$v' and m.schema_version == 2 and m.expires_at"
+          ./.venv-build/Scripts/python.exe -c "from pathlib import Path; from app.updater.models import UpdateManifest; m = UpdateManifest.from_json_bytes(Path('dist/update-manifest.json').read_bytes()); assert m.version == '$v' and m.schema_version == 2 and m.expires_at and not m.installer.authenticode_required and not m.publisher_thumbprints"
           if ($LASTEXITCODE -ne 0) { throw "Invalid update-manifest.json schema" }
       - name: Test MCPApp-Setup installer, upgrade, and uninstall in clean environment
         shell: pwsh
@@ -266,12 +270,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: MCPApp-candidate-${{ steps.version.outputs.version }}
+          name: MCPApp-${{ steps.version.outputs.version }}
           if-no-files-found: error
           path: |
             dist/*.exe
             dist/*.zip
-            dist/MCPApp/**
             dist/update-manifest.json
             dist/SBOM.cdx.json
             dist/SHA256SUMS.txt

@@ -29,7 +29,8 @@ class OfflineReleaseTests(unittest.TestCase):
             serialization.Encoding.Raw, serialization.PublicFormat.Raw,
         )
         self.policy = TrustPolicy(trust_roots=(TrustRootKey("fixture", base64.b64encode(pub).decode()),),
-                                  require_authenticode_for_installer=False)
+                                  require_authenticode_for_installer=False,
+                                  require_manifest_expiry=True, require_signed_portable_source=True)
         self.archive = self.root / "candidate.zip"
         self.version = "1.2.2"
         self.commit = "a" * 40
@@ -41,7 +42,10 @@ class OfflineReleaseTests(unittest.TestCase):
             zf.writestr("dist/MCPApp-Setup-1.2.2.exe", b"MZ-SETUP-FIXTURE")
             zf.writestr("dist/MCPApp-1.2.2-portable.zip", portable.getvalue())
             zf.writestr("dist/update-manifest.json", "{}")
-            zf.writestr("dist/SBOM.cdx.json", "{}")
+            zf.writestr(
+                "dist/SBOM.cdx.json",
+                json.dumps({"bomFormat": "CycloneDX", "metadata": {"component": {"version": self.version}}}),
+            )
             zf.writestr("dist/SHA256SUMS.txt", "fixture")
             zf.writestr("build/selftest.txt", "RESULT OK")
         repo = {"full_name": OFFICIAL_REPO, "id": 1}
@@ -105,7 +109,8 @@ class OfflineReleaseTests(unittest.TestCase):
         with self.assertRaises(InvalidSignature):
             verify_approval(canonical(obj), receipt, inst, port, policy=self.policy)
         revoked = TrustPolicy(trust_roots=self.policy.trust_roots, revoked_key_ids=frozenset({"fixture"}),
-                              require_authenticode_for_installer=False)
+                              require_authenticode_for_installer=False,
+                              require_manifest_expiry=True, require_signed_portable_source=True)
         with self.assertRaises(UpdateError):
             verify_approval(approval, receipt, inst, port, policy=revoked)
         with self.assertRaises(UpdateError):
@@ -114,12 +119,57 @@ class OfflineReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_approval(approval, receipt, inst, port, policy=TrustPolicy())
 
+    def test_approval_requires_full_ed25519_only_production_policy(self) -> None:
+        receipt = self.receipt()
+        inst, port = unpack_candidate(self.archive, self.root / "out", self.version)
+        incomplete = TrustPolicy(
+            trust_roots=self.policy.trust_roots,
+            require_authenticode_for_installer=False,
+        )
+        with self.assertRaises(ValueError):
+            create_approval(receipt, inst, port, key=self.key, key_id="fixture", policy=incomplete)
+
     def test_unexpected_archive_members_rejected(self) -> None:
         with zipfile.ZipFile(self.archive, "a") as zf:
             zf.writestr("../unsafe.exe", b"MZ")
         with self.assertRaises(ValueError):
             unpack_candidate(self.archive, self.root / "out", self.version)
         self.assertFalse((self.root / "unsafe.exe").exists())
+
+    def test_extra_unsigned_envelope_keys_and_sbom_mismatch_rejected(self) -> None:
+        receipt = self.receipt()
+        inst, port = unpack_candidate(self.archive, self.root / "out-ok", self.version)
+        approval = create_approval(receipt, inst, port, key=self.key, key_id="fixture", policy=self.policy)
+        obj = json.loads(approval)
+        obj["extra_unsigned"] = "evil"
+        with self.assertRaises(ValueError):
+            verify_approval(canonical(obj), receipt, inst, port, policy=self.policy)
+
+        bad_sbom_archive = self.root / "bad-sbom.zip"
+        with zipfile.ZipFile(self.archive, "r") as src_zf, zipfile.ZipFile(bad_sbom_archive, "w") as dst_zf:
+            for item in src_zf.infolist():
+                if item.filename == "dist/SBOM.cdx.json":
+                    dst_zf.writestr(item, json.dumps({"metadata": {"component": {"version": "9.9.9"}}}))
+                else:
+                    dst_zf.writestr(item, src_zf.read(item.filename))
+        with self.assertRaises(ValueError):
+            unpack_candidate(bad_sbom_archive, self.root / "out-bad-sbom", self.version)
+
+    def test_metadata_redirect_strips_token_on_foreign_host(self) -> None:
+        import urllib.request
+        from tools.offline_release import _MetadataRedirect
+
+        handler = _MetadataRedirect()
+        req = urllib.request.Request(
+            "https://api.github.com/repos/SolasFor/MCP-app/actions/runs/1",
+            headers={"Authorization": "Bearer secret", "Cookie": "c=1"},
+        )
+        with self.assertRaises(ValueError):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://api.github.com/evil")
+        redirected = handler.redirect_request(req, None, 302, "Found", {}, "https://objects.githubusercontent.com/blob")
+        assert redirected is not None
+        self.assertNotIn("Authorization", redirected.headers)
+        self.assertNotIn("Cookie", redirected.headers)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 from app import __version__
 from app.config import Settings
+from app.paths import APP_ID
 from app.core.atomic_io import atomic_write_json
 from app.paths import tasks_db_path
 from app.platform import get_platform
@@ -35,8 +36,19 @@ from app.updater.network import (
     fetch_latest_release_info,
     fetch_release_text_asset,
 )
-from app.updater.rollback import prepare_installed_rollback, prepare_portable_rollback, verify_portable_source
-from app.updater.staging import ensure_disk_headroom, extract_verified_portable_zip
+from app.updater.rollback import (
+    prepare_installed_rollback, prepare_portable_rollback, verify_portable_source, verify_portable_runtime_subset,
+)
+from app.updater.recovery_startup import (
+    cleanup_stale_helper_runs,
+    clear_recovery_helper,
+    register_recovery_helper,
+)
+from app.updater.staging import (
+    ensure_disk_headroom,
+    extract_verified_portable_zip,
+    is_reparse_or_symlink,
+)
 from app.updater.trust import TrustPolicy, verify_manifest_and_signature, verify_windows_authenticode
 
 @dataclass(frozen=True)
@@ -265,6 +277,31 @@ class UpdateManager:
             return self._snapshot
         except UpdateError as exc:
             st.save(self._state_path)
+            if reported and exc.code in {
+                UpdateBlockReason.SIGNATURE_INVALID,
+                UpdateBlockReason.MANIFEST_EXPIRED,
+                UpdateBlockReason.NETWORK_POLICY,
+            }:
+                informational_state = (
+                    UpdateState.MANUAL_AVAILABLE
+                    if parse_semver(reported) > parse_semver(self._current_version)
+                    else UpdateState.IDLE
+                )
+                detail = (
+                    "Signed update manifest has expired; manual installation required"
+                    if exc.code == UpdateBlockReason.MANIFEST_EXPIRED
+                    else "Release metadata is not trusted; manual installation only"
+                )
+                with self._lock:
+                    self._snapshot = UpdateCheckSnapshot(
+                        state=informational_state,
+                        current_version=self._current_version,
+                        reported_version=reported,
+                        install_type=env.install_type,
+                        block_reason=exc.code,
+                        block_detail=detail,
+                    )
+                return self._snapshot
             blocked_codes = {
                 UpdateBlockReason.MISSING_TRUST_ROOTS,
                 UpdateBlockReason.KEY_REVOKED,
@@ -323,7 +360,9 @@ class UpdateManager:
             raise UpdateError(reason if reason != UpdateBlockReason.OK else UpdateBlockReason.SIGNATURE_INVALID,
                               "Update staging is not permitted")
         self._cancel_event.clear()
-        if env.install_type == "installed" and not env.has_rollback_contract:
+        if env.install_type == "installed" and (
+            not env.has_rollback_contract or self._policy.require_signed_portable_source
+        ):
             prepare_installed_rollback(
                 self._updates_dir / "rollback", current_version=self._current_version,
                 policy=self._policy, cancel_event=self._cancel_event,
@@ -407,13 +446,57 @@ class UpdateManager:
                 expected_version=self._current_version, policy=self._policy,
             )
         tx_id = uuid.uuid4().hex[:12]
-        helper_dir = self._updates_dir / "helper_run" / tx_id
-        helper_dir.mkdir(parents=True, exist_ok=True)
-        get_platform().restrict_path_acl(helper_dir, is_dir=True)
+        recovery_required = (
+            env_info.install_type in {"installed", "portable"}
+            and self._policy.require_signed_portable_source
+        )
+        helper_root = self._updates_dir / "helper_run"
+        self._updates_dir.mkdir(parents=True, exist_ok=True)
+        helper_root.mkdir(parents=True, exist_ok=True)
+        adapter = get_platform()
+        updates_acl_ok = adapter.restrict_path_acl(self._updates_dir, is_dir=True)
+        root_acl_ok = adapter.restrict_path_acl(helper_root, is_dir=True)
+        if any(is_reparse_or_symlink(p) for p in (self._updates_dir, *self._updates_dir.parents, helper_root)):
+            raise UpdateError(UpdateBlockReason.NO_ROLLBACK_CONTRACT, "Unsafe updates/helper_run directory")
+        if recovery_required and not (updates_acl_ok and root_acl_ok):
+            raise UpdateError(UpdateBlockReason.NO_ROLLBACK_CONTRACT, "Cannot protect updates/helper_run directory")
+        cleanup_stale_helper_runs(self._updates_dir)
 
-        # Copy runtime helper directory outside install_dir so parent folder swap has zero open locks.
+        helper_dir = helper_root / tx_id
+        helper_dir.mkdir(parents=True, exist_ok=False)
+        helper_acl_ok = adapter.restrict_path_acl(helper_dir, is_dir=True)
+        if recovery_required and not helper_acl_ok:
+            shutil.rmtree(helper_dir, ignore_errors=True)
+            raise UpdateError(UpdateBlockReason.NO_ROLLBACK_CONTRACT, "Cannot protect out-of-tree recovery helper directory")
+
+        # Keep a complete, signed, out-of-tree runtime so recovery still launches if the
+        # Portable install directory is absent after power loss during the directory swap.
         helper_exe = Path(sys.executable)
-        if env_info.install_dir.exists() and (env_info.install_dir / "MCPApp.exe").is_file():
+        recovery_registered = False
+        if recovery_required:
+            runtime_dir = helper_dir / "runtime"
+            try:
+                if env_info.install_type == "portable":
+                    shutil.copytree(env_info.install_dir, runtime_dir)
+                    verify_portable_source(
+                        self._updates_dir / "rollback" / "portable", runtime_dir,
+                        expected_version=self._current_version, policy=self._policy,
+                    )
+                else:
+                    runtime_dir.mkdir()
+                    shutil.copy2(env_info.install_dir / f"{APP_ID}.exe", runtime_dir / f"{APP_ID}.exe")
+                    shutil.copytree(env_info.install_dir / "_internal", runtime_dir / "_internal")
+                    verify_portable_runtime_subset(
+                        self._updates_dir / "rollback", runtime_dir,
+                        expected_version=self._current_version, policy=self._policy,
+                    )
+                if not get_platform().restrict_path_acl(runtime_dir, is_dir=True):
+                    raise UpdateError(UpdateBlockReason.NO_ROLLBACK_CONTRACT, "Cannot protect copied recovery runtime")
+            except Exception:
+                shutil.rmtree(helper_dir, ignore_errors=True)
+                raise
+            helper_exe = runtime_dir / f"{APP_ID}.exe"
+        elif env_info.install_dir.exists() and (env_info.install_dir / "MCPApp.exe").is_file():
             shutil.copy2(env_info.install_dir / "MCPApp.exe", helper_dir / "MCPApp.exe")
             internal_src = env_info.install_dir / "_internal"
             if internal_src.is_dir():
@@ -423,6 +506,7 @@ class UpdateManager:
         token = secrets.token_urlsafe(32)
         parent_id = get_platform().capture_process_identity(os.getpid())
         if parent_id is None:
+            shutil.rmtree(helper_dir, ignore_errors=True)
             return False
         plan_path = helper_dir / "plan.json"
         plan = {
@@ -440,17 +524,25 @@ class UpdateManager:
             },
             "restart_gui": restart_gui,
         }
-        atomic_write_json(plan_path, plan, restrict_acl=True)
-
         proc_env = dict(os.environ)
         proc_env["__COMPAT_LAYER"] = "RunAsInvoker"
         proc_env["MCP_UPDATER_HANDOFF_TOKEN"] = token
         adapter = get_platform()
         flags = adapter.subprocess_creation_flags(detached=True, hide_console=True, breakaway_from_job=True)
-        subprocess.Popen(
-            [str(helper_exe), "--apply-update", "--plan", str(plan_path)],
-            cwd=str(helper_dir),
-            env=proc_env,
-            creationflags=flags,
-        )
+        try:
+            atomic_write_json(plan_path, plan, restrict_acl=True)
+            if recovery_required:
+                register_recovery_helper(helper_exe, self._updates_dir)
+                recovery_registered = True
+            subprocess.Popen(
+                [str(helper_exe), "--apply-update", "--plan", str(plan_path)],
+                cwd=str(helper_dir),
+                env=proc_env,
+                creationflags=flags,
+            )
+        except Exception:
+            if recovery_registered:
+                clear_recovery_helper()
+            shutil.rmtree(helper_dir, ignore_errors=True)
+            raise
         return True

@@ -1,4 +1,4 @@
-"""CLI utility to build, validate, and optionally sign canonical `update-manifest.json`."""
+﻿"""CLI utility to build, validate, and optionally sign canonical `update-manifest.json`."""
 from __future__ import annotations
 
 import argparse
@@ -10,7 +10,7 @@ import os
 import sys
 import tempfile
 import zipfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -20,20 +20,28 @@ if str(ROOT) not in sys.path:
 from cryptography.hazmat.primitives import serialization  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: E402
 
-from app.updater.models import CHANNEL_STABLE, UpdateManifest, parse_semver  # noqa: E402
-from app.updater.trust import (  # noqa: E402
-    TrustPolicy, canonical_manifest_bytes, sign_manifest_bytes,
-    verify_release_manifest_signature, verify_windows_authenticode,
+from app.updater.models import (  # noqa: E402
+    CHANNEL_STABLE,
+    DEFAULT_MANIFEST_LIFETIME_DAYS,
+    MAX_MANIFEST_LIFETIME_DAYS,
+    UpdateManifest,
+    parse_semver,
 )
+from app.updater.trust import (  # noqa: E402
+    TrustPolicy, canonical_manifest_bytes,
+    verify_release_manifest_signature, verify_manifest_and_signature, verify_windows_authenticode,
+)
+from app.core.atomic_io import is_reparse_or_symlink  # noqa: E402
 
 
 def _safe_cli_path(raw: Path, *, expected_suffix: str) -> Path:
     text = str(raw)
     if "\x00" in text:
         raise ValueError("Null byte forbidden in path")
-    if raw.is_symlink():
-        raise ValueError(f"Symlink forbidden: {raw}")
-    resolved = os.path.realpath(os.path.abspath(text))
+    abs_raw = Path(os.path.abspath(text))
+    if any(is_reparse_or_symlink(item) for item in (abs_raw, *abs_raw.parents)):
+        raise ValueError(f"Symlink/reparse point forbidden: {raw}")
+    resolved = os.path.realpath(str(abs_raw))
     if not resolved.lower().endswith(expected_suffix):
         raise ValueError(f"Unexpected extension for {resolved}; expected {expected_suffix}")
     allowed_roots = (
@@ -41,9 +49,14 @@ def _safe_cli_path(raw: Path, *, expected_suffix: str) -> Path:
         os.path.realpath(str(Path.cwd())),
         os.path.realpath(tempfile.gettempdir()),
     )
+    resolved_nc = os.path.normcase(resolved)
     for base in allowed_roots:
-        if resolved == base or resolved.startswith(base + os.sep):
-            return Path(resolved)
+        base_nc = os.path.normcase(base)
+        try:
+            if os.path.commonpath([base_nc, resolved_nc]) == base_nc:
+                return Path(resolved)
+        except ValueError:
+            continue
     raise ValueError(f"Path outside allowed workspace/temp roots: {resolved}")
 
 
@@ -67,6 +80,7 @@ def build_manifest_payload(
     published_at: str | None = None,
     thumbprints: list[str] | None = None,
     require_authenticode: bool = True,
+    expires_days: int = DEFAULT_MANIFEST_LIFETIME_DAYS,
 ) -> tuple[UpdateManifest, bytes]:
     """Construct and validate canonical UpdateManifest bytes from built artifacts."""
     if not installer_path.is_file():
@@ -76,13 +90,20 @@ def build_manifest_payload(
 
     inst_sha, inst_size = _sha256_and_size(installer_path)
     port_sha, port_size = _sha256_and_size(portable_path)
-    pub_iso = published_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    published_dt = datetime.now(timezone.utc) if published_at is None else datetime.fromisoformat(published_at.replace("Z", "+00:00"))
+    if published_dt.tzinfo is None or not 1 <= expires_days <= MAX_MANIFEST_LIFETIME_DAYS:
+        raise ValueError(
+            f"Manifest expiry must be 1-{MAX_MANIFEST_LIFETIME_DAYS} days and timestamps must be timezone-aware"
+        )
+    pub_iso = published_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    expires_iso = (published_dt.astimezone(timezone.utc) + timedelta(days=expires_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "version": version,
         "channel": CHANNEL_STABLE,
         "published_at": pub_iso,
+        "expires_at": expires_iso,
         "min_supported_version": min_supported_version,
         "changelog": changelog or f"MCP App {version}",
         "installer": {
@@ -111,8 +132,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--min-supported", default="1.0.0")
     parser.add_argument("--changelog", default="")
-    parser.add_argument("--key-id", default=os.environ.get("MCPAPP_UPDATER_KEY_ID", ""))
-    parser.add_argument("--privkey-env", default="MCPAPP_UPDATER_ED25519_PRIV_B64")
+    parser.add_argument("--expires-days", type=int, default=DEFAULT_MANIFEST_LIFETIME_DAYS, choices=range(1, MAX_MANIFEST_LIFETIME_DAYS + 1))
+    parser.add_argument("--key-id", default="")
     parser.add_argument("--thumbprint", action="append", default=[])
     parser.add_argument("--require-production-signature", action="store_true")
     parser.add_argument("--app-exe", type=Path)
@@ -131,15 +152,19 @@ def main(argv: list[str] | None = None) -> int:
         min_supported_version=parse_semver(args.min_supported).raw,
         changelog=args.changelog,
         thumbprints=args.thumbprint,
-        require_authenticode=policy.require_authenticode_for_installer if args.require_production_signature else True,
+        require_authenticode=policy.require_authenticode_for_installer,
+        expires_days=args.expires_days,
     )
-    priv_b64 = os.environ.get(args.privkey_env, "").strip()
+    sig_b64 = ""
     if args.signing_key_file is not None:
-        if priv_b64 or not args.require_production_signature or not args.key_id:
+        if not args.require_production_signature or not args.key_id:
             raise ValueError("Use an encrypted key file exclusively with production verification and a pinned key ID")
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             raise ValueError("Local signing requires an interactive terminal")
-        key_path = args.signing_key_file.resolve(strict=True)
+        raw_key_path = args.signing_key_file.absolute()
+        if any(is_reparse_or_symlink(item) for item in (raw_key_path, *raw_key_path.parents)):
+            raise ValueError("Signing key path must not contain symlinks or reparse points")
+        key_path = raw_key_path.resolve(strict=True)
         if key_path == ROOT or ROOT in key_path.parents:
             raise ValueError("Private keys must remain outside the repository")
         pem = key_path.read_bytes()
@@ -149,18 +174,18 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(key, Ed25519PrivateKey):
             raise ValueError("Ed25519 private key required")
         sig_b64 = base64.b64encode(key.sign(raw)).decode("ascii")
-    else:
-        if bool(priv_b64) != bool(args.key_id):
-            raise ValueError("Both signing key and key ID must be configured")
-        sig_b64 = ""
-        if priv_b64:
-            priv_raw = base64.b64decode(priv_b64, validate=True)
-            sig_b64 = sign_manifest_bytes(raw, priv_raw)
+    if args.require_production_signature and args.signing_key_file is None:
+        raise ValueError("Production releases require owner-local encrypted-key signing")
     if args.require_production_signature:
         if not sig_b64 or not policy.trust_roots or args.app_exe is None:
             raise ValueError("Production release requires provisioned trust roots, signing key and app executable")
         manifest = verify_release_manifest_signature(
             manifest_bytes=raw, key_id=args.key_id, signature_b64=sig_b64, policy=policy,
+        )
+        manifest = verify_manifest_and_signature(
+            manifest_bytes=raw, key_id=args.key_id, signature_b64=sig_b64,
+            current_version=manifest.min_supported_version,
+            highest_seen_version=manifest.min_supported_version, policy=policy,
         )
         app_exe = _safe_cli_path(args.app_exe, expected_suffix=".exe")
         if policy.require_authenticode_for_installer:

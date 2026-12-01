@@ -1,4 +1,4 @@
-"""Stage B: real Ed25519/hash checks, simulated Authenticode (no production keys)."""
+﻿"""Stage B: real Ed25519/hash checks, simulated Authenticode (no production keys)."""
 from __future__ import annotations
 
 import base64
@@ -14,10 +14,20 @@ from unittest.mock import patch
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from app.updater.detector import verify_cached_rollback_bundle
-from app.updater.models import TrustRootKey, UpdateBlockReason, UpdateError
-from app.updater.rollback import prepare_installed_rollback, prepare_portable_rollback, verify_portable_source
-from app.updater.trust import AuthenticodeResult, TrustPolicy, sign_manifest_bytes
+from app.updater.detector import detect_install_environment, verify_cached_rollback_bundle
+from app.updater.models import (
+    DEFAULT_MANIFEST_LIFETIME_DAYS, MAX_MANIFEST_LIFETIME_DAYS,
+    TrustRootKey, UpdateBlockReason, UpdateError, UpdateState, UpdateTransaction, UpdaterPersistentState,
+)
+from app.updater.rollback import (
+    prepare_installed_rollback, prepare_portable_rollback, verify_portable_source,
+    verify_cached_portable_rollback, verify_installed_runtime_files, verify_portable_runtime_subset,
+)
+from app.updater.helper import recover_interrupted_update_on_boot, _recover_installed_tx
+from app.updater.trust import (
+    AuthenticodeResult, TrustPolicy, sign_manifest_bytes, verify_manifest_and_signature,
+    verify_release_manifest_signature,
+)
 from tools.release_manifest import build_manifest_payload, main as release_manifest_main
 from tools.updater_keygen import create_keypair
 
@@ -56,8 +66,17 @@ class SignedRollbackPreparationTests(unittest.TestCase):
         self.cache = self.root / "rollback"
         self.base = "https://github.com/SolasFor/MCP-app/releases/download/v1.2.2/"
         self.tag = "v1.2.2"
-        self.assets = ["update-manifest.json", "update-manifest.json.sig", self.setup.name]
+        self.assets = ["update-manifest.json", "update-manifest.json.sig", self.setup.name, self.portable.name]
         self.calls: list[str] = []
+
+    def encrypted_key_file(self, name: str = "fixture-signing.pem") -> tuple[Path, bytes]:
+        password = b"fixture-passphrase-not-production"
+        path = self.root / name
+        path.write_bytes(self.key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+            serialization.BestAvailableEncryption(password),
+        ))
+        return path, password
 
     def fetch(self, url: str) -> bytes:
         self.calls.append(url)
@@ -83,9 +102,16 @@ class SignedRollbackPreparationTests(unittest.TestCase):
             prepare_installed_rollback(
                 self.cache, current_version="1.2.2", policy=self.policy,
                 cancel_event=event, fetch_bytes=self.fetch,
-                open_url=lambda *_a, **_kw: io.BytesIO(self.setup.read_bytes() if body is None else body),
+                open_url=lambda req, **_kw: io.BytesIO(
+                    self.portable.read_bytes() if self.portable.name in (
+                        req.full_url if hasattr(req, "full_url") else str(req)
+                    ) else self.setup.read_bytes() if body is None else body
+                ),
             )
             self.assertIsNotNone(verify_cached_rollback_bundle(
+                self.cache, expected_version="1.2.2", policy=self.policy,
+            ))
+            self.assertIsNotNone(verify_cached_portable_rollback(
                 self.cache, expected_version="1.2.2", policy=self.policy,
             ))
 
@@ -128,9 +154,11 @@ class SignedRollbackPreparationTests(unittest.TestCase):
             "--output", str(output), "--app-exe", str(self.exe), "--thumbprint", self.thumbprint,
             "--require-production-signature",
         ]
-        env = {"MCPAPP_UPDATER_KEY_ID": "fixture",
-               "MCPAPP_UPDATER_ED25519_PRIV_B64": base64.b64encode(self.key_bytes).decode("ascii")}
-        with patch.dict("os.environ", env):
+        key_file, password = self.encrypted_key_file()
+        args += ["--key-id", "fixture", "--signing-key-file", str(key_file)]
+        with patch("tools.release_manifest.sys.stdin.isatty", return_value=True), patch(
+            "tools.release_manifest.sys.stdout.isatty", return_value=True,
+        ), patch("tools.release_manifest.getpass.getpass", return_value=password.decode("ascii")):
             with patch("tools.release_manifest.TrustPolicy.production_default", return_value=TrustPolicy()):
                 with self.assertRaises(ValueError):
                     release_manifest_main(args)
@@ -164,9 +192,11 @@ class SignedRollbackPreparationTests(unittest.TestCase):
             "--version", "1.2.2", "--installer", str(self.setup), "--portable", str(self.portable),
             "--output", str(output), "--app-exe", str(self.exe), "--require-production-signature",
         ]
-        env = {"MCPAPP_UPDATER_KEY_ID": "fixture",
-               "MCPAPP_UPDATER_ED25519_PRIV_B64": base64.b64encode(self.key_bytes).decode("ascii")}
-        with patch.dict("os.environ", env), patch(
+        key_file, password = self.encrypted_key_file("ed-only-signing.pem")
+        args += ["--key-id", "fixture", "--signing-key-file", str(key_file)]
+        with patch("tools.release_manifest.sys.stdin.isatty", return_value=True), patch(
+            "tools.release_manifest.sys.stdout.isatty", return_value=True,
+        ), patch("tools.release_manifest.getpass.getpass", return_value=password.decode("ascii")), patch(
             "tools.release_manifest.TrustPolicy.production_default", return_value=self.policy,
         ), patch("tools.release_manifest.verify_windows_authenticode") as authenticode:
             self.assertEqual(release_manifest_main(args), 0)
@@ -174,6 +204,239 @@ class SignedRollbackPreparationTests(unittest.TestCase):
         manifest = json.loads(output.read_bytes())
         self.assertFalse(manifest["installer"]["authenticode_required"])
         self.assertEqual(manifest["publisher_thumbprints"], [])
+
+    def test_installed_rollback_cache_also_authenticates_out_of_tree_runtime(self) -> None:
+        self.policy = TrustPolicy(
+            trust_roots=self.policy.trust_roots,
+            require_authenticode_for_installer=False,
+            require_manifest_expiry=True,
+        )
+        self.raw = build_manifest_payload(
+            version="1.2.2", installer_path=self.setup, portable_path=self.portable,
+            require_authenticode=False,
+        )[1]
+        self.sig = json.dumps({
+            "key_id": "fixture", "signature_b64": sign_manifest_bytes(self.raw, self.key_bytes),
+        }).encode()
+        self.prepare()
+        runtime = self.root / "runtime"
+        runtime.mkdir()
+        (runtime / "MCPApp.exe").write_bytes(self.exe.read_bytes())
+        verify_portable_runtime_subset(
+            self.cache, runtime, expected_version="1.2.2", policy=self.policy,
+        )
+        (runtime / "MCPApp.exe").write_bytes(b"TAMPERED")
+        with self.assertRaises(UpdateError):
+            verify_portable_runtime_subset(
+                self.cache, runtime, expected_version="1.2.2", policy=self.policy,
+            )
+
+    def test_installed_recovery_can_recreate_a_missing_install_directory(self) -> None:
+        self.policy = TrustPolicy(
+            trust_roots=self.policy.trust_roots,
+            require_authenticode_for_installer=False,
+            require_manifest_expiry=True,
+        )
+        self.raw = build_manifest_payload(
+            version="1.2.2", installer_path=self.setup, portable_path=self.portable,
+            require_authenticode=False,
+        )[1]
+        self.sig = json.dumps({
+            "key_id": "fixture", "signature_b64": sign_manifest_bytes(self.raw, self.key_bytes),
+        }).encode()
+        updates = self.root / "updates"
+        self.cache = updates / "rollback"
+        self.prepare()
+        install_dir = self.root / "InstalledApp"
+        tx = UpdateTransaction(
+            tx_id="tx-installed-recovery", state=UpdateState.ROLLING_BACK, install_type="installed",
+            source_version="1.2.2", target_version="1.2.3", install_dir=str(install_dir),
+        )
+        state_path = updates / "state.json"
+        UpdaterPersistentState(active_transaction=tx).save(state_path)
+
+        def install(_cmd: list[str], _env: dict[str, str]) -> int:
+            install_dir.mkdir()
+            (install_dir / "MCPApp.exe").write_bytes(self.exe.read_bytes())
+            (install_dir / "_internal").mkdir()
+            (install_dir / "unins000.exe").write_bytes(b"uninstaller")
+            return 0
+
+        with patch("app.updater.helper._default_run_installer", side_effect=install):
+            result = _recover_installed_tx(
+                tx, install_dir, updates, state_path, self.policy,
+                lambda directory, _data: (directory / "MCPApp.exe").read_bytes() == self.exe.read_bytes(),
+            )
+        self.assertEqual(result.state, UpdateState.ROLLED_BACK)
+        self.assertEqual((install_dir / "MCPApp.exe").read_bytes(), self.exe.read_bytes())
+
+    def test_schema_v2_expiry_and_key_rotation_policy(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime.now(timezone.utc)
+        key_id = "fixture"
+        public = self.key.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw,
+        )
+        public_b64 = base64.b64encode(public).decode("ascii")
+        policy = TrustPolicy(
+            trust_roots=(TrustRootKey(
+                key_id, public_b64,
+                not_before=(now - timedelta(days=40)).isoformat(),
+                not_after=(now + timedelta(days=30)).isoformat(),
+            ),),
+            require_authenticode_for_installer=False,
+            require_manifest_expiry=True,
+        )
+        _, valid_raw = build_manifest_payload(
+            version="1.2.2", installer_path=self.setup, portable_path=self.portable,
+            require_authenticode=False, expires_days=7,
+        )
+        signature = sign_manifest_bytes(valid_raw, self.key_bytes)
+        manifest = verify_manifest_and_signature(
+            manifest_bytes=valid_raw, key_id=key_id, signature_b64=signature,
+            current_version="1.2.1", highest_seen_version="1.2.1", policy=policy,
+        )
+        self.assertEqual(manifest.schema_version, 2)
+
+        expired_raw = build_manifest_payload(
+            version="1.2.2", installer_path=self.setup, portable_path=self.portable,
+            published_at=(now - timedelta(days=20)).isoformat(),
+            require_authenticode=False, expires_days=14,
+        )[1]
+        expired_sig = sign_manifest_bytes(expired_raw, self.key_bytes)
+        with self.assertRaises(UpdateError) as exp_err:
+            verify_manifest_and_signature(
+                manifest_bytes=expired_raw, key_id=key_id, signature_b64=expired_sig,
+                current_version="1.2.1", highest_seen_version="1.2.1", policy=policy,
+            )
+        self.assertEqual(exp_err.exception.code, UpdateBlockReason.MANIFEST_EXPIRED)
+        # 90-day default and 180-day maximum accepted; >180-day rejected.
+        default_manifest, default_raw = build_manifest_payload(
+            version="1.2.2", installer_path=self.setup, portable_path=self.portable,
+            require_authenticode=False,
+        )
+        self.assertEqual(DEFAULT_MANIFEST_LIFETIME_DAYS, 90)
+        self.assertEqual(MAX_MANIFEST_LIFETIME_DAYS, 180)
+        max_raw = build_manifest_payload(
+            version="1.2.2", installer_path=self.setup, portable_path=self.portable,
+            require_authenticode=False, expires_days=MAX_MANIFEST_LIFETIME_DAYS,
+        )[1]
+        self.assertEqual(
+            verify_manifest_and_signature(
+                manifest_bytes=max_raw, key_id=key_id,
+                signature_b64=sign_manifest_bytes(max_raw, self.key_bytes),
+                current_version="1.2.1", highest_seen_version="1.2.1", policy=policy,
+            ).version,
+            "1.2.2",
+        )
+        with self.assertRaises(ValueError):
+            build_manifest_payload(
+                version="1.2.2", installer_path=self.setup, portable_path=self.portable,
+                require_authenticode=False, expires_days=MAX_MANIFEST_LIFETIME_DAYS + 1,
+            )
+        # Expired manifests remain cryptographically verifiable for exact-source rollback.
+        rollback_manifest = verify_release_manifest_signature(
+            manifest_bytes=expired_raw, key_id=key_id, signature_b64=expired_sig, policy=policy,
+        )
+        self.assertEqual(rollback_manifest.version, "1.2.2")
+
+        revoked = TrustPolicy(
+            trust_roots=policy.trust_roots, revoked_key_ids=frozenset({key_id}),
+            require_authenticode_for_installer=False, require_manifest_expiry=True,
+        )
+        with self.assertRaises(UpdateError):
+            verify_release_manifest_signature(
+                manifest_bytes=valid_raw, key_id=key_id, signature_b64=signature, policy=revoked,
+            )
+        expired_key = TrustPolicy(
+            trust_roots=(TrustRootKey(
+                key_id, public_b64,
+                not_before=(now - timedelta(days=30)).isoformat(),
+                not_after=(now - timedelta(days=1)).isoformat(),
+            ),),
+            require_authenticode_for_installer=False, require_manifest_expiry=True,
+        )
+        with self.assertRaises(UpdateError):
+            verify_manifest_and_signature(
+                manifest_bytes=valid_raw, key_id=key_id, signature_b64=signature,
+                current_version="1.2.1", highest_seen_version="1.2.1", policy=expired_key,
+            )
+
+    def test_installed_recovery_replaces_an_incomplete_install_directory(self) -> None:
+        self.policy = TrustPolicy(
+            trust_roots=self.policy.trust_roots,
+            require_authenticode_for_installer=False,
+            require_manifest_expiry=True,
+        )
+        self.raw = build_manifest_payload(
+            version="1.2.2", installer_path=self.setup, portable_path=self.portable,
+            require_authenticode=False,
+        )[1]
+        self.sig = json.dumps({
+            "key_id": "fixture", "signature_b64": sign_manifest_bytes(self.raw, self.key_bytes),
+        }).encode()
+        updates = self.root / "updates"
+        self.cache = updates / "rollback"
+        self.prepare()
+        install_dir = self.root / "PartialInstall"
+        install_dir.mkdir()
+        (install_dir / "MCPApp.exe").write_bytes(b"PARTIAL")
+        tx = UpdateTransaction(
+            tx_id="tx-installed-partial", state=UpdateState.ROLLING_BACK, install_type="installed",
+            source_version="1.2.2", target_version="1.2.3", install_dir=str(install_dir),
+        )
+        state_path = updates / "state.json"
+        UpdaterPersistentState(active_transaction=tx).save(state_path)
+
+        def install(_cmd: list[str], _env: dict[str, str]) -> int:
+            (install_dir / "MCPApp.exe").write_bytes(self.exe.read_bytes())
+            (install_dir / "_internal").mkdir(exist_ok=True)
+            (install_dir / "unins000.exe").write_bytes(b"uninstaller")
+            return 0
+
+        with patch("app.updater.helper._default_run_installer", side_effect=install):
+            result = _recover_installed_tx(
+                tx, install_dir, updates, state_path, self.policy,
+                lambda directory, _data: (directory / "MCPApp.exe").read_bytes() == self.exe.read_bytes(),
+            )
+        self.assertEqual(result.state, UpdateState.ROLLED_BACK)
+        self.assertEqual((install_dir / "MCPApp.exe").read_bytes(), self.exe.read_bytes())
+
+    def test_key_rotation_accepts_overlapping_new_root_without_replacing_old_root(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime.now(timezone.utc)
+        next_key = Ed25519PrivateKey.generate()
+        next_public = next_key.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw,
+        )
+        next_id = "fixture-next"
+        policy = TrustPolicy(
+            trust_roots=(
+                self.policy.trust_roots[0],
+                TrustRootKey(
+                    next_id, base64.b64encode(next_public).decode("ascii"),
+                    not_before=(now - timedelta(days=1)).isoformat(),
+                    not_after=(now + timedelta(days=365)).isoformat(),
+                ),
+            ),
+            require_authenticode_for_installer=False,
+            require_manifest_expiry=True,
+        )
+        _, raw = build_manifest_payload(
+            version="1.2.2", installer_path=self.setup, portable_path=self.portable,
+            require_authenticode=False,
+        )
+        signature = sign_manifest_bytes(raw, next_key.private_bytes(
+            serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption(),
+        ))
+        verified = verify_manifest_and_signature(
+            manifest_bytes=raw, key_id=next_id, signature_b64=signature,
+            current_version="1.2.1", highest_seen_version="1.2.1", policy=policy,
+        )
+        self.assertEqual(verified.version, "1.2.2")
+        self.assertEqual(len(policy.trust_roots), 2)
 
     def test_owner_keygen_encrypted_and_local_signing(self) -> None:
         # All private material here is ephemeral test data and must never become a production root.
@@ -190,6 +453,7 @@ class SignedRollbackPreparationTests(unittest.TestCase):
         policy = TrustPolicy(
             trust_roots=(TrustRootKey(public["key_id"], public["public_key_b64"]),),
             require_authenticode_for_installer=False,
+            require_manifest_expiry=True,
         )
         output = self.root / "offline-manifest.json"
         args = [
@@ -197,14 +461,16 @@ class SignedRollbackPreparationTests(unittest.TestCase):
             "--output", str(output), "--app-exe", str(self.exe), "--require-production-signature",
             "--key-id", public["key_id"], "--signing-key-file", str(private),
         ]
-        with patch.dict("os.environ", {"MCPAPP_UPDATER_ED25519_PRIV_B64": ""}), patch(
+        with patch(
             "tools.release_manifest.TrustPolicy.production_default", return_value=policy,
         ), patch("tools.release_manifest.sys.stdin.isatty", return_value=True), patch(
             "tools.release_manifest.sys.stdout.isatty", return_value=True,
         ), patch("tools.release_manifest.getpass.getpass", return_value=password.decode("ascii")):
             self.assertEqual(release_manifest_main(args), 0)
             self.assertTrue(output.with_name("offline-manifest.json.sig").is_file())
-
+        manifest = json.loads(output.read_bytes())
+        self.assertEqual(manifest["schema_version"], 2)
+        self.assertTrue(manifest["expires_at"])
 
     def test_portable_rollback_requires_exact_signed_source_before_execution(self) -> None:
         policy = TrustPolicy(
@@ -235,6 +501,64 @@ class SignedRollbackPreparationTests(unittest.TestCase):
         with self.assertRaises(UpdateError):
             verify_portable_source(cache, source, expected_version="1.2.2", policy=policy)
 
+    def test_boot_recovery_after_power_loss_with_missing_install_and_expired_transaction_manifest(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        policy = TrustPolicy(
+            trust_roots=self.policy.trust_roots,
+            require_authenticode_for_installer=False,
+            require_signed_portable_source=True,
+            require_manifest_expiry=True,
+        )
+        self.assets.append(self.portable.name)
+        updates = self.root / "updates"
+        source_cache = updates / "rollback" / "portable"
+        backup_dir = self.root / ".MCPApp-old-tx-power"
+        install_dir = self.root / "MCPApp"
+        backup_dir.mkdir()
+        (backup_dir / "MCPApp.exe").write_bytes(self.exe.read_bytes())
+        (backup_dir / "_internal").mkdir()
+        prepare_portable_rollback(
+            source_cache, backup_dir, current_version="1.2.2", policy=policy,
+            cancel_event=threading.Event(), fetch_bytes=self.fetch,
+            open_url=lambda *_a, **_kw: io.BytesIO(self.portable.read_bytes()),
+        )
+
+        target_setup = self.root / "MCPApp-Setup-1.2.3.exe"
+        target_portable = self.root / "MCPApp-1.2.3-portable.zip"
+        target_setup.write_bytes(b"SETUP-1.2.3")
+        with zipfile.ZipFile(target_portable, "w") as archive:
+            archive.write(self.exe, "MCPApp/MCPApp.exe")
+        target_raw = build_manifest_payload(
+            version="1.2.3", installer_path=target_setup, portable_path=target_portable,
+            published_at=(datetime.now(timezone.utc) - timedelta(days=20)).isoformat(),
+            require_authenticode=False, expires_days=14,
+        )[1]
+        manifest_dir = updates / "manifests" / "1.2.3"
+        manifest_dir.mkdir(parents=True)
+        (manifest_dir / "update-manifest.json").write_bytes(target_raw)
+        (manifest_dir / "update-manifest.json.sig").write_text(json.dumps({
+            "key_id": "fixture", "signature_b64": sign_manifest_bytes(target_raw, self.key_bytes),
+        }), encoding="utf-8")
+
+        tx = UpdateTransaction(
+            tx_id="tx-power", state=UpdateState.ROLLING_BACK, install_type="portable",
+            source_version="1.2.2", target_version="1.2.3",
+            install_dir=str(install_dir), backup_dir=str(backup_dir),
+        )
+        state_path = updates / "state.json"
+        UpdaterPersistentState(highest_seen_version="1.2.2", active_transaction=tx).save(state_path)
+        result = recover_interrupted_update_on_boot(
+            state_path, updates, install_dir=install_dir, policy=policy,
+            verify_callback=lambda d, _dd: (d / "MCPApp.exe").read_bytes() == self.exe.read_bytes(),
+        )
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertEqual(result.state, UpdateState.ROLLED_BACK)
+        self.assertTrue(install_dir.is_dir())
+        self.assertEqual((install_dir / "MCPApp.exe").read_bytes(), self.exe.read_bytes())
+        self.assertFalse(backup_dir.exists())
+
     def test_portable_source_signature_cannot_be_omitted(self) -> None:
         source = self.root / "source"
         source.mkdir()
@@ -250,3 +574,94 @@ class SignedRollbackPreparationTests(unittest.TestCase):
                 open_url=lambda *_a, **_kw: io.BytesIO(self.portable.read_bytes()),
             )
         self.assertEqual(missing.exception.code, UpdateBlockReason.SIGNATURE_INVALID)
+
+    def test_real_build_portable_layout_with_notices_passes_and_rejects_foreign_files(self) -> None:
+        real_zip = self.root / "MCPApp-1.2.2-portable.zip"
+        with zipfile.ZipFile(real_zip, "w") as zf:
+            zf.writestr("MCPApp/MCPApp.exe", self.exe.read_bytes())
+            zf.writestr("MCPApp/_internal/core.pyd", b"CORE")
+            zf.writestr("MCPApp/LICENSE", b"GPL-3.0")
+            zf.writestr("MCPApp/licenses-and-source/NOTICE-INVENTORY.json", b"{}")
+        self.portable.write_bytes(real_zip.read_bytes())
+        self.policy = TrustPolicy(
+            trust_roots=self.policy.trust_roots,
+            require_authenticode_for_installer=False,
+            require_signed_portable_source=True,
+            require_manifest_expiry=True,
+        )
+        policy = self.policy
+        self.raw = build_manifest_payload(
+            version="1.2.2", installer_path=self.setup, portable_path=self.portable,
+            require_authenticode=False,
+        )[1]
+        self.sig = json.dumps({
+            "key_id": "fixture", "signature_b64": sign_manifest_bytes(self.raw, self.key_bytes),
+        }).encode()
+        self.prepare()
+
+        portable_dir = self.root / "RealPortable"
+        portable_dir.mkdir()
+        (portable_dir / "MCPApp.exe").write_bytes(self.exe.read_bytes())
+        (portable_dir / "_internal").mkdir()
+        (portable_dir / "_internal" / "core.pyd").write_bytes(b"CORE")
+        (portable_dir / "LICENSE").write_bytes(b"GPL-3.0")
+        (portable_dir / "licenses-and-source").mkdir()
+        (portable_dir / "licenses-and-source" / "NOTICE-INVENTORY.json").write_bytes(b"{}")
+
+        env = detect_install_environment(frozen=True, app_dir=portable_dir, current_version="1.2.2", policy=policy)
+        self.assertEqual(env.install_type, "portable")
+        self.assertEqual(env.block_reasons, ())
+
+        runtime = self.root / "runtime-subset"
+        runtime.mkdir()
+        (runtime / "MCPApp.exe").write_bytes(self.exe.read_bytes())
+        (runtime / "_internal").mkdir()
+        (runtime / "_internal" / "core.pyd").write_bytes(b"CORE")
+        verify_portable_runtime_subset(self.cache, runtime, expected_version="1.2.2", policy=policy)
+
+        # Installed runtime check passes intact tree and rejects tampered exe or extra _internal DLL before launch.
+        installed_dir = self.root / "RealInstalled"
+        installed_dir.mkdir()
+        (installed_dir / "MCPApp.exe").write_bytes(self.exe.read_bytes())
+        (installed_dir / "unins000.exe").write_bytes(b"UNINS")
+        (installed_dir / "_internal").mkdir()
+        (installed_dir / "_internal" / "core.pyd").write_bytes(b"CORE")
+        verify_installed_runtime_files(self.cache, installed_dir, expected_version="1.2.2", policy=policy)
+
+        (installed_dir / "_internal" / "evil.dll").write_bytes(b"EVIL")
+        with self.assertRaises(UpdateError) as extra_err:
+            verify_installed_runtime_files(self.cache, installed_dir, expected_version="1.2.2", policy=policy)
+        self.assertEqual(extra_err.exception.code, UpdateBlockReason.HASH_MISMATCH)
+        (installed_dir / "_internal" / "evil.dll").unlink()
+
+        (installed_dir / "MCPApp.exe").write_bytes(b"TAMPERED")
+        with self.assertRaises(UpdateError) as tampered_err:
+            verify_installed_runtime_files(self.cache, installed_dir, expected_version="1.2.2", policy=policy)
+        self.assertEqual(tampered_err.exception.code, UpdateBlockReason.HASH_MISMATCH)
+
+        # Unexpected root binary inside archive itself must be rejected.
+        bad_zip = self.root / "bad-root.zip"
+        with zipfile.ZipFile(bad_zip, "w") as zf:
+            zf.writestr("MCPApp/MCPApp.exe", self.exe.read_bytes())
+            zf.writestr("MCPApp/unexpected.dll", b"BAD")
+        self.portable.write_bytes(bad_zip.read_bytes())
+        self.raw = build_manifest_payload(
+            version="1.2.2", installer_path=self.setup, portable_path=self.portable,
+            require_authenticode=False,
+        )[1]
+        self.sig = json.dumps({
+            "key_id": "fixture", "signature_b64": sign_manifest_bytes(self.raw, self.key_bytes),
+        }).encode()
+        bad_cache = self.root / "bad-cache"
+        with patch("app.updater.detector._rollback_policy_ready", return_value=True):
+            prepare_installed_rollback(
+                bad_cache, current_version="1.2.2", policy=policy,
+                cancel_event=threading.Event(), fetch_bytes=self.fetch,
+                open_url=lambda req, **_kw: io.BytesIO(
+                    self.portable.read_bytes() if self.portable.name in (
+                        req.full_url if hasattr(req, "full_url") else str(req)
+                    ) else self.setup.read_bytes()
+                ),
+            )
+        with self.assertRaises(UpdateError):
+            verify_portable_runtime_subset(bad_cache, runtime, expected_version="1.2.2", policy=policy)

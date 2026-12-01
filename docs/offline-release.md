@@ -37,3 +37,48 @@ Confirm with `REFRESH` + encrypted PEM passphrase, then dispatch **Publish offli
 - GitHub `release` environment prerequisite: `SolasFor/MCP-app` is a public repository (GitHub Free supports Environments with required reviewers and branch protection), and currently has **0 configured environments**. Owner must create the `release` environment with required reviewer protection in GitHub Settings before running `publish=true`.
 - Remaining release gates before `v1.2.2` publication: CI run on pushed branch, real `Setup.exe` Inno Setup build in Windows CI, live `publish=false` dry-run and real two-consecutive-build Installed/Portable acceptance tests.
 - Do not generate a replacement production key, access the encrypted PEM remotely, enable unsigned updates, or start N08.
+
+### Refresh failure recovery
+
+The protected refresh job verifies the signed approval against the current published
+release, downloads and hashes all previous mutable metadata, and stores
+\`refresh-metadata-backup\` as a durable Actions artifact **before** replacing any
+remote file. Only the four named metadata assets may be replaced. Installer,
+Portable, SBOM and other immutable asset IDs, SHA-256 digests and sizes must stay
+unchanged. On upload or post-upload verification failure the job reconciles the
+old metadata bytes (including removing a newly added refresh receipt), retries
+restoration up to three times and still reports a failed refresh.
+
+GitHub release assets do not support a multi-file atomic transaction. During a
+replacement or persistent outage clients may temporarily see missing or mismatched
+metadata; strict signature checking rejects it. The durable backup is retained
+for 30 days. If the runner is killed or automatic recovery fails, the owner
+must download the \`refresh-metadata-backup\` artifact from the failed refresh run
+into a new subdirectory of the local temporary directory, confirm no refresh is
+running, and restore interactively from a reviewed checkout:
+
+\`\`\`powershell
+.\.venv\Scripts\python.exe tools\refresh_release_assets.py restore --tag vX.Y.Z --backup "$env:TEMP\mcpapp-refresh-backup"
+\`\`\`
+
+This verifies the original signed manifest, tag/commit, immutable asset identities
+and backup digests before changing metadata. It requires the authenticated owner
+and explicit RESTORE confirmation. Never restore an unrelated or untrusted backup.
+No real published release is modified during the fault-injection tests.
+
+### Isolated signed updater acceptance
+
+\`Signed updater acceptance (isolated Windows)\` builds two consecutive versions
+from a detached temporary worktree on a disposable GitHub-hosted Windows runner.
+Only the test copy has a generated test trust root; never ship its binaries.
+The workflow exercises actual frozen helper processes and Inno Setup, version/
+selftest/headless health, user settings and OAuth preservation, tampered target
+rejection, process termination at VERIFYING_NEW, and simulated interrupted
+journal checkpoints including a missing Portable installation. Only the report
+is uploaded; there is no publish job. These tests are not a physical power-loss
+test or native Windows 10/11 desktop certification.
+
+The acceptance and compliance records must reflect measured results, not merely
+the existence of the test workflow. After release-related source changes, a new
+successful main Build and new owner-local signature are mandatory. Old approvals
+remain valid only for their original candidate and are never reused for a new commit.

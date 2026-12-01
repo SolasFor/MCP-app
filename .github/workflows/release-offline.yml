@@ -246,83 +246,31 @@ jobs:
             test "$?" -eq 2
           fi
           gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$rid" -F draft=false
-      - name: Refresh only signed manifest assets on existing release
+      - name: Snapshot old signed manifest metadata before replacement
         if: inputs.mode == 'refresh_manifest'
         env:
+          TMPDIR: ${{ runner.temp }}
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         shell: bash
         run: |
           set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > "$RUNNER_TEMP/release-before.json"
-          rid=$(python -c 'import json,os; from pathlib import Path; r=json.loads((Path(os.environ["RUNNER_TEMP"])/"release-before.json").read_bytes()); assert r["draft"] is False and r["prerelease"] is False and r["tag_name"]==os.environ["RELEASE_TAG"]; print(r["id"])')
-          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$rid/assets?per_page=100" > "$RUNNER_TEMP/assets-before.json"
-          python - <<'PY'
-          import json, os, subprocess
-          from pathlib import Path
-          root = Path(os.environ["RUNNER_TEMP"])
-          before = json.loads((root / "assets-before.json").read_bytes())
-          replaceable = {"update-manifest.json", "update-manifest.json.sig", "release-manifest-refresh.json", "SHA256SUMS.txt"}
-          immutable = {
-              a["name"]: (a["id"], a.get("digest"), a["size"])
-              for a in before
-              if a["name"] not in replaceable
-          }
-          (root / "immutable-before.json").write_text(json.dumps(immutable, sort_keys=True), encoding="utf-8")
-          for a in before:
-              if a["name"] in replaceable:
-                  subprocess.run(
-                      ["gh", "api", "-X", "DELETE", f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/assets/{a['id']}"],
-                      check=True,
-                  )
-          PY
-          python - <<'PY'
-          import json, os, urllib.parse, urllib.request
-          from pathlib import Path
-          root = Path(os.environ["RUNNER_TEMP"])
-          rel = json.loads((root / "release-before.json").read_bytes())
-          upload_base = rel["upload_url"].split("{", 1)[0]
-          parsed = urllib.parse.urlparse(upload_base)
-          if parsed.scheme != "https" or (parsed.hostname or "").lower() != "uploads.github.com":
-              raise SystemExit(f"Unexpected release upload URL: {upload_base}")
-          token = os.environ["GH_TOKEN"]
-          expected_names = {"update-manifest.json", "update-manifest.json.sig", "release-manifest-refresh.json", "SHA256SUMS.txt"}
-          files = sorted((root / "verified").iterdir())
-          assert {p.name for p in files} == expected_names
-          for p in files:
-              url = f"{upload_base}?name={urllib.parse.quote(p.name)}"
-              req = urllib.request.Request(
-                  url,
-                  data=p.read_bytes(),
-                  method="POST",
-                  headers={
-                      "Authorization": f"Bearer {token}",
-                      "Accept": "application/vnd.github+json",
-                      "Content-Type": "application/octet-stream",
-                  },
-              )
-              with urllib.request.urlopen(req, timeout=180) as resp:
-                  if resp.status not in (200, 201):
-                      raise SystemExit(f"Upload failed for {p.name}: HTTP {resp.status}")
-          PY
-          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$rid/assets?per_page=100" > "$RUNNER_TEMP/assets-after.json"
-          python - <<'PY'
-          import hashlib, json, os
-          from pathlib import Path
-          root = Path(os.environ["RUNNER_TEMP"])
-          immutable_before = json.loads((root / "immutable-before.json").read_text(encoding="utf-8"))
-          after = json.loads((root / "assets-after.json").read_bytes())
-          replaceable = {"update-manifest.json", "update-manifest.json.sig", "release-manifest-refresh.json", "SHA256SUMS.txt"}
-          immutable_after = {
-              a["name"]: [a["id"], a.get("digest"), a["size"]]
-              for a in after
-              if a["name"] not in replaceable
-          }
-          assert immutable_after == immutable_before, "Immutable release binaries/SBOM changed during manifest refresh"
-          expected_updated = {}
-          for p in (root / "verified").iterdir():
-              with p.open("rb") as fh:
-                  expected_updated[p.name] = ("sha256:" + hashlib.file_digest(fh, "sha256").hexdigest(), p.stat().st_size)
-          actual_updated = {a["name"]: (a.get("digest"), a["size"]) for a in after if a["name"] in replaceable}
-          assert actual_updated == expected_updated, "Uploaded refreshed manifest assets differ from verified files"
-          PY
+          python tools/refresh_release_assets.py snapshot --tag "$RELEASE_TAG" --backup "$RUNNER_TEMP/refresh-backup" --verified "$RUNNER_TEMP/verified"
+      - name: Retain durable recovery metadata before mutating the release
+        if: inputs.mode == 'refresh_manifest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: refresh-metadata-backup
+          path: ${{ runner.temp }}/refresh-backup/*
+          if-no-files-found: error
+          retention-days: 30
+      - name: Refresh signed manifest assets with rollback on failure
+        if: inputs.mode == 'refresh_manifest'
+        env:
+          TMPDIR: ${{ runner.temp }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tools/refresh_release_assets.py replace --tag "$RELEASE_TAG" --backup "$RUNNER_TEMP/refresh-backup" --verified "$RUNNER_TEMP/verified"

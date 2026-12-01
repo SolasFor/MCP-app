@@ -1332,3 +1332,9 @@ Rebuilt common Qt geometry from original reference CSS and copied all 19 origina
   - Целевые UI-тесты (`test_n06b_navigation_simplification`, `test_minimalist_ui_redesign`, `test_ui_redesign_gui`): **26 PASS**.
   - Полный `tests/unit` (`QT_QPA_PLATFORM=offscreen`): **384 run (383 PASS, 1 SKIP)** за `49.974s`.
   - Полный `tests/integration` (`QT_QPA_PLATFORM=offscreen`): **160 run (159 PASS, 1 SKIP)** за `101.416s`.
+
+### v1.2.2 final release acceptance work
+- main 7aae1cd (PR #51/#52 merged), Build 46728936196 and transport 46728936121 PASS, artifact 15531972716 inspected locally, owner approval and verify-only 46742825128 PASS; publication skipped.
+- Identified non-atomic manifest refresh deletion/upload failure risk. Added durable pre-mutation metadata backup, scoped reconciliation, automatic restore with retries, owner-interactive recovery, immutable asset verification, and fault-injection tests. No published release touched.
+- Added read-only isolated Windows acceptance workflow: two frozen test versions with disposable trust root in temporary worktree, actual Inno Setup/Portable helpers, real forced process termination, missing-install checkpoint recovery, tamper rejection and OAuth/settings checks. Only report uploaded. Real CI results pending; NOT_RUN remains accurate. No production key accessed, no production candidate artifacts signed with test root.
+- Local Ruff, mypy (94 files), 19 targeted tests and diff check PASS. New changes require independent CI and new exact main candidate signing. N08 and release publication not authorized.

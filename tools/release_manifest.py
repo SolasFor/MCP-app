@@ -35,28 +35,18 @@ from app.core.atomic_io import is_reparse_or_symlink  # noqa: E402
 
 
 def _safe_cli_path(raw: Path, *, expected_suffix: str) -> Path:
-    text = str(raw)
-    if "\x00" in text:
+    if "\x00" in str(raw):
         raise ValueError("Null byte forbidden in path")
-    abs_raw = Path(os.path.abspath(text))
-    if any(is_reparse_or_symlink(item) for item in (abs_raw, *abs_raw.parents)):
+    absolute = Path(os.path.abspath(raw))
+    if any(is_reparse_or_symlink(item) for item in (absolute, *absolute.parents)):
         raise ValueError(f"Symlink/reparse point forbidden: {raw}")
-    resolved = os.path.realpath(str(abs_raw))
-    if not resolved.lower().endswith(expected_suffix):
+    resolved = absolute.resolve()
+    roots = (ROOT.resolve(), Path(tempfile.gettempdir()).resolve())
+    if not any(resolved != root and resolved.is_relative_to(root) for root in roots):
+        raise ValueError(f"Path outside allowed workspace/temp roots: {resolved}")
+    if not resolved.name.lower().endswith(expected_suffix):
         raise ValueError(f"Unexpected extension for {resolved}; expected {expected_suffix}")
-    allowed_roots = (
-        os.path.realpath(str(ROOT)),
-        os.path.realpath(tempfile.gettempdir()),
-    )
-    resolved_nc = os.path.normcase(resolved)
-    for base in allowed_roots:
-        base_nc = os.path.normcase(base)
-        try:
-            if os.path.commonpath([base_nc, resolved_nc]) == base_nc:
-                return Path(resolved)
-        except ValueError:
-            continue
-    raise ValueError(f"Path outside allowed workspace/temp roots: {resolved}")
+    return resolved
 
 
 def _sha256_and_size(path: Path) -> tuple[str, int]:

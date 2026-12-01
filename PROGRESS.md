@@ -1299,3 +1299,9 @@ Rebuilt common Qt geometry from original reference CSS and copied all 19 origina
 - Transport run 46684371531 FAILED: Ubuntu mypy reported 10 winreg attribute errors; Windows unit tests ran 380 with four failures caused by short vs canonical Windows paths. Corrected platform guards and assertions against resolved runtime paths, preserving tamper/no-execution assertions.
 - SonarCloud PR 51 FAILED security rating C (10 reported issues). Narrowed offline CLI paths to project/temp (approval reads also allow default owner approval directory); checked detached signature path; restricted workflow permissions and wheel-only pinned dependency installation. New negative tests exercise path boundaries. No Sonar findings dismissed and no quality gate disabled. New CI/Sonar results pending.
 - Local focused regression: 56 PASS; Ruff PASS, mypy --platform linux PASS (94 source files), git diff --check PASS. Protected release environment remains main-only, owner approval required, no admin bypass. No merge, release tag, publish or N08 work.
+
+### PR #51 second CI review (2026-12-01)
+- Commit 87ffca5: Windows transport checks SUCCESS, RC Windows installer SUCCESS (run 46687972864). Ubuntu run 46687973225 passed mypy but had five unit errors from tests patching the shared sys.platform and thereby selecting msvcrt on Linux.
+- SonarCloud closed eight of ten prior vulnerabilities; two release_manifest path findings remained open. Changed canonical path containment checks to explicit resolved Path.is_relative_to with root exclusion and suffix validation; added negative path tests.
+- Isolated simulated Windows registry module platform/executable in recovery tests; native OS locking remains real. Fixed YAML plain-scalar colon in the wheel-only pip command using block scalars. No security gates removed. Actual Linux rerun and Sonar reanalysis required.
+- No release publication, merge, or N08 work.

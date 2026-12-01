@@ -74,7 +74,7 @@ class RecoveryStartupTests(unittest.TestCase):
             exe = helper_root / "MCPApp.exe"
             exe.write_bytes(b"verified-fixture")
             registry = _Registry()
-            with patch("app.updater.recovery_startup.sys.platform", "win32"), patch.dict(
+            with patch("app.updater.recovery_startup.sys", Mock(wraps=sys, platform="win32", executable=sys.executable)), patch.dict(
                 sys.modules, {"winreg": registry},
             ):
                 register_recovery_helper(exe, updates)
@@ -91,7 +91,7 @@ class RecoveryStartupTests(unittest.TestCase):
             updates = root / "updates"
             helper = root / "attacker.exe"
             helper.write_bytes(b"not a helper")
-            with patch("app.updater.recovery_startup.sys.platform", "win32"):
+            with patch("app.updater.recovery_startup.sys", Mock(wraps=sys, platform="win32", executable=sys.executable)):
                 with self.assertRaises(OSError):
                     register_recovery_helper(helper, updates)
 
@@ -116,7 +116,7 @@ class RecoveryStartupTests(unittest.TestCase):
                 sys, "frozen", True, create=True,
             ), patch.object(sys, "executable", str(helper_exe)), patch.dict(
                 sys.modules, {"winreg": registry},
-            ), patch("app.updater.recovery_startup.sys.platform", "win32"), patch(
+            ), patch("app.updater.recovery_startup.sys", Mock(wraps=sys, platform="win32", executable=sys.executable)), patch(
                 "app.updater.helper._load_strict_boot_state", return_value=(state, None),
             ), patch("app.updater.helper.verify_portable_source") as verify, patch(
                 "app.updater.helper.recover_interrupted_update_on_boot",
@@ -154,7 +154,7 @@ class RecoveryStartupTests(unittest.TestCase):
                 sys, "frozen", True, create=True,
             ), patch.object(sys, "executable", str(helper_exe)), patch.dict(
                 sys.modules, {"winreg": registry},
-            ), patch("app.updater.recovery_startup.sys.platform", "win32"), patch(
+            ), patch("app.updater.recovery_startup.sys", Mock(wraps=sys, platform="win32", executable=sys.executable)), patch(
                 "app.updater.helper._load_strict_boot_state", return_value=(state, None),
             ), patch("app.updater.helper.verify_portable_runtime_subset") as verify, patch(
                 "app.updater.helper.recover_interrupted_update_on_boot",
@@ -216,7 +216,7 @@ class RecoveryStartupTests(unittest.TestCase):
                 sys, "frozen", True, create=True,
             ), patch.object(sys, "executable", str(helper_exe)), patch.dict(
                 sys.modules, {"winreg": registry},
-            ), patch("app.updater.recovery_startup.sys.platform", "win32"), patch(
+            ), patch("app.updater.recovery_startup.sys", Mock(wraps=sys, platform="win32", executable=sys.executable)), patch(
                 "app.updater.helper.acquire_updater_lock",
                 side_effect=UpdateError("active_tasks", "locked"),
             ):
@@ -241,7 +241,7 @@ class RecoveryStartupTests(unittest.TestCase):
             registry = _Registry()
             registry.values[VALUE_NAME] = "stale-entry"
             with patch.dict(sys.modules, {"winreg": registry}), patch(
-                "app.updater.recovery_startup.sys.platform", "win32",
+                "app.updater.recovery_startup.sys", Mock(wraps=sys, platform="win32", executable=sys.executable),
             ):
                 rc = run_apply_update_cli(
                     ["--plan", str(root / "outside.json")],
@@ -295,7 +295,7 @@ class RecoveryStartupTests(unittest.TestCase):
             root = Path(tmp)
             helper = root / "MCPApp.exe"
             helper.write_bytes(b"fixture")
-            with patch("app.updater.recovery_startup.sys.platform", "linux"):
+            with patch("app.updater.recovery_startup.sys", Mock(wraps=sys, platform="linux", executable=sys.executable)):
                 with self.assertRaises(OSError):
                     register_recovery_helper(helper, root)
 
@@ -328,7 +328,7 @@ class RecoveryStartupTests(unittest.TestCase):
             registry = _Registry()
             registry.values[VALUE_NAME] = "keep-me"
             with patch.dict(sys.modules, {"winreg": registry}), patch(
-                "app.updater.recovery_startup.sys.platform", "win32",
+                "app.updater.recovery_startup.sys", Mock(wraps=sys, platform="win32", executable=sys.executable),
             ):
                 # Locked -> skip cleanup and keep Run entry.
                 with acquire_updater_lock(updates / ".updater.lock"):
@@ -385,7 +385,7 @@ class RecoveryStartupTests(unittest.TestCase):
             registry = _Registry()
             registry.values[VALUE_NAME] = "keep-me"
             with patch.dict(sys.modules, {"winreg": registry}), patch(
-                "app.updater.recovery_startup.sys.platform", "win32",
+                "app.updater.recovery_startup.sys", Mock(wraps=sys, platform="win32", executable=sys.executable),
             ):
                 with acquire_updater_lock(updates / ".updater.lock"):
                     _clear_recovery_if_no_active_tx(state_path)

@@ -37,6 +37,23 @@ from tools.updater_keygen import create_keypair
 
 
 class SignedRollbackPreparationTests(unittest.TestCase):
+
+    def test_manifest_cli_rejects_outside_root_and_wrong_suffix(self) -> None:
+        from tools.release_manifest import _safe_cli_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            allowed = root / "allowed"
+            allowed.mkdir()
+            sibling = root / "allowed-other"
+            sibling.mkdir()
+            with patch("tools.release_manifest.tempfile.gettempdir", return_value=str(allowed)):
+                output = allowed / "update-manifest.json"
+                self.assertEqual(_safe_cli_path(output, expected_suffix=".json"), output.resolve())
+                for invalid in (allowed, sibling / "update-manifest.json", allowed / ".." / "outside.json", allowed / "other.exe"):
+                    with self.assertRaises(ValueError):
+                        _safe_cli_path(invalid, expected_suffix=".json")
+
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

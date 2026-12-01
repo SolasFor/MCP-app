@@ -1,6 +1,6 @@
 # MCP App updater and offline release process
 
-This document is the current source of truth for updater trust and release signing.
+This document is the current source of truth for updater trust and release signing. Production baseline: **v1.2.2**, published 2026-12-01; final Build `46756156153`, transport checks `46756156242`, and offline publication run `46764564406` succeeded. The first migration from v1.2.1 is manual; see section 3.
 
 ## 1. Trust model
 
@@ -33,9 +33,9 @@ This document is the current source of truth for updater trust and release signi
 
 ## 3. First migration
 
-The current public release v1.2.1 does not contain the pinned Ed25519 root or schema-v2 trust. The first Ed25519 release must therefore be installed manually from the official GitHub Release. Verify that the downloaded release is the official MCP App release; Windows may show SmartScreen because the EXE/installer is not Authenticode-signed.
+Published v1.2.2 is the first release containing the pinned Ed25519 root and schema-v2 trust. Version v1.2.1 does not contain this trust chain, so the first transition from v1.2.1 to v1.2.2 **must be installed manually** from the official [GitHub Release](https://github.com/SolasFor/MCP-app/releases/tag/v1.2.2). Verify the official repository and the release `SHA256SUMS.txt`; Windows may show SmartScreen because the EXE/installer is not Authenticode-signed.
 
-After the first Ed25519 release is installed, subsequent signed updates can be installed from inside MCP App. Unsigned packages remain blocked.
+After v1.2.2 is installed, subsequent signed updates can be checked, downloaded and applied from inside MCP App after explicit user actions. There is no periodic polling or background download. Unsigned manifests and packages remain blocked.
 
 ## 4. Offline release approval
 
@@ -60,7 +60,7 @@ The offline workflow is the only supported publication path. The local helper on
 - **Revocation limitation in already-released binaries**: `PRODUCTION_REVOKED_KEY_IDS` is compiled/embedded statically inside `app/updater/trust.py` of each build; there is no online CRL/OCSP endpoint. Consequently, an already-installed binary cannot learn that its pinned key was compromised after release until the user installs a newer build with updated `PRODUCTION_REVOKED_KEY_IDS`. Mitigations: (1) the private key is encrypted PKCS8 kept offline on the owner's workstation and never stored in CI/GitHub; (2) download origins are pinned to `SolasFor/MCP-app` on official GitHub HTTPS hosts; (3) planned rotation uses overlapping dual-root bridge releases; (4) emergency key compromise blocks both new updates and rollbacks once the replacement build is installed, with manual reinstall from the official GitHub Release serving as the recovery path.
 - Fixture/test keys must never be added to production trust roots.
 
-## 6. Two-consecutive Ed25519-signed Windows builds test plan (pre-v1.2.2 acceptance)
+## 6. Two-consecutive Ed25519-signed Windows builds acceptance plan (executed for v1.2.2)
 
 To validate real Windows 10/11 Installed and Portable upgrades, rollbacks, and power-loss recovery end-to-end **without** publishing fake public releases and **without** pinning test keys in production code:
 
@@ -79,9 +79,9 @@ To validate real Windows 10/11 Installed and Portable upgrades, rollbacks, and p
    - Simulate power loss at **both** Portable rename boundaries (state `BACKING_UP`/`SWAPPING`/`ROLLING_BACK` with `install_dir` missing and `.displaced` present/absent) by invoking `helper_run/<tx_id>/runtime/MCPApp.exe --recover-update`: verify idempotent recovery across repeated interruptions, preservation of normal `MCPApp` autostart setting, and refusal to launch GUI if recovery fails/blocks.
 4. **Clean up**: delete all temporary test branches/builds/registry entries and confirm `PRODUCTION_TRUST_ROOTS` contains only `mcpapp-ed25519-c5b9470032d03c5dab38889a`.
 
-## 7. Release gates
+## 7. Release gates for future versions
 
-Before the first Ed25519 release:
+For each future release, repeat the applicable checks against the exact candidate and record evidence in versioned compliance/acceptance documents:
 - Full unit/integration/static/license/dependency checks pass.
 - GitHub Build CI passes on the exact release commit.
 - Installed and Portable update, rollback and interrupted-transaction recovery are tested on Windows 10/11.
@@ -89,4 +89,4 @@ Before the first Ed25519 release:
 - Release compliance (`docs/releases/vX.Y.Z-compliance.md`) and updater acceptance (`docs/releases/vX.Y.Z-updater-acceptance.md`) documents are `VERIFIED`.
 - The owner explicitly authorizes publication through the protected `release` environment workflow (`publish=false` dry-run first, then `publish=true`).
 
-N08 remains out of scope until separately authorized.
+N08 remains out of scope until separately authorized. v1.2.2 is already published; the gate above applies to future versions, not as a claim that the v1.2.2 publication is still pending.

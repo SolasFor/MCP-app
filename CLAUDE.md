@@ -1,8 +1,5 @@
-# MCP App — Claude Code / Croli
-@AGENTS.md
+# Claude Code compatibility adapter
 
-Работай на русском. Основной исполнитель: Claude Code через Croli, модель claude-opus-5.5, effort high. Сначала прочитай ROADMAP.md, PROGRESS.md, DESIGN.md и CROLI_PROMPT.md. N07 принят и объединён PR #44 (a8cff4d). Текущая ветка docs/n07-design-references — только проектирование. Прочитай docs/design-reference/README.md; не начинай N07A–N07D или N08 без явного разрешения владельца. N12 исключён. Фактический Git, код и CI важнее исторических статусов. Не меняй токены, разрешения, глобальные настройки, реальные данные и маршруты. Не выполняй merge/release без разрешения. Не используй bypassPermissions и независимых агентов. Используй Skills выборочно, Graphify только локальный AST. Сохрани инварианты N02/N06/N06B, включая GPL/LGPL release gate.
+Этот файл существует только как точка входа для инструментов, которые ищут `CLAUDE.md`. Источник истины проекта — корневой `AGENTS.md`; далее обязательно прочитай `ROADMAP.md`, `PROGRESS.md`, `DESIGN.md` и применимые документы.
 
-Active owner authorization: ChatGPT implements N07A-N07D sequentially; Croli Opus 5.5 High is independent reviewer. Earlier preparation-only instructions are historical. Do not begin N08 or merge/publish without authorization.
-
-Current owner instruction: ChatGPT independently implements/reviews N07C-D; no new Croli runs. N08 and release out of scope.
+Antigravity со встроенным Orchestrator — основная среда разработки. Claude Code/Croli не является обязательным или автоматически запускаемым исполнителем; используй его только если владелец явно выбрал эту среду. Не запускай второй оркестратор или субагентов без отдельного разрешения. Текущий этап и запреты определяются `ROADMAP.md` и `AGENTS.md`, а не историческими промтами из `docs/archive/`.

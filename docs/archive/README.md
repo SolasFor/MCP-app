@@ -1,0 +1,12 @@
+# Archive of historical instructions and reports
+
+Files in this directory are retained for project history, auditability and recovery of earlier decisions. They are **not active instructions** and must not be used to infer the current branch, version, stage, model or executor. Before any work, use the current root `AGENTS.md`, `ROADMAP.md`, `PROGRESS.md`, `DESIGN.md` and current documents in `docs/`.
+
+| Archived file | Purpose and status |
+|---|---|
+| `ANTIGRAVITY_PROMPT_N07.md` | Historical N07 prompt from before N07A–N07D completed; do not execute again |
+| `CROLI_PROMPT_N07.md` | Historical Croli prompt for N07; Croli is not a required project environment |
+| `croli-workflow.md` | Historical Croli/Claude Code profile, superseded by current Antigravity workflow and `AGENTS.md` |
+| `USER_ACCEPTANCE_FIXES_2_v1.0.0.md` | Historical v1.0.0 acceptance-fix report; preserved without content changes |
+
+The historical prompts have a non-executable archive warning at the top. The v1.0.0 report is retained unchanged.

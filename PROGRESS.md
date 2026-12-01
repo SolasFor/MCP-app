@@ -1287,3 +1287,8 @@ Rebuilt common Qt geometry from original reference CSS and copied all 19 origina
   - Полный `tests/unit` (`QT_QPA_PLATFORM=offscreen`): **380 run (379 PASS, 1 SKIP)** за `51.673s` (`+10` новых регрессионных тестов).
   - Полный `tests/integration` (`QT_QPA_PLATFORM=offscreen`): **159 run (158 PASS, 1 SKIP)** за `105.807s`.
 - Оставшиеся `NOT_RUN` / `BLOCKED` гейты прежние: локальная сборка `Setup.exe` (`ISCC.exe` отсутствует -> Windows CI), GitHub Actions CI для локальной ветки, создание `release` environment в настройках `SolasFor/MCP-app` (сейчас `0` environments), авторизация локального `sonar` CLI, и живая проверка двух последовательных подписанных Windows-сборок (Installed/Portable upgrade, rollback и восстановление после потери питания). Закрытый ключ не читался; push/merge/tag/release и N08 не выполнялись.
+
+## v1.2.2 release preparation
+- Accepted Neon fcf323a locally: 60 targeted tests, Ruff, mypy and branch diff check independently passed. Previous worktree source changes preserved in local-only commit d779659; squash merge review found only two redundant/unsafe old fragments, excluded in favor of Neon. No user changes discarded.
+- Release branch release/v1.2.2 bumps application and project metadata, adds pending compliance/acceptance records, and prepares RC migration from actual v1.2.1 pinned installer and source with synthetic OAuth profile verification.
+- GitHub release environment configured: main only, owner required reviewer, admin bypass disabled, owner self-review permitted (single maintainer). Release publication remains prohibited. N08 remains TODO.

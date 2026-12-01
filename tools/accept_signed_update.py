@@ -261,7 +261,7 @@ def test_case(root: Path, source: Path, bundles: dict[str, Path], kind: str, sce
                 f.seek(0)
                 f.write(bytes([first[0] ^ 1]))
             code = launch_apply(helper, data, target, kind)
-            require(code != 0, f"{kind} accepted tampered target")
+            require(code == 6, f"{kind} did not reject tampered target cleanly: {code}")
             verify_runtime(target, SOURCE, data)
             check_data(profile, data, ROOT, SOURCE)
         elif scenario == "interrupted_process":

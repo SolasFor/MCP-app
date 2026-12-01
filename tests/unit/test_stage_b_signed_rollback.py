@@ -784,6 +784,36 @@ class SignedRollbackPreparationTests(unittest.TestCase):
         )
         return plan_path
 
+    def test_installed_cli_target_hash_rejection_preserves_recovery_journal(self) -> None:
+        data_dir, updates, install_dir, policy, src_exe, _tgt_exe, _src_setup, _tgt_setup = (
+            self._setup_installed_cli_fixture()
+        )
+        target = updates / "downloads" / "MCPApp-Setup-99.0.0.exe"
+        raw = target.read_bytes()
+        target.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+        plan_path = self._write_cli_plan(updates, install_dir, "tx-target-hash")
+        with (
+            patch.dict(os.environ, {"MCP_UPDATER_HANDOFF_TOKEN": "tok-inst"}),
+            patch("app.updater.helper._is_gui_mutex_held", return_value=False),
+            patch("app.updater.helper._default_run_installer") as installer,
+            patch("app.updater.helper.verify_updated_binary") as verify_bin,
+            patch("app.updater.helper._maybe_restart_gui") as restart,
+            patch("app.updater.recovery_startup.clear_recovery_helper") as clear_recovery,
+        ):
+            rc = run_apply_update_cli(["--plan", str(plan_path)], _policy_override=policy,
+                                      _data_dir_override=data_dir)
+        self.assertEqual(rc, 6)
+        installer.assert_not_called()
+        verify_bin.assert_not_called()
+        restart.assert_not_called()
+        clear_recovery.assert_not_called()
+        self.assertEqual((install_dir / "MCPApp.exe").read_bytes(), src_exe)
+        state = UpdaterPersistentState.load(updates / "state.json")
+        self.assertIsNotNone(state.active_transaction)
+        assert state.active_transaction is not None
+        self.assertEqual(state.active_transaction.state, UpdateState.PREPARED)
+        self.assertFalse(plan_path.exists())
+
     def test_installed_cli_tx_never_executes_source_exe_before_crypto_verification(self) -> None:
         data_dir, updates, install_dir, policy, src_exe, _tgt_exe, _src_setup, _tgt_setup = (
             self._setup_installed_cli_fixture()

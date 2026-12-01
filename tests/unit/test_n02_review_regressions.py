@@ -345,6 +345,22 @@ class N02ReviewRegressionsTests(unittest.TestCase):
                 patch("app.updater.helper._query_binary_version", return_value="1.0.2"),
                 patch("app.updater.helper.verify_updated_binary", return_value=True),
             ):
+                # A same-size tampered target must return an error rather than
+                # escape the windowed helper as an unhandled exception.
+                original_zip = zip_path.read_bytes()
+                zip_path.write_bytes(bytes([original_zip[0] ^ 1]) + original_zip[1:])
+                bad_plan = h_dir / "plan-tampered.json"
+                bad_plan.write_text(json.dumps({**plan_obj, "tx_id": "tx-target-tamper"}), encoding="utf-8")
+                with patch("app.updater.helper.verify_updated_binary") as verify_binary:
+                    self.assertEqual(run_apply_update_cli(
+                        ["--plan", str(bad_plan)], _policy_override=policy, _data_dir_override=data_dir,
+                    ), 6)
+                    verify_binary.assert_not_called()
+                self.assertEqual((install_dir / "MCPApp.exe").read_bytes(), b"OLD_BIN")
+                self.assertIsNone(UpdaterPersistentState.load(updates / "state.json").active_transaction)
+                self.assertFalse(bad_plan.exists())
+                zip_path.write_bytes(original_zip)
+
                 rc = run_apply_update_cli(
                     ["--plan", str(plan_path)],
                     _policy_override=policy,

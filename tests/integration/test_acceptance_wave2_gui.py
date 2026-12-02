@@ -138,13 +138,11 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
         with patch.object(w.extensions_page, "_install_catalog_id") as install_catalog:
             install_action.callback()
         install_catalog.assert_called_once_with("catalog-fixture")
-        self.assertEqual(w.gateway_page.collection_toolbar._actions, (w.gateway_page.refresh_btn, w.gateway_page.list_menu_btn))
+        self.assertEqual(w.gateway_page.collection_toolbar._actions, (w.gateway_page.refresh_btn,))
+        self.assertFalse(hasattr(w.gateway_page, "list_menu_btn"))
+        self.assertFalse(hasattr(w.gateway_page, "_build_list_menu_specs"))
         self.assertFalse(hasattr(w.gateway_page, "filter_strip"))
         self.assertFalse(hasattr(w.gateway_page, "_set_reference_filter"))
-        self.assertEqual(
-            {spec.key for spec in w.gateway_page._build_list_menu_specs()},
-            {"add_wizard", "import", "solidworks", "manual", "export"},
-        )
 
         workspaces = w.workspaces_page
         self.assertEqual(workspaces.header_actions.indexOf(workspaces.add_server_btn), workspaces.header_actions.indexOf(workspaces.add_btn) + 1)

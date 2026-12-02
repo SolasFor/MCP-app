@@ -73,6 +73,9 @@ def classify_tunnel_error(line: str) -> str | None:
 
 def classify_tunnel_event(line: str) -> TunnelLogEvent | None:
     legacy = classify_tunnel_error(line)
+    # A mixed diagnostic with a hard security marker is not routine cancellation noise.
+    if legacy == "request_canceled" and _has_hard_security_marker(line.lower()):
+        return None
     if legacy == "request_canceled":
         return TunnelLogEvent(
             category="sse_canceled",
@@ -173,9 +176,20 @@ class TunnelLogDisplayFilter:
         self.max_categories = max(4, int(max_categories))
         # category -> [window_start_monotonic, suppressed_count, emitted_in_window]
         self._buckets: dict[str, list[Any]] = {}
+        self._healthy_dns_seen = False
+        self._health: bool | None = None
 
     def reset(self) -> None:
         self._buckets.clear()
+        self._healthy_dns_seen = False
+        self._health = None
+
+    def observe_health(self, healthy: bool) -> None:
+        # Rearm only on an actual state transition, not each polling tick.
+        if self._health != healthy:
+            self._health = healthy
+            self._healthy_dns_seen = False
+            self._buckets.pop("dns:down", None)
 
     def _evict_if_full(self, now: float) -> None:
         if len(self._buckets) < self.max_categories:
@@ -212,6 +226,7 @@ class TunnelLogDisplayFilter:
         from app.core.logging_manager import infer_level
 
         ts = time.monotonic() if now is None else float(now)
+        self.observe_health(tunnel_healthy)
         event = classify_tunnel_event(line)
         if event is None or event.category in ("origin_unreachable", "provision_failed", "rate_limited", "network_error"):
             return DisplayDecision(
@@ -221,15 +236,12 @@ class TunnelLogDisplayFilter:
             )
 
         if event.category == "dns_resolver_timeout":
-            key = f"dns:{'ok' if tunnel_healthy else 'down'}"
-            should_emit, count = self._record_window(key, ts)
             if tunnel_healthy:
-                msg = (
-                    f"ℹ cloudflared: локальный DNS-таймаут при активном туннеле (повторы: {count})"
-                    if count > 1
-                    else "ℹ cloudflared: локальный DNS-таймаут (туннель работает штатно)"
-                )
+                should_emit = not self._healthy_dns_seen
+                self._healthy_dns_seen = True
+                msg = "ℹ cloudflared: локальный DNS-таймаут (туннель работает штатно)"
                 return DisplayDecision(persist_level="INFO", display_line=msg if should_emit else None, suppress_raw=True)
+            should_emit, count = self._record_window("dns:down", ts)
             msg = (
                 f"⚠ cloudflared: DNS-таймаут при нестабильном туннеле (повторы: {count})"
                 if count > 1

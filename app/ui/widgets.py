@@ -11,6 +11,7 @@ from PyQt6.QtGui import QColor, QPainter, QTextOption
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QSizePolicy, QWidget
 
 from app.core.logging_manager import parse_log_line
+from app.core.session_log_filter import SessionAuthNoiseFilter, split_legacy_prefix
 from app.ui import icons, theme
 from app.ui.i18n import tr
 
@@ -168,11 +169,15 @@ class NavButton(QPushButton):
     def refresh_theme(self) -> None:
         color = theme.TEXT_STRONG if self.isChecked() else theme.TEXT_MUTED
         self.setIcon(icons.vector_icon(self._icon_name, color, 17))
-        if self._tag_text and not self._collapsed:
-            self.setStyleSheet("QPushButton#Nav { padding-right: 54px; }")
-        else:
-            self.setStyleSheet("")
-        self.setFixedHeight(34)
+        desired_qss = (
+            "QPushButton#Nav { padding-right: 54px; }"
+            if (self._tag_text and not self._collapsed)
+            else ""
+        )
+        if self.styleSheet() != desired_qss:
+            self.setStyleSheet(desired_qss)
+        if self.height() != 34:
+            self.setFixedHeight(34)
 
     def showEvent(self, event) -> None:  # noqa: ANN001
         super().showEvent(event)
@@ -216,7 +221,9 @@ class LogView(QPlainTextEdit):
         self.setReadOnly(True)
         self.setUndoRedoEnabled(False)
         self.setMaximumBlockCount(self.MAX_LINES)
+        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setPlaceholderText(tr("logs.placeholder"))
 
         self._records: list[tuple[str, str, str, str]] = []
@@ -226,6 +233,7 @@ class LogView(QPlainTextEdit):
         self._level_filter = "ALL"
         self._query = ""
         self._auto_scroll = True
+        self._auth_noise = SessionAuthNoiseFilter()
 
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -285,7 +293,17 @@ class LogView(QPlainTextEdit):
                 if len(timestamp) >= 19:
                     stamp = stamp or timestamp[11:19]
                 line = parsed["message"]
+            else:
+                legacy = split_legacy_prefix(line)
+                if legacy is not None:
+                    legacy_stamp, legacy_level, line = legacy
+                    stamp = stamp or legacy_stamp
+                    level = level or legacy_level
         lvl = self._infer_level(line, level)
+        if source in ("backend", "server"):
+            show, lvl = self._auth_noise.decide(line, lvl)
+            if not show:
+                return
         record = (stamp or datetime.now().strftime("%H:%M:%S"), norm_source, lvl, line)
         self._records.append(record)
         if len(self._records) > self.MAX_LINES:
@@ -320,6 +338,7 @@ class LogView(QPlainTextEdit):
         return self.toPlainText().replace("\u00a0", " ")
 
     def clear_log(self) -> None:
+        self._auth_noise.clear()
         self._pending.clear()
         self._records.clear()
         self.clear()
@@ -343,13 +362,17 @@ class LogView(QPlainTextEdit):
     def re_render(self) -> None:
         self._pending.clear()
         self.setPlaceholderText(tr("logs.placeholder"))
+        bar = self.verticalScrollBar()
+        old_scroll = bar.value()
+        at_bottom = old_scroll >= bar.maximum() - 4
         self.clear()
         matched = [r for r in self._records if self._matches(r)]
         if matched:
             self.appendHtml("<br>".join(self._format(*r) for r in matched))
-            if self._auto_scroll:
-                bar = self.verticalScrollBar()
+            if self._auto_scroll and at_bottom:
                 bar.setValue(bar.maximum())
+            else:
+                bar.setValue(min(old_scroll, bar.maximum()))
         self.counts_changed.emit(len(matched), len(self._records))
 
     def _matches(self, record: tuple[str, str, str, str]) -> bool:
@@ -378,12 +401,15 @@ class LogView(QPlainTextEdit):
         batch = self._pending[: self.MAX_BATCH]
         del self._pending[: self.MAX_BATCH]
         bar = self.verticalScrollBar()
-        at_bottom = bar.value() >= bar.maximum() - 4
+        old_scroll = bar.value()
+        at_bottom = old_scroll >= bar.maximum() - 4
         filtered = [r for r in batch if self._matches(r)]
         if filtered:
             self.appendHtml("<br>".join(self._format(*r) for r in filtered))
         if self._auto_scroll and at_bottom:
             bar.setValue(bar.maximum())
+        else:
+            bar.setValue(min(old_scroll, bar.maximum()))
         shown, total = self.records_count()
         self.counts_changed.emit(shown, total)
         if self._pending:

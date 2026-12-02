@@ -15,6 +15,8 @@ from backend.process_runner import CommandResult, ProcessRunner
 from backend.tasks.models import (
     STATUS_CANCELLED,
     STATUS_FAILED,
+    STATUS_INTERRUPTED,
+    STATUS_RUNNING,
     STATUS_SUCCEEDED,
     TERMINAL_STATUSES,
     TaskRecord,
@@ -69,6 +71,7 @@ class TaskManager:
         self._wake_event: asyncio.Event | None = None
         self._dispatch_task: asyncio.Task[None] | None = None
         self._cancel_task: asyncio.Task[None] | None = None
+        self._in_flight_claim: asyncio.Future[tuple[TaskRecord, TaskSpec] | None] | None = None
         self._workers: dict[str, asyncio.Task[None]] = {}
         self._stopped = False
         self._auto_start = bool(auto_start)
@@ -91,14 +94,32 @@ class TaskManager:
     async def _dispatch_loop(self) -> None:
         while not self._stopped:
             while not self._stopped:
-                claimed = await asyncio.to_thread(
-                    self.store.pop_next_runnable,
-                    max_global=self.max_global_concurrent,
-                    max_per_client=self.max_per_client_concurrent,
+                claim_fut = asyncio.ensure_future(
+                    asyncio.to_thread(
+                        self.store.pop_next_runnable,
+                        max_global=self.max_global_concurrent,
+                        max_per_client=self.max_per_client_concurrent,
+                    )
                 )
+                self._in_flight_claim = claim_fut
+                try:
+                    claimed = await asyncio.shield(claim_fut)
+                except asyncio.CancelledError:
+                    raise
+                finally:
+                    if claim_fut.done():
+                        self._in_flight_claim = None
                 if claimed is None:
                     break
                 rec, spec = claimed
+                if self._stopped:
+                    await asyncio.to_thread(
+                        self.store.mark_finished,
+                        rec.task_id,
+                        status=STATUS_INTERRUPTED,
+                        error="Interrupted during TaskManager shutdown",
+                    )
+                    break
                 worker = asyncio.create_task(self._run_worker(rec, spec), name=f"task-{rec.task_id}")
                 self._workers[rec.task_id] = worker
                 tid = rec.task_id
@@ -570,6 +591,7 @@ class TaskManager:
     async def close(self) -> None:
         self._stopped = True
         self._wake()
+        in_flight = self._in_flight_claim
         for t in list(self._workers.values()):
             if not t.done():
                 t.cancel()
@@ -580,3 +602,20 @@ class TaskManager:
             *(t for t in (*self._workers.values(), self._dispatch_task, self._cancel_task) if t is not None),
             return_exceptions=True,
         )
+        if in_flight is not None:
+            try:
+                claimed = await in_flight
+            except Exception:  # noqa: BLE001
+                claimed = None
+            finally:
+                self._in_flight_claim = None
+            if claimed is not None:
+                rec, _spec = claimed
+                latest = await asyncio.to_thread(self.store.get_task, rec.task_id)
+                if latest is not None and latest.status == STATUS_RUNNING:
+                    await asyncio.to_thread(
+                        self.store.mark_finished,
+                        rec.task_id,
+                        status=STATUS_INTERRUPTED,
+                        error="Interrupted during TaskManager shutdown",
+                    )

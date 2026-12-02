@@ -264,9 +264,13 @@ class StageA2TasksAndAuthTests(unittest.TestCase):
         self.assertIsNotNone(d1.display_line)
         self.assertIsNone(d2.display_line)
 
-        # Next window emits count summary without dropping raw line capability.
+        # Time alone must not re-emit routine healthy DNS messages.
         d3 = flt.process(dns_line, tunnel_healthy=True, now=75.0)
-        self.assertIn("2", d3.display_line or "")
+        self.assertIsNone(d3.display_line)
+        self.assertTrue(d3.suppress_raw)
+        flt.observe_health(False)
+        flt.observe_health(True)
+        self.assertIsNotNone(flt.process(dns_line, tunnel_healthy=True, now=76.0).display_line)
 
         # Hard TLS / origin errors are never hidden or downgraded.
         tls_line = "2026-12-02T10:01:00Z ERR Failed to dial to edge error=x509: certificate signed by unknown authority"

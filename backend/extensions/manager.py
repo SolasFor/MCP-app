@@ -24,8 +24,10 @@ from backend.extensions.models import (
 )
 from backend.extensions.packaging import (
     MANIFEST_FILE,
+    PackagePreviewResult,
     bytes_sha256,
     create_extension_zip,
+    inspect_extension_zip,
     verify_and_extract_zip,
 )
 from backend.extensions.runtime import ExtensionProcessHost
@@ -228,6 +230,10 @@ class ExtensionManager:
         raise KeyError(f"Extension not installed: {clean}")
 
     # ------------------------------------------------------------------ Install / Update / Rollback
+    def inspect_zip(self, zip_path: Path) -> PackagePreviewResult:
+        """Inspect an extension ZIP package without extracting or executing code."""
+        return inspect_extension_zip(Path(zip_path), trusted_keys=self.store.trusted_keys())
+
     def install_zip(
         self,
         zip_path: Path,

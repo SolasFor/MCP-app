@@ -81,15 +81,14 @@ class LogViewerWidget(QWidget):
         footer_layout.addStretch(1)
         footer_layout.addWidget(self.errors_badge)
         panel.addWidget(footer)
-        root.addWidget(self.table_panel)
-        root.addStretch(1)
+        self.table_panel.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        root.addWidget(self.table_panel, 1)
         self.clear_btn = QPushButton()
         self.clear_btn.setObjectName("ManagementAction")
         self.clear_btn.clicked.connect(self.clear_logs)
         self.log_view.counts_changed.connect(self._update_count)
         self.retranslate()
         self.apply_theme()
-        self._fit_terminal()
 
     def _open_menu(self) -> None:
         menu = QMenu(self.more_sources)
@@ -98,15 +97,6 @@ class LogViewerWidget(QWidget):
         menu.addAction(tr("logs.tab.audit"), self.audit_requested.emit)
         menu.exec(self.more_sources.mapToGlobal(self.more_sources.rect().bottomLeft()))
         menu.deleteLater()
-
-    def _fit_terminal(self) -> None:
-        available = max(130, self.height() - self.toolbar.sizeHint().height() - 24)
-        self.table_panel.setFixedHeight(min(available, 280 if self.width() < 850 else 420))
-
-    def resizeEvent(self, event) -> None:  # noqa: N802, ANN001
-        super().resizeEvent(event)
-        if hasattr(self, "table_panel"):
-            self._fit_terminal()
 
     def clear_logs(self) -> None:
         # Clear the session display only, not retained files or security audit.

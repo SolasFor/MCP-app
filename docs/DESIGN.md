@@ -174,6 +174,16 @@ Updater v1.2.2: distinguish informational GitHub release metadata from installat
   4. **Extension capabilities (manifest)**: separate compact grid of `#ExtCheckItem` controls for `granted_permissions`.
   5. **Footer**: `#Ghost` Cancel and neutral high-emphasis `#Accent` (`BTN_EMPHASIS`) Save button. Supports RU/EN, Dark/Light/System, keyboard focus rings, Enter/Esc, and 100–200% DPI.
 
+## Stage A2.3 Unified Modal Primitives & Theme Latency Fix (2026-12-02)
+- **Shared Modal Foundation (`app/ui/components/modal_shell.py`, `app/ui/theme.py`, `app/ui/icons.py`)**:
+  - Added reusable compact native PyQt6 modal components (`ModalSegmentBar`, `CollapsibleSection`, `PasswordLineEdit`, `PathBrowseRow`, `ZipDropZone`, `StructuredKeyValueEditor`, `ModalFooter`, `make_field_label`) styled cleanly in both Dark and Light themes without nested cards, colored button bloat, or `PointingHandCursor` overrides.
+  - Applied uniformly across `InstallZipDialog` (extensions), `ServerProfileDialog` (workspace servers), `GatewayServerDialog`, `GatewayImportPreviewDialog`, and `AddMcpServerWizard` (`Вручную` / `Из AI-клиентов` / `Импорт JSON` + Review step).
+- **Theme Switch Optimization (`< 200 ms`)**:
+  - Split `_build_qss()` into minified `shell_stylesheet` (MainWindow chrome) and `page_stylesheet` (stack content) plus `stylesheet()` (dialogs), pre-warmed cached QSS per theme/DPI in `MainWindow`, guarded `NavButton.refresh_theme()` against redundant repolishing, cached per-page `apply_theme` hooks, and moved `ToastContainer` theming lazily to `show_toast()`.
 
 ## Updater and release policy
 See [auto-update.md](auto-update.md), [offline-release.md](offline-release.md) and [ROADMAP.md](../ROADMAP.md). Historical design and previous stage planning: [archive](archive/DESIGN-through-v1.2.2.md).
+
+
+### Stage A2.4 - adaptive session terminal
+The live terminal takes all available vertical and horizontal layout space; no fixed 280/420 px cap. Long lines wrap to the viewport. Appending records and re-rendering keep a reader's scroll position unless already following the tail. Strip the duplicate legacy backend timestamp/level in the UI only. Routine 401 without credentials: first occurrence per method/path/peer, one warning for a batch of at least 30 repeated rejections, then silence until a 30-minute quiet interval or session clear. Display memory is bounded (128 keys). Healthy Cloudflare DNS timeout: first occurrence per health episode; no periodic summaries. Unhealthy DNS warnings, invalid Bearer, TLS and origin failures remain visible. Backend aggregation, redacted retained logs and security audit remain unchanged.

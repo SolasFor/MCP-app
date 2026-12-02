@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 from string import Template
@@ -1238,7 +1239,393 @@ QMessageBox QLabel { color: $TEXT; }
 """)
 
 
+def _build_shell_qss() -> Template:
+    return Template("""
+* { outline: none; }
+QWidget { color: $TEXT; font-family: $FONT_UI; font-size: 13px; }
+QMainWindow, QWidget#ShellRoot { background: $BG; }
+QFrame#Sidebar {
+    background: $SIDEBAR;
+    border: none;
+    border-right: 1px solid $HAIRLINE;
+}
+QFrame#TopBar {
+    background: $SIDEBAR;
+    border: none;
+    border-bottom: 1px solid $HAIRLINE;
+}
+QFrame#ReferenceFooter { background: $SIDEBAR; border-top: 1px solid $HAIRLINE; }
+QFrame#ReferenceFooter QLabel { color: $TEXT_MUTED; font-size: 10px; }
+QLabel#TopBarBrand { color: $TEXT_STRONG; font-size: 12px; }
+QPushButton#DesktopIndicator { background: transparent; border: 1px solid transparent; border-radius: 5px; padding: 3px 7px; min-height: 0; color: $TEXT_MUTED; font-size: 11px; }
+QPushButton#DesktopIndicator[desktopState="active"], QPushButton#DesktopIndicator[desktopState="blocked"] { color: $ERR; border-color: $ERR; }
+QPushButton#DesktopIndicator[desktopState="control"] { color: $WARN; }
+QPushButton#DesktopIndicator[desktopState="view"] { color: $OK; }
+QPushButton#DesktopIndicator:hover { background: $CONTROL; border-color: $BORDER; }
+QPushButton#Nav {
+    background: transparent;
+    border: none;
+    border-radius: 6px;
+    padding: 0 9px;
+    min-height: 34px;
+    text-align: left;
+    color: $TEXT_MUTED;
+    font-weight: 500;
+    font-size: 13px;
+}
+QPushButton#Nav:hover { background: $CONTROL; color: $TEXT_STRONG; }
+QPushButton#Nav:pressed { background: $CONTROL_PRESSED; }
+QPushButton#Nav:focus { border: 1px solid $BORDER_STRONG; }
+QPushButton#Nav:checked { background: $ACTIVE; color: $TEXT_STRONG; font-weight: 600; }
+QPushButton#Nav[collapsed="true"] { padding: 0; min-height: 34px; text-align: center; }
+QFrame#SidebarFooter { background: transparent; border: none; }
+QLabel#NavGroup { color: $TEXT_MUTED; font-size: 10px; font-weight: 400; }
+QLabel#SidebarStatus { color: $TEXT_MUTED; font-size: 12px; font-weight: 400; }
+QLabel#Badge {
+    background: $ERR_SOFT_BG;
+    color: $ERR;
+    border: 1px solid $ERR_SOFT_BORDER;
+    border-radius: 5px;
+    padding: 1px 6px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QLabel#Pill {
+    background: $CONTROL;
+    color: $TEXT_MUTED;
+    border: 1px solid $BORDER;
+    border-radius: 5px;
+    padding: 2px 7px;
+    font-size: 11px;
+    font-weight: 500;
+}
+QPushButton#SidebarCollapse { background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 0; min-width: 33px; max-width: 33px; min-height: 26px; max-height: 26px; }
+QPushButton#SidebarCollapse:hover { background: $CONTROL; border-color: $HAIRLINE; }
+QPushButton#SidebarCollapse:pressed { background: $CONTROL_PRESSED; }
+QPushButton#SidebarCollapse:focus { border-color: $TEXT_MUTED; }
+QPushButton#IconBtn {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 3px;
+    min-height: 20px;
+}
+QPushButton#IconBtn:hover { background: $CONTROL; border-color: $HAIRLINE; }
+QPushButton#IconBtn:pressed { background: $CONTROL_PRESSED; }
+QPushButton#IconBtn:focus { border-color: $TEXT_MUTED; }
+QComboBox#ThemeCombo {
+    background: transparent;
+    border: 1px solid $HAIRLINE;
+    border-radius: 6px;
+    padding: 3px 24px 3px 8px;
+    min-height: 18px;
+    font-size: 12px;
+    font-weight: 500;
+    color: $TEXT_MUTED;
+}
+QComboBox#ThemeCombo:hover { background: $CONTROL; border-color: $BORDER; color: $TEXT_STRONG; }
+QComboBox#ThemeCombo:focus { border-color: $TEXT_MUTED; }
+QComboBox#ThemeCombo::drop-down { subcontrol-origin: border; subcontrol-position: center right; width: 20px; border: none; background: transparent; }
+QComboBox#ThemeCombo::down-arrow { image: url("$CHEVRON_DOWN"); width: 12px; height: 12px; }
+QComboBox#ThemeCombo QAbstractItemView {
+    background: $ELEVATED;
+    color: $TEXT_STRONG;
+    border: 1px solid $BORDER_STRONG;
+    border-radius: 6px;
+    padding: 4px;
+    selection-background-color: $ACTIVE;
+    selection-color: $TEXT_STRONG;
+}
+QFrame#Toast {
+    background: $ELEVATED;
+    border: 1px solid $BORDER_STRONG;
+    border-radius: 8px;
+}
+QFrame#Toast[variant="ok"] { border-color: $OK_SOFT_BORDER; }
+QFrame#Toast[variant="warn"] { border-color: $WARN_SOFT_BORDER; }
+QFrame#Toast[variant="err"] { border-color: $ERR_SOFT_BORDER; }
+QToolTip {
+    background: $ELEVATED;
+    color: $TEXT_STRONG;
+    border: 1px solid $BORDER_STRONG;
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 12px;
+}
+""")
+
+
+def _build_modal_qss() -> Template:
+    return Template("""
+QDialog#ReferenceConfirmation, QDialog#ReferenceModal {
+    background: $SURFACE;
+}
+QLabel#ModalFieldLabel {
+    color: $TEXT_MUTED;
+    font-size: 12px;
+    font-weight: 500;
+}
+QLabel#ModalTitle {
+    color: $TEXT_STRONG;
+    font-size: 16px;
+    font-weight: 600;
+}
+QLabel#ModalItemTitle {
+    color: $TEXT_STRONG;
+    font-size: 13px;
+    font-weight: 600;
+}
+QLabel#ModalMutedNote {
+    color: $TEXT_MUTED;
+    font-size: 12px;
+}
+QLabel#ModalMonoCode {
+    font-family: $FONT_MONO;
+    font-size: 12px;
+    color: $TEXT_STRONG;
+}
+QLineEdit#ModalInput, QComboBox#ModalCombo, QSpinBox#ModalSpin, QDoubleSpinBox#ModalSpin {
+    background: $INPUT;
+    color: $TEXT_STRONG;
+    border: 1px solid $BORDER;
+    border-radius: 6px;
+    padding: 5px 10px;
+    min-height: 22px;
+    font-family: $FONT_UI;
+    font-size: 13px;
+}
+QComboBox#ModalCombo {
+    padding: 5px 26px 5px 10px;
+}
+QLineEdit#ModalInput:hover, QComboBox#ModalCombo:hover, QSpinBox#ModalSpin:hover, QDoubleSpinBox#ModalSpin:hover {
+    border-color: $BORDER_STRONG;
+}
+QLineEdit#ModalInput:focus, QComboBox#ModalCombo:focus, QSpinBox#ModalSpin:focus, QDoubleSpinBox#ModalSpin:focus {
+    border-color: $TEXT_MUTED;
+}
+QLineEdit#ModalInput:read-only {
+    color: $TEXT_MUTED;
+}
+QPushButton#ModalSegmentBtn {
+    background: transparent;
+    color: $TEXT_MUTED;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 5px 14px;
+    min-height: 20px;
+    font-size: 12px;
+    font-weight: 500;
+}
+QPushButton#ModalSegmentBtn:hover {
+    background: $CONTROL;
+    color: $TEXT_STRONG;
+}
+QPushButton#ModalSegmentBtn:checked {
+    background: $ACTIVE;
+    border-color: $BORDER;
+    color: $TEXT_STRONG;
+}
+QPushButton#ModalSegmentBtn:focus {
+    border-color: $BORDER_STRONG;
+}
+QPushButton#ModalCollapsibleBtn {
+    background: transparent;
+    color: $TEXT;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 4px 6px 4px 2px;
+    min-height: 20px;
+    font-size: 13px;
+    font-weight: 500;
+    text-align: left;
+}
+QPushButton#ModalCollapsibleBtn:hover {
+    color: $TEXT_STRONG;
+    background: $CONTROL;
+}
+QPushButton#ModalCollapsibleBtn:focus {
+    border-color: $BORDER_STRONG;
+}
+QPushButton#ModalPrimary {
+    background: $TEXT_STRONG;
+    color: $BG;
+    border: 1px solid $TEXT_STRONG;
+    border-radius: 6px;
+    padding: 6px 16px;
+    min-height: 22px;
+    font-size: 13px;
+    font-weight: 600;
+}
+QPushButton#ModalPrimary:hover {
+    background: $TEXT;
+    border-color: $TEXT;
+}
+QPushButton#ModalPrimary:pressed {
+    background: $TEXT_MUTED;
+    border-color: $TEXT_MUTED;
+}
+QPushButton#ModalPrimary:focus {
+    border-color: $LINK;
+}
+QPushButton#ModalPrimary:disabled {
+    background: $CONTROL;
+    border-color: $HAIRLINE;
+    color: $TEXT_FAINT;
+}
+QPushButton#ModalSecondary {
+    background: $CONTROL;
+    color: $TEXT_STRONG;
+    border: 1px solid $BORDER;
+    border-radius: 6px;
+    padding: 6px 14px;
+    min-height: 22px;
+    font-size: 13px;
+    font-weight: 500;
+}
+QPushButton#ModalSecondary:hover {
+    background: $CONTROL_HOVER;
+    border-color: $BORDER_STRONG;
+}
+QPushButton#ModalSecondary:pressed {
+    background: $CONTROL_PRESSED;
+}
+QPushButton#ModalSecondary:focus {
+    border-color: $TEXT_MUTED;
+}
+QPushButton#ModalSecondary:disabled {
+    background: $SURFACE;
+    border-color: $HAIRLINE;
+    color: $TEXT_FAINT;
+}
+QPushButton#ModalGhostBtn {
+    background: transparent;
+    color: $TEXT_MUTED;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 4px 8px;
+    min-height: 20px;
+    font-size: 12px;
+    font-weight: 500;
+}
+QPushButton#ModalGhostBtn:hover {
+    background: $CONTROL;
+    border-color: $BORDER;
+    color: $TEXT_STRONG;
+}
+QPushButton#ModalGhostBtn:focus {
+    border-color: $TEXT_MUTED;
+}
+QFrame#ModalDropZone {
+    background: $INPUT;
+    border: 1px dashed $BORDER_STRONG;
+    border-radius: 8px;
+}
+QFrame#ModalDropZone[dragActive="true"] {
+    background: $ACTIVE;
+    border: 1px dashed $TEXT_STRONG;
+}
+QLabel#ModalDropTitle {
+    color: $TEXT_STRONG;
+    font-size: 13px;
+    font-weight: 600;
+}
+QFrame#ModalInfoCard {
+    background: $INPUT;
+    border: 1px solid $BORDER;
+    border-radius: 7px;
+}
+QFrame#ModalCodeCard {
+    background: $INPUT;
+    border: 1px solid $BORDER;
+    border-radius: 8px;
+}
+QFrame#ModalCodeHeader {
+    background: transparent;
+    border-bottom: 1px solid $HAIRLINE;
+}
+QPlainTextEdit#ModalCodeEditor {
+    background: transparent;
+    color: $TEXT_STRONG;
+    border: none;
+    padding: 8px 10px;
+    font-family: $FONT_MONO;
+    font-size: 12px;
+}
+QScrollArea#ModalListBox {
+    background: $INPUT;
+    border: 1px solid $BORDER;
+    border-radius: 8px;
+}
+QWidget#ModalListViewport {
+    background: transparent;
+}
+QFrame#ModalListRow {
+    background: transparent;
+    border-bottom: 1px solid $HAIRLINE;
+}
+QLabel#ModalIconTile {
+    background: $CONTROL;
+    border: 1px solid $BORDER;
+    border-radius: 7px;
+}
+QLabel#ModalStatusOk {
+    color: $OK;
+    font-size: 12px;
+    font-weight: 500;
+}
+QLabel#ModalStatusWarn {
+    color: $WARN;
+    font-size: 12px;
+    font-weight: 500;
+}
+QLabel#ModalStatusErr {
+    color: $ERR;
+    font-size: 12px;
+    font-weight: 500;
+}
+QLabel#ModalBannerWarn {
+    background: $WARN_SOFT_BG;
+    color: $WARN;
+    border: 1px solid $WARN_SOFT_BORDER;
+    border-radius: 7px;
+    padding: 7px 10px;
+    font-size: 12px;
+}
+QLabel#ModalBannerErr {
+    background: $ERR_SOFT_BG;
+    color: $ERR;
+    border: 1px solid $ERR_SOFT_BORDER;
+    border-radius: 7px;
+    padding: 7px 10px;
+    font-size: 12px;
+}
+QCheckBox#ModalCheck {
+    spacing: 8px;
+    padding: 3px 2px;
+    color: $TEXT_STRONG;
+    font-size: 13px;
+}
+QCheckBox#ModalCheck:disabled { color: $TEXT_FAINT; }
+QCheckBox#ModalCheck::indicator {
+    width: 16px;
+    height: 16px;
+    image: url("$EXT_CHECK_OFF");
+}
+QCheckBox#ModalCheck::indicator:checked { image: url("$EXT_CHECK_ON"); }
+QCheckBox#ModalCheck::indicator:disabled { image: url("$EXT_CHECK_OFF_DISABLED"); }
+QCheckBox#ModalCheck::indicator:checked:disabled { image: url("$EXT_CHECK_ON_DISABLED"); }
+""")
+
+
 _QSS_TMPL = _build_qss()
+_SHELL_QSS_TMPL = _build_shell_qss()
+_MODAL_QSS_TMPL = _build_modal_qss()
+_QSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_QSS_WS_RE = re.compile(r"\s+")
+
+
+def _minify_qss(qss: str) -> str:
+    return _QSS_WS_RE.sub(" ", _QSS_COMMENT_RE.sub("", qss)).strip()
 
 
 def _draw_toggle(on: bool, scale: int, disabled: bool, active: tok.ThemeTokens) -> QImage:
@@ -1331,7 +1718,7 @@ def _draw_ext_check(checked: bool, scale: int, disabled: bool, active: tok.Theme
 
 
 _TOGGLE_CACHE: dict[tuple[str, str], dict[str, str]] = {}
-_QSS_CACHE: dict[tuple[str, str], str] = {}
+_QSS_CACHE: dict[tuple[str, str, str], str] = {}
 _PALETTE_CACHE: dict[str, QPalette] = {}
 
 
@@ -1388,13 +1775,7 @@ def _toggle_images(active: tok.ThemeTokens) -> dict[str, str]:
     return paths
 
 
-def stylesheet(active: tok.ThemeTokens | None = None) -> str:
-    current = active or manager().tokens
-    toggle_paths = _toggle_images(current)
-    cache_key = (toggle_paths["TOGGLE_OFF"], current.name)
-    cached_qss = _QSS_CACHE.get(cache_key)
-    if cached_qss is not None:
-        return cached_qss
+def _template_values(current: tok.ThemeTokens, toggle_paths: dict[str, str]) -> dict[str, str]:
     values = {
         "BG": current.bg,
         "SIDEBAR": current.sidebar,
@@ -1439,7 +1820,46 @@ def stylesheet(active: tok.ThemeTokens | None = None) -> str:
         "FONT_MONO": FONT_MONO,
     }
     values.update(toggle_paths)
-    rendered = _QSS_TMPL.substitute(values)
+    return values
+
+
+def shell_stylesheet(active: tok.ThemeTokens | None = None) -> str:
+    """Compact cached QSS covering shell chrome (Sidebar, TopBar, Footer, Toasts)."""
+    current = active or manager().tokens
+    toggle_paths = _toggle_images(current)
+    cache_key = (toggle_paths["TOGGLE_OFF"], current.name, "shell")
+    cached_qss = _QSS_CACHE.get(cache_key)
+    if cached_qss is not None:
+        return cached_qss
+    rendered = _minify_qss(_SHELL_QSS_TMPL.substitute(_template_values(current, toggle_paths)))
+    _QSS_CACHE[cache_key] = rendered
+    return rendered
+
+
+def page_stylesheet(active: tok.ThemeTokens | None = None) -> str:
+    """Cached QSS for main stacked pages (excludes modal-specific rules)."""
+    current = active or manager().tokens
+    toggle_paths = _toggle_images(current)
+    cache_key = (toggle_paths["TOGGLE_OFF"], current.name, "page")
+    cached_qss = _QSS_CACHE.get(cache_key)
+    if cached_qss is not None:
+        return cached_qss
+    rendered = _minify_qss(_QSS_TMPL.substitute(_template_values(current, toggle_paths)))
+    _QSS_CACHE[cache_key] = rendered
+    return rendered
+
+
+def stylesheet(active: tok.ThemeTokens | None = None) -> str:
+    current = active or manager().tokens
+    toggle_paths = _toggle_images(current)
+    cache_key = (toggle_paths["TOGGLE_OFF"], current.name, "full")
+    cached_qss = _QSS_CACHE.get(cache_key)
+    if cached_qss is not None:
+        return cached_qss
+    values = _template_values(current, toggle_paths)
+    rendered = _minify_qss(
+        _QSS_TMPL.substitute(values) + "\n" + _MODAL_QSS_TMPL.substitute(values)
+    )
     _QSS_CACHE[cache_key] = rendered
     return rendered
 
@@ -1574,7 +1994,15 @@ class ThemeManager(QObject):
         target_version = self._version if active is None else None
         if target_version is not None and widget.property("_mcp_theme_version") == target_version:
             return False
-        widget.setStyleSheet(stylesheet(active or self._tokens))
+        toks = active or self._tokens
+        obj_name = widget.objectName()
+        if obj_name in ("Sidebar", "TopBar", "ReferenceFooter", "ToastContainer"):
+            qss = shell_stylesheet(toks)
+        elif isinstance(widget, (QDialog, QMenu)) or widget.isWindow():
+            qss = stylesheet(toks)
+        else:
+            qss = page_stylesheet(toks)
+        widget.setStyleSheet(qss)
         if target_version is not None:
             widget.setProperty("_mcp_theme_version", target_version)
         return True

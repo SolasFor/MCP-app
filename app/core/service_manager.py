@@ -1649,6 +1649,9 @@ class ServiceManager(QObject):
                 self._schedule_restart(TUNNEL, 0)
         elif not self.tunnel.is_alive():
             self.tunnel.mark_health(False)
+        self._tunnel_log_filter.observe_health(
+            self.tunnel.state == ProcState.RUNNING and self._bad_health.get(TUNNEL, 0) == 0
+        )
         self._recompute()
 
     def _on_health_observation(self, observation: HealthObservation) -> None:
@@ -1751,6 +1754,10 @@ class ServiceManager(QObject):
             self.connections.ownership.record_process(self.active_provider, self.tunnel.pid)
 
     def _on_proc_state(self, name: str, state: ProcState) -> None:
+        if name == TUNNEL:
+            self._tunnel_log_filter.observe_health(
+                state == ProcState.RUNNING and self._bad_health.get(TUNNEL, 0) == 0
+            )
         if state == ProcState.RUNNING:
             self._log("✔ Сервер отвечает" if name == SERVER else f"✔ Транспорт подключён ({self.active_provider})")
         self.service_state_changed.emit(name, state)

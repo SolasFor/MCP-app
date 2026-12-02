@@ -3,27 +3,25 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shlex
 from pathlib import Path
 from typing import Any, Callable
 
-from PyQt6.QtCore import QPoint, Qt, pyqtSignal
-from PyQt6.QtGui import QGuiApplication
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QCloseEvent, QGuiApplication
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
-    QFormLayout,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
-    QLineEdit,
     QLabel,
-    QScrollArea,
-    QFrame,
+    QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -33,30 +31,22 @@ from app.core.redaction import SecretRedactor
 from app.paths import user_data_dir
 from app.ui import icons, theme, tokens
 from app.ui.components.cards import EmptyState, SectionHeader
-from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, make_toolbar_menu_button
+from app.ui.components.context_menu import MenuActionSpec
 from app.ui.components.management_layout import (
     ManagementTabs, SelectionSummary, management_list, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
 )
-from app.ui.components.safe_combo import SafeComboBox
-from app.ui.components.safe_spin import SafeDoubleSpinBox
+from app.ui.components.modal_shell import ModalFooter
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
 from app.ui.components.table import DataTable
 from app.ui.components.toggle_switch import ToggleSwitch
-from app.ui.gateway_add_wizard import AddMcpServerWizard
+from app.ui.gateway_add_wizard import AddMcpServerWizard, GatewayManualForm
 from app.ui.i18n import tr
 from app.ui.pages.base import PageScaffold
 from backend.automation.monitoring import MetricsRegistry
 from backend.gateway.models import (
-    AUTH_BEARER,
-    AUTH_HEADERS,
-    AUTH_NONE,
-    ISOLATION_PER_CLIENT,
-    ISOLATION_SHARED,
-    TRANSPORT_SSE,
-    TRANSPORT_STDIO,
-    TRANSPORT_STREAMABLE_HTTP,
     GatewayServerStatus,
     ImportPreviewItem,
+    TRANSPORT_STDIO,
     UpstreamServerProfile,
     UpstreamToolEntry,
 )
@@ -95,201 +85,77 @@ class GatewayServerDialog(SilentDialog):
     ) -> None:
         super().__init__(parent)
         self._store = store
-        self._base = existing or UpstreamServerProfile(server_id="", name="")
         self._is_new = is_new
         self.saved_profile: UpstreamServerProfile | None = None
 
-        self.setWindowTitle(tr("gateway.dlg.title_add" if is_new else "gateway.dlg.title_edit"))
+        self.setWindowTitle(
+            tr("gateway.modal.title_add" if is_new else "gateway.modal.title_edit")
+        )
         self.setMinimumWidth(560)
 
-        layout = QVBoxLayout(self)
-        form = QFormLayout()
-        form.setSpacing(8)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
 
-        self.id_edit = QLineEdit(self._base.server_id)
-        self.id_edit.setObjectName("UiInput")
-        self.id_edit.setReadOnly(not is_new)
-        form.addRow(tr("gateway.dlg.id"), self.id_edit)
+        self.form = GatewayManualForm(store, existing=existing, is_new=is_new, parent=self)
+        self.form.validity_changed.connect(self._sync_save_btn)
+        root.addWidget(self.form)
 
-        self.name_edit = QLineEdit(self._base.name)
-        self.name_edit.setObjectName("UiInput")
-        form.addRow(tr("gateway.dlg.name"), self.name_edit)
+        # Compatibility aliases for existing fields
+        self.id_edit = self.form.id_edit
+        self.name_edit = self.form.name_edit
+        self.cmd_edit = self.form.cmd_edit
+        self.args_edit = self.form.args_edit
+        self.cwd_edit = self.form.cwd_edit
+        self.url_edit = self.form.url_edit
+        self.auth_combo = self.form.auth_combo
+        self.bearer_edit = self.form.bearer_edit
+        self.profile_combo = self.form.profile_combo
+        self.isolation_combo = self.form.isolation_combo
+        self.allowed_tools_edit = self.form.allowed_tools_edit
+        self.denied_tools_edit = self.form.denied_tools_edit
+        self.timeout_spin = self.form.timeout_spin
+        self.enabled_chk = self.form.enabled_chk
+        self.autostart_chk = self.form.autostart_chk
+        self.approved_chk = self.form.approve_chk
+        self.allow_local_chk = self.form.allow_local_chk
+        self.allow_redirects_chk = self.form.allow_redirects_chk
+        self.notes_edit = self.form.notes_edit
 
-        self.transport_combo = SafeComboBox()
-        for tid in (TRANSPORT_STDIO, TRANSPORT_STREAMABLE_HTTP, TRANSPORT_SSE):
-            self.transport_combo.addItem(tid, tid)
-        self.transport_combo.setCurrentIndex(max(self.transport_combo.findData(self._base.transport), 0))
-        self.transport_combo.currentIndexChanged.connect(self._sync_transport_fields)
-        form.addRow(tr("gateway.dlg.transport"), self.transport_combo)
-
-        # stdio fields
-        self.cmd_edit = QLineEdit(self._base.command)
-        self.cmd_edit.setObjectName("UiInput")
-        form.addRow(tr("gateway.dlg.command"), self.cmd_edit)
-
-        self.args_edit = QLineEdit(shlex.join(self._base.args) if self._base.args else "")
-        self.args_edit.setObjectName("UiInput")
-        form.addRow(tr("gateway.dlg.args"), self.args_edit)
-
-        self.cwd_edit = QLineEdit(self._base.cwd)
-        self.cwd_edit.setObjectName("UiInput")
-        form.addRow(tr("gateway.dlg.cwd"), self.cwd_edit)
-
-        self.plain_env_edit = QPlainTextEdit(
-            "\n".join(f"{k}={v}" for k, v in sorted(self._base.env.items()))
+        self.footer = ModalFooter(
+            cancel_text=tr("common.cancel"),
+            primary_text=tr("gateway.modal.btn_add" if is_new else "gateway.modal.btn_save"),
+            parent=self,
         )
-        self.plain_env_edit.setMaximumHeight(64)
-        form.addRow(tr("gateway.dlg.plain_env"), self.plain_env_edit)
+        self.test_btn = QPushButton(tr("gateway.modal.btn_test"), self.footer)
+        self.test_btn.setObjectName("ModalGhostBtn")
+        self.test_btn.setAutoDefault(False)
+        self.test_btn.clicked.connect(self.form.test_connection)
+        self.footer.left_slot.addWidget(self.test_btn)
 
-        self.secret_env_edit = QPlainTextEdit()
-        self.secret_env_edit.setMaximumHeight(58)
-        self.secret_env_edit.setPlaceholderText(tr("gateway.dlg.secret_hint"))
-        form.addRow(tr("gateway.dlg.secret_env"), self.secret_env_edit)
+        self.footer.cancel_btn.clicked.connect(self.reject)
+        self.footer.primary_btn.clicked.connect(self._on_accept)
+        root.addWidget(self.footer)
+        self._sync_save_btn()
 
-        # HTTP / SSE fields
-        self.url_edit = QLineEdit(self._base.url)
-        self.url_edit.setObjectName("UiInput")
-        form.addRow(tr("gateway.dlg.url"), self.url_edit)
+    def _sync_save_btn(self) -> None:
+        self.footer.primary_btn.setEnabled(self.form.is_ready_to_save())
 
-        self.allow_local_chk = QCheckBox(tr("gateway.dlg.allow_local"))
-        self.allow_local_chk.setChecked(self._base.allow_local_endpoint)
-        form.addRow("", self.allow_local_chk)
+    def done(self, result: int) -> None:
+        self.form.shutdown_workers(cleanup_staged=(result != int(QDialog.DialogCode.Accepted)))
+        super().done(result)
 
-        self.allow_redirects_chk = QCheckBox(tr("gateway.dlg.allow_redirects"))
-        self.allow_redirects_chk.setChecked(self._base.allow_redirects)
-        form.addRow("", self.allow_redirects_chk)
-
-        self.auth_combo = SafeComboBox()
-        for aid in (AUTH_NONE, AUTH_BEARER, AUTH_HEADERS):
-            self.auth_combo.addItem(aid, aid)
-        self.auth_combo.setCurrentIndex(max(self.auth_combo.findData(self._base.auth_mode), 0))
-        form.addRow(tr("gateway.dlg.auth_mode"), self.auth_combo)
-
-        self.bearer_edit = QLineEdit()
-        self.bearer_edit.setObjectName("UiInput")
-        self.bearer_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.bearer_edit.setPlaceholderText(tr("gateway.dlg.secret_hint"))
-        form.addRow(tr("gateway.dlg.bearer_token"), self.bearer_edit)
-
-        self.secret_headers_edit = QPlainTextEdit()
-        self.secret_headers_edit.setMaximumHeight(58)
-        self.secret_headers_edit.setPlaceholderText(tr("gateway.dlg.secret_hint"))
-        form.addRow(tr("gateway.dlg.secret_headers"), self.secret_headers_edit)
-
-        # Access policy & lifecycle
-        self.profile_combo = SafeComboBox()
-        for pid in ("safe", "allowlist", "full"):
-            self.profile_combo.addItem(tr(f"clients.role.{pid}"), pid)
-        self.profile_combo.setCurrentIndex(max(self.profile_combo.findData(self._base.min_profile), 0))
-        form.addRow(tr("gateway.dlg.min_profile"), self.profile_combo)
-
-        self.isolation_combo = SafeComboBox()
-        for iid in (ISOLATION_PER_CLIENT, ISOLATION_SHARED):
-            self.isolation_combo.addItem(tr(f"gateway.isolation.{iid}"), iid)
-        self.isolation_combo.setCurrentIndex(
-            max(self.isolation_combo.findData(self._base.session_isolation), 0)
+    def closeEvent(self, event: QCloseEvent | None) -> None:  # noqa: N802
+        self.form.shutdown_workers(
+            cleanup_staged=(self.result() != int(QDialog.DialogCode.Accepted))
         )
-        form.addRow(tr("gateway.dlg.isolation"), self.isolation_combo)
-
-        self.allowed_tools_edit = QLineEdit(", ".join(self._base.allowed_tools))
-        self.allowed_tools_edit.setObjectName("UiInput")
-        form.addRow(tr("gateway.dlg.allowed_tools"), self.allowed_tools_edit)
-
-        self.denied_tools_edit = QLineEdit(", ".join(self._base.denied_tools))
-        self.denied_tools_edit.setObjectName("UiInput")
-        form.addRow(tr("gateway.dlg.denied_tools"), self.denied_tools_edit)
-
-        self.timeout_spin = SafeDoubleSpinBox()
-        self.timeout_spin.setRange(1.0, 600.0)
-        self.timeout_spin.setValue(float(self._base.timeout_seconds))
-        form.addRow(tr("gateway.dlg.timeout"), self.timeout_spin)
-
-        self.enabled_chk = QCheckBox(tr("gateway.dlg.enabled"))
-        self.enabled_chk.setChecked(self._base.enabled)
-        self.autostart_chk = QCheckBox(tr("gateway.dlg.autostart"))
-        self.autostart_chk.setChecked(self._base.autostart)
-        self.approved_chk = QCheckBox(tr("gateway.dlg.approved"))
-        self.approved_chk.setChecked(self._base.approved_by_owner)
-        flags_row = QHBoxLayout()
-        flags_row.addWidget(self.enabled_chk)
-        flags_row.addWidget(self.autostart_chk)
-        flags_row.addWidget(self.approved_chk)
-        form.addRow("", flags_row)
-
-        self.notes_edit = QLineEdit(self._base.notes)
-        self.notes_edit.setObjectName("UiInput")
-        form.addRow(tr("gateway.dlg.notes"), self.notes_edit)
-
-        layout.addLayout(form)
-
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.accepted.connect(self._on_accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
-        self._sync_transport_fields()
-
-    def _sync_transport_fields(self) -> None:
-        is_stdio = self.transport_combo.currentData() == TRANSPORT_STDIO
-        for w in (self.cmd_edit, self.args_edit, self.cwd_edit, self.plain_env_edit, self.secret_env_edit):
-            w.setEnabled(is_stdio)
-        for w in (
-            self.url_edit,
-            self.allow_local_chk,
-            self.allow_redirects_chk,
-            self.auth_combo,
-            self.bearer_edit,
-            self.secret_headers_edit,
-        ):
-            w.setEnabled(not is_stdio)
+        super().closeEvent(event)
 
     def _on_accept(self) -> None:
-        raw_args = self.args_edit.text().strip()
-        try:
-            args = tuple(shlex.split(raw_args, posix=False)) if raw_args else ()
-        except ValueError:
-            args = tuple(raw_args.split())
-
-        profile = UpstreamServerProfile(
-            server_id=self.id_edit.text().strip().lower(),
-            name=self.name_edit.text().strip(),
-            transport=str(self.transport_combo.currentData()),
-            enabled=self.enabled_chk.isChecked(),
-            autostart=self.autostart_chk.isChecked(),
-            command=self.cmd_edit.text().strip(),
-            args=args,
-            cwd=self.cwd_edit.text().strip(),
-            env=_parse_kv_lines(self.plain_env_edit.toPlainText(), "="),
-            env_secret_refs=dict(self._base.env_secret_refs),
-            url=self.url_edit.text().strip(),
-            auth_mode=str(self.auth_combo.currentData()),
-            auth_secret_ref=self._base.auth_secret_ref,
-            headers_secret_refs=dict(self._base.headers_secret_refs),
-            allow_local_endpoint=self.allow_local_chk.isChecked(),
-            allow_redirects=self.allow_redirects_chk.isChecked(),
-            session_isolation=str(self.isolation_combo.currentData()),
-            min_profile=str(self.profile_combo.currentData()),
-            allowed_tools=_parse_csv(self.allowed_tools_edit.text()),
-            denied_tools=_parse_csv(self.denied_tools_edit.text()),
-            timeout_seconds=float(self.timeout_spin.value()),
-            max_response_bytes=self._base.max_response_bytes,
-            approved_by_owner=self.approved_chk.isChecked(),
-            notes=self.notes_edit.text().strip(),
-        )
-        secret_env = _parse_kv_lines(self.secret_env_edit.toPlainText(), "=")
-        bearer = self.bearer_edit.text().strip() or None
-        secret_headers = _parse_kv_lines(self.secret_headers_edit.toPlainText(), ":")
-        errors = self._store.upsert(
-            profile,
-            secret_env=secret_env or None,
-            bearer_token=bearer,
-            secret_headers=secret_headers or None,
-        )
-        if errors:
-            SilentMessageBox.warning(self, self.windowTitle(), "\n".join(errors))
+        saved = self.form.save_to_store()
+        if saved is None:
             return
-        self.saved_profile = self._store.get(profile.server_id)
+        self.saved_profile = saved
         self.accept()
 
 
@@ -302,8 +168,12 @@ class GatewayImportPreviewDialog(SilentDialog):
         self.setMinimumWidth(540)
 
         layout = QVBoxLayout(self)
-        summary = QPlainTextEdit()
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        summary = QPlainTextEdit(self)
         summary.setReadOnly(True)
+        summary.setObjectName("GatewayImportPreview")
         lines: list[str] = []
         for item in items:
             p = item.profile
@@ -316,23 +186,25 @@ class GatewayImportPreviewDialog(SilentDialog):
         summary.setPlainText("\n".join(lines))
         layout.addWidget(summary)
 
-        self.approve_chk = QCheckBox(tr("gateway.import.approve_check"))
+        self.approve_chk = QCheckBox(tr("gateway.import.approve_check"), self)
+        self.approve_chk.setObjectName("ModalCheck")
         self.approve_chk.setChecked(False)
-        self.enable_chk = QCheckBox(tr("gateway.import.enable_check"))
-        self.enable_chk.setChecked(True)
+        self.enable_chk = QCheckBox(tr("gateway.import.enable_check"), self)
+        self.enable_chk.setObjectName("ModalCheck")
+        self.enable_chk.setChecked(False)
         layout.addWidget(self.approve_chk)
         layout.addWidget(self.enable_chk)
 
-        self.buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        self.footer = ModalFooter(
+            cancel_text=tr("common.cancel"),
+            primary_text=tr("gateway.modal.btn_import"),
+            parent=self,
         )
-        ok_btn = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
-        assert ok_btn is not None
-        ok_btn.setEnabled(False)
-        self.approve_chk.toggled.connect(ok_btn.setEnabled)
-        self.buttons.accepted.connect(self.accept)
-        self.buttons.rejected.connect(self.reject)
-        layout.addWidget(self.buttons)
+        self.footer.primary_btn.setEnabled(False)
+        self.approve_chk.toggled.connect(self.footer.primary_btn.setEnabled)
+        self.footer.primary_btn.clicked.connect(self.accept)
+        self.footer.cancel_btn.clicked.connect(self.reject)
+        layout.addWidget(self.footer)
 
 
 class GatewayPage(PageScaffold):
@@ -365,11 +237,9 @@ class GatewayPage(PageScaffold):
 
         self.add_btn = self._make_btn(self._open_add_wizard, obj="Accent")
         self.refresh_btn = self._make_btn(lambda: self.refresh_servers_sync(), obj="Ghost")
-        self.list_menu_btn = make_toolbar_menu_button(parent=self)
-        self.list_menu_btn.clicked.connect(self._open_list_menu)
         self.header_actions.addWidget(self.add_btn)
         self.collection_toolbar = management_toolbar(
-            self.search_edit, (self.refresh_btn, self.list_menu_btn), reference=True, show_filter_button=False,
+            self.search_edit, (self.refresh_btn,), reference=True, show_filter_button=False,
         )
 
         self.table_card = QWidget()
@@ -383,7 +253,6 @@ class GatewayPage(PageScaffold):
         table_lay.addWidget(self.server_table, 1)
 
         self.empty_state = EmptyState("gateway")
-        self.empty_state.cta_button.clicked.connect(self._open_add_wizard)
         list_panel = management_list(self.table_card, self.empty_state)
 
         self.detail_tabs = ManagementTabs()
@@ -486,46 +355,6 @@ class GatewayPage(PageScaffold):
             return None
         val = item.data(Qt.ItemDataRole.UserRole)
         return str(val) if val else None
-
-    def _build_list_menu_specs(self) -> list[MenuActionSpec]:
-        return [
-            MenuActionSpec(
-                key="add_wizard",
-                label=tr("gateway.btn.add"),
-                icon_name="plus",
-                callback=self._open_add_wizard,
-            ),
-            MenuActionSpec(
-                key="import",
-                label=tr("gateway.btn.import"),
-                icon_name="import",
-                callback=self._open_import_flow,
-            ),
-            MenuActionSpec(
-                key="solidworks",
-                label=tr("gateway.btn.solidworks"),
-                icon_name="gateway",
-                callback=self._open_solidworks_preset,
-            ),
-            MenuActionSpec(
-                key="manual",
-                label=tr("gateway.wizard.mode.manual"),
-                icon_name="edit",
-                callback=self._open_add_dialog,
-            ),
-            MenuActionSpec(
-                key="export",
-                label=tr("gateway.btn.export"),
-                icon_name="export",
-                separator_before=True,
-                callback=self._export_redacted,
-            ),
-        ]
-
-    def _open_list_menu(self) -> None:
-        menu = AppContextMenu.from_specs(self._build_list_menu_specs(), self)
-        pos = self.list_menu_btn.mapToGlobal(QPoint(self.list_menu_btn.width(), self.list_menu_btn.height()))
-        menu.exec_clamped(pos)
 
     def _build_row_menu(self, row: int) -> list[MenuActionSpec]:
         if not (0 <= row < len(self._row_server_ids)):
@@ -722,15 +551,10 @@ class GatewayPage(PageScaffold):
         self.schema_view.setPlainText(json.dumps(schema, indent=2, ensure_ascii=False))
 
     def _open_add_wizard(self) -> None:
-        wiz = AddMcpServerWizard(self.store, parent=self)
+        wiz = AddMcpServerWizard(self.store, initial_mode=AddMcpServerWizard.MODE_MANUAL, parent=self)
         if wiz.exec() == QDialog.DialogCode.Accepted and wiz.saved_server_ids:
             self.reload()
             self.config_changed.emit()
-            for sid in wiz.saved_server_ids:
-                try:
-                    self.refresh_servers_sync(sid)
-                except Exception:  # noqa: BLE001
-                    pass
 
     def _open_add_dialog(self) -> None:
         dlg = GatewayServerDialog(self.store, is_new=True, parent=self)
@@ -921,7 +745,6 @@ class GatewayPage(PageScaffold):
         self.empty_state.set_content(
             tr("gateway.empty.title"),
             tr("gateway.empty.desc"),
-            tr("gateway.btn.add"),
         )
         self.tool_list_title.setText(tr("gateway.reference.tools"))
         self.tool_search.setPlaceholderText(tr("gateway.reference.search"))

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 from urllib.parse import urlsplit
 
 from PyQt6.QtCore import QEvent, QSize, Qt, QTimer, pyqtSignal
@@ -330,8 +331,13 @@ class MainWindow(QMainWindow):
         self._on_overall(manager.overall)
         # Prepare both styles and their DPI-aware toggle images at startup, rather
         # than generating PNGs and QSS during the first user-triggered theme change.
+        theme.shell_stylesheet(tokens.LIGHT_TOKENS)
+        theme.shell_stylesheet(tokens.DARK_TOKENS)
+        theme.page_stylesheet(tokens.LIGHT_TOKENS)
+        theme.page_stylesheet(tokens.DARK_TOKENS)
         theme.stylesheet(tokens.LIGHT_TOKENS)
         theme.stylesheet(tokens.DARK_TOKENS)
+        self._page_theme_hooks: dict[str, tuple[list[Any], list[Any]]] = {}
         self.show_page("home")
         self._apply_theme()
         self.sidebar.button("home").setFocus()
@@ -524,10 +530,15 @@ class MainWindow(QMainWindow):
         if theme.manager().apply_to_widget(page):
             if hasattr(page, "apply_theme"):
                 page.apply_theme()  # type: ignore[attr-defined]
-            from app.ui.components.management_layout import ReferenceToolbar, SelectionSummary
-            for toolbar in page.findChildren(ReferenceToolbar):
+            hooks = self._page_theme_hooks.get(page_id)
+            if hooks is None:
+                from app.ui.components.management_layout import ReferenceToolbar, SelectionSummary
+                hooks = (page.findChildren(ReferenceToolbar), page.findChildren(SelectionSummary))
+                self._page_theme_hooks[page_id] = hooks
+            toolbars, summaries = hooks
+            for toolbar in toolbars:
                 toolbar.apply_theme()
-            for summary in page.findChildren(SelectionSummary):
+            for summary in summaries:
                 summary.refresh()
 
     def build_palette_actions(self) -> list[PaletteAction]:
@@ -673,7 +684,8 @@ class MainWindow(QMainWindow):
         tm.apply_to_widget(self.sidebar)
         tm.apply_to_widget(self._topbar)
         tm.apply_to_widget(self._reference_footer)
-        tm.apply_to_widget(self.toasts._container)
+        if self.toasts._container.isVisible():
+            tm.apply_to_widget(self.toasts._container)
         self.sidebar.apply_theme()
         self._ensure_page_themed(self._current_page_id)
         self._palette_top_btn.setIcon(icons.vector_icon("search", theme.TEXT_MUTED, 13))

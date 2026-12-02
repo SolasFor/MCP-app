@@ -678,6 +678,25 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         self.assertFalse(target.property("selected"))
         self.assertEqual(self.manager.active_provider, self.settings.active_provider)
 
+    def test_stage_a2_4_log_area_tracks_window_and_sidebar(self) -> None:
+        w = self.window
+        w.show()
+        w.show_page("logs")
+        w.resize(1000, 620)
+        w.sidebar.set_collapsed(False, emit=False)
+        self.app.processEvents()
+        viewer = w.logs_page.viewer
+        small = viewer.log_view.size()
+        w.resize(1440, 900)
+        self.app.processEvents()
+        large = viewer.log_view.size()
+        self.assertGreater(large.height(), small.height() + 150)
+        self.assertGreater(large.width(), small.width())
+        self.assertLessEqual(viewer.height() - viewer.table_panel.geometry().bottom(), 3)
+        w.sidebar.set_collapsed(True, emit=False)
+        self.app.processEvents()
+        self.assertGreater(viewer.log_view.width(), large.width())
+
     def test_owner_startup_preferences_and_single_brand(self) -> None:
         w = self.window
         self.assertFalse(hasattr(w.settings_page, "compact_check"))

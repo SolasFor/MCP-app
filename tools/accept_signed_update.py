@@ -49,7 +49,7 @@ def run(args: list[str], *, cwd: Path = ROOT, env: dict[str, str] | None = None,
     subprocess.run(args, cwd=cwd, env=env, timeout=timeout, check=True)
 
 
-def build_pair(root: Path) -> tuple[Path, dict[str, Path]]:
+def build_pair(root: Path) -> dict[str, Path]:
     source = root / "source"
     run(["git", "worktree", "add", "--detach", str(source), "HEAD"])
     key = Ed25519PrivateKey.generate()
@@ -78,6 +78,13 @@ def build_pair(root: Path) -> tuple[Path, dict[str, Path]]:
             cwd=source, timeout=1200)
         dest = root / version
         dest.mkdir()
+        # Preserve the exact Python source for each disposable binary version.
+        # The build worktree is rewritten for the next version.
+        fixture_source = dest / "fixture-source"
+        fixture_source.mkdir()
+        for package in ("app", "backend"):
+            shutil.copytree(source / package, fixture_source / package,
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         for name in (f"MCPApp-Setup-{version}.exe", f"MCPApp-{version}-portable.zip"):
             shutil.copy2(source / "dist" / name, dest / name)
         manifest, raw = build_manifest_payload(
@@ -91,7 +98,7 @@ def build_pair(root: Path) -> tuple[Path, dict[str, Path]]:
             "key_id": KEY_ID, "signature_b64": base64.b64encode(key.sign(raw)).decode("ascii"),
         }), encoding="utf-8")
         results[version] = dest
-    return source, results
+    return results
 
 
 def portable(bundle: Path) -> Path:
@@ -135,7 +142,7 @@ def prepare_case(root: Path, bundles: dict[str, Path], kind: str, scenario: str)
     settings.sidebar_collapsed = True
     settings.save()
     run([sys.executable, str(ROOT / "tools/release_upgrade_fixture.py"), "seed", str(profile),
-         str(ROOT), "--expected-version", SOURCE])
+         str(old / "fixture-source"), "--expected-version", SOURCE])
     (data / "acceptance-sentinel.txt").write_text("preserve-user-data", encoding="utf-8")
     cache = updates / "rollback"
     cache = (cache / "portable" if kind == "portable" else cache) / SOURCE
@@ -240,7 +247,7 @@ def clean_installed(target: Path) -> None:
     run([str(uninstaller), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"], timeout=180)
 
 
-def test_case(root: Path, source: Path, bundles: dict[str, Path], kind: str, scenario: str) -> dict[str, str]:
+def test_case(root: Path, bundles: dict[str, Path], kind: str, scenario: str) -> dict[str, str]:
     profile, target, data, helper = prepare_case(root, bundles, kind, scenario)
     state_path = data / "updates/state.json"
     try:
@@ -251,7 +258,7 @@ def test_case(root: Path, source: Path, bundles: dict[str, Path], kind: str, sce
                     (state.last_completed_tx or {}).get("state") == UpdateState.COMMITTED,
                     f"{kind} apply failed: exit={code}, state={state.to_dict()}")
             verify_runtime(target, TARGET, data)
-            check_data(profile, data, source, TARGET)
+            check_data(profile, data, bundles[TARGET] / "fixture-source", TARGET)
         elif scenario == "tamper":
             # Alter bytes without changing the target's advertised version or signing key.
             name = portable(bundles[TARGET]).name if kind == "portable" else installer(bundles[TARGET]).name
@@ -263,7 +270,7 @@ def test_case(root: Path, source: Path, bundles: dict[str, Path], kind: str, sce
             code = launch_apply(helper, data, target, kind)
             require(code == 6, f"{kind} did not reject tampered target cleanly: {code}")
             verify_runtime(target, SOURCE, data)
-            check_data(profile, data, ROOT, SOURCE)
+            check_data(profile, data, bundles[SOURCE] / "fixture-source", SOURCE)
         elif scenario == "interrupted_process":
             code = launch_apply(helper, data, target, kind, interrupt=True)
             require(code != 0, "Interrupted helper unexpectedly succeeded")
@@ -273,7 +280,7 @@ def test_case(root: Path, source: Path, bundles: dict[str, Path], kind: str, sce
                     (state.last_completed_tx or {}).get("state") == UpdateState.ROLLED_BACK,
                     f"{kind} interrupted process recovery failed: {state.to_dict()}")
             verify_runtime(target, SOURCE, data)
-            check_data(profile, data, ROOT, SOURCE)
+            check_data(profile, data, bundles[SOURCE] / "fixture-source", SOURCE)
         else:
             # Reproduce the durable checkpoint after the destructive operation.
             # Actual old/new binaries, exact signed caches and the real frozen recovery
@@ -302,7 +309,7 @@ def test_case(root: Path, source: Path, bundles: dict[str, Path], kind: str, sce
                     (state.last_completed_tx or {}).get("state") == UpdateState.ROLLED_BACK,
                     f"{kind} recovery failed: {state.to_dict()}")
             verify_runtime(target, SOURCE, data)
-            check_data(profile, data, ROOT, SOURCE)
+            check_data(profile, data, bundles[SOURCE] / "fixture-source", SOURCE)
         return {"mode": kind, "scenario": scenario, "result": "PASS"}
     finally:
         if kind == "installed":
@@ -323,11 +330,11 @@ def main() -> None:
                       "target": TARGET, "os": sys.getwindowsversion().build,
                       "test_root_only": True, "scenarios": []}
     try:
-        source, bundles = build_pair(root)
+        bundles = build_pair(root)
         for kind in ("portable", "installed"):
             for scenario in ("commit", "tamper", "interrupted_process", "interrupted_checkpoint"):
                 print(f"Real signed acceptance: {kind} / {scenario}", flush=True)
-                result = test_case(root, source, bundles, kind, scenario)
+                result = test_case(root, bundles, kind, scenario)
                 evidence["scenarios"].append(result)
                 print(result, flush=True)
         evidence["status"] = "PASS"

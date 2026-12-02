@@ -1,13 +1,13 @@
 # Критерии приёмки N00–N13
 
 Все критерии дополняют AGENTS.md, docs/maintenance-audit.md и ROADMAP.md. Для каждого этапа: baseline SHA, изменённые файлы, команды/exit codes, negative tests, реальные результаты, остаточный риск, статус TODO/IN_PROGRESS/BLOCKED/VERIFIED/MERGED/RELEASED. Непроведённое = NOT_RUN. Не изменять тесты ради зелёного статуса.
-Current status: N07A-N07D MERGED (PR #45-#48); latest release v1.2.1 (PR #50). This does not claim pixel-perfect parity or completion of external smoke tests not yet run; see PROGRESS.md and docs/deferred-review.md. N08 remains TODO and must not start without separate owner approval.
+Current status (2026-12-02): N07A–N07D MERGED (PR #45–#48); latest release **v1.2.2** published (PR #51–#53). Build `46756156153`, transport `46756156242` and release verify/publish `46764564406` passed. Signed updater acceptance `46750911701` passed all eight Installed/Portable scenarios. This does not claim pixel-perfect parity, physical power-loss testing or separate native desktop certification on Windows 10 and Windows 11; see PROGRESS.md and docs/deferred-review.md. N08–N11 remain TODO and must not start without separate owner approval; N12 is cancelled.
 
 | Этап | Минимальное доказательство |
 |---|---|
 | N00 | main синхронизирован, локальные правки сохранены, фактический список инструментов и блокеров, инструкция/план готовы; код продукта не изменён |
 | N01 | воспроизводимый аудит, приоритеты, локальный baseline, исправления только подтверждённых P0/P1, независимое ревью |
-| N02 | полный контракт docs/auto-update.md, независимая граница доверия helper, полная биекция staging, signed/Authenticode rollback contract (иначе `installed` `BLOCKED`), bad signature fail-closed, production block без доверенных корней/Authenticode |
+| N02 | canonical schema-v2 manifest с owner-pinned Ed25519 signature; expiry/key validity/revocation, version/tag, anti-downgrade, SHA-256/size и exact-source rollback/recovery fail-closed; Installed/Portable acceptance; первый переход с v1.2.1 вручную; Authenticode не является updater trust root |
 | N03 | миграция v1.0.2→новый формат и повторный запуск, no loss of IDs/permissions/env refs; unlinked profiles доступны; tools совместимы; sidebar/shortcuts/palette/README согласованы |
 | N04 | Next.js/Python/Docker/monorepo/unknown, дубликаты, path traversal, no execution/secrets on discovery, cancel без записи |
 | N05 | verified host key, wrong/changed key rejects, failed auth, no secrets in logs, scopes, Windows/Linux smoke, импорт deny-by-default, cancel/no unwanted network scan |

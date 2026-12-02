@@ -1,21 +1,20 @@
 ---
 name: mcp-app-audit
-description: Use when the owner requests a full audit, security/stability review, Windows startup/ACL regression, release readiness, or broad maintenance of MCP App. Follow the repository audit plan and verify findings before minimal fixes.
+description: Use when the owner requests a full audit, security/stability review, Windows startup/ACL regression, release readiness, or broad maintenance of MCP App. Verify every finding against current code, Git and CI.
 ---
 
 # MCP App audit
 
-1. Read AGENTS.md and docs/maintenance-audit.md. Check git status, current branch, pyproject.toml, PROGRESS.md and applicable CI. Work in the selected feature worktree; never switch to main silently.
-2. Maintain a checklist by P0/P1/P2 and a short findings ledger with evidence (file/line, reproduction, impact, fix, test). Treat previous PASS entries as historical, not fresh results.
-3. Start with Windows startup/ACL: trace app/gui.py, app/platform/windows.py, app/paths.py, secret and extension stores, all restrict_path_acl callsites, and packaging. Test only disposable data and normal-user execution. Do not delete vaults or modify real ACLs. A mocked environment-name collision is not a real same-name Windows-account reproduction.
-4. Follow the audit matrix sequentially. For each area: inspect relevant modules and existing tests, reproduce a failure if found, make a minimal compatible patch, add a regression test, and run targeted checks. Avoid speculative refactors. Use local Git, Ruff, mypy and unittest first.
-5. Use installed skills selectively: Ponytail (if available) for minimal patches; Superpowers systematic-debugging/TDD for difficult findings; Context7 for unfamiliar APIs; Cloudflare documentation for tunnel work; Chrome DevTools for OAuth browser checks; UI/UX Pro Max or Impeccable/Break UI for PyQt6 usability. Never let a web design skill override DESIGN.md or native Qt constraints.
-6. Use SonarQube Cloud Quality Gate for PR review; local scanner is optional and requires verified CLI authentication and runtime; see the SonarQube section of the audit plan. If unavailable, mark BLOCKED and continue local checks. Do not transmit source or secrets without approval.
-7. Do not spawn Swarm, Boost, Teamwork or independent subagents unless the owner explicitly authorizes them. One selected model or the built-in Orchestrator is sufficient. Preserve security checks; do not broaden permissions to get tests passing.
-8. Run the final CI-equivalent checks once, including full unit/integration tests, dependency audit and Windows build/EXE checks when available. Separate real launch/upgrade tests from selftest. Mark inaccessible external systems or devices BLOCKED and unexecuted checks NOT_RUN.
-9. Update PROGRESS.md with evidence, residual risk, changed files and next action. Provide a concise audit report and review the diff. No main merge, release, real DNS/ACL changes or external source uploads without approval.
+1. Read `AGENTS.md`, `ROADMAP.md`, `PROGRESS.md`, `docs/maintenance-audit.md` and `docs/acceptance-criteria.md`. Check Git status, branch, HEAD/upstream, worktrees, version, applicable CI and the latest published release. Do not trust historical PASS records as fresh evidence.
+2. Work only in the owner-approved branch/worktree. Preserve uncommitted/user data, OAuth clients, tokens, permissions and all public MCP APIs. Do not switch branches silently or delete branches/worktrees.
+3. Maintain a P0/P1/P2/P3 findings ledger with file/line, reproduction, impact, minimal fix, test and residual risk. Start with Windows startup/ACL/DPAPI/secret stores and packaging; test only disposable data. Never alter real user ACLs recursively, delete vaults or weaken security checks.
+4. Follow the audit matrix sequentially. Reproduce before fixing; add regression tests; use local Git, Ruff, mypy and unittest first. Avoid speculative refactors and broad feature work during a maintenance audit.
+5. Use installed Skills selectively: Ponytail for minimal patches; Superpowers for difficult debugging/TDD; Graphify local AST for blast radius; Context7 for unfamiliar APIs; UI/UX skills only where the UI scope requires them. `DESIGN.md` and native Qt constraints take precedence.
+6. Check SonarCloud Quality Gate for relevant PR/release acceptance. If unavailable, mark BLOCKED and continue other valid checks; do not disable or weaken the gate. Do not upload source or secrets to external services without approval.
+7. Antigravity built-in Orchestrator is the default orchestration layer. Do not spawn Croli, Swarm, nested orchestrators or independent subagents unless the owner explicitly authorizes them.
+8. Run targeted checks during work and the required full CI-equivalent gates at the appropriate acceptance boundary. Separate mock/selftest from real launch, upgrade, device and external-network tests. Mark unexecuted checks NOT_RUN and inaccessible checks BLOCKED.
+9. Update `PROGRESS.md`, relevant documentation and this findings ledger with exact evidence, changed files, residual risk and next action. Review the complete diff. No commit/push/merge/release, real DNS/ACL/SSH changes or N08 start without explicit owner approval.
 
-Next-cycle scope: use ROADMAP.md N01/N13 and docs/acceptance-criteria.md; historical completed milestones are not restarted. Do not implement during N00. Follow docs/antigravity-workflow.md for selected model or orchestrator.
+## Current baseline
 
-## N06A/N06B
-N06A → N06B → N07–N11 → N13. N12 отложен. Активный промт ANTIGRAVITY_PROMPT.md. Сначала аудит docs/technology-reuse.md; реализация после отдельной приёмки. Сохранять backend automation, scheduler, MCP/API, данные, права, существующие бэкапы и lifecycle updater, включая trust gate N02. Не добавлять новые функции бэкапа и не устанавливать неподписанные обновления. Проверять фиксированные upstream ревизии, лицензии, зависимости и локальные аналоги.
+Latest public release: v1.2.2, commit `ecb4840b2bfaf5be8e92b343510723a6b4f3d250`. N00–N07D complete. Stage A post-release maintenance is current; N08–N11 require separate owner authorization, N12 is cancelled, N13 is final hardening. Updater trust and release details are in `docs/auto-update.md`, `docs/offline-release.md` and `docs/releases/v1.2.2-*.md`.

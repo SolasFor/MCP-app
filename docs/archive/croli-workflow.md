@@ -1,3 +1,5 @@
+> **ARCHIVED — DO NOT EXECUTE (2026-12-02).** Historical material only; it does not define the current task, stage, model or executor. Use the current repository instructions in `AGENTS.md`, `ROADMAP.md`, `PROGRESS.md` and `docs/antigravity-workflow.md`.
+
 # Croli / Claude Code — рабочий процесс
 2026-11-29: Croli Desktop 0.0.19; CLI D:/Apps/Croli/resources/bin/x64/croli-cli.exe; agent claude_code enabled/installed. Smoke test MODEL_SMOKE_OK, effective model claude-opus-5.5, effort high, mode plan; permissions deny. Это подтверждает фактическую конфигурацию Croli, не независимую аттестацию upstream модели. Идентификатор с дефисом claude-opus-5-5 отклонён CLI.
 - CLAUDE.md импортирует AGENTS.md. .claude/skills/mcp-app-audit/SKILL.md — адаптер существующего Skill, без дублирования исходника.

@@ -1,3 +1,5 @@
+> **Историческая документация (v0.9.9 / N01).** Описывает прежнюю страницу Automation и ранний `StagedUpdater`; это не актуальная спецификация UI или production updater. Текущие правила обновлений: [docs/auto-update.md](auto-update.md); актуальные пользовательские сценарии: [README.md](../README.md).
+
 # Automation, Monitoring, MCP Playground, Backup & Staged Updater (`v0.9.9`)
 
 Stage 11 adds deterministic automation, runtime telemetry, a localhost-only Admin REST API, a live MCP Playground, schema-versioned configuration backup/restore, a staged updater, and headless startup (`--headless`).
@@ -64,7 +66,7 @@ Security enforcement:
 - Secrets (`secrets/`, `oauth/`, `token.json`, `secrets.key`, `secrets.vault.enc`) are **excluded by default**.
 - **DPAPI Non-Portability**: Windows DPAPI-protected keys and vaults are bound to the originating Windows user and machine and **cannot** be decrypted on another PC or user account.
 - Zip-slip path traversal, symlink entries, oversized payloads, and SHA-256 mismatches are rejected fail-closed; restore errors roll back atomically from `.pre_restore_backup.zip`.
-- `StagedUpdater` parses GitHub Release metadata, enforces both SHA-256 and trusted **Ed25519** signature verification before staging, creates pre-apply rollback snapshots, and keeps **`auto_install_enabled = False`** pending trusted Authenticode release signing.
+- Historical v0.9.9 implementation note: `StagedUpdater` parsed GitHub Release metadata and kept `auto_install_enabled = False` at that time. This legacy component is not the production updater shipped in v1.2.2. Current production Ed25519 trust, staging, rollback and release policy are documented in [docs/auto-update.md](auto-update.md).
 
 ## 6. Headless Mode & Windows Service Session 0 Separation
 

@@ -10,7 +10,7 @@
 - The release workflow requires explicit owner dispatch (`github.actor` and `github.triggering_actor`) on `main` and explicit `publish=true`, a successful `verify` job, `VERIFIED` compliance/updater acceptance records (`docs/releases/vX.Y.Z-compliance.md` and `docs/releases/vX.Y.Z-updater-acceptance.md` for `mode=release`), and protected `release` environment approval. The `publish` job repeats the verification immediately before creating/publishing assets.
 - The workflow does not claim Authenticode or Windows publisher trust. First transition from `v1.2.1` is manual.
 
-## Owner procedure (for releasing v1.2.2+ after acceptance gates pass)
+## Owner procedure (for future releases v1.2.3+ after acceptance gates pass)
 
 1. Review and merge a verified release candidate into `main`; wait for the successful `Build` run for the exact `main` commit and note its `RunId` and `ArtifactId`.
 2. On a clean checkout of that exact commit, run the interactive wrapper (keeps public approval files separate from `%LOCALAPPDATA%\MCPAppSigning`):
@@ -33,10 +33,12 @@ Confirm with `REFRESH` + encrypted PEM passphrase, then dispatch **Publish offli
 
 ## Status / gates
 
-- `PRODUCTION_TRUST_ROOTS` is pinned to `mcpapp-ed25519-c5b9470032d03c5dab38889a`; offline scripts and tests are verified locally with ephemeral test keys.
-- GitHub `release` environment prerequisite: `SolasFor/MCP-app` is a public repository (GitHub Free supports Environments with required reviewers and branch protection), and the protected `release` environment requires the owner reviewer, main-only deployment, and no administrator bypass (verified during v1.2.2 preparation).
-- Source readiness evidence: PR 53 Windows RC and real signed Installed/Portable acceptance run 46750911701 passed. Source records are VERIFIED within their stated scope; exact final main Build, fresh offline approval, distribution review, prior successful verify-only receipt and protected publication approval remain mandatory.
-- Do not generate a replacement production key, access the encrypted PEM remotely, enable unsigned updates, or start N08.
+- **Published baseline:** v1.2.2 is public at `https://github.com/SolasFor/MCP-app/releases/tag/v1.2.2`; tag and release target commit `ecb4840b2bfaf5be8e92b343510723a6b4f3d250`.
+- Final main Build `46756156153` and transport checks `46756156242` succeeded. Verify-only run `46762370098` completed with `verify=success` and `publish=skipped`. Final publication run `46764564406` completed with both `verify` and `publish` SUCCESS.
+- The protected `release` environment is configured for owner review and main-only deployment; the successful publish job demonstrates that the required environment gate was passed for v1.2.2.
+- The release contains seven verified assets: Setup, Portable ZIP, `release-approval.json`, SBOM, `SHA256SUMS.txt`, signed `update-manifest.json`, and detached signature. Exact asset SHA-256 values are recorded in `docs/releases/v1.2.2-compliance.md`.
+- First transition from v1.2.1 remains manual. Authenticode/publisher trust is not claimed; updater trust is Ed25519-only. Do not generate a replacement production key, access the encrypted PEM remotely, or enable unsigned updates.
+- The same exact-candidate Build, owner-local signing, verify-only receipt and protected publication gates remain mandatory for future releases. N08–N11 remain out of scope without separate owner approval.
 
 ### Refresh failure recovery
 

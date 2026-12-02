@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.2.2] - 2026-12-01
+- Introduced the production Ed25519-only updater trust root and canonical, expiring schema-v2 manifests with signature, key-validity/revocation, SHA-256/size and anti-downgrade checks.
+- Added signed exact-source Portable verification for Installed/Portable update rollback and an out-of-tree recovery helper; unsigned manifests and packages cannot authorize installation.
+- Added offline owner approval bound to the exact successful CI artifact and a protected verify/publish release workflow; CI candidate builds do not publish releases.
+- Added authenticated manifest-only refresh with immutable binary/SBOM verification and failure recovery.
+- Kept update checks and downloads explicit and manual; the first migration from v1.2.1 to v1.2.2 requires manual installation.
+- Corrected the sidebar collapse control alignment in the shared top bar.
+
 ## [1.2.1] - 2026-11-30 (Updater status hotfix)
 - Separate informational GitHub release version discovery from signed-manifest installation authority.
 - Show current, newer/manual, and ahead-of-release states; localize check failures and signing-disabled reason in RU/EN.

@@ -1,3 +1,5 @@
+> **Scope:** historical audit results below are evidence for their original baselines, not fresh acceptance of v1.2.2. See [current release acceptance](releases/v1.2.2-updater-acceptance.md) and [PROGRESS.md](../PROGRESS.md).
+
 # Полный аудит MCP App после v1.0.0
 
 Рабочая инструкция для обычной модели или встроенного Antigravity Orchestrator. Применяется к N01/N13 текущего ROADMAP; не повторять исторические этапы из docs/roadmap-v1.0.0.md. Приоритет — подтверждённые дефекты, минимальные исправления, независимая проверка. Сохранять существующие данные и совместимость. Не выполнять релиз, merge, изменение реального DNS или восстановление ACL пользовательских данных без отдельного разрешения.

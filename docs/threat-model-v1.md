@@ -40,7 +40,7 @@ This document summarizes the security architecture, trust boundaries, verified m
 6. **Monitoring, Backup & Local Admin REST API (`v0.9.9`)**:
    - Admin REST endpoints (`/api/v1/*`) are strictly separated from `/mcp` and reject non-loopback `Host` headers, non-loopback client IPs, and tunnel forwarding headers (`Cf-Ray`, `X-Forwarded-*`, `Ngrok-Trace-Id`, `Tailscale-User-Login`).
    - Config backups exclude `secrets/`, `oauth/`, `token.json`, `secrets.key`, and `secrets.vault.enc`. DPAPI blobs are user/PC-bound and non-portable.
-   - `StagedUpdater.auto_install_enabled` remains **disabled (`False`)** until signed builds with a trusted Authenticode certificate are available.
+   - **Current updater boundary (v1.2.2):** production update trust is pinned to the owner's Ed25519 public root and signed schema-v2 manifests; exact source artifacts authenticate rollback/recovery. Authenticode is not required for updater trust. EXE/installer publisher signing remains separate, so SmartScreen warnings may still occur. First migration from v1.2.1 to v1.2.2 is manual. See `docs/auto-update.md`.
 
 7. **Supply Chain**:
    - Python runtime pinned via `requirements.lock` (38 verified packages; zero known CVEs reported by `pip-audit` at verification time; license policy enforced via `tools/check_licenses.py`).

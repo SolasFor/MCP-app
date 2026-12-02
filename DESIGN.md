@@ -148,7 +148,7 @@ Use existing green application emblem in all app branding. Sidebar compact prefe
 ### Owner refinement: chrome and journal
 Keep the green app icon and name in the native window title only; internal toolbar and sidebar do not repeat the identity. Home start/stop uses text only. Security omits redundant status/profile badges while retaining corruption and full-access warnings. Gateway client import supports Antigravity configuration discovery; AI Clients remains an OAuth-client manager. The live terminal is session-only and chronologically ordered; search/source/severity are the only filters, clear affects the display only, and historical files/audit remain separate. Common modal shells use compact spacing and existing policy-safe confirmation semantics.
 
-Updater hotfix v1.2.1: distinguish reported stable release version (informational) from signed staging authority. Current/latest/manual update states are localized; link only to official GitHub release page. Keep installation controls unavailable when trust is missing and retain all trust and rollback gates.
+Updater v1.2.2: distinguish informational GitHub release metadata from installation authority. In-app updates require owner-pinned Ed25519 schema-v2 manifest verification, expiry/key validity/revocation, SHA-256/size, anti-downgrade and signed exact-source rollback. Check/download are explicit user actions only; missing or invalid trust falls back to the official Releases page. Authenticode/SmartScreen is separate from updater trust.
 
 
 
@@ -172,12 +172,12 @@ Updater hotfix v1.2.1: distinguish reported stable release version (informationa
 - Security / Clients: remove the generic Filter menu that contains actions rather than predicates; row context menu retains temporary grant, permissions, reset and revoke. Keep explicit navigation and permissions. Preserve actual task, audit, tool and log filters.
 - Devices: supersede the Stage A scope-strip decision; All and Remote were identical, Local only displayed an informational empty state. Remove the strip and keep functional search.
 
-## Ed25519-only trust design (implemented locally; release not published)
+## Ed25519-only trust design (released in v1.2.2)
 - Updater trust and Windows publisher reputation are separate. The production updater pins the owner-generated Ed25519 public key; Authenticode is not required for in-app update verification. Windows may still show SmartScreen warnings for unsigned binaries.
 - New releases use schema-v2 canonical manifests with signed published_at and expires_at (90-day default, 180-day maximum). Fresh update/handoff paths enforce expiry (`MANIFEST_EXPIRED`), key validity, revocation, anti-downgrade and SHA-256/size, with manual GitHub Releases fallback on expired/untrusted manifests. Exact-source rollback and interrupted-transaction recovery may verify an expired manifest but still reject revoked/unknown keys and >180-day intervals.
 - The owner signs a successful, exact-commit CI artifact locally with encrypted PKCS8. CI never receives the private key. Only public metadata and detached signature are distributed.
 - Installed rollback caches the signed source installer and Portable archive, then verifies the executable plus _internal runtime subset before launching its out-of-tree helper. Portable updates verify the complete signed source tree before handoff and before any rollback executable/self-test. A temporary HKCU Run helper outside the installation folder can recover a missing Installed or Portable install after power loss. Restore is idempotent across both directory renames. This is update transaction recovery, not a new backup feature.
-- v1.2.1 -> first Ed25519 release is a manual installation. CI candidate generation and offline signing are prepared; actual Windows acceptance and publication remain pending.
+- The first migration from v1.2.1 to the Ed25519 release v1.2.2 is a manual installation. The v1.2.2 release, offline approval and publication gates completed successfully; see `docs/releases/v1.2.2-compliance.md` and `docs/releases/v1.2.2-updater-acceptance.md`. Subsequent updates require the signed schema-v2 trust chain.
 
 ## Offline release workflow
 - GitHub Actions uploads `MCPApp-X.Y.Z` only after all CI and distribution smoke tests. No release job publishes automatically.

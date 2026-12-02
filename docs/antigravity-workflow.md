@@ -1,53 +1,47 @@
-# Antigravity — профиль разработки MCP App
+# Antigravity — рабочий процесс MCP App
 
-Рабочий каталог D:/Coding/MCP App, репозиторий SolasFor/MCP-app. Настройки проекта не требуют конкретной модели: владелец выбирает обычную модель или встроенный Orchestrator. Не назначать одновременно два оркестратора, не менять модель/глобальные permission grants автоматически. Использовать локальный Git и тесты прежде дополнительных инструментов.
+Основная среда разработки MCP App — Antigravity со встроенным Orchestrator. Репозиторий: `https://github.com/SolasFor/MCP-app`; локальный путь на Local: `D:\Coding\MCP App`. Этот документ описывает текущий процесс и заменяет исторические пошаговые планы N02–N07, которые перенесены в `docs/archive/`.
 
-## Проверенная локальная инвентаризация N00
-На момент подготовки обнаружены:
-- config.json: chrome-devtools-plugin, cloudflare, context7, sonarqube, superpowers — enabled=true; swarm, vercel-plugin — enabled=false.
-- mcp_config.json: sonarqube-cloud; кэш MCP definitions также Cloudflare, Context7, Vercel. Кэш не доказывает live connection; Vercel отключён.
-- .gemini/config/skills: ponytail, graphify, impeccable, break-ui, apple-design, emil-design-eng и другие; .agents/skills: UI/UX Pro Max в пользовательском каталоге; проектный mcp-app-audit.
-- Git, gh, Python 3.13 local venv, Graphify CLI, OpenSSH доступны; sonar-scanner в PATH не найден. CI использует Python 3.12. SonarCloud Quality Gate последнего PR проверять через gh. Не требовать локальный scanner/JDK для работы с Cloud MCP.
-- Не читать/выводить headers, tokens, OAuth cache, глобальные разрешения. Наличие конфигов и флагов — не подтверждение успешного вызова инструмента из AG. Live checks выполнять из AG безопасными read-only запросами; при ошибке BLOCKED, не менять токены самовольно.
+## Роли и оркестрация
 
-## Маршрутизация
-| Инструмент | Когда | Ограничения |
+- Используй встроенный Orchestrator Antigravity как единственный уровень оркестрации. Не подключай параллельно внешний оркестратор, Croli, Swarm или вложенные команды агентов без отдельного решения владельца.
+- Если доступна согласованная схема ролей: **Sol** — основной оркестратор и принятие решений; **Luna** — поиск, чтение исходников/документации и независимое исследование; **Terra** — реализация, расчёты и тестирование. Подключай только роли, необходимые для текущей задачи; не допускай одновременного редактирования одних файлов.
+- Перед каждым шагом сообщай владельцу рекомендуемую модель и reasoning effort. Для архитектуры, безопасности, updater и release acceptance выбирай сильнейшую доступную модель с High/Extra High; для ограниченных документационных и локальных задач достаточно Medium/High. Не выдумывай доступность модели в конкретном клиенте.
+- Если оркестратор не нужен, используй одну обычную модель. Не дублируй работу ChatGPT: ChatGPT отвечает за постановку задач, архитектуру и независимую приёмку; владелец самостоятельно передаёт подготовленные промты выбранному агенту.
+
+## Перед каждой задачей
+
+1. Прочитай `AGENTS.md`, `ROADMAP.md`, `PROGRESS.md`, `DESIGN.md` и применимые документы. Для UI учитывай `DESIGN.md`; для updater — `docs/auto-update.md` и `docs/offline-release.md`; для полного аудита — `docs/maintenance-audit.md` и `.agents/skills/mcp-app-audit/SKILL.md`.
+2. Проверь `git status`, текущую ветку, HEAD/upstream, worktrees и релевантные PR/CI. Сверь версию `pyproject.toml`, тег и последний опубликованный GitHub Release. Сохрани все пользовательские изменения.
+3. Не переключай ветку молча. Для изменений используй отдельную feature-ветку/worktree, если владелец явно не поручил ограниченную работу на текущей ветке. Не удаляй ветки/worktrees и не переписывай историю автоматически.
+4. Определи scope, риски, минимальные проверки и критерии приёмки до реализации. Не начинай следующий этап ROADMAP до отдельной приёмки текущего.
+
+## Выбор инструментов
+
+| Инструмент / Skill | Использование | Ограничения |
 |---|---|---|
-| Superpowers | архитектура, TDD, систематическая отладка | один подход, не дублировать оркестрацию |
-| Ponytail | небольшие правки | не урезать проверки/обработку ошибок |
-| Graphify | связи и blast radius | локальный AST, игнорируемый индекс, перепроверка кодом; не hooks/watchers/cloud |
-| UI/UX Pro Max или Impeccable | N03–N05, N08–N12 UI | DESIGN.md/Qt приоритет; не менять стек |
-| Break UI | граничные состояния UI | проверять реальные результаты |
-| mcp-app-audit | N01/N13 | docs/maintenance-audit.md |
-| Context7 | неизвестные API | read-only документация, без секретов |
-| SonarQube Cloud | PR/review | проверять Quality Gate, исправлять root cause, без ослабления |
-| Chrome DevTools | OAuth и браузерная часть | тестовый browser, не реальные cookies |
-| Cloudflare | N07 и туннели | только read-only диагностика, DNS/маршруты по отдельному разрешению |
-| GitHub/gh | git/PR/CI | scopes/branch gates, никаких force push |
-| Swarm | только отдельно разрешённые независимые задачи | сейчас disabled |
-| Vercel | не требуется | сейчас disabled |
-| Local MCP | независимая проверка ChatGPT | не вызывать рекурсивно AG через AG |
+| `mcp-app-audit` | Полный security/stability/release аудит | Сначала доказательства и воспроизведение; не выполнять полный аудит для маленькой правки |
+| Ponytail Lite | Небольшие локальные исправления | Не упрощать обработку ошибок и проверки безопасности |
+| Superpowers | Сложная отладка, TDD и архитектурные решения | Один системный подход, без дублирования оркестрации |
+| Graphify | Поиск связей и blast radius | Только локальный AST; индекс не заменяет чтение кода и тесты |
+| UI/UX Pro Max / Impeccable / Break UI | UX и граничные состояния интерфейса | `DESIGN.md`, native PyQt6 и текущие theme tokens имеют приоритет |
+| Context7 | Неизвестные API/библиотеки | Документация read-only; не отправлять секреты |
+| SonarCloud | PR Quality Gate | Исправлять root cause; не ослаблять quality gate |
+| GitHub / `gh` | Ветки, PR, CI, релизы | Не обходить branch protection; не публиковать без разрешения |
+| Local MCP | Независимая проверка файлов/команд на Local | Не вызывать рекурсивно Antigravity через Antigravity |
 
-## Первый запуск агента
-Проверить git status, branch, HEAD, worktree, Python, gh auth status (не выводить токены), graphify help; AG Customizations → Installed проверить listed tools. Для Context7 получить документацию PyQt6, для SonarCloud — статус project/PR, для Chrome DevTools — тестовую страницу, для Cloudflare — только read-only при необходимости. Если UI/UX Pro Max не виден, проверить доступность SKILL.md, не переустанавливать неизвестные источники. Не запускать live SSH/туннели или сканирование без согласия. Не пытаться включить Swarm/Vercel.
+Не подключай все Skills/MCP одновременно. Проверяй фактическую доступность нужного инструмента в текущем клиенте; конфигурация или кэш не доказывают live connection. Не устанавливай неизвестные плагины/пакеты без проверки источника и необходимости.
 
-## N02
-Claude Opus high reasoning либо Carbon (при доступности). Superpowers/TDD, Ponytail, Graphify AST, Context7, SonarCloud CI; UI Skills только для Qt. Проверить AG Installed; ручной OAuth SonarCloud остаётся BLOCKED, PR-check допустим. Не менять глобальные разрешения. Текущий промт ANTIGRAVITY_PROMPT.md.
+## Выполнение и приёмка
 
-## N03 — профиль запуска
-Claude Opus high reasoning либо Carbon как единственный оркестратор (при доступности). Superpowers/TDD, Ponytail, Graphify AST, один из UI/UX Pro Max или Impeccable, Break UI, Context7, SonarCloud CI и GitHub. Проверить AG Installed при старте, не менять глобальные настройки. Sonar MCP OAuth остаётся NOT_RUN, PR-check допустим. Текущий план ANTIGRAVITY_PROMPT.md.
+- Реализуй минимальный согласованный scope. Сохраняй публичные MCP API, OAuth issuer isolation, токены, разрешения, пользовательские данные и Safe / Allowlist / Full Access. Не добавляй новые функции резервного копирования и не ослабляй security checks ради зелёных тестов.
+- Сначала targeted tests, затем обязательные unit/integration/static/license/SBOM/dependency/Windows build gates в соответствии с изменением. Для реальных Windows, SSH, tunnel и GUI сценариев не подменяй live проверки моками; непроведённое отмечай `NOT_RUN`, недоступное — `BLOCKED`.
+- Проверяй diff, ссылки, миграции и сохранность пользовательских данных. Обновляй `PROGRESS.md` и соответствующие документы только фактическими результатами. Не заявляй VERIFIED без доказательств.
+- Никаких commit, push, merge, tag, release, внешних DNS/ACL/SSH изменений, новых публичных маршрутов, платных сервисов или изменений глобальных настроек без явного разрешения владельца.
 
-## N04 — профиль запуска
-Claude Opus high reasoning либо Carbon как единственный оркестратор (при доступности). Superpowers/TDD, Ponytail, Graphify AST, один основной UI/UX Pro Max или Impeccable, Break UI, Context7, SonarCloud CI и GitHub. Проверить AG Installed; Sonar MCP OAuth остаётся NOT_RUN, PR-check допустим. Не менять глобальные настройки. Discovery только read-only, не исполнять анализируемые проекты. План ANTIGRAVITY_PROMPT.md.
+## Текущий baseline и ограничения
 
-## N05 — профиль запуска
-Claude Opus high reasoning либо Carbon как единственный оркестратор (при доступности). Superpowers/TDD, Ponytail, Graphify AST, один основной UI/UX Pro Max или Impeccable, Break UI, Context7/официальная документация Paramiko/OpenSSH/Tailscale, SonarCloud CI и GitHub. Проверить AG Installed; Sonar MCP OAuth NOT_RUN, PR-check допустим. Не менять глобальные настройки. Сетевые тесты по умолчанию loopback fixtures; живые устройства только в отдельно согласованном scope. План ANTIGRAVITY_PROMPT.md.
-
-## N06 — профиль запуска / feature-first
-Claude Opus High Reasoning либо Carbon как единственный оркестратор. Superpowers/TDD, Ponytail, Graphify AST, один UI/UX Pro Max или Impeccable, Break UI, Context7 при необходимости, GitHub и SonarCloud CI. Реализация функций N06–N12 последовательно, точечная независимая приёмка и обязательные gates; P2/P3 в docs/deferred-review.md, комплексная доработка N13. Не менять глобальные настройки. Sonar MCP OAuth NOT_RUN не блокирует PR-check.
-
-## N07 — профиль запуска
-Claude Opus High Reasoning или Carbon как единственный оркестратор. Superpowers/TDD, Ponytail, Graphify AST, UI/UX Pro Max или Impeccable, Break UI, Context7/официальная документация providers, GitHub/SonarCloud. Fake clocks и loopback/mocks; не изменять реальные provider routes, DNS, SSH, настройки или credentials. Feature-first, целевая приёмка + CI, P2/P3 до N13. Sonar MCP OAuth NOT_RUN не блокирует PR-check.
-
-## N06A/N06B
-Claude Opus High Reasoning (если доступна), одна модель. Superpowers, Graphify AST, GitHub/Context7 выборочно. На N06A только read-only анализ и документы, без установки/запуска чужих компонентов. N06B — один UI skill и Break UI, целевые тесты. Глобальные настройки AG не менять.
+- Последний опубликованный релиз — **v1.2.2**; tag/commit `ecb4840b2bfaf5be8e92b343510723a6b4f3d250`. PR #51–#53 объединены. Build `46756156153`, transport checks `46756156242` и release verify/publish `46764564406` успешны. Подробности — `PROGRESS.md` и `docs/releases/v1.2.2-*.md`.
+- N00–N07D завершены. Текущая граница — Stage A post-release maintenance. N08–N11 — TODO и не начинаются без отдельного разрешения владельца; N12 CANCELLED; N13 — итоговая комплексная регрессия.
+- Updater использует owner-pinned Ed25519 schema-v2 trust, expiry/key validity/revocation, anti-downgrade, SHA-256/size и signed exact-source rollback. Проверка/загрузка выполняются только по явному действию; фонового polling/download нет. Первый переход с v1.2.1 на v1.2.2 — вручную. Authenticode не является корнем доверия updater.
+- Windows 10/11 — единственная поддерживаемая продуктовая платформа. Linux runner в offline release workflow используется только для криптографической публикации, не для заявления Linux support.

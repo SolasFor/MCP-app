@@ -11,14 +11,15 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from backend.gateway.client_configs import (
     detect_ai_client_configs,
     parse_config_file,
     parse_config_text,
 )
-from backend.gateway.discovery import inspect_stdio_runtime, probe_remote_mcp_url
+from app.core.secret_store import SecretStore
+from backend.gateway.discovery import inspect_stdio_runtime, probe_remote_mcp_url, run_upstream_oauth_flow
 from backend.gateway.models import TRANSPORT_STDIO, UpstreamServerProfile
 from backend.gateway.store import GatewayConfigStore
 from backend.gateway.templates import (
@@ -35,6 +36,25 @@ def _free_port() -> int:
 
 
 class GatewayOnboardingTests(unittest.TestCase):
+    def test_oauth_cancellation_propagates_and_closes_callback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cancel = threading.Event()
+            callback = MagicMock()
+            with (
+                patch("backend.gateway.discovery.validate_upstream_url", return_value="https://example.invalid/mcp"),
+                patch("backend.gateway.discovery._start_ephemeral_oauth_callback",
+                      return_value=(callback, "http://127.0.0.1:12345/callback", MagicMock())),
+                patch("backend.gateway.discovery.httpx.AsyncClient", side_effect=asyncio.CancelledError),
+            ):
+                with self.assertRaises(asyncio.CancelledError):
+                    asyncio.run(run_upstream_oauth_flow(
+                        "https://example.invalid/mcp", server_id="staging_test",
+                        secret_store=SecretStore(Path(td)), cancel_event=cancel,
+                    ))
+            self.assertTrue(cancel.is_set())
+            callback.shutdown.assert_called_once()
+            callback.server_close.assert_called_once()
+
     def test_templates_cover_all_7_categories(self) -> None:
         cat_ids = {c[0] for c in TEMPLATE_CATEGORIES}
         self.assertEqual(len(cat_ids), 7)

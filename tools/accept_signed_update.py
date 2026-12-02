@@ -65,14 +65,14 @@ def build_pair(root: Path) -> tuple[Path, dict[str, Path]]:
     ) + code[end:], encoding="utf-8")
     init = source / "app/__init__.py"
     original = init.read_text(encoding="utf-8")
-    require(f'__version__ = "{SOURCE}"' in original, "Unexpected source version")
+    declared_versions = [v for v in (SOURCE, TARGET) if f'__version__ = "{v}"' in original]
+    require(len(declared_versions) == 1, "Unexpected source version")
     results: dict[str, Path] = {}
     for version in (SOURCE, TARGET):
-        init.write_text(original.replace(f'__version__ = "{SOURCE}"', f'__version__ = "{version}"'), encoding="utf-8")
-        if version != SOURCE:
-            doc = source / f"docs/releases/v{version}-compliance.md"
-            require(not doc.exists(), "Unexpected target compliance document")
-            doc.write_text("# TEST-ONLY build; not a distribution release\n", encoding="utf-8")
+        init.write_text(original.replace(f'__version__ = "{declared_versions[0]}"', f'__version__ = "{version}"'), encoding="utf-8")
+        # Only the disposable worktree is modified; no production compliance claim.
+        doc = source / f"docs/releases/v{version}-compliance.md"
+        doc.write_text("# TEST-ONLY build; not a distribution release\n", encoding="utf-8")
         print(f"Build disposable trust-root version {version}", flush=True)
         run(["pwsh", "-NoProfile", "-File", str(source / "packaging/build.ps1"), "-Python", sys.executable],
             cwd=source, timeout=1200)

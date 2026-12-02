@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.2.3] - Release candidate
+- Stabilize Cloudflare transport health, bounded recovery and connection status.
+- Improve task timeouts, cancellation, idempotency, execution errors and SQLite queue handling.
+- Add interactive extension permissions, safe ZIP preview and simplified installation.
+- Unify Workspace and Gateway dialogs; preserve AI-client and JSON import with validation and explicit approval.
+- Isolate temporary OAuth credentials, prevent hidden credential transmission and handle cancellation/rollback.
+- Improve theme-switch responsiveness and adaptive terminal layout; suppress routine repeated 401 and healthy DNS messages in the visible journal while retaining persisted diagnostics.
+- Preserve signed manual updates, owner tokens, existing permissions and settings.
+
 ## [1.2.2] - 2026-12-01
 - Introduced the production Ed25519-only updater trust root and canonical, expiring schema-v2 manifests with signature, key-validity/revocation, SHA-256/size and anti-downgrade checks.
 - Added signed exact-source Portable verification for Installed/Portable update rollback and an out-of-tree recovery helper; unsigned manifests and packages cannot authorize installation.

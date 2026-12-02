@@ -69,7 +69,7 @@ def automation_dir_path(data_root: Path | None = None) -> Path:
 
 
 def default_backend_workdir() -> Path:
-    """Рабочая папка бэкенда: туда пишется mcp_audit.log, и это WORKSPACE_DIR по умолчанию.
+    """Рабочая папка бэкенда (WORKSPACE_DIR по умолчанию). Журналы находятся в каталоге logs.
 
     В .exe — %APPDATA%\\MCPApp\\server: папка установки может быть только для чтения,
     а отдельная подпапка не даёт MCP-инструментам read/write_workspace_file

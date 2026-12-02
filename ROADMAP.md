@@ -26,6 +26,8 @@
 ## Текущая работа
 Реорганизация структуры репозитория без изменения продуктовой архитектуры: AGENTS.md — единая инструкция; ROADMAP.md — статус и дальнейший план; docs/DESIGN.md — дизайн; история — docs/archive/; зависимости — requirements/. Для каждой задачи сверять актуальный Git/CI и исходники, записывать реальные результаты здесь. Не запускать N08. Отдельно исследовать нестабильное время переключения темы и ранее неидентифицированное transient startup window; не скрывать ошибки и не ослаблять проверки. Filter toolbar проверять по реальным predicates/actions/callbacks; не удалять рабочие фильтры. Сохранить общий TopBar collapse control и accessibility.
 
+- Backend audit paths: `mcp_audit.log` and `mcp_execution_audit.jsonl` now default to `%APPDATA%/MCPApp/logs/`, honoring `MCP_LOGS_DIR` and the explicit backend `MCP_EXEC_AUDIT_PATH` override. GUI reads the configured logs directory; legacy audit files remain untouched, with legacy general-audit fallback. Isolated subprocess regression (default/custom/explicit paths), focused GUI audit regression, Ruff and mypy PASS. No manual build or release; automatic CI remains enabled.
+
 ## Следующие этапы (только после отдельного разрешения)
 - N08: bounded CPU/RAM/request/latency/error/client/task metrics, минимум данных, честное unavailable, компактная Home, responsive UI. Не подменять реальные метрики.
 - N09: импорт/дедупликация Gateway, protocol compatibility, отдельные tool/client scopes, live revoke. Не запускать импортированный STDIO автоматически и не передавать секреты.

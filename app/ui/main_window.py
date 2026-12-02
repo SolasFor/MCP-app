@@ -248,11 +248,13 @@ class MainWindow(QMainWindow):
             extensions_dir=manager.extensions_dir(),
             gateway_path=manager.gateway_config_path(),
             security_audit_path=manager.security_audit_path(),
+            execution_audit_path=manager.security_audit_path().parent / "mcp_execution_audit.jsonl",
             admin_client_provider=manager.admin_client,
             active_provider_fn=lambda: manager.active_provider,
         )
         self.logs_page = LogsPage(
             config_root=data_root,
+            logs_dir=manager.security_audit_path().parent,
             automation_dir=manager.automation_dir(),
             redactor=manager._redactor,
             admin_client_provider=manager.admin_client,

@@ -322,6 +322,15 @@ class AutomationMonitoringIntegrationTests(unittest.TestCase):
                 self.assertNotIn("secret-gui-val", logs_page.audit_view.toPlainText())
                 self.assertEqual(logs_page.tabs.count(), 2)
 
+                # New canonical log directory takes priority; old logs stay intact.
+                legacy_content = audit_file.read_bytes()
+                current_audit = cfg / "logs" / "mcp_audit.log"
+                current_audit.parent.mkdir(exist_ok=True)
+                current_audit.write_text("[INFO] canonical-audit-line\n", encoding="utf-8")
+                logs_page.refresh_audit()
+                self.assertIn("canonical-audit-line", logs_page.audit_view.toPlainText())
+                self.assertEqual(audit_file.read_bytes(), legacy_content)
+
                 bkp = cfg / "ui_bkp.zip"
                 res = settings_page.create_backup_to(bkp)
                 self.assertGreaterEqual(res["file_count"], 1)

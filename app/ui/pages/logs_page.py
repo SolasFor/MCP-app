@@ -39,6 +39,7 @@ class LogsPage(PageScaffold):
         *,
         config_root: Path | None = None,
         automation_dir: Path | None = None,
+        logs_dir: Path | None = None,
         redactor: SecretRedactor | None = None,
         admin_client_provider: Callable[[], LocalAdminClient | None] | None = None,
         backend_running_checker: Callable[[], bool] | None = None,
@@ -49,6 +50,7 @@ class LogsPage(PageScaffold):
         self.content.setContentsMargins(0, 20, 0, 18)
         self.content.setSpacing(10)
         self._config_root = Path(config_root) if config_root else user_data_dir()
+        self._logs_dir = Path(logs_dir) if logs_dir is not None else self._config_root / "logs"
         self._redactor = redactor or SecretRedactor()
         self.tabs = ManagementTabs()
         self.tabs.setObjectName("ReferenceLogTabs")
@@ -110,6 +112,7 @@ class LogsPage(PageScaffold):
 
     def _read_audit_lines(self) -> list[str]:
         candidates = (
+            self._logs_dir / "mcp_audit.log",
             self._config_root / "server" / "mcp_audit.log",
             self._config_root / "mcp_audit.log",
         )

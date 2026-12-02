@@ -359,7 +359,11 @@ from app.core.redaction import RedactingLogFilter, SecretRedactor
 # при ручном запуске `python backend/server.py` работают значения по умолчанию.
 
 SERVER_NAME = "MCP app"
-AUDIT_LOG = "mcp_audit.log"  # в рабочей папке сервера (в .exe — %APPDATA%\MCPApp\server)
+# Keep audit files outside the workspace and installation directory, even for
+# manual launches and imports. Honor the same log-directory override as the GUI.
+_DEFAULT_LOGS_BASE = default_logs_dir().resolve()
+_DEFAULT_LOGS_BASE.mkdir(parents=True, exist_ok=True)
+AUDIT_LOG = _DEFAULT_LOGS_BASE / "mcp_audit.log"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -371,9 +375,8 @@ logger = logging.getLogger("MCPApp")
 # It contains no commands/arguments, stdout, OAuth tokens or SSH credentials.
 EXEC_AUDIT = ExecutionAudit(
     os.environ.get("MCP_EXEC_AUDIT_PATH")
-    or Path(AUDIT_LOG).with_name("mcp_execution_audit.jsonl")
+    or (_DEFAULT_LOGS_BASE / "mcp_execution_audit.jsonl")
 )
-_DEFAULT_LOGS_BASE = Path(os.environ.get("MCP_LOGS_DIR") or default_logs_dir())
 SECURITY_AUDIT = SecurityAuditStore(
     os.environ.get("MCP_SECURITY_AUDIT_PATH")
     or (_DEFAULT_LOGS_BASE / "security_events.jsonl"),
@@ -418,7 +421,7 @@ for _handler in logging.getLogger().handlers:
     _handler.addFilter(_REDACT_FILTER)
 
 _LOGGING_MGR = configure_logging(
-    base_dir=default_logs_dir(),
+    base_dir=_DEFAULT_LOGS_BASE,
     config=LogConfig(
         enabled=_env_flag("MCP_LOGGING_ENABLED", True),
         level=os.environ.get("MCP_LOG_LEVEL", "INFO"),

@@ -399,24 +399,27 @@ class GatewayIntegrationTests(unittest.TestCase):
                 self.assertIsNotNone(check_loop_headers({GATEWAY_ID_HEADER: router.instance_id}, router.instance_id))
                 self.assertIsNotNone(check_loop_headers({GATEWAY_HOP_HEADER: "2"}, router.instance_id))
 
-                from backend import server as backend_srv
+                from tests.fixtures.n07a_environment import assert_server_isolated, isolated_server
 
-                loop_app = backend_srv.build_app()
+                srv_root = root / "srv_iso"
+                with isolated_server(srv_root) as backend_srv:
+                    assert_server_isolated(backend_srv, srv_root)
+                    loop_app = backend_srv.build_app()
 
-                async def _http_loop_check() -> int:
-                    transport = httpx.ASGITransport(app=loop_app)
-                    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as cli:
-                        resp = await cli.post(
-                            "/mcp",
-                            json={"jsonrpc": "2.0", "id": 1, "method": "initialize"},
-                            headers={
-                                "Host": "127.0.0.1:8000",
-                                GATEWAY_ID_HEADER: backend_srv.GATEWAY_ROUTER.instance_id,
-                            },
-                        )
-                        return resp.status_code
+                    async def _http_loop_check() -> int:
+                        transport = httpx.ASGITransport(app=loop_app)
+                        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as cli:
+                            resp = await cli.post(
+                                "/mcp",
+                                json={"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+                                headers={
+                                    "Host": "127.0.0.1:8000",
+                                    GATEWAY_ID_HEADER: backend_srv.GATEWAY_ROUTER.instance_id,
+                                },
+                            )
+                            return resp.status_code
 
-                self.assertEqual(asyncio.run(_http_loop_check()), 400)
+                    self.assertEqual(asyncio.run(_http_loop_check()), 400)
 
     def test_gateway_gui_page_discovery_and_redacted_export(self) -> None:
         i18n.set_language(LANG_RU)

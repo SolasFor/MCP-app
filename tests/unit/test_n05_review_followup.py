@@ -20,6 +20,7 @@ from mcp.shared.auth import OAuthClientInformationFull
 
 from app.core.secret_store import SecretStore
 from app.core.tunnels.base import _terminate_owned_cli_process, run_cli_capture_bounded
+from tests.fixtures.n07a_environment import isolated_server
 from backend.oauth_execution import PROFILE_ALLOWLIST, PROFILE_FULL
 from backend.remote.discovery import SSHNetworkDiscoveryLimits, discover_tailscale_ssh_peers
 from backend.remote.host_keys import probe_ssh_host_key, verify_independent_host_key
@@ -346,11 +347,11 @@ class N0501WalSecretSafetyTests(unittest.TestCase):
 
 class N0502EffectiveSSHEndpointAuthTests(unittest.TestCase):
     def setUp(self) -> None:
-        from backend import server as srv
-
-        self.srv = srv
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
+        self._srv_ctx = isolated_server(self.root / "srv_iso")
+        srv = self._srv_ctx.__enter__()
+        self.srv = srv
         self.ssh_dir = self.root / ".ssh"
         self.ssh_dir.mkdir()
         self.cfg_path = self.ssh_dir / "config"
@@ -435,6 +436,7 @@ class N0502EffectiveSSHEndpointAuthTests(unittest.TestCase):
         self.runner.close()
         self.exec_audit.close()
         self.remote_mgr.close()
+        self._srv_ctx.__exit__(None, None, None)
         self.tmp.cleanup()
 
     def _fake_ssh_cls(self):
@@ -854,7 +856,6 @@ class N05FinalUnifiedSSHTrustContractTests(unittest.TestCase):
     """RED/GREEN verification of unified SSH host-key trust across RemoteManager and legacy paths."""
 
     def setUp(self) -> None:
-        from backend import server as srv
         from backend.execution_audit import ExecutionAudit
         from backend.oauth_execution import ExecutionApprovals
         from backend.oauth_provider import LocalConsentOAuthProvider
@@ -864,11 +865,13 @@ class N05FinalUnifiedSSHTrustContractTests(unittest.TestCase):
         from backend.remote.models import format_known_hosts_host
         from backend.tasks import TaskManager, TaskStore
 
-        self.srv = srv
         self.compute_sha256 = compute_host_key_sha256
         self.format_kh_host = format_known_hosts_host
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
+        self._srv_ctx = isolated_server(self.root / "srv_iso")
+        srv = self._srv_ctx.__enter__()
+        self.srv = srv
         self.home_dir = self.root / "home"
         self.ssh_dir = self.home_dir / ".ssh"
         self.ssh_dir.mkdir(parents=True)
@@ -966,6 +969,7 @@ class N05FinalUnifiedSSHTrustContractTests(unittest.TestCase):
         self.runner.close()
         self.exec_audit.close()
         self.remote_mgr.close()
+        self._srv_ctx.__exit__(None, None, None)
         self.tmp.cleanup()
 
     def _run_as_client(self, client_id: str, coro):

@@ -4,6 +4,9 @@ from __future__ import annotations
 from backend.extensions.manager import ExtensionManager
 from backend.extensions.models import (
     ALLOWED_EXTENSION_PERMISSIONS,
+    EXTENSION_ACCESS_MODES,
+    EXTENSION_POLICY_EXPLICIT,
+    EXTENSION_POLICY_LEGACY,
     SDK_API_VERSION,
     SUPPORTED_API_MAJOR,
     SUPPORTED_API_MINOR,
@@ -13,6 +16,7 @@ from backend.extensions.models import (
     ExtensionToolSpec,
     InstalledExtension,
     check_api_compatibility,
+    normalize_extension_access_mode,
 )
 from backend.extensions.packaging import (
     PackageVerificationResult,
@@ -26,6 +30,9 @@ from backend.extensions.store import ExtensionStore, official_extensions_dir
 
 __all__ = [
     "ALLOWED_EXTENSION_PERMISSIONS",
+    "EXTENSION_ACCESS_MODES",
+    "EXTENSION_POLICY_EXPLICIT",
+    "EXTENSION_POLICY_LEGACY",
     "DeclarativeUIComponent",
     "ExtensionApp",
     "ExtensionManager",
@@ -41,6 +48,7 @@ __all__ = [
     "check_api_compatibility",
     "create_extension_zip",
     "generate_signing_keypair",
+    "normalize_extension_access_mode",
     "official_extensions_dir",
     "sign_extension_directory",
     "verify_extension_package",

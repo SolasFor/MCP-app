@@ -38,6 +38,7 @@ from backend.remote.ssh_client import SSHConnectionManager
 from backend.remote.store import DeviceStore
 from backend.tool_registry import EXEC_WINDOWS, TASK_START, WS_WRITE
 from backend.workspaces.models import WorkspacePermissions, WorkspaceProfile
+from tests.fixtures.n07a_environment import isolated_server
 
 
 def _stat_attr(*, mode: int, size: int = 0, ino: int = 0, dev: int = 0) -> paramiko.SFTPAttributes:
@@ -513,34 +514,12 @@ class AutomationSecurityFollowupTests(unittest.TestCase):
             ws_dir.mkdir(parents=True)
             (ws_dir / "note.txt").write_text("hello", encoding="utf-8")
 
-            env = {
-                "MCP_SECRET_TOKEN": "review-owner-secret-9999",
-                "MCP_ADMIN_TOKEN": "review-admin-secret-8888",
-                "MCP_PUBLIC_URL": "https://review.example.com/mcp",
-                "MCP_ENABLE_OAUTH": "1",
-                "MCP_OAUTH_STORE_PATH": str(tpath / "oauth" / "state.sqlite3"),
-                "MCP_GATEWAY_CONFIG_PATH": str(tpath / "gateway" / "servers.json"),
-                "MCP_MANAGED_SERVERS_PATH": str(tpath / "servers" / "managed_servers.json"),
-                "MCP_WORKSPACES_CONFIG_PATH": str(tpath / "workspaces" / "workspaces.json"),
-                "MCP_WORKSPACES_HISTORY_DIR": str(tpath / "workspaces" / "history"),
-                "MCP_DESKTOP_POLICY_PATH": str(tpath / "desktop" / "policy.json"),
-                "MCP_EXTENSIONS_DIR": str(tpath / "extensions"),
-                "MCP_DEVICES_CONFIG_PATH": str(tpath / "remote" / "devices.json"),
-                "MCP_AUTOMATION_DIR": str(tpath / "automation"),
-                "MCP_SECRETS_DIR": str(tpath / "secrets"),
-                "MCP_TASKS_DB_PATH": str(tpath / "tasks" / "tasks.sqlite3"),
-                "MCP_TASKS_ARTIFACTS_DIR": str(tpath / "tasks" / "artifacts"),
-                "MCP_SPOOL_DIR": str(tpath / "tasks" / "spool"),
-            }
-            old_cwd = os.getcwd()
-            os.chdir(tpath)
-            srv = None
-            try:
-                with patch.dict(os.environ, env, clear=False):
-                    import importlib
-                    import backend.server as srv_mod
-
-                    srv = importlib.reload(srv_mod)
+            with isolated_server(
+                tpath,
+                MCP_SECRET_TOKEN="review-owner-secret-9999",
+                MCP_ADMIN_TOKEN="review-admin-secret-8888",
+                MCP_PUBLIC_URL="https://review.example.com/mcp",
+            ) as srv:
                     assert srv.oauth_provider is not None
                     assert srv.oauth_execution is not None
 
@@ -746,18 +725,6 @@ class AutomationSecurityFollowupTests(unittest.TestCase):
                     srv.oauth_provider.store.revoke_client("client-full")
                     revoked_run = srv.AUTOMATION_SCHEDULER.trigger_now("full-echo", trigger="manual")
                     self.assertEqual(revoked_run["status"], "paused_revoked")
-            finally:
-                import logging
-
-                for h in list(logging.getLogger().handlers):
-                    if isinstance(h, logging.FileHandler):
-                        h.close()
-                        logging.getLogger().removeHandler(h)
-                if srv is not None:
-                    srv.PROCESS_RUNNER.close()
-                    srv.EXEC_AUDIT.close()
-                    srv.REMOTE_MANAGER.close()
-                os.chdir(old_cwd)
 
 
 class AtomicIoAndAclFollowupTests(unittest.TestCase):

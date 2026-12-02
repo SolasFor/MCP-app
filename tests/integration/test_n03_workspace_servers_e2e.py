@@ -34,6 +34,7 @@ from app.ui.pages.servers_page import RenameServerDialog, TemplateWizardDialog
 from app.ui.pages.workspaces_page import WorkspacesPage
 from backend.oauth_execution import ExecutionApprovals
 from backend.oauth_store import OAuthStore
+from tests.fixtures.n07a_environment import assert_server_isolated, isolated_server
 from backend.servers.models import ReadinessConfig, ServerProfile
 from backend.servers.store import ServerConfigStore
 from backend.tasks.store import TaskStore
@@ -453,150 +454,153 @@ class N03WorkspaceServersE2ETests(unittest.TestCase):
             )
         )
 
-        import backend.server as srv_mod
         from backend.managed_servers import ManagedServers
 
-        async def _exercise() -> dict[str, object]:
-            token = auth_context_var.set(_make_auth_user("client-alpha"))
-            try:
-                ws_info_call = await srv_mod.mcp.call_tool("workspace_info", {"workspace_id": "ws_alpha"})
-                ws_info = json.loads("".join(getattr(c, "text", "") for c in ws_info_call.content))
+        srv_root = self.data_dir / "srv_iso"
+        with isolated_server(srv_root) as srv_mod:
+            assert_server_isolated(srv_mod, srv_root)
 
-                run_call = await srv_mod.mcp.call_tool(
-                    "workspace_run_task",
-                    {"workspace_id": "ws_alpha", "command_name": "ping"},
-                )
-                run_res = json.loads("".join(getattr(c, "text", "") for c in run_call.content))
-
-                started_solo_call = await srv_mod.mcp.call_tool(
-                    "server_start",
-                    {"name": "solo_alpha", "workspace_id": "ws_alpha"},
-                )
-                started_solo = json.loads("".join(getattr(c, "text", "") for c in started_solo_call.content))
-
-                status_solo_call = await srv_mod.mcp.call_tool(
-                    "server_status",
-                    {"name": "solo_alpha", "workspace_id": "ws_alpha"},
-                )
-                status_solo = json.loads("".join(getattr(c, "text", "") for c in status_solo_call.content))
-
-                logs_solo_call = await srv_mod.mcp.call_tool(
-                    "server_logs",
-                    {"name": "solo_alpha", "workspace_id": "ws_alpha"},
-                )
-                logs_solo = json.loads("".join(getattr(c, "text", "") for c in logs_solo_call.content))
-
-                metrics_solo_call = await srv_mod.mcp.call_tool(
-                    "server_metrics",
-                    {"name": "solo_alpha", "workspace_id": "ws_alpha"},
-                )
-                metrics_solo = json.loads("".join(getattr(c, "text", "") for c in metrics_solo_call.content))
-
-                health_solo_call = await srv_mod.mcp.call_tool(
-                    "server_health",
-                    {"name": "solo_alpha", "workspace_id": "ws_alpha"},
-                )
-                health_solo = json.loads("".join(getattr(c, "text", "") for c in health_solo_call.content))
-
-                stopped_solo_call = await srv_mod.mcp.call_tool(
-                    "server_stop",
-                    {"name": "solo_alpha", "workspace_id": "ws_alpha"},
-                )
-                stopped_solo = json.loads("".join(getattr(c, "text", "") for c in stopped_solo_call.content))
-
-                confused_res_call = await srv_mod.mcp.call_tool(
-                    "server_start",
-                    {"name": "app_alpha", "workspace_id": "ws_alpha"},
-                )
-                confused_res = json.loads("".join(getattr(c, "text", "") for c in confused_res_call.content))
-
-                # Revoke client and confirm fail-closed on subsequent MCP call
-                oauth_store.revoke_client("client-alpha")
-                revoked_denied = False
+            async def _exercise() -> dict[str, object]:
+                token = auth_context_var.set(_make_auth_user("client-alpha"))
                 try:
-                    revoked_call = await srv_mod.mcp.call_tool(
-                        "server_list",
-                        {"workspace_id": "ws_alpha"},
+                    ws_info_call = await srv_mod.mcp.call_tool("workspace_info", {"workspace_id": "ws_alpha"})
+                    ws_info = json.loads("".join(getattr(c, "text", "") for c in ws_info_call.content))
+
+                    run_call = await srv_mod.mcp.call_tool(
+                        "workspace_run_task",
+                        {"workspace_id": "ws_alpha", "command_name": "ping"},
                     )
-                    revoked_payload = "".join(getattr(c, "text", "") for c in revoked_call.content)
-                    revoked_denied = "denied" in revoked_payload.lower() or "error" in revoked_payload.lower()
-                except Exception:
-                    revoked_denied = True
+                    run_res = json.loads("".join(getattr(c, "text", "") for c in run_call.content))
 
-                return {
-                    "ws_info": ws_info,
-                    "run_res": run_res,
-                    "started_solo": started_solo,
-                    "status_solo": status_solo,
-                    "logs_solo": logs_solo,
-                    "metrics_solo": metrics_solo,
-                    "health_solo": health_solo,
-                    "stopped_solo": stopped_solo,
-                    "confused_res": confused_res,
-                    "revoked_denied": revoked_denied,
-                }
-            finally:
-                auth_context_var.reset(token)
+                    started_solo_call = await srv_mod.mcp.call_tool(
+                        "server_start",
+                        {"name": "solo_alpha", "workspace_id": "ws_alpha"},
+                    )
+                    started_solo = json.loads("".join(getattr(c, "text", "") for c in started_solo_call.content))
 
-        orig_oauth = srv_mod.oauth_provider
-        orig_exec = srv_mod.oauth_execution
-        orig_managed = srv_mod.MANAGED_SERVERS
-        orig_ws_mgr = srv_mod.WORKSPACE_MANAGER
-        orig_srv_mgr = srv_mod.SERVER_MANAGER
-        orig_coord = srv_mod.WORKSPACE_SERVER_COORDINATOR
-        orig_tasks = srv_mod.TASK_STORE
-        task_store = TaskStore(self.data_dir / "tasks.sqlite3")
-        coord = WorkspaceServerCoordinator(ws_store, srv_store)
-        tmp_managed = ManagedServers(srv_store.path, secret_store=srv_store.secret_store)
-        try:
-            srv_mod.oauth_provider = SimpleNamespace(store=oauth_store)  # type: ignore[assignment]
-            srv_mod.oauth_execution = approvals
-            srv_mod.TASK_STORE = task_store
-            srv_mod.WORKSPACE_SERVER_COORDINATOR = coord
-            srv_mod.MANAGED_SERVERS = tmp_managed
-            srv_mod.SERVER_MANAGER = orig_srv_mgr.__class__(
-                srv_store,
-                task_store=task_store,
-                workspace_authorizer=coord.authorize_server_operation,
-                auth_rechecker=srv_mod._server_auth_rechecker,
-            )
-            srv_mod.WORKSPACE_MANAGER = orig_ws_mgr.__class__(
-                ws_store,
-                orig_ws_mgr.history,
-                task_store=task_store,
-                coordinator=coord,
-                server_manager=srv_mod.SERVER_MANAGER,
-            )
-            res = asyncio.run(_exercise())
-            ws_info = res["ws_info"]
-            assert isinstance(ws_info, dict)
-            self.assertIn("linked_servers_status", ws_info)
-            run_res = res["run_res"]
-            assert isinstance(run_res, dict)
-            self.assertTrue(run_res.get("task_id"))
-            self.assertTrue(res["started_solo"]["healthy"])  # type: ignore[index]
-            self.assertTrue(res["status_solo"]["running"])  # type: ignore[index]
-            self.assertIn("text", res["logs_solo"])  # type: ignore[arg-type]
-            self.assertIn("cpu_percent", res["metrics_solo"])  # type: ignore[arg-type]
-            self.assertTrue(res["health_solo"]["healthy"])  # type: ignore[index]
-            self.assertFalse(res["stopped_solo"]["running"])  # type: ignore[index]
-            self.assertIn("error", res["confused_res"])  # type: ignore[arg-type]
-            self.assertTrue(res["revoked_denied"])
-        finally:
+                    status_solo_call = await srv_mod.mcp.call_tool(
+                        "server_status",
+                        {"name": "solo_alpha", "workspace_id": "ws_alpha"},
+                    )
+                    status_solo = json.loads("".join(getattr(c, "text", "") for c in status_solo_call.content))
+
+                    logs_solo_call = await srv_mod.mcp.call_tool(
+                        "server_logs",
+                        {"name": "solo_alpha", "workspace_id": "ws_alpha"},
+                    )
+                    logs_solo = json.loads("".join(getattr(c, "text", "") for c in logs_solo_call.content))
+
+                    metrics_solo_call = await srv_mod.mcp.call_tool(
+                        "server_metrics",
+                        {"name": "solo_alpha", "workspace_id": "ws_alpha"},
+                    )
+                    metrics_solo = json.loads("".join(getattr(c, "text", "") for c in metrics_solo_call.content))
+
+                    health_solo_call = await srv_mod.mcp.call_tool(
+                        "server_health",
+                        {"name": "solo_alpha", "workspace_id": "ws_alpha"},
+                    )
+                    health_solo = json.loads("".join(getattr(c, "text", "") for c in health_solo_call.content))
+
+                    stopped_solo_call = await srv_mod.mcp.call_tool(
+                        "server_stop",
+                        {"name": "solo_alpha", "workspace_id": "ws_alpha"},
+                    )
+                    stopped_solo = json.loads("".join(getattr(c, "text", "") for c in stopped_solo_call.content))
+
+                    confused_res_call = await srv_mod.mcp.call_tool(
+                        "server_start",
+                        {"name": "app_alpha", "workspace_id": "ws_alpha"},
+                    )
+                    confused_res = json.loads("".join(getattr(c, "text", "") for c in confused_res_call.content))
+
+                    # Revoke client and confirm fail-closed on subsequent MCP call
+                    oauth_store.revoke_client("client-alpha")
+                    revoked_denied = False
+                    try:
+                        revoked_call = await srv_mod.mcp.call_tool(
+                            "server_list",
+                            {"workspace_id": "ws_alpha"},
+                        )
+                        revoked_payload = "".join(getattr(c, "text", "") for c in revoked_call.content)
+                        revoked_denied = "denied" in revoked_payload.lower() or "error" in revoked_payload.lower()
+                    except Exception:
+                        revoked_denied = True
+
+                    return {
+                        "ws_info": ws_info,
+                        "run_res": run_res,
+                        "started_solo": started_solo,
+                        "status_solo": status_solo,
+                        "logs_solo": logs_solo,
+                        "metrics_solo": metrics_solo,
+                        "health_solo": health_solo,
+                        "stopped_solo": stopped_solo,
+                        "confused_res": confused_res,
+                        "revoked_denied": revoked_denied,
+                    }
+                finally:
+                    auth_context_var.reset(token)
+
+            orig_oauth = srv_mod.oauth_provider
+            orig_exec = srv_mod.oauth_execution
+            orig_managed = srv_mod.MANAGED_SERVERS
+            orig_ws_mgr = srv_mod.WORKSPACE_MANAGER
+            orig_srv_mgr = srv_mod.SERVER_MANAGER
+            orig_coord = srv_mod.WORKSPACE_SERVER_COORDINATOR
+            orig_tasks = srv_mod.TASK_STORE
+            task_store = TaskStore(self.data_dir / "tasks.sqlite3")
+            coord = WorkspaceServerCoordinator(ws_store, srv_store)
+            tmp_managed = ManagedServers(srv_store.path, secret_store=srv_store.secret_store)
             try:
-                srv_mod.SERVER_MANAGER.stop_server("solo_alpha", client_id="owner")
-            except Exception:
-                pass
-            srv_mod.SERVER_MANAGER.close()
-            srv_mod.WORKSPACE_MANAGER.close()
-            tmp_managed.close()
-            srv_mod.oauth_provider = orig_oauth
-            srv_mod.oauth_execution = orig_exec
-            srv_mod.MANAGED_SERVERS = orig_managed
-            srv_mod.WORKSPACE_MANAGER = orig_ws_mgr
-            srv_mod.SERVER_MANAGER = orig_srv_mgr
-            srv_mod.WORKSPACE_SERVER_COORDINATOR = orig_coord
-            srv_mod.TASK_STORE = orig_tasks
+                srv_mod.oauth_provider = SimpleNamespace(store=oauth_store)  # type: ignore[assignment]
+                srv_mod.oauth_execution = approvals
+                srv_mod.TASK_STORE = task_store
+                srv_mod.WORKSPACE_SERVER_COORDINATOR = coord
+                srv_mod.MANAGED_SERVERS = tmp_managed
+                srv_mod.SERVER_MANAGER = orig_srv_mgr.__class__(
+                    srv_store,
+                    task_store=task_store,
+                    workspace_authorizer=coord.authorize_server_operation,
+                    auth_rechecker=srv_mod._server_auth_rechecker,
+                )
+                srv_mod.WORKSPACE_MANAGER = orig_ws_mgr.__class__(
+                    ws_store,
+                    orig_ws_mgr.history,
+                    task_store=task_store,
+                    coordinator=coord,
+                    server_manager=srv_mod.SERVER_MANAGER,
+                )
+                res = asyncio.run(_exercise())
+                ws_info = res["ws_info"]
+                assert isinstance(ws_info, dict)
+                self.assertIn("linked_servers_status", ws_info)
+                run_res = res["run_res"]
+                assert isinstance(run_res, dict)
+                self.assertTrue(run_res.get("task_id"))
+                self.assertTrue(res["started_solo"]["healthy"])  # type: ignore[index]
+                self.assertTrue(res["status_solo"]["running"])  # type: ignore[index]
+                self.assertIn("text", res["logs_solo"])  # type: ignore[arg-type]
+                self.assertIn("cpu_percent", res["metrics_solo"])  # type: ignore[arg-type]
+                self.assertTrue(res["health_solo"]["healthy"])  # type: ignore[index]
+                self.assertFalse(res["stopped_solo"]["running"])  # type: ignore[index]
+                self.assertIn("error", res["confused_res"])  # type: ignore[arg-type]
+                self.assertTrue(res["revoked_denied"])
+            finally:
+                try:
+                    srv_mod.SERVER_MANAGER.stop_server("solo_alpha", client_id="owner")
+                except Exception:
+                    pass
+                srv_mod.SERVER_MANAGER.close()
+                srv_mod.WORKSPACE_MANAGER.close()
+                tmp_managed.close()
+                srv_mod.oauth_provider = orig_oauth
+                srv_mod.oauth_execution = orig_exec
+                srv_mod.MANAGED_SERVERS = orig_managed
+                srv_mod.WORKSPACE_MANAGER = orig_ws_mgr
+                srv_mod.SERVER_MANAGER = orig_srv_mgr
+                srv_mod.WORKSPACE_SERVER_COORDINATOR = orig_coord
+                srv_mod.TASK_STORE = orig_tasks
 
 
 if __name__ == "__main__":

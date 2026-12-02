@@ -3,6 +3,7 @@ from __future__ import annotations
 
 __all__ = [
     "ALL_TASK_ERROR_CODES",
+    "IdempotencyConflictError",
     "STATUS_CANCELLED",
     "STATUS_FAILED",
     "STATUS_INTERRUPTED",
@@ -41,4 +42,4 @@ from backend.tasks.models import (
     TaskRecord,
     TaskSpec,
 )
-from backend.tasks.store import TaskStore
+from backend.tasks.store import IdempotencyConflictError, TaskStore

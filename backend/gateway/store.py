@@ -90,13 +90,10 @@ class GatewayConfigStore:
     def get(self, server_id: str) -> UpstreamServerProfile | None:
         return self._profiles.get(server_id)
 
-    def upsert(
+    def validate_profile(
         self,
         profile: UpstreamServerProfile,
         *,
-        secret_env: dict[str, str] | None = None,
-        bearer_token: str | None = None,
-        secret_headers: dict[str, str] | None = None,
         self_urls: tuple[str, ...] = (),
     ) -> list[str]:
         errors = profile.validate()
@@ -109,15 +106,24 @@ class GatewayConfigStore:
                 )
             except ValueError as exc:
                 errors.append(str(exc))
-        if errors:
-            return errors
+        return errors
 
+    def _prepare_secret_writes(
+        self,
+        profile: UpstreamServerProfile,
+        *,
+        secret_env: dict[str, str] | None = None,
+        bearer_token: str | None = None,
+        secret_headers: dict[str, str] | None = None,
+    ) -> tuple[UpstreamServerProfile, list[tuple[str, str, str]]]:
+        """Compute updated profile refs and `(namespace, key, value)` writes without mutating stores."""
+        writes: list[tuple[str, str, str]] = []
         env_refs = dict(profile.env_secret_refs)
         for key, value in (secret_env or {}).items():
             clean = value.strip()
             if clean:
                 sec_key = f"gateway_{profile.server_id}_env_{key}"
-                self.secrets.set_secret("api", sec_key, clean)
+                writes.append(("api", sec_key, clean))
                 env_refs[key] = SecretStore.secret_ref("api", sec_key)
 
         auth_ref = profile.auth_secret_ref
@@ -125,7 +131,7 @@ class GatewayConfigStore:
             clean_tok = bearer_token.strip()
             if clean_tok:
                 sec_key = f"gateway_{profile.server_id}_bearer"
-                self.secrets.set_secret("external_oauth", sec_key, clean_tok)
+                writes.append(("external_oauth", sec_key, clean_tok))
                 auth_ref = SecretStore.secret_ref("external_oauth", sec_key)
             else:
                 auth_ref = ""
@@ -135,7 +141,7 @@ class GatewayConfigStore:
             clean_hv = h_val.strip()
             if clean_hv:
                 sec_key = f"gateway_{profile.server_id}_hdr_{h_name}"
-                self.secrets.set_secret("api", sec_key, clean_hv)
+                writes.append(("api", sec_key, clean_hv))
                 hdr_refs[h_name] = SecretStore.secret_ref("api", sec_key)
 
         updated = UpstreamServerProfile.from_dict(
@@ -146,8 +152,91 @@ class GatewayConfigStore:
                 "headers_secret_refs": hdr_refs,
             }
         )
-        self._profiles[updated.server_id] = updated
-        self.save()
+        return updated, writes
+
+    def upsert(
+        self,
+        profile: UpstreamServerProfile,
+        *,
+        secret_env: dict[str, str] | None = None,
+        bearer_token: str | None = None,
+        secret_headers: dict[str, str] | None = None,
+        self_urls: tuple[str, ...] = (),
+    ) -> list[str]:
+        errors = self.validate_profile(profile, self_urls=self_urls)
+        if errors:
+            return errors
+        return self.upsert_batch(
+            [(profile, secret_env, bearer_token, secret_headers)],
+            require_new=False,
+            self_urls=self_urls,
+        )
+
+    def upsert_batch(
+        self,
+        entries: list[
+            tuple[
+                UpstreamServerProfile,
+                dict[str, str] | None,
+                str | None,
+                dict[str, str] | None,
+            ]
+        ],
+        *,
+        require_new: bool = False,
+        self_urls: tuple[str, ...] = (),
+    ) -> list[str]:
+        """Validate all entries up front, write secrets + config atomically, or roll back on error."""
+        if not entries:
+            return []
+        errors: list[str] = []
+        seen_ids: set[str] = set()
+        for profile, _s_env, _bearer, _s_hdr in entries:
+            sid = (profile.server_id or "").strip().lower()
+            if require_new and sid and self.get(sid) is not None:
+                errors.append(f"Server ID `{sid}` already exists.")
+            if sid in seen_ids:
+                errors.append(f"Duplicate server ID `{sid}` in batch.")
+            if sid:
+                seen_ids.add(sid)
+            for msg in self.validate_profile(profile, self_urls=self_urls):
+                errors.append(f"{profile.name or sid or '<unnamed>'}: {msg}")
+        if errors:
+            return list(dict.fromkeys(errors))
+
+        prev_profiles = dict(self._profiles)
+        prepared_profiles: list[UpstreamServerProfile] = []
+        pending_writes: list[tuple[str, str, str]] = []
+        for profile, secret_env, bearer_token, secret_headers in entries:
+            updated, writes = self._prepare_secret_writes(
+                profile,
+                secret_env=secret_env,
+                bearer_token=bearer_token,
+                secret_headers=secret_headers,
+            )
+            prepared_profiles.append(updated)
+            pending_writes.extend(writes)
+
+        written_prev: list[tuple[str, str, str | None]] = []
+        try:
+            for ns, sec_key, val in pending_writes:
+                prev_val = self.secrets.get_secret(ns, sec_key)
+                self.secrets.set_secret(ns, sec_key, val)
+                written_prev.append((ns, sec_key, prev_val))
+            for updated in prepared_profiles:
+                self._profiles[updated.server_id] = updated
+            self.save()
+        except Exception:
+            self._profiles = prev_profiles
+            for ns, sec_key, prev_val in reversed(written_prev):
+                try:
+                    if prev_val is None:
+                        self.secrets.delete_secret(ns, sec_key)
+                    else:
+                        self.secrets.set_secret(ns, sec_key, prev_val)
+                except Exception:  # noqa: BLE001
+                    pass
+            raise
         return []
 
     def delete(self, server_id: str) -> bool:

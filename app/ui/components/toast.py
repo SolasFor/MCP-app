@@ -54,6 +54,7 @@ class ToastManager:
         self._host = host
         self._timeout_ms = timeout_ms
         self._container = QWidget(host)
+        self._container.setObjectName("ToastContainer")
         self._container.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
         self._layout = QVBoxLayout(self._container)
         self._layout.setContentsMargins(0, 0, 0, 0)
@@ -69,6 +70,7 @@ class ToastManager:
         item = _ToastItem(message, variant, self._dismiss, self._container)
         self._items.append(item)
         self._layout.addWidget(item)
+        theme.apply_to_widget(self._container)
         self._container.show()
         self.reposition()
         QTimer.singleShot(self._timeout_ms, lambda i=item: self._dismiss(i))

@@ -11,7 +11,6 @@ import base64
 import hashlib
 import http.server
 import json
-import os
 import socket
 import sys
 import tempfile
@@ -24,6 +23,8 @@ import urllib.request
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
+
+from tests.fixtures.n07a_environment import isolated_env
 
 OWNER_TOKEN = "pw-owner-secret-token-9876543210"
 CODE_VERIFIER = "pw-pkce-code-verifier-0123456789abcdef0123456789abcdef"
@@ -115,31 +116,17 @@ class PlaywrightOAuthBrowserE2ETests(unittest.TestCase):
         import subprocess
 
         cls.cb_server = _CallbackServer()
-        env = os.environ.copy()
-        env.update(
-            {
-                "MCP_PUBLIC_URL": cls.resource_url,
-                "MCP_HOST": "127.0.0.1",
-                "MCP_PORT": str(cls.port),
-                "MCP_SECRET_TOKEN": OWNER_TOKEN,
-                "MCP_ENABLE_OAUTH": "1",
-                "MCP_JSON_RESPONSE": "1",
-                "MCP_LOGS_DIR": str(cls.logs_dir),
-                "MCP_OAUTH_STORE_PATH": str(cls.root_dir / "oauth" / "connections.sqlite3"),
-                "MCP_EXEC_AUDIT_PATH": str(cls.logs_dir / "mcp_execution_audit.jsonl"),
-                "MCP_GATEWAY_CONFIG_PATH": str(cls.root_dir / "gateway" / "servers.json"),
-                "MCP_MANAGED_SERVERS_PATH": str(cls.root_dir / "servers" / "managed_servers.json"),
-                "MCP_WORKSPACES_CONFIG_PATH": str(cls.root_dir / "workspaces" / "workspaces.json"),
-                "MCP_WORKSPACES_HISTORY_DIR": str(cls.root_dir / "workspaces" / "history"),
-                "MCP_DESKTOP_POLICY_PATH": str(cls.root_dir / "desktop" / "policy.json"),
-                "MCP_EXTENSIONS_DIR": str(cls.root_dir / "extensions"),
-                "MCP_DEVICES_CONFIG_PATH": str(cls.root_dir / "remote" / "devices.json"),
-                "MCP_AUTOMATION_DIR": str(cls.root_dir / "automation"),
-                "MCP_SECRETS_DIR": str(cls.root_dir / "secrets"),
-                "MCP_TASKS_DB_PATH": str(cls.root_dir / "tasks" / "tasks.sqlite3"),
-                "MCP_TASKS_ARTIFACTS_DIR": str(cls.root_dir / "tasks" / "artifacts"),
-                "MCP_SPOOL_DIR": str(cls.root_dir / "tasks" / "spool"),
-            }
+        env = isolated_env(
+            cls.root_dir,
+            MCP_PUBLIC_URL=cls.resource_url,
+            MCP_HOST="127.0.0.1",
+            MCP_PORT=str(cls.port),
+            MCP_SECRET_TOKEN=OWNER_TOKEN,
+            MCP_ENABLE_OAUTH="1",
+            MCP_JSON_RESPONSE="1",
+            MCP_LOGS_DIR=str(cls.logs_dir),
+            MCP_OAUTH_STORE_PATH=str(cls.root_dir / "oauth" / "connections.sqlite3"),
+            MCP_EXEC_AUDIT_PATH=str(cls.logs_dir / "mcp_execution_audit.jsonl"),
         )
         cls.proc = subprocess.Popen(
             [
@@ -458,33 +445,19 @@ class PlaywrightOAuthBrowserE2ETests(unittest.TestCase):
             u_issuer = f"http://127.0.0.1:{u_port}"
             u_resource = f"{u_issuer}/mcp"
             utf8_secret = "  мой токен №1!  "
-            env = os.environ.copy()
-            env.update(
-                {
-                    "MCP_PUBLIC_URL": u_resource,
-                    "MCP_HOST": "127.0.0.1",
-                    "MCP_PORT": str(u_port),
-                    "MCP_SECRET_TOKEN": "ascii-transport-bearer-secret-123456",
-                    "MCP_OWNER_SECRET_B64": base64.b64encode(utf8_secret.encode("utf-8")).decode("ascii"),
-                    "MCP_ENABLE_OAUTH": "1",
-                    "MCP_JSON_RESPONSE": "1",
-                    "MCP_LANGUAGE": "ru",
-                    "MCP_LOGS_DIR": str(u_root / "logs"),
-                    "MCP_OAUTH_STORE_PATH": str(u_root / "oauth" / "connections.sqlite3"),
-                    "MCP_EXEC_AUDIT_PATH": str(u_root / "logs" / "mcp_execution_audit.jsonl"),
-                    "MCP_GATEWAY_CONFIG_PATH": str(u_root / "gateway" / "servers.json"),
-                    "MCP_MANAGED_SERVERS_PATH": str(u_root / "servers" / "managed_servers.json"),
-                    "MCP_WORKSPACES_CONFIG_PATH": str(u_root / "workspaces" / "workspaces.json"),
-                    "MCP_WORKSPACES_HISTORY_DIR": str(u_root / "workspaces" / "history"),
-                    "MCP_DESKTOP_POLICY_PATH": str(u_root / "desktop" / "policy.json"),
-                    "MCP_EXTENSIONS_DIR": str(u_root / "extensions"),
-                    "MCP_DEVICES_CONFIG_PATH": str(u_root / "remote" / "devices.json"),
-                    "MCP_AUTOMATION_DIR": str(u_root / "automation"),
-                    "MCP_SECRETS_DIR": str(u_root / "secrets"),
-                    "MCP_TASKS_DB_PATH": str(u_root / "tasks" / "tasks.sqlite3"),
-                    "MCP_TASKS_ARTIFACTS_DIR": str(u_root / "tasks" / "artifacts"),
-                    "MCP_SPOOL_DIR": str(u_root / "tasks" / "spool"),
-                }
+            env = isolated_env(
+                u_root,
+                MCP_PUBLIC_URL=u_resource,
+                MCP_HOST="127.0.0.1",
+                MCP_PORT=str(u_port),
+                MCP_SECRET_TOKEN="ascii-transport-bearer-secret-123456",
+                MCP_OWNER_SECRET_B64=base64.b64encode(utf8_secret.encode("utf-8")).decode("ascii"),
+                MCP_ENABLE_OAUTH="1",
+                MCP_JSON_RESPONSE="1",
+                MCP_LANGUAGE="ru",
+                MCP_LOGS_DIR=str(u_root / "logs"),
+                MCP_OAUTH_STORE_PATH=str(u_root / "oauth" / "connections.sqlite3"),
+                MCP_EXEC_AUDIT_PATH=str(u_root / "logs" / "mcp_execution_audit.jsonl"),
             )
             proc = subprocess.Popen(
                 [

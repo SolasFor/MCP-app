@@ -8,6 +8,7 @@ import shutil
 import socketserver
 import sys
 import threading
+import time
 import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
@@ -230,6 +231,7 @@ async def probe_remote_mcp_url(
     *,
     bearer_token: str = "",
     headers: dict[str, str] | None = None,
+    preferred_transport: str | None = None,
     allow_local_endpoint: bool = False,
     allow_redirects: bool = False,
     timeout: float = 10.0,
@@ -244,26 +246,33 @@ async def probe_remote_mcp_url(
     if bearer_token.strip():
         req_headers["Authorization"] = f"Bearer {bearer_token.strip()}"
 
+    transports = (
+        (preferred_transport,)
+        if preferred_transport in (TRANSPORT_STREAMABLE_HTTP, TRANSPORT_SSE)
+        else (TRANSPORT_STREAMABLE_HTTP, TRANSPORT_SSE)
+    )
+
     pre_status, www_auth = await _preflight_auth_status(clean_url, req_headers, timeout=min(timeout, 6.0))
     if pre_status in (401, 403):
         has_oauth, issuer = await _detect_oauth_metadata(clean_url, timeout=min(timeout, 5.0))
+        default_tr = transports[0]
         if has_oauth or "bearer" in www_auth.lower():
             return RemoteProbeResult(
                 status="auth_required",
-                transport=TRANSPORT_STREAMABLE_HTTP,
+                transport=default_tr,
                 auth_kind="oauth" if has_oauth else "bearer",
                 oauth_issuer=issuer,
                 message=f"Server requires authentication (HTTP {pre_status}).",
             )
         return RemoteProbeResult(
             status="auth_required",
-            transport=TRANSPORT_STREAMABLE_HTTP,
+            transport=default_tr,
             auth_kind="bearer",
             message=f"Server denied unauthenticated probe (HTTP {pre_status}).",
         )
 
     last_err = ""
-    for candidate_transport in (TRANSPORT_STREAMABLE_HTTP, TRANSPORT_SSE):
+    for candidate_transport in transports:
         try:
             async with httpx.AsyncClient(
                 verify=True,
@@ -336,12 +345,23 @@ async def probe_remote_mcp_url(
 class SecretStoreOAuthTokenStorage(TokenStorage):
     """Persist upstream OAuth tokens & client info encrypted in DPAPI SecretStore."""
 
-    def __init__(self, secret_store: SecretStore, server_id: str) -> None:
+    def __init__(
+        self,
+        secret_store: SecretStore,
+        server_id: str,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         self._store = secret_store
         self._sid = server_id
+        self._cancel_event = cancel_event
         self._tok_key = f"gateway_{server_id}_oauth_tokens"
         self._client_key = f"gateway_{server_id}_oauth_client"
         self._bearer_key = f"gateway_{server_id}_bearer"
+
+    def _ensure_not_cancelled(self) -> None:
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            raise asyncio.CancelledError("OAuth flow cancelled")
 
     async def get_tokens(self) -> OAuthToken | None:
         raw = self._store.get_secret("external_oauth", self._tok_key)
@@ -353,8 +373,10 @@ class SecretStoreOAuthTokenStorage(TokenStorage):
             return None
 
     async def set_tokens(self, tokens: OAuthToken) -> None:
+        self._ensure_not_cancelled()
         self._store.set_secret("external_oauth", self._tok_key, tokens.model_dump_json())
         if getattr(tokens, "access_token", None):
+            self._ensure_not_cancelled()
             self._store.set_secret("external_oauth", self._bearer_key, str(tokens.access_token))
 
     async def get_client_info(self) -> OAuthClientInformationFull | None:
@@ -367,7 +389,62 @@ class SecretStoreOAuthTokenStorage(TokenStorage):
             return None
 
     async def set_client_info(self, client_info: OAuthClientInformationFull) -> None:
+        self._ensure_not_cancelled()
         self._store.set_secret("external_oauth", self._client_key, client_info.model_dump_json())
+
+    def _keys(self) -> tuple[str, str, str]:
+        return (self._tok_key, self._client_key, self._bearer_key)
+
+    def has_any(self) -> bool:
+        return any(self._store.get_secret("external_oauth", k) is not None for k in self._keys())
+
+    def snapshot(self) -> dict[str, str | None]:
+        return {k: self._store.get_secret("external_oauth", k) for k in self._keys()}
+
+    def restore(self, snap: dict[str, str | None]) -> None:
+        for key in self._keys():
+            val = snap.get(key)
+            if val is None:
+                self._store.delete_secret("external_oauth", key)
+            else:
+                self._store.set_secret("external_oauth", key, val)
+
+    def cleanup(self) -> None:
+        for key in self._keys():
+            self._store.delete_secret("external_oauth", key)
+
+    def copy_to(self, target_server_id: str) -> str:
+        """Copy OAuth credentials into `target_server_id`, restoring target on partial failure."""
+        target = SecretStoreOAuthTokenStorage(self._store, target_server_id)
+        prev_snap = target.snapshot()
+        pairs = (
+            (self._tok_key, target._tok_key),
+            (self._client_key, target._client_key),
+            (self._bearer_key, target._bearer_key),
+        )
+        try:
+            for src_k, dst_k in pairs:
+                val = self._store.get_secret("external_oauth", src_k)
+                if val is not None:
+                    self._store.set_secret("external_oauth", dst_k, val)
+                else:
+                    self._store.delete_secret("external_oauth", dst_k)
+        except Exception:
+            try:
+                target.restore(prev_snap)
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        if self._store.get_secret("external_oauth", target._bearer_key):
+            return SecretStore.secret_ref("external_oauth", target._bearer_key)
+        return ""
+
+    def promote_to(self, target_server_id: str, *, delete_staging: bool = True) -> str:
+        """Copy staged OAuth tokens/client/bearer into `target_server_id` and optionally clean up."""
+        ref = self.copy_to(target_server_id)
+        if delete_staging:
+            self.cleanup()
+        return ref
 
 
 class _LoopbackCallbackServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -418,6 +495,7 @@ async def run_upstream_oauth_flow(
     open_browser_fn: Callable[[str], object] | None = None,
     allow_local_endpoint: bool = False,
     timeout: float = 120.0,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[RemoteProbeResult, str]:
     """Run real OAuth 2.1 + PKCE against an upstream MCP server, storing bearer token in SecretStore."""
     try:
@@ -426,7 +504,7 @@ async def run_upstream_oauth_flow(
         return RemoteProbeResult(status="error", message=str(exc)), ""
 
     srv, redirect_uri, q = _start_ephemeral_oauth_callback()
-    storage = SecretStoreOAuthTokenStorage(secret_store, server_id)
+    storage = SecretStoreOAuthTokenStorage(secret_store, server_id, cancel_event=cancel_event)
     browser_opener = open_browser_fn or webbrowser.open
 
     async def _redirect_handler(auth_url: str) -> None:
@@ -434,7 +512,17 @@ async def run_upstream_oauth_flow(
 
     async def _callback_handler() -> AuthorizationCodeResult:
         def _wait() -> dict[str, str]:
-            return q.get(timeout=timeout)
+            deadline = time.monotonic() + float(timeout)
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise asyncio.CancelledError("OAuth flow cancelled")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out waiting for OAuth callback")
+                try:
+                    return q.get(timeout=min(0.1, remaining))
+                except queue.Empty:
+                    continue
 
         data = await asyncio.to_thread(_wait)
         if data.get("error"):
@@ -479,6 +567,10 @@ async def run_upstream_oauth_flow(
             ),
             secret_ref,
         )
+    except asyncio.CancelledError:
+        if cancel_event is not None:
+            cancel_event.set()
+        raise
     except Exception as exc:  # noqa: BLE001
         return RemoteProbeResult(status="error", message=SecretRedactor().redact_text(str(exc))[:260]), ""
     finally:

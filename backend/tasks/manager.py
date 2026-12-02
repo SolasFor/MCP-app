@@ -15,6 +15,8 @@ from backend.process_runner import CommandResult, ProcessRunner
 from backend.tasks.models import (
     STATUS_CANCELLED,
     STATUS_FAILED,
+    STATUS_INTERRUPTED,
+    STATUS_RUNNING,
     STATUS_SUCCEEDED,
     TERMINAL_STATUSES,
     TaskRecord,
@@ -47,6 +49,7 @@ class TaskManager:
         retention_max_tasks: int = 200,
         retention_ttl_seconds: int = 7 * 86400,
         poll_interval_seconds: float = 0.25,
+        auto_start: bool = True,
     ) -> None:
         self.store = store
         self.runner = runner
@@ -68,8 +71,10 @@ class TaskManager:
         self._wake_event: asyncio.Event | None = None
         self._dispatch_task: asyncio.Task[None] | None = None
         self._cancel_task: asyncio.Task[None] | None = None
+        self._in_flight_claim: asyncio.Future[tuple[TaskRecord, TaskSpec] | None] | None = None
         self._workers: dict[str, asyncio.Task[None]] = {}
         self._stopped = False
+        self._auto_start = bool(auto_start)
 
     def ensure_started(self) -> None:
         """Start background dispatch and cancel-monitor loops on the active event loop."""
@@ -89,13 +94,32 @@ class TaskManager:
     async def _dispatch_loop(self) -> None:
         while not self._stopped:
             while not self._stopped:
-                claimed = self.store.pop_next_runnable(
-                    max_global=self.max_global_concurrent,
-                    max_per_client=self.max_per_client_concurrent,
+                claim_fut = asyncio.ensure_future(
+                    asyncio.to_thread(
+                        self.store.pop_next_runnable,
+                        max_global=self.max_global_concurrent,
+                        max_per_client=self.max_per_client_concurrent,
+                    )
                 )
+                self._in_flight_claim = claim_fut
+                try:
+                    claimed = await asyncio.shield(claim_fut)
+                except asyncio.CancelledError:
+                    raise
+                finally:
+                    if claim_fut.done():
+                        self._in_flight_claim = None
                 if claimed is None:
                     break
                 rec, spec = claimed
+                if self._stopped:
+                    await asyncio.to_thread(
+                        self.store.mark_finished,
+                        rec.task_id,
+                        status=STATUS_INTERRUPTED,
+                        error="Interrupted during TaskManager shutdown",
+                    )
+                    break
                 worker = asyncio.create_task(self._run_worker(rec, spec), name=f"task-{rec.task_id}")
                 self._workers[rec.task_id] = worker
                 tid = rec.task_id
@@ -115,7 +139,7 @@ class TaskManager:
     async def _cancel_loop(self) -> None:
         while not self._stopped:
             try:
-                for rec in self.store.list_cancel_requested_running():
+                for rec in await asyncio.to_thread(self.store.list_cancel_requested_running):
                     if rec.spool_run_id:
                         self.runner.cancel_run(rec.spool_run_id)
                     worker = self._workers.get(rec.task_id)
@@ -129,14 +153,17 @@ class TaskManager:
         try:
             if self._auth_rechecker is not None:
                 try:
-                    self._auth_rechecker(rec, spec)
+                    await asyncio.to_thread(self._auth_rechecker, rec, spec)
                 except PermissionError as exc:
-                    self._finalize_with_result(
+                    await asyncio.to_thread(
+                        self._finalize_with_result,
                         rec,
                         status=STATUS_FAILED,
                         exit_code=None,
                         error=f"Permission denied before dispatch: {exc}",
                         summary_text="",
+                        error_code="TASK_ACCESS_DENIED",
+                        error_category="permission",
                     )
                     return
 
@@ -151,24 +178,35 @@ class TaskManager:
                 raise RuntimeError("TaskManager has no command executor configured")
             else:
                 res = await self._command_executor(rec, spec)
-            latest = self.store.get_task(rec.task_id)
+            latest = await asyncio.to_thread(self.store.get_task, rec.task_id)
             was_cancel_flagged = bool(latest and latest.cancel_requested)
 
             if isinstance(res, CommandResult):
+                err_code = ""
+                err_cat = ""
+                suggestion = ""
                 if res.cancelled or was_cancel_flagged:
                     status = STATUS_CANCELLED
                     err = "Task cancelled"
+                    err_code = "TASK_CANCELLED"
+                    err_cat = "cancelled"
                 elif res.timed_out:
                     status = STATUS_FAILED
                     err = f"Timed out after {spec.timeout}s"
+                    err_code = "TASK_TIMEOUT"
+                    err_cat = "timeout_execution"
+                    suggestion = "Increase timeout (within profile limits) or inspect partial output via task_output."
                 elif res.exit_code in (0, None):
                     status = STATUS_SUCCEEDED
                     err = ""
                 else:
                     status = STATUS_FAILED
                     err = f"Exited with code {res.exit_code}"
+                    err_code = "TASK_INTERNAL_ERROR"
+                    err_cat = "execution"
                 summary = f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}".strip()
-                self._finalize_with_result(
+                await asyncio.to_thread(
+                    self._finalize_with_result,
                     rec,
                     status=status,
                     exit_code=res.exit_code,
@@ -176,44 +214,88 @@ class TaskManager:
                     summary_text=summary,
                     stdout_bytes=res.stdout_bytes,
                     stderr_bytes=res.stderr_bytes,
+                    error_code=err_code,
+                    error_category=err_cat,
+                    suggestion=suggestion,
                 )
             else:
                 text = str(res)
-                if was_cancel_flagged:
-                    self._finalize_with_result(
-                        rec, status=STATUS_CANCELLED, exit_code=None, error="Task cancelled", summary_text=text
+                if was_cancel_flagged or text.startswith("❌ SSH command cancelled"):
+                    await asyncio.to_thread(
+                        self._finalize_with_result,
+                        rec,
+                        status=STATUS_CANCELLED,
+                        exit_code=None,
+                        error="Task cancelled",
+                        summary_text=text,
+                        error_code="TASK_CANCELLED",
+                        error_category="cancelled",
                     )
                 elif text.startswith("❌"):
-                    self._finalize_with_result(
-                        rec, status=STATUS_FAILED, exit_code=1, error=text, summary_text=text
+                    low_t = text.lower()
+                    if "connection timed out" in low_t:
+                        e_code, e_cat = "TASK_TIMEOUT", "timeout_ssh_connect"
+                        sug = "Verify SSH host reachability and network connectivity."
+                    elif "timed out" in low_t:
+                        e_code, e_cat = "TASK_TIMEOUT", "timeout_ssh_execution"
+                        sug = "Increase timeout or inspect remote output."
+                    else:
+                        e_code, e_cat = "TASK_INTERNAL_ERROR", "execution"
+                        sug = ""
+                    await asyncio.to_thread(
+                        self._finalize_with_result,
+                        rec,
+                        status=STATUS_FAILED,
+                        exit_code=1,
+                        error=text,
+                        summary_text=text,
+                        error_code=e_code,
+                        error_category=e_cat,
+                        suggestion=sug,
                     )
                 else:
-                    self._finalize_with_result(
-                        rec, status=STATUS_SUCCEEDED, exit_code=0, error="", summary_text=text
+                    await asyncio.to_thread(
+                        self._finalize_with_result,
+                        rec,
+                        status=STATUS_SUCCEEDED,
+                        exit_code=0,
+                        error="",
+                        summary_text=text,
                     )
         except asyncio.CancelledError:
-            self._finalize_with_result(
+            await asyncio.to_thread(
+                self._finalize_with_result,
                 rec,
                 status=STATUS_CANCELLED,
                 exit_code=None,
                 error="Task cancelled",
                 summary_text="",
+                error_code="TASK_CANCELLED",
+                error_category="cancelled",
             )
         except PermissionError as exc:
-            self._finalize_with_result(
+            await asyncio.to_thread(
+                self._finalize_with_result,
                 rec,
                 status=STATUS_FAILED,
                 exit_code=None,
                 error=str(exc),
                 summary_text="",
+                error_code="TASK_ACCESS_DENIED",
+                error_category="permission",
             )
         except Exception as exc:
-            self._finalize_with_result(
+            low_e = str(exc).lower()
+            is_q = "queue timeout" in low_e or "too many concurrent" in low_e
+            await asyncio.to_thread(
+                self._finalize_with_result,
                 rec,
                 status=STATUS_FAILED,
                 exit_code=None,
                 error=f"{type(exc).__name__}: {exc}",
                 summary_text="",
+                error_code="TASK_QUEUE_FULL" if is_q else "TASK_INTERNAL_ERROR",
+                error_category="timeout_queue" if is_q else "internal",
             )
         finally:
             self._wake()
@@ -228,6 +310,9 @@ class TaskManager:
         summary_text: str,
         stdout_bytes: int = 0,
         stderr_bytes: int = 0,
+        error_code: str = "",
+        error_category: str = "",
+        suggestion: str = "",
     ) -> None:
         clean_err = self.redactor.redact_text(error) if error else ""
         clean_summary = self.redactor.redact_text(summary_text) if summary_text else ""
@@ -235,7 +320,7 @@ class TaskManager:
         try_init_private_dir(task_art_dir)
 
         result_file = task_art_dir / "result.json"
-        payload = {
+        payload: dict[str, Any] = {
             "task_id": rec.task_id,
             "status": status,
             "exit_code": exit_code,
@@ -245,6 +330,12 @@ class TaskManager:
             "output_preview": clean_summary[:16384],
             "recorded_at": time.time(),
         }
+        if error_code:
+            payload["error_code"] = error_code
+        if error_category:
+            payload["error_category"] = error_category
+        if suggestion:
+            payload["suggestion"] = self.redactor.redact_text(suggestion)
         atomic_write_json(result_file, payload, indent=2, restrict_acl=True)
 
         artifact_refs = [
@@ -278,13 +369,13 @@ class TaskManager:
         idempotency_key: str = "",
         title: str = "",
     ) -> tuple[TaskRecord, bool]:
-        self.ensure_started()
         resolved_title = (
             self.redactor.redact_text(title.strip())
             if title.strip()
             else summarize_spec_title(spec.kind, spec.command, spec.host, self.redactor)
         )
-        rec, dedup = self.store.create_task(
+        rec, dedup = await asyncio.to_thread(
+            self.store.create_task,
             owner_client_id=owner_client_id,
             profile=profile,
             title=resolved_title,
@@ -293,6 +384,8 @@ class TaskManager:
             idempotency_key=idempotency_key,
             max_queued_per_client=self.max_queued_per_client,
         )
+        if self._auto_start:
+            self.ensure_started()
         self._wake()
         return rec, dedup
 
@@ -384,14 +477,14 @@ class TaskManager:
         return rec.to_public_dict(self.redactor)
 
     async def restart(self, task_id: str, *, owner_client_id: str, new_profile: str | None = None) -> dict[str, Any]:
-        self.ensure_started()
-        old = self._require_owned_task(task_id, owner_client_id)
-        spec = self.store.get_spec(task_id)
+        old = await asyncio.to_thread(self._require_owned_task, task_id, owner_client_id)
+        spec = await asyncio.to_thread(self.store.get_spec, task_id)
         if spec is None:
             raise KeyError(f"Missing spec for task: {task_id!r}")
         if old.status not in TERMINAL_STATUSES:
             raise RuntimeError("Only terminal tasks can be restarted.")
-        rec, _ = self.store.create_task(
+        rec, _ = await asyncio.to_thread(
+            self.store.create_task,
             owner_client_id=owner_client_id,
             profile=new_profile or old.profile,
             title=old.title,
@@ -401,6 +494,8 @@ class TaskManager:
             parent_task_id=old.task_id,
             max_queued_per_client=self.max_queued_per_client,
         )
+        if self._auto_start:
+            self.ensure_started()
         self._wake()
         return rec.to_public_dict(self.redactor)
 
@@ -496,6 +591,7 @@ class TaskManager:
     async def close(self) -> None:
         self._stopped = True
         self._wake()
+        in_flight = self._in_flight_claim
         for t in list(self._workers.values()):
             if not t.done():
                 t.cancel()
@@ -506,3 +602,20 @@ class TaskManager:
             *(t for t in (*self._workers.values(), self._dispatch_task, self._cancel_task) if t is not None),
             return_exceptions=True,
         )
+        if in_flight is not None:
+            try:
+                claimed = await in_flight
+            except Exception:  # noqa: BLE001
+                claimed = None
+            finally:
+                self._in_flight_claim = None
+            if claimed is not None:
+                rec, _spec = claimed
+                latest = await asyncio.to_thread(self.store.get_task, rec.task_id)
+                if latest is not None and latest.status == STATUS_RUNNING:
+                    await asyncio.to_thread(
+                        self.store.mark_finished,
+                        rec.task_id,
+                        status=STATUS_INTERRUPTED,
+                        error="Interrupted during TaskManager shutdown",
+                    )

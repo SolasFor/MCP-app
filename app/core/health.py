@@ -76,8 +76,19 @@ class HealthMonitor(QObject):
     tunnel_health = pyqtSignal(bool, arguments=["healthy"])
     observed = pyqtSignal(object, arguments=["observation"])
 
-    def __init__(self, host: str, port: int, metrics_port: int, health_path: str = "/health",
-                 interval_ms: int = 2000, parent: QObject | None = None) -> None:
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        metrics_port: int,
+        health_path: str = "/health",
+        interval_ms: int = 2000,
+        parent: QObject | None = None,
+        *,
+        provider_interval_s: float = 5.0,
+        public_interval_s: float = 10.0,
+        auth_interval_s: float = 60.0,
+    ) -> None:
         # PyQt's QObject stub narrows parent to Self; Qt accepts any QObject parent.
         super().__init__(parent)  # type: ignore[arg-type]
         # Loopback only, regardless of externally exposed bind address.
@@ -99,8 +110,28 @@ class HealthMonitor(QObject):
         self._public_origin = ""
         self._public_path = "/health"
         self._auth_path = "/mcp"
+        self._provider_interval_s = max(1.0, float(provider_interval_s))
+        self._public_interval_s = max(2.0, float(public_interval_s))
+        self._auth_interval_s = max(5.0, float(auth_interval_s))
+        self._next_provider = 0.0
         self._next_public = 0.0
-        self.check_tunnel = False
+        self._next_auth = 0.0
+        self._check_tunnel = False
+
+    @property
+    def generation(self) -> int:
+        return self._generation
+
+    @property
+    def check_tunnel(self) -> bool:
+        return self._check_tunnel
+
+    @check_tunnel.setter
+    def check_tunnel(self, enabled: bool) -> None:
+        val = bool(enabled)
+        if val and not self._check_tunnel:
+            self._next_provider = 0.0
+        self._check_tunnel = val
 
     @property
     def health_path(self) -> str:
@@ -119,11 +150,14 @@ class HealthMonitor(QObject):
         self._abort_replies()
         self._public_origin, self._public_path, self._auth_path = origin, public_path, auth_path
         self._next_public = 0.0
+        self._next_auth = 0.0
 
     def start(self) -> None:
         self._active = True
         self._generation += 1
+        self._next_provider = 0.0
         self._next_public = 0.0
+        self._next_auth = 0.0
         self._timer.start()
 
     def _abort_replies(self) -> None:
@@ -136,20 +170,45 @@ class HealthMonitor(QObject):
         self._active = False
         self._generation += 1
         self._timer.stop()
-        self.check_tunnel = False
+        self._check_tunnel = False
         self._abort_replies()
+
+    def probe_public_now(self) -> None:
+        """Immediately probe public and protected auth endpoints if configured."""
+        if not self._active or not self._public_origin:
+            return
+        self._next_public = 0.0
+        self._next_auth = 0.0
+        self.probe_now()
 
     def probe_now(self) -> None:
         if not self._active:
             return
+        now = time.monotonic()
         self._probe("local", self._health_url, PROBE_TIMEOUT_MS)
-        if self.check_tunnel:
+        if self._check_tunnel and now >= self._next_provider:
+            self._next_provider = now + self._provider_interval_s
             self._probe("provider", self._ready_url, PROBE_TIMEOUT_MS)
-        if self._public_origin and time.monotonic() >= self._next_public:
-            self._next_public = time.monotonic() + 10.0
-            self._probe("public", QUrl(self._public_origin + self._public_path), PUBLIC_TIMEOUT_MS,
-                        protected=self._public_path == self._auth_path)
-            self._probe("auth", QUrl(self._public_origin + self._auth_path), PUBLIC_TIMEOUT_MS, protected=True)
+        if self._public_origin:
+            same_path = self._public_path == self._auth_path
+            if now >= self._next_public:
+                self._next_public = now + self._public_interval_s
+                if same_path:
+                    self._next_auth = now + self._auth_interval_s
+                self._probe(
+                    "public",
+                    QUrl(self._public_origin + self._public_path),
+                    PUBLIC_TIMEOUT_MS,
+                    protected=same_path,
+                )
+            if not same_path and now >= self._next_auth:
+                self._next_auth = now + self._auth_interval_s
+                self._probe(
+                    "auth",
+                    QUrl(self._public_origin + self._auth_path),
+                    PUBLIC_TIMEOUT_MS,
+                    protected=True,
+                )
 
     def _probe(self, target: str, url: QUrl, timeout_ms: int, *, protected: bool = False) -> None:
         if target in self._replies:
@@ -209,6 +268,17 @@ class HealthMonitor(QObject):
             observation = HealthObservation(target, outcome, int(status) if status is not None else None,
                                             (time.monotonic() - started) * 1000, time.monotonic(), generation)
             self.observed.emit(observation)
+            if target == "public" and protected and self._public_path == self._auth_path:
+                self.observed.emit(
+                    HealthObservation(
+                        "auth",
+                        outcome,
+                        observation.status,
+                        observation.latency_ms,
+                        observation.checked_at,
+                        generation,
+                    )
+                )
             if target == "local":
                 self.server_health.emit(observation.ok)
             elif target == "provider":

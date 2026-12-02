@@ -2,47 +2,59 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+
+from tests.fixtures.n07a_environment import isolated_env
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = """
 import asyncio
 import json
-from backend.server import mcp, server_info
+from tests.fixtures.n07a_environment import assert_server_isolated, close_server
+from pathlib import Path
+import backend.server as srv
+assert_server_isolated(srv, Path(srv.os.environ["MCP_ISOLATION_ROOT"]))
 async def main():
-    tools = sorted(t.name for t in await mcp.list_tools())
-    resources = sorted(str(r.uri) for r in await mcp.list_resources())
-    call = await mcp.call_tool("server_info", {})
+    tools = sorted(t.name for t in await srv.mcp.list_tools())
+    resources = sorted(str(r.uri) for r in await srv.mcp.list_resources())
+    call = await srv.mcp.call_tool("server_info", {})
     result_text = " ".join(getattr(c, "text", "") for c in call.content)
-    print(json.dumps({"tools": tools, "resources": resources, "info": server_info(), "call": result_text}))
-asyncio.run(main())
+    print(json.dumps({"tools": tools, "resources": resources, "info": srv.server_info(), "call": result_text}))
+try:
+    asyncio.run(main())
+finally:
+    close_server(srv)
 """
 
 
 def registry(*, advanced: bool = False, execute: bool = False, oauth: bool = False,
              hosts: str = "", executables: str = "") -> dict:
-    env = os.environ.copy()
-    env.update({
-        "MCP_PUBLIC_URL": "https://mcp-ci.example.com/mcp",
-        "MCP_SECRET_TOKEN": "test-only-not-a-real-token",
-        "MCP_ALLOW_QUERY_TOKEN": "0",
-        "MCP_JSON_RESPONSE": "1",
-        "MCP_ENABLE_ADVANCED": "1" if advanced else "0",
-        "MCP_ENABLE_EXECUTION": "1" if execute else "0",
-        "MCP_ENABLE_OAUTH": "1" if oauth else "0",
-        "MCP_ALLOWED_HOSTS": hosts,
-        "MCP_ALLOWED_EXECUTABLES": executables,
-    })
-    proc = subprocess.run(
-        [sys.executable, "-c", SCRIPT],
-        cwd=ROOT, env=env, text=True, capture_output=True,
-        timeout=20, check=True,
-    )
-    return json.loads(proc.stdout.strip().splitlines()[-1])
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        env = isolated_env(
+            root,
+            PYTHONPATH=str(ROOT),
+            MCP_ISOLATION_ROOT=str(root),
+            MCP_PUBLIC_URL="https://mcp-ci.example.com/mcp",
+            MCP_SECRET_TOKEN="test-only-not-a-real-token",
+            MCP_ALLOW_QUERY_TOKEN="0",
+            MCP_JSON_RESPONSE="1",
+            MCP_ENABLE_ADVANCED="1" if advanced else "0",
+            MCP_ENABLE_EXECUTION="1" if execute else "0",
+            MCP_ENABLE_OAUTH="1" if oauth else "0",
+            MCP_ALLOWED_HOSTS=hosts,
+            MCP_ALLOWED_EXECUTABLES=executables,
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", SCRIPT],
+            cwd=root, env=env, text=True, capture_output=True,
+            timeout=20, check=True,
+        )
+        return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
 class ToolRegistryTests(unittest.TestCase):

@@ -2,9 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-import importlib
 import json
-import logging
 import os
 import secrets
 import sys
@@ -26,72 +24,10 @@ from app.core.redaction import SecretRedactor
 from app.ui.pages.tasks_page import TasksPage
 from backend.automation.scheduler import AutomationScheduler, ScheduleSpec
 from backend.gateway.models import GatewayServerStatus, UpstreamServerProfile, UpstreamToolEntry
+from tests.fixtures.n07a_environment import isolated_env, isolated_server
 
 
-def _isolated_backend_env(tpath: Path, **extra: str) -> dict[str, str]:
-    env = {
-        "MCP_SECRET_TOKEN": secrets.token_urlsafe(18),
-        "MCP_ADMIN_TOKEN": secrets.token_urlsafe(18),
-        "MCP_PUBLIC_URL": "https://sched-test.example.com/mcp",
-        "MCP_ENABLE_OAUTH": "1",
-        "MCP_OAUTH_STORE_PATH": str(tpath / "oauth" / "state.sqlite3"),
-        "MCP_GATEWAY_CONFIG_PATH": str(tpath / "gateway" / "servers.json"),
-        "MCP_MANAGED_SERVERS_PATH": str(tpath / "servers" / "managed_servers.json"),
-        "MCP_WORKSPACES_CONFIG_PATH": str(tpath / "workspaces" / "workspaces.json"),
-        "MCP_WORKSPACES_HISTORY_DIR": str(tpath / "workspaces" / "history"),
-        "MCP_DESKTOP_POLICY_PATH": str(tpath / "desktop" / "policy.json"),
-        "MCP_EXTENSIONS_DIR": str(tpath / "extensions"),
-        "MCP_DEVICES_CONFIG_PATH": str(tpath / "remote" / "devices.json"),
-        "MCP_AUTOMATION_DIR": str(tpath / "automation"),
-        "MCP_SECRETS_DIR": str(tpath / "secrets"),
-        "MCP_TASKS_DB_PATH": str(tpath / "tasks" / "tasks.sqlite3"),
-        "MCP_TASKS_ARTIFACTS_DIR": str(tpath / "tasks" / "artifacts"),
-        "MCP_SPOOL_DIR": str(tpath / "tasks" / "spool"),
-        "MCP_EXEC_AUDIT_PATH": str(tpath / "exec_audit.jsonl"),
-        "MCP_SCHEDULER_TICK_SECONDS": "0.1",
-    }
-    env.update(extra)
-    return env
-
-
-def _load_isolated_server(tpath: Path, **extra_env: str):
-    env = _isolated_backend_env(tpath, **extra_env)
-    with patch.dict(os.environ, env, clear=False):
-        import backend.server as srv_mod
-
-        return importlib.reload(srv_mod)
-
-
-def _cleanup_server_module(srv) -> None:
-    import backend as backend_pkg
-
-    for h in list(logging.getLogger().handlers):
-        if isinstance(h, logging.FileHandler):
-            h.close()
-            logging.getLogger().removeHandler(h)
-    for h in list(logging.getLogger("MCPApp").handlers):
-        logging.getLogger("MCPApp").removeHandler(h)
-    if srv is not None:
-        try:
-            asyncio.run(srv.TASK_MANAGER.close())
-        except Exception:
-            pass
-        try:
-            asyncio.run(srv.GATEWAY_ROUTER.close_all())
-        except Exception:
-            pass
-        srv.PROCESS_RUNNER.close()
-        srv.EXEC_AUDIT.close()
-        srv.REMOTE_MANAGER.close()
-        srv.EXTENSION_MANAGER.shutdown_all()
-        srv.MANAGED_SERVERS.close()
-        try:
-            srv._LOGGING_MGR.shutdown(timeout=1.0)
-        except Exception:
-            pass
-    sys.modules.pop("backend.server", None)
-    if hasattr(backend_pkg, "server"):
-        delattr(backend_pkg, "server")
+_SCHED_URL = "https://sched-test.example.com/mcp"
 
 
 class AutomationSchedulerLifecycleTests(unittest.TestCase):
@@ -170,11 +106,11 @@ class AutomationSchedulerLifecycleTests(unittest.TestCase):
     def test_backend_lifespan_does_not_start_retired_scheduler(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
-            old_cwd = os.getcwd()
-            os.chdir(tpath)
-            srv = None
-            try:
-                srv = _load_isolated_server(tpath)
+            with isolated_server(
+                tpath,
+                MCP_PUBLIC_URL=_SCHED_URL,
+                MCP_SCHEDULER_TICK_SECONDS="0.1",
+            ) as srv:
                 srv.AUTOMATION_SCHEDULER.upsert_schedule(
                     ScheduleSpec(
                         schedule_id="retired-boot",
@@ -203,9 +139,6 @@ class AutomationSchedulerLifecycleTests(unittest.TestCase):
                         )
                         self.assertEqual(response.status_code, 410, path)
                         self.assertEqual(response.json()["code"], "automation_retired")
-            finally:
-                _cleanup_server_module(srv)
-                os.chdir(old_cwd)
 
     def test_oauth_revocation_permission_change_and_retry_block_and_tool_error(self) -> None:
         from mcp.shared.auth import OAuthClientInformationFull
@@ -213,11 +146,11 @@ class AutomationSchedulerLifecycleTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
-            old_cwd = os.getcwd()
-            os.chdir(tpath)
-            srv = None
-            try:
-                srv = _load_isolated_server(tpath)
+            with isolated_server(
+                tpath,
+                MCP_PUBLIC_URL=_SCHED_URL,
+                MCP_SCHEDULER_TICK_SECONDS="0.1",
+            ) as srv:
                 cid = "sched-client-rev"
                 srv.oauth_provider.store.save_client(
                     OAuthClientInformationFull(
@@ -317,18 +250,15 @@ class AutomationSchedulerLifecycleTests(unittest.TestCase):
                 retry_res = sched_retry.trigger_now("retry-block", now=140.0)
                 self.assertEqual(retry_res["status"], "paused_revoked")
                 self.assertEqual(calls, 1)
-            finally:
-                _cleanup_server_module(srv)
-                os.chdir(old_cwd)
 
     def test_gateway_tool_executes_on_same_active_event_loop(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
-            old_cwd = os.getcwd()
-            os.chdir(tpath)
-            srv = None
-            try:
-                srv = _load_isolated_server(tpath)
+            with isolated_server(
+                tpath,
+                MCP_PUBLIC_URL=_SCHED_URL,
+                MCP_SCHEDULER_TICK_SECONDS="0.1",
+            ) as srv:
                 srv.GATEWAY_STORE.upsert(
                     UpstreamServerProfile(
                         server_id="gw1",
@@ -358,6 +288,9 @@ class AutomationSchedulerLifecycleTests(unittest.TestCase):
                         self._owner_loop = loop
                         self._loop_lock = asyncio.Lock()
 
+                    async def close(self) -> None:
+                        return None
+
                     async def call_tool(self, name: str, _args: dict):
                         cur_loop = asyncio.get_running_loop()
                         if cur_loop is not self._owner_loop:
@@ -385,9 +318,6 @@ class AutomationSchedulerLifecycleTests(unittest.TestCase):
                 res = asyncio.run(_run_in_server_loop())
                 self.assertEqual(res["status"], "succeeded", res)
                 self.assertIn("pong:ping", res["result_summary"])
-            finally:
-                _cleanup_server_module(srv)
-                os.chdir(old_cwd)
 
     @unittest.skip("N07A retires scheduler UI and backend background execution")
     def test_long_running_schedule_nonblocking_timeout_and_cancel(self) -> None:
@@ -399,12 +329,13 @@ class AutomationSchedulerLifecycleTests(unittest.TestCase):
             tpath = Path(tmp)
             cfg = tpath / "gui_cfg"
             cfg.mkdir()
-            old_cwd = os.getcwd()
-            os.chdir(tpath)
-            srv = None
             admin_token = secrets.token_urlsafe(18)
-            try:
-                srv = _load_isolated_server(tpath, MCP_ADMIN_TOKEN=admin_token)
+            with isolated_server(
+                tpath,
+                MCP_PUBLIC_URL=_SCHED_URL,
+                MCP_SCHEDULER_TICK_SECONDS="0.1",
+                MCP_ADMIN_TOKEN=admin_token,
+            ) as srv:
 
                 async def _slow_tool(spec: ScheduleSpec, _idem: str) -> dict:
                     if spec.schedule_id == "timeout-job":
@@ -515,9 +446,6 @@ class AutomationSchedulerLifecycleTests(unittest.TestCase):
                     if h["schedule_id"] == "cancel-on-stop"
                 ]
                 self.assertIn("cancelled", hist_statuses)
-            finally:
-                _cleanup_server_module(srv)
-                os.chdir(old_cwd)
 
     def test_concurrent_schedule_and_history_mutations_lose_no_records(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -593,11 +521,11 @@ class AutomationSchedulerLifecycleTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            old_cwd = os.getcwd()
-            os.chdir(tpath)
-            srv = None
-            try:
-                srv = _load_isolated_server(tpath)
+            with isolated_server(
+                tpath,
+                MCP_PUBLIC_URL=_SCHED_URL,
+                MCP_SCHEDULER_TICK_SECONDS="0.1",
+            ) as srv:
                 # Simulate leftover crash-orphaned sched-owner client before server lifespan boots
                 srv.oauth_provider.store.save_client(
                     OAuthClientInformationFull(
@@ -640,9 +568,66 @@ class AutomationSchedulerLifecycleTests(unittest.TestCase):
                         if str(c["client_id"]).startswith("sched-owner-")
                     ]
                     self.assertEqual(leaked, [])
-            finally:
-                _cleanup_server_module(srv)
-                os.chdir(old_cwd)
+
+    def test_isolated_server_preserves_env_throughout_runtime_and_security_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            outer_dir = base / "outer_sentinel"
+            tpath = base / "isolated_srv"
+            outer_appdata = outer_dir / "appdata"
+            outer_ext = outer_dir / "extensions"
+            baseline_cwd = Path.cwd().resolve()
+
+            with patch.dict(
+                os.environ,
+                {
+                    "APPDATA": str(outer_appdata),
+                    "LOCALAPPDATA": str(outer_dir / "localappdata"),
+                    "USERPROFILE": str(outer_dir / "home"),
+                    "HOME": str(outer_dir / "home"),
+                    "MCP_EXTENSIONS_DIR": str(outer_ext),
+                    "MCP_TRANSPORT_PROVIDER": "outer_sentinel_provider",
+                },
+                clear=False,
+            ):
+                with isolated_server(
+                    tpath,
+                    MCP_PUBLIC_URL=_SCHED_URL,
+                    MCP_SCHEDULER_TICK_SECONDS="0.1",
+                    MCP_TRANSPORT_PROVIDER="cloudflare_quick",
+                ) as srv:
+                    self.assertEqual(Path.cwd().resolve(), tpath)
+                    self.assertTrue(Path(os.environ["APPDATA"]).resolve().is_relative_to(tpath))
+                    self.assertTrue(Path(os.environ["LOCALAPPDATA"]).resolve().is_relative_to(tpath))
+                    self.assertTrue(Path(os.environ["USERPROFILE"]).resolve().is_relative_to(tpath))
+                    self.assertTrue(Path(os.environ["HOME"]).resolve().is_relative_to(tpath))
+                    self.assertTrue(Path(os.environ["TEMP"]).resolve().is_relative_to(tpath))
+                    self.assertTrue(Path(os.environ["TMP"]).resolve().is_relative_to(tpath))
+                    self.assertTrue(Path(os.environ["MCP_EXTENSIONS_DIR"]).resolve().is_relative_to(tpath))
+                    self.assertEqual(os.environ["MCP_TRANSPORT_PROVIDER"], "cloudflare_quick")
+
+                    sec_svc = srv._SecurityAdminController()._service()
+                    self.assertTrue(Path(sec_svc.extensions_dir).resolve().is_relative_to(tpath))
+
+                    admin_tc = TestClient(
+                        srv.build_local_admin_app(),
+                        base_url="http://127.0.0.1:8001",
+                        client=("127.0.0.1", 52100),
+                    )
+                    snap_resp = admin_tc.get(
+                        "/api/v1/security/snapshot",
+                        headers={"Authorization": f"Bearer {srv.ADMIN_TOKEN}"},
+                    )
+                    self.assertEqual(snap_resp.status_code, 200, snap_resp.text)
+                    snap = snap_resp.json()
+                    self.assertEqual(snap["overview"]["active_provider"], "cloudflare_quick")
+                    self.assertFalse(outer_appdata.exists())
+                    self.assertFalse(outer_ext.exists())
+
+                self.assertEqual(Path.cwd().resolve(), baseline_cwd)
+                self.assertEqual(os.environ["MCP_TRANSPORT_PROVIDER"], "outer_sentinel_provider")
+                self.assertEqual(Path(os.environ["MCP_EXTENSIONS_DIR"]).resolve(), outer_ext.resolve())
+                self.assertNotIn("backend.server", sys.modules)
 
     def test_live_headless_subprocess_exposes_retired_admin_routes(self) -> None:
         import socket
@@ -662,17 +647,15 @@ class AutomationSchedulerLifecycleTests(unittest.TestCase):
         admin_token = secrets.token_urlsafe(18)
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
-            env = dict(os.environ)
-            env.update(
-                _isolated_backend_env(
-                    tpath,
-                    MCP_HOST="127.0.0.1",
-                    MCP_PORT=str(mcp_port),
-                    MCP_ADMIN_PORT=str(admin_port),
-                    MCP_ADMIN_TOKEN=admin_token,
-                    MCP_PUBLIC_URL=f"http://127.0.0.1:{mcp_port}/mcp",
-                    PYTHONPATH=str(repo_root),
-                )
+            env = isolated_env(
+                tpath,
+                MCP_HOST="127.0.0.1",
+                MCP_PORT=str(mcp_port),
+                MCP_ADMIN_PORT=str(admin_port),
+                MCP_ADMIN_TOKEN=admin_token,
+                MCP_PUBLIC_URL=f"http://127.0.0.1:{mcp_port}/mcp",
+                MCP_SCHEDULER_TICK_SECONDS="0.1",
+                PYTHONPATH=str(repo_root),
             )
             client = LocalAdminClient(port=admin_port, token=admin_token)
             proc = subprocess.Popen(

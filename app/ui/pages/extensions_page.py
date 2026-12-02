@@ -2,21 +2,27 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QDialog,
-    QDialogButtonBox,
-    QFileDialog,
-    QFormLayout,
+    QFrame,
+    QGridLayout,
     QHBoxLayout,
+    QLabel,
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QRadioButton,
+    QScrollArea,
+    QSizePolicy,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -25,107 +31,895 @@ from PyQt6.QtWidgets import (
 from app.core.redaction import SecretRedactor
 from app.core.secret_store import SecretStore
 from app.paths import user_data_dir
-from app.ui import theme
-from app.ui.components.cards import EmptyState, SectionHeader
+from app.ui import icons, theme
+from app.ui.components.cards import Badge, Divider, EmptyState, FlowLayout, SectionHeader
 from app.ui.components.management_layout import (
     compact_management_button, ManagementPanel, ManagementTabs, SelectionSummary, management_guide_button, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
 )
 from app.ui.components.context_menu import MenuActionSpec
+from app.ui.components.modal_shell import ModalFooter, ZipDropZone, make_field_label
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
 from app.ui.components.table import DataTable
 from app.ui.i18n import tr
 from app.ui.pages.base import PageScaffold
+from app.ui.widgets import repolish
 from backend.extensions.manager import ExtensionManager
+from backend.extensions.models import (
+    EXTENSION_POLICY_EXPLICIT,
+    EXTENSION_POLICY_LEGACY,
+    normalize_extension_access_mode,
+)
+from backend.extensions.packaging import PackagePreviewResult, file_sha256, inspect_extension_zip
 from backend.extensions.store import ExtensionStore
+from backend.oauth_store import OAuthStore, canonical_oauth_urls, default_store_path
 
 
 class InstallZipDialog(SilentDialog):
-    """Prompt owner for ZIP archive path, optional expected SHA-256 pin, and explicit confirmation."""
+    """Drag-and-drop / file-picker extension ZIP dialog with structure, signature, SHA-256, and owner checks."""
 
-    def __init__(self, *, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        manager: ExtensionManager | None = None,
+        expected_ext_id: str | None = None,
+        mode: str = "install",
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
+        self._manager = manager
+        self._expected_ext_id = (expected_ext_id or "").strip()
+        self._mode = mode
+        self._preview: PackagePreviewResult | None = None
+        self._preview_sha256: str = ""
+        self._preview_path: str = ""
+
         self.setWindowTitle(tr("extensions.dlg.zip_title"))
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(540)
 
-        layout = QVBoxLayout(self)
-        form = QFormLayout()
-        form.setSpacing(8)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
 
-        row = QHBoxLayout()
-        self.path_edit = QLineEdit()
-        self.path_edit.setObjectName("UiInput")
-        browse_btn = QPushButton("…")
-        browse_btn.setObjectName("Ghost")
-        browse_btn.clicked.connect(self._browse)
-        row.addWidget(self.path_edit, 1)
-        row.addWidget(browse_btn)
+        self.drop_zone = ZipDropZone(self)
+        self.drop_zone.file_selected.connect(self._on_file_picked)
+        root.addWidget(self.drop_zone)
 
-        self.sha_edit = QLineEdit()
-        self.sha_edit.setObjectName("UiInput")
-        self.sha_edit.setPlaceholderText("64 hex chars (optional when signed with trusted Ed25519 key)")
+        # Hidden path input preserved for caller/test compatibility
+        self.path_edit = QLineEdit(self)
+        self.path_edit.setObjectName("ModalInput")
+        self.path_edit.hide()
 
-        self.confirm_chk = QCheckBox(tr("extensions.dlg.zip_confirm"))
-        form.addRow(tr("extensions.dlg.zip_path"), row)
-        form.addRow(tr("extensions.dlg.zip_sha"), self.sha_edit)
-        form.addRow("", self.confirm_chk)
-        layout.addLayout(form)
+        # Preview area — strictly hidden until a real ZIP file is inspected (no fake metadata)
+        self.preview_panel = QWidget(self)
+        self.preview_panel.setVisible(False)
+        pv = QVBoxLayout(self.preview_panel)
+        pv.setContentsMargins(0, 2, 0, 0)
+        pv.setSpacing(10)
 
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        pv.addWidget(Divider(self.preview_panel))
+
+        # Extension identity row
+        id_row = QHBoxLayout()
+        id_row.setContentsMargins(0, 0, 0, 0)
+        id_row.setSpacing(10)
+
+        self.ext_icon_lbl = QLabel(self.preview_panel)
+        self.ext_icon_lbl.setObjectName("ModalIconTile")
+        self.ext_icon_lbl.setFixedSize(36, 36)
+        self.ext_icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.ext_icon_lbl.setPixmap(icons.vector_icon("extensions", theme.TEXT_STRONG, 18).pixmap(18, 18))
+
+        id_col = QVBoxLayout()
+        id_col.setContentsMargins(0, 0, 0, 0)
+        id_col.setSpacing(2)
+        self.ext_name_lbl = QLabel("", self.preview_panel)
+        self.ext_name_lbl.setObjectName("ModalItemTitle")
+        self.ext_name_lbl.setWordWrap(True)
+        self.ext_meta_lbl = QLabel("", self.preview_panel)
+        self.ext_meta_lbl.setObjectName("ModalMutedNote")
+        self.ext_meta_lbl.setWordWrap(True)
+        id_col.addWidget(self.ext_name_lbl)
+        id_col.addWidget(self.ext_meta_lbl)
+
+        id_row.addWidget(self.ext_icon_lbl, 0, Qt.AlignmentFlag.AlignTop)
+        id_row.addLayout(id_col, 1)
+        pv.addLayout(id_row)
+
+        self.ext_desc_lbl = QLabel("", self.preview_panel)
+        self.ext_desc_lbl.setObjectName("ModalMutedNote")
+        self.ext_desc_lbl.setWordWrap(True)
+        self.ext_desc_lbl.hide()
+        pv.addWidget(self.ext_desc_lbl)
+
+        # Structure & trust verification rows
+        struct_row = QHBoxLayout()
+        struct_row.setContentsMargins(0, 0, 0, 0)
+        struct_row.setSpacing(8)
+        self.struct_icon_lbl = QLabel(self.preview_panel)
+        self.struct_icon_lbl.setFixedSize(16, 16)
+        self.struct_text_lbl = QLabel("", self.preview_panel)
+        self.struct_text_lbl.setWordWrap(True)
+        struct_row.addWidget(self.struct_icon_lbl, 0, Qt.AlignmentFlag.AlignTop)
+        struct_row.addWidget(self.struct_text_lbl, 1)
+        pv.addLayout(struct_row)
+
+        trust_row = QHBoxLayout()
+        trust_row.setContentsMargins(0, 0, 0, 0)
+        trust_row.setSpacing(8)
+        self.trust_icon_lbl = QLabel(self.preview_panel)
+        self.trust_icon_lbl.setFixedSize(16, 16)
+        self.trust_text_lbl = QLabel("", self.preview_panel)
+        self.trust_text_lbl.setWordWrap(True)
+        trust_row.addWidget(self.trust_icon_lbl, 0, Qt.AlignmentFlag.AlignTop)
+        trust_row.addWidget(self.trust_text_lbl, 1)
+        pv.addLayout(trust_row)
+
+        # Computed SHA-256 card with Copy button
+        self.sha_card = QFrame(self.preview_panel)
+        self.sha_card.setObjectName("ModalInfoCard")
+        sha_card_lay = QHBoxLayout(self.sha_card)
+        sha_card_lay.setContentsMargins(12, 8, 8, 8)
+        sha_card_lay.setSpacing(8)
+
+        sha_left = QVBoxLayout()
+        sha_left.setContentsMargins(0, 0, 0, 0)
+        sha_left.setSpacing(2)
+        sha_title = QLabel(tr("extensions.dlg.sha_label"), self.sha_card)
+        sha_title.setObjectName("ModalFieldLabel")
+        self.computed_sha_label = QLabel("", self.sha_card)
+        self.computed_sha_label.setObjectName("ModalMonoCode")
+        self.computed_sha_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        sha_left.addWidget(sha_title)
+        sha_left.addWidget(self.computed_sha_label)
+
+        self.copy_sha_btn = QPushButton(tr("common.copy"), self.sha_card)
+        self.copy_sha_btn.setObjectName("ModalGhostBtn")
+        self.copy_sha_btn.setAutoDefault(False)
+        self.copy_sha_btn.setIcon(icons.vector_icon("copy", theme.TEXT_MUTED, 14))
+        self.copy_sha_btn.clicked.connect(self._copy_sha)
+        sha_card_lay.addLayout(sha_left, 1)
+        sha_card_lay.addWidget(self.copy_sha_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        pv.addWidget(self.sha_card)
+
+        # Independent expected SHA-256 pin input (never auto-filled from computed digest)
+        self.pin_container = QWidget(self.preview_panel)
+        pin_lay = QVBoxLayout(self.pin_container)
+        pin_lay.setContentsMargins(0, 0, 0, 0)
+        pin_lay.setSpacing(4)
+        self.pin_label = make_field_label(tr("extensions.dlg.expected_sha_label"), self.pin_container)
+        self.sha_edit = QLineEdit(self.pin_container)
+        self.sha_edit.setObjectName("ModalInput")
+        self.sha_edit.setPlaceholderText(tr("extensions.dlg.expected_sha_placeholder"))
+        self.sha_edit.textChanged.connect(self._update_install_state)
+        self.pin_status_lbl = QLabel("", self.pin_container)
+        self.pin_status_lbl.setWordWrap(True)
+        pin_lay.addWidget(self.pin_label)
+        pin_lay.addWidget(self.sha_edit)
+        pin_lay.addWidget(self.pin_status_lbl)
+        pv.addWidget(self.pin_container)
+
+        # Required permissions badges
+        self.perms_section = QWidget(self.preview_panel)
+        perms_lay = QVBoxLayout(self.perms_section)
+        perms_lay.setContentsMargins(0, 0, 0, 0)
+        perms_lay.setSpacing(4)
+        perms_hdr = make_field_label(tr("extensions.dlg.perms_required"), self.perms_section)
+        self.perms_flow_host = QWidget(self.perms_section)
+        self.perms_flow = FlowLayout(self.perms_flow_host, margin=0, spacing=6)
+        perms_lay.addWidget(perms_hdr)
+        perms_lay.addWidget(self.perms_flow_host)
+        pv.addWidget(self.perms_section)
+
+        # Owner trust confirmation
+        self.confirm_chk = QCheckBox(tr("extensions.dlg.confirm_source"), self.preview_panel)
+        self.confirm_chk.setObjectName("ModalCheck")
+        self.confirm_chk.toggled.connect(self._update_install_state)
+        pv.addWidget(self.confirm_chk)
+
+        root.addWidget(self.preview_panel)
+
+        # Footer
+        primary_label = tr("extensions.dlg.btn_update" if mode == "update" else "extensions.dlg.btn_install")
+        self.footer = ModalFooter(
+            cancel_text=tr("extensions.dlg.cancel"),
+            primary_text=primary_label,
+            parent=self,
         )
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        self.cancel_btn = self.footer.cancel_btn
+        self.install_btn = self.footer.primary_btn
+        self.install_btn.setEnabled(False)
+        self.cancel_btn.clicked.connect(self.reject)
+        self.install_btn.clicked.connect(self._on_accept)
+        root.addWidget(self.footer)
 
-    def _browse(self) -> None:
-        chosen, _ = QFileDialog.getOpenFileName(
-            self, tr("extensions.dlg.zip_title"), "", "ZIP (*.zip);;All Files (*.*)"
-        )
-        if chosen:
-            self.path_edit.setText(chosen)
+    def _on_file_picked(self, path_str: str) -> None:
+        self.load_zip_file(Path(path_str))
+
+    def load_zip_file(self, zip_path: Path) -> None:
+        """Inspect the selected ZIP archive safely in memory and render preview state."""
+        clean_path = Path(zip_path)
+        self.path_edit.setText(str(clean_path))
+        self.confirm_chk.setChecked(False)
+        self.sha_edit.clear()
+
+        if self._manager is not None:
+            preview = self._manager.inspect_zip(clean_path)
+        else:
+            preview = inspect_extension_zip(clean_path, trusted_keys={})
+
+        # Update-mode ID guard (cannot overwrite a different extension ID)
+        if (
+            self._mode == "update"
+            and self._expected_ext_id
+            and preview.structure_valid
+            and preview.manifest is not None
+            and preview.manifest.id != self._expected_ext_id
+        ):
+            preview = PackagePreviewResult(
+                zip_path=preview.zip_path,
+                package_sha256=preview.package_sha256,
+                structure_valid=False,
+                structure_error=tr(
+                    "extensions.dlg.update_id_mismatch",
+                    got=preview.manifest.id,
+                    expected=self._expected_ext_id,
+                ),
+                manifest=preview.manifest,
+                signature_status=preview.signature_status,
+                signature_error=preview.signature_error,
+                verified_by=preview.verified_by,
+                requires_sha_pin=preview.requires_sha_pin,
+                file_count=preview.file_count,
+                total_bytes=preview.total_bytes,
+            )
+
+        self._preview = preview
+        self._preview_sha256 = preview.package_sha256
+        self._preview_path = str(clean_path)
+
+        self._render_preview(preview)
+        self.preview_panel.setVisible(True)
+        self._update_install_state()
+        self.adjustSize()
+
+    def _render_preview(self, preview: PackagePreviewResult) -> None:
+        manifest = preview.manifest
+        if manifest is not None:
+            self.ext_name_lbl.setText(manifest.name or manifest.id)
+            self.ext_meta_lbl.setText(
+                tr("extensions.dlg.version_tools", version=manifest.version, count=len(manifest.tools))
+            )
+            desc = (manifest.description or "").strip()
+            self.ext_desc_lbl.setText(desc)
+            self.ext_desc_lbl.setVisible(bool(desc))
+            self._populate_permissions(manifest.permissions)
+            self.perms_section.setVisible(True)
+        else:
+            self.ext_name_lbl.setText(preview.zip_path.name or "—")
+            self.ext_meta_lbl.setText("")
+            self.ext_desc_lbl.hide()
+            self._populate_permissions(())
+            self.perms_section.setVisible(False)
+
+        if preview.structure_valid:
+            self.struct_icon_lbl.setPixmap(
+                icons.vector_icon("check_circle", theme.OK, 15).pixmap(15, 15)
+            )
+            self.struct_text_lbl.setObjectName("ModalStatusOk")
+            self.struct_text_lbl.setText(tr("extensions.dlg.structure_ok"))
+        else:
+            self.struct_icon_lbl.setPixmap(
+                icons.vector_icon("warning", theme.ERR, 15).pixmap(15, 15)
+            )
+            self.struct_text_lbl.setObjectName("ModalStatusErr")
+            self.struct_text_lbl.setText(
+                tr("extensions.dlg.structure_err", reason=preview.structure_error)
+            )
+
+        if not preview.structure_valid:
+            self.trust_icon_lbl.setPixmap(
+                icons.vector_icon("shield_alert", theme.ERR, 15).pixmap(15, 15)
+            )
+            self.trust_text_lbl.setObjectName("ModalStatusErr")
+            self.trust_text_lbl.setText(preview.signature_error or preview.structure_error)
+        elif preview.signature_status == "trusted":
+            key_id = preview.verified_by.split(":", 1)[1] if ":" in preview.verified_by else preview.verified_by
+            self.trust_icon_lbl.setPixmap(
+                icons.vector_icon("shield_check", theme.OK, 15).pixmap(15, 15)
+            )
+            self.trust_text_lbl.setObjectName("ModalStatusOk")
+            self.trust_text_lbl.setText(tr("extensions.dlg.trust_signed", key_id=key_id))
+        elif preview.signature_status == "invalid":
+            self.trust_icon_lbl.setPixmap(
+                icons.vector_icon("shield_alert", theme.ERR, 15).pixmap(15, 15)
+            )
+            self.trust_text_lbl.setObjectName("ModalStatusErr")
+            self.trust_text_lbl.setText(
+                tr("extensions.dlg.trust_invalid", reason=preview.signature_error)
+            )
+        else:
+            self.trust_icon_lbl.setPixmap(
+                icons.vector_icon("shield_alert", theme.WARN, 15).pixmap(15, 15)
+            )
+            self.trust_text_lbl.setObjectName("ModalStatusWarn")
+            self.trust_text_lbl.setText(tr("extensions.dlg.trust_required"))
+
+        if preview.package_sha256:
+            short = f"{preview.package_sha256[:16]}…{preview.package_sha256[-8:]}"
+            self.computed_sha_label.setText(short)
+            self.computed_sha_label.setToolTip(preview.package_sha256)
+            self.sha_card.setVisible(True)
+        else:
+            self.computed_sha_label.setText("")
+            self.sha_card.setVisible(False)
+
+        self.pin_container.setVisible(preview.structure_valid and preview.signature_status != "invalid")
+        if preview.signature_status == "trusted":
+            self.sha_edit.setPlaceholderText(tr("extensions.dlg.expected_sha_optional"))
+        else:
+            self.sha_edit.setPlaceholderText(tr("extensions.dlg.expected_sha_placeholder"))
+
+        self.confirm_chk.setEnabled(preview.can_install)
+        repolish(self.struct_text_lbl)
+        repolish(self.trust_text_lbl)
+
+    def _populate_permissions(self, perms: tuple[str, ...]) -> None:
+        while self.perms_flow.count():
+            item = self.perms_flow.takeAt(0)
+            w = item.widget() if item is not None else None
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        if not perms:
+            none_lbl = QLabel(tr("extensions.dlg.perms_none"), self.perms_flow_host)
+            none_lbl.setObjectName("ModalMutedNote")
+            self.perms_flow.addWidget(none_lbl)
+            return
+        for perm in perms:
+            self.perms_flow.addWidget(Badge(perm, variant="neutral", parent=self.perms_flow_host))
+
+    def _copy_sha(self) -> None:
+        if not self._preview_sha256:
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._preview_sha256)
+
+    def _update_install_state(self) -> None:
+        preview = self._preview
+        if preview is None or not preview.can_install:
+            self.pin_status_lbl.setText("")
+            self.install_btn.setEnabled(False)
+            return
+
+        entered = self.sha_edit.text().strip().lower()
+        pin_ok = True
+        if preview.requires_sha_pin:
+            if not entered:
+                self.pin_status_lbl.setObjectName("ModalMutedNote")
+                self.pin_status_lbl.setText(tr("extensions.dlg.sha_required_unsigned"))
+                pin_ok = False
+            elif entered != preview.package_sha256:
+                self.pin_status_lbl.setObjectName("ModalStatusErr")
+                self.pin_status_lbl.setText(tr("extensions.dlg.sha_mismatch"))
+                pin_ok = False
+            else:
+                self.pin_status_lbl.setObjectName("ModalStatusOk")
+                self.pin_status_lbl.setText(tr("extensions.dlg.sha_match"))
+        else:
+            if entered and entered != preview.package_sha256:
+                self.pin_status_lbl.setObjectName("ModalStatusErr")
+                self.pin_status_lbl.setText(tr("extensions.dlg.sha_mismatch"))
+                pin_ok = False
+            elif entered:
+                self.pin_status_lbl.setObjectName("ModalStatusOk")
+                self.pin_status_lbl.setText(tr("extensions.dlg.sha_match"))
+            else:
+                self.pin_status_lbl.setText("")
+
+        repolish(self.pin_status_lbl)
+        self.install_btn.setEnabled(pin_ok and self.confirm_chk.isChecked())
+
+    def effective_expected_sha256(self) -> str:
+        """Return entered SHA-256 pin or the preview-verified package SHA-256 to prevent ZIP swap."""
+        entered = self.sha_edit.text().strip().lower()
+        return entered or self._preview_sha256
+
+    def _on_accept(self) -> None:
+        if self._preview is None or not self._preview.can_install:
+            return
+        path = Path(self.path_edit.text().strip())
+        try:
+            current_sha = file_sha256(path) if path.is_file() else ""
+        except OSError:
+            current_sha = ""
+        if not current_sha or current_sha != self._preview_sha256:
+            SilentMessageBox.warning(
+                self,
+                self.windowTitle(),
+                tr("extensions.dlg.zip_swapped"),
+            )
+            self.load_zip_file(path)
+            return
+        self.accept()
+
+
+def _short_client_id(client_id: str) -> str:
+    if len(client_id) <= 10:
+        return client_id
+    return f"{client_id[:4]}…{client_id[-4:]}"
+
+
+def load_oauth_clients_for_extension_dialog(
+    store_path: Path,
+    oauth_url: str,
+) -> tuple[list[dict[str, str]], str]:
+    """Load approved OAuth clients read-only for the given issuer/resource URL.
+
+    Never exposes client_secret or tokens. Fails closed with an error string when
+    an existing OAuth database cannot be queried or inspected safely.
+    """
+    url = (oauth_url or "").strip()
+    if not url:
+        try:
+            url = OAuthStore.latest_persistent_resource_url(store_path)
+        except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+            if store_path.exists():
+                return [], type(exc).__name__
+            return [], ""
+    if not url:
+        if not store_path.exists():
+            return [], ""
+        return [], "OAuth URL unavailable"
+
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return [], "Invalid OAuth URL"
+
+    issuer, resource_url = canonical_oauth_urls(url)
+    try:
+        store = OAuthStore(store_path, issuer, resource_url, read_only=True)
+        status = store.storage_status()
+        if status.get("corrupt"):
+            return [], str(status.get("error") or "OAuth store corrupt")
+        if not status.get("exists"):
+            return [], ""
+        raw_clients = store.list_clients()
+    except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        return [], f"{type(exc).__name__}: {exc}"
+
+    approved: list[dict[str, str]] = []
+    name_counts: dict[str, int] = {}
+    for entry in raw_clients:
+        cid = str(entry.get("client_id") or "").strip()
+        if not cid or not entry.get("approved_at"):
+            continue
+        base_name = str(entry.get("client_name") or "").strip() or cid
+        key = base_name.lower()
+        name_counts[key] = name_counts.get(key, 0) + 1
+        approved.append({"client_id": cid, "client_name": base_name})
+
+    result: list[dict[str, str]] = []
+    for item in approved:
+        cid = item["client_id"]
+        cname = item["client_name"]
+        short_id = _short_client_id(cid)
+        if name_counts.get(cname.lower(), 0) > 1 and cname != cid:
+            display = f"{cname} ({short_id})"
+        else:
+            display = cname
+        result.append({
+            "client_id": cid,
+            "client_name": cname,
+            "display_name": display,
+            "short_id": short_id,
+        })
+    result.sort(key=lambda row: (row["display_name"].lower(), row["client_id"]))
+    return result, ""
 
 
 class ExtensionPermissionsDialog(SilentDialog):
-    """Edit granted permissions, allowed clients, and approved mutating tools for an extension."""
+    """Edit access mode, allowed OAuth clients, approved tools, and capabilities for an extension."""
 
-    def __init__(self, info: dict[str, Any], *, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        info: dict[str, Any],
+        *,
+        oauth_clients: list[dict[str, Any]] | None = None,
+        clients_error: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
+        self._info = dict(info)
+        self._clients_error = (clients_error or "").strip()
         self.setWindowTitle(f"{tr('extensions.dlg.perms_title')} — {info['name']}")
-        self.setMinimumWidth(480)
-
-        layout = QVBoxLayout(self)
-        self._perm_checks: dict[str, QCheckBox] = {}
-        granted = set(info.get("granted_permissions") or [])
-        for perm in info.get("requested_permissions") or []:
-            chk = QCheckBox(perm)
-            chk.setChecked(perm in granted)
-            self._perm_checks[perm] = chk
-            layout.addWidget(chk)
-
-        form = QFormLayout()
-        self.clients_edit = QLineEdit(", ".join(info.get("allowed_clients") or []))
-        self.clients_edit.setObjectName("UiInput")
-        self.tools_edit = QLineEdit(", ".join(info.get("approved_tools") or []))
-        self.tools_edit.setObjectName("UiInput")
-        form.addRow(tr("extensions.dlg.perms_clients"), self.clients_edit)
-        form.addRow(tr("extensions.dlg.perms_tools"), self.tools_edit)
-        layout.addLayout(form)
-
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        fm = self.fontMetrics()
+        min_w = max(
+            640,
+            fm.horizontalAdvance(tr("extensions.dlg.mode_full"))
+            + fm.horizontalAdvance(tr("extensions.dlg.mode_full_desc"))
+            + 96,
         )
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        self.setMinimumWidth(min_w)
+
+        policy_version = int(info.get("policy_version") or EXTENSION_POLICY_LEGACY)
+        self._access_mode = normalize_extension_access_mode(info.get("access_mode"))
+        saved_clients = [str(c).strip() for c in (info.get("allowed_clients") or []) if str(c).strip()]
+        self._selected_clients: set[str] = set(saved_clients)
+
+        tools = list(info.get("tools") or [])
+        granted = set(info.get("granted_permissions") or [])
+        if policy_version >= EXTENSION_POLICY_EXPLICIT:
+            self._selected_tools: set[str] = {
+                str(t).strip() for t in (info.get("approved_tools") or []) if str(t).strip()
+            }
+        else:
+            self._selected_tools = {
+                str(t).strip() for t in (info.get("approved_tools") or []) if str(t).strip()
+            } | {
+                str(t.get("name") or "")
+                for t in tools
+                if t.get("name")
+                and t.get("read_only", True)
+                and (not t.get("permission") or t.get("permission") in granted)
+            }
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(12)
+
+        if self._clients_error:
+            err_banner = QLabel(tr("extensions.dlg.clients_load_error", reason=self._clients_error))
+            err_banner.setObjectName("ExtErrorBanner")
+            err_banner.setWordWrap(True)
+            root.addWidget(err_banner)
+        elif policy_version <= EXTENSION_POLICY_LEGACY and not saved_clients:
+            legacy_banner = QLabel(tr("extensions.dlg.legacy_notice"))
+            legacy_banner.setObjectName("ExtInfoBanner")
+            legacy_banner.setWordWrap(True)
+            root.addWidget(legacy_banner)
+
+        # ---- Section 1: Access mode ----
+        mode_hdr = QLabel(tr("extensions.dlg.access_mode"))
+        mode_hdr.setObjectName("ExtSectionTitle")
+        root.addWidget(mode_hdr)
+
+        self._mode_group = QButtonGroup(self)
+        self.radio_allowlist = QRadioButton(tr("extensions.dlg.mode_allowlist"))
+        self.radio_allowlist.setObjectName("ExtModeRadio")
+        self.radio_full = QRadioButton(tr("extensions.dlg.mode_full"))
+        self.radio_full.setObjectName("ExtModeRadio")
+        self._mode_group.addButton(self.radio_allowlist)
+        self._mode_group.addButton(self.radio_full)
+
+        radio_col_w = max(
+            self.radio_allowlist.sizeHint().width(),
+            self.radio_full.sizeHint().width(),
+        )
+        self.radio_allowlist.setMinimumWidth(radio_col_w)
+        self.radio_full.setMinimumWidth(radio_col_w)
+
+        allow_desc = QLabel(tr("extensions.dlg.mode_allowlist_desc"))
+        allow_desc.setObjectName("ExtModeDesc")
+        allow_desc.setWordWrap(True)
+        allow_desc.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        full_desc = QLabel(tr("extensions.dlg.mode_full_desc"))
+        full_desc.setObjectName("ExtModeDesc")
+        full_desc.setWordWrap(True)
+        full_desc.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+
+        for radio_btn, desc_lbl in ((self.radio_allowlist, allow_desc), (self.radio_full, full_desc)):
+            mode_row = QHBoxLayout()
+            mode_row.setContentsMargins(0, 0, 0, 0)
+            mode_row.setSpacing(12)
+            mode_row.addWidget(radio_btn, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            mode_row.addWidget(desc_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+            root.addLayout(mode_row)
+
+        self.full_warn_label = QLabel(tr("extensions.dlg.mode_full_warn"))
+        self.full_warn_label.setObjectName("ExtWarnBanner")
+        self.full_warn_label.setWordWrap(True)
+        root.addWidget(self.full_warn_label)
+
+        div1 = QFrame()
+        div1.setObjectName("ExtDivider")
+        root.addWidget(div1)
+
+        # ---- Section 2: Allowed clients ----
+        clients_hdr_row = QHBoxLayout()
+        clients_hdr_row.setContentsMargins(0, 0, 0, 0)
+        clients_hdr = QLabel(tr("extensions.dlg.allowed_clients"))
+        clients_hdr.setObjectName("ExtSectionTitle")
+        self.clients_counter = QLabel()
+        self.clients_counter.setObjectName("ExtCounter")
+        clients_hdr_row.addWidget(clients_hdr)
+        clients_hdr_row.addStretch(1)
+        clients_hdr_row.addWidget(self.clients_counter)
+        root.addLayout(clients_hdr_row)
+
+        self.client_search = QLineEdit()
+        self.client_search.setObjectName("ExtSearchInput")
+        self.client_search.setPlaceholderText(tr("extensions.dlg.search_clients"))
+        self.client_search.setClearButtonEnabled(True)
+        self.client_search.textChanged.connect(self._filter_clients)
+        root.addWidget(self.client_search)
+
+        pills_row = QHBoxLayout()
+        pills_row.setContentsMargins(0, 0, 0, 0)
+        pills_row.setSpacing(8)
+        self.select_all_btn = QPushButton(tr("extensions.dlg.select_all"))
+        self.select_all_btn.setObjectName("ExtPillBtn")
+        self.select_all_btn.setAutoDefault(False)
+        self.select_all_btn.clicked.connect(self._select_all_visible_clients)
+        self.clear_selection_btn = QPushButton(tr("extensions.dlg.clear_selection"))
+        self.clear_selection_btn.setObjectName("ExtPillBtn")
+        self.clear_selection_btn.setAutoDefault(False)
+        self.clear_selection_btn.clicked.connect(self._clear_all_clients)
+        pills_row.addWidget(self.select_all_btn)
+        pills_row.addWidget(self.clear_selection_btn)
+        pills_row.addStretch(1)
+        root.addLayout(pills_row)
+
+        self._client_rows: list[tuple[str, str, QCheckBox]] = []
+        self.clients_scroll = QScrollArea()
+        self.clients_scroll.setObjectName("ExtListBox")
+        self.clients_scroll.setWidgetResizable(True)
+        self.clients_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        list_max_h = max(132, fm.height() * 6 + 24)
+        self.clients_scroll.setMaximumHeight(list_max_h)
+
+        clients_viewport = QWidget()
+        clients_viewport.setObjectName("ExtListViewport")
+        clients_list_lay = QVBoxLayout(clients_viewport)
+        clients_list_lay.setContentsMargins(10, 8, 10, 8)
+        clients_list_lay.setSpacing(4)
+
+        known_entries: list[dict[str, str]] = [
+            {
+                "client_id": str(c.get("client_id") or "").strip(),
+                "display_name": str(c.get("display_name") or c.get("client_name") or c.get("client_id") or "").strip(),
+            }
+            for c in (oauth_clients or [])
+            if str(c.get("client_id") or "").strip()
+        ]
+        known_ids = {c["client_id"] for c in known_entries}
+        for orphan_id in sorted(self._selected_clients - known_ids):
+            known_entries.append({
+                "client_id": orphan_id,
+                "display_name": f"{_short_client_id(orphan_id)} ({tr('extensions.dlg.client_unknown_suffix')})",
+            })
+
+        for entry in known_entries:
+            cid = entry["client_id"]
+            dname = entry["display_name"]
+            chk = QCheckBox(dname)
+            chk.setObjectName("ExtCheckItem")
+            chk.setToolTip(f"{dname}\nID: {cid}")
+            chk.setChecked(cid in self._selected_clients)
+            chk.toggled.connect(lambda checked, client_id=cid: self._on_client_toggled(client_id, checked))
+            clients_list_lay.addWidget(chk)
+            self._client_rows.append((cid, f"{dname} {cid}".lower(), chk))
+
+        self._clients_empty_label = QLabel(tr("extensions.dlg.clients_empty"))
+        self._clients_empty_label.setObjectName("ExtModeDesc")
+        self._clients_empty_label.setWordWrap(True)
+        clients_list_lay.addWidget(self._clients_empty_label)
+        clients_list_lay.addStretch(1)
+        self.clients_scroll.setWidget(clients_viewport)
+        client_row_h = max(26, fm.height() + 10)
+        if 1 <= len(self._client_rows) <= 4:
+            self.clients_scroll.setMinimumHeight(min(list_max_h, len(self._client_rows) * client_row_h + 18))
+        else:
+            self.clients_scroll.setMinimumHeight(max(78, fm.height() * 3 + 20))
+        root.addWidget(self.clients_scroll)
+
+        # ---- Section 3: Allowed tools (visible in allowlist mode) ----
+        self.tools_section = QWidget()
+        tools_sec_lay = QVBoxLayout(self.tools_section)
+        tools_sec_lay.setContentsMargins(0, 2, 0, 0)
+        tools_sec_lay.setSpacing(8)
+        tools_hdr = QLabel(tr("extensions.dlg.allowed_tools"))
+        tools_hdr.setObjectName("ExtSectionTitle")
+        tools_sec_lay.addWidget(tools_hdr)
+
+        self._tool_checks: dict[str, QCheckBox] = {}
+        self.tools_scroll = QScrollArea()
+        self.tools_scroll.setObjectName("ExtListBox")
+        self.tools_scroll.setWidgetResizable(True)
+        self.tools_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        tools_max_h = max(168, fm.height() * 8 + 28)
+        self.tools_scroll.setMaximumHeight(tools_max_h)
+        tools_vp = QWidget()
+        tools_vp.setObjectName("ExtListViewport")
+        tools_lay = QVBoxLayout(tools_vp)
+        tools_lay.setContentsMargins(10, 8, 10, 8)
+        tools_lay.setSpacing(6)
+
+        if tools:
+            for spec in tools:
+                tname = str(spec.get("name") or "").strip()
+                if not tname:
+                    continue
+                is_ro = bool(spec.get("read_only", True))
+                desc = str(spec.get("description") or "").strip()
+                row_w = QWidget()
+                row_v = QVBoxLayout(row_w)
+                row_v.setContentsMargins(0, 0, 0, 0)
+                row_v.setSpacing(2)
+                top_r = QHBoxLayout()
+                top_r.setContentsMargins(0, 0, 0, 0)
+                top_r.setSpacing(8)
+                chk = QCheckBox(tname)
+                chk.setObjectName("ExtCheckItem")
+                chk.setChecked(tname in self._selected_tools)
+                chk.toggled.connect(lambda checked, tool_name=tname: self._on_tool_toggled(tool_name, checked))
+                tag = QLabel(tr("extensions.dlg.tool_readonly" if is_ro else "extensions.dlg.tool_mutating"))
+                tag.setObjectName("ExtToolTag" if is_ro else "ExtToolTagMutating")
+                top_r.addWidget(chk, 1)
+                top_r.addWidget(tag, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                row_v.addLayout(top_r)
+                if desc:
+                    dlbl = QLabel(desc)
+                    dlbl.setObjectName("ExtToolDesc")
+                    dlbl.setWordWrap(True)
+                    dlbl.setContentsMargins(28, 0, 4, 0)
+                    row_v.addWidget(dlbl)
+                tools_lay.addWidget(row_w)
+                self._tool_checks[tname] = chk
+        else:
+            no_tools_lbl = QLabel(tr("extensions.dlg.tools_empty"))
+            no_tools_lbl.setObjectName("ExtModeDesc")
+            tools_lay.addWidget(no_tools_lbl)
+
+        tools_lay.addStretch(1)
+        self.tools_scroll.setWidget(tools_vp)
+        tools_sec_lay.addWidget(self.tools_scroll)
+        root.addWidget(self.tools_section)
+
+        # ---- Section 4: Extension manifest capabilities (kept separate from tool allowlist) ----
+        self._perm_checks: dict[str, QCheckBox] = {}
+        requested_perms = [str(p) for p in (info.get("requested_permissions") or []) if str(p).strip()]
+        if requested_perms:
+            div_cap = QFrame()
+            div_cap.setObjectName("ExtDivider")
+            root.addWidget(div_cap)
+            cap_hdr = QLabel(tr("extensions.dlg.capabilities"))
+            cap_hdr.setObjectName("ExtSectionTitle")
+            root.addWidget(cap_hdr)
+            cap_grid = QGridLayout()
+            cap_grid.setContentsMargins(0, 0, 0, 0)
+            cap_grid.setHorizontalSpacing(14)
+            cap_grid.setVerticalSpacing(4)
+            for idx, perm in enumerate(requested_perms):
+                chk = QCheckBox(perm)
+                chk.setObjectName("ExtCheckItem")
+                chk.setChecked(perm in granted)
+                self._perm_checks[perm] = chk
+                cap_grid.addWidget(chk, idx // 2, idx % 2)
+            root.addLayout(cap_grid)
+
+        div_end = QFrame()
+        div_end.setObjectName("ExtDivider")
+        root.addWidget(div_end)
+
+        # ---- Footer ----
+        footer = QHBoxLayout()
+        footer.setContentsMargins(0, 2, 0, 0)
+        footer.setSpacing(8)
+        footer.addStretch(1)
+        self.cancel_btn = QPushButton(tr("extensions.dlg.cancel"))
+        self.cancel_btn.setObjectName("Ghost")
+        self.cancel_btn.setAutoDefault(False)
+        self.cancel_btn.clicked.connect(self.reject)
+        self.save_btn = QPushButton(tr("extensions.dlg.save"))
+        self.save_btn.setObjectName("Accent")
+        self.save_btn.setDefault(True)
+        self.save_btn.clicked.connect(self.accept)
+        self.save_btn.setEnabled(not bool(self._clients_error))
+        footer.addWidget(self.cancel_btn)
+        footer.addWidget(self.save_btn)
+        root.addLayout(footer)
+
+        if self._clients_error:
+            self.select_all_btn.setEnabled(False)
+            self.clear_selection_btn.setEnabled(False)
+
+        self.radio_full.setChecked(self._access_mode == "full")
+        self.radio_allowlist.setChecked(self._access_mode != "full")
+        self.radio_allowlist.toggled.connect(self._sync_mode_ui)
+        self.radio_full.toggled.connect(self._sync_mode_ui)
+        self._sync_mode_ui()
+        self._filter_clients(self.client_search.text())
+        self._update_client_counter()
+        theme.apply_to_widget(self)
+
+    def _sync_mode_ui(self) -> None:
+        is_full = self.radio_full.isChecked()
+        self._access_mode = "full" if is_full else "allowlist"
+        self.full_warn_label.setVisible(is_full)
+        self.tools_section.setVisible(not is_full)
+        self.adjustSize()
+
+    def _on_client_toggled(self, client_id: str, checked: bool) -> None:
+        if checked:
+            self._selected_clients.add(client_id)
+        else:
+            self._selected_clients.discard(client_id)
+        self._update_client_counter()
+
+    def _on_tool_toggled(self, tool_name: str, checked: bool) -> None:
+        if checked:
+            self._selected_tools.add(tool_name)
+        else:
+            self._selected_tools.discard(tool_name)
+
+    def _filter_clients(self, query: str) -> None:
+        q = (query or "").strip().lower()
+        visible_count = 0
+        for _cid, haystack, chk in self._client_rows:
+            matches = (not q) or (q in haystack)
+            chk.setVisible(matches)
+            if matches:
+                visible_count += 1
+        if visible_count == 0:
+            self._clients_empty_label.setText(
+                tr("extensions.dlg.clients_no_match" if self._client_rows and q else "extensions.dlg.clients_empty")
+            )
+            self._clients_empty_label.setVisible(True)
+        else:
+            self._clients_empty_label.setVisible(False)
+        if not self._clients_error:
+            self.select_all_btn.setEnabled(visible_count > 0)
+            self.clear_selection_btn.setEnabled(bool(self._selected_clients) or bool(self._client_rows))
+
+    def _select_all_visible_clients(self) -> None:
+        for cid, _haystack, chk in self._client_rows:
+            if chk.isVisible():
+                self._selected_clients.add(cid)
+                chk.blockSignals(True)
+                chk.setChecked(True)
+                chk.blockSignals(False)
+        self._update_client_counter()
+
+    def _clear_all_clients(self) -> None:
+        self._selected_clients.clear()
+        for _cid, _haystack, chk in self._client_rows:
+            chk.blockSignals(True)
+            chk.setChecked(False)
+            chk.blockSignals(False)
+        self._update_client_counter()
+
+    def _update_client_counter(self) -> None:
+        self.clients_counter.setText(tr("extensions.dlg.selected_count", count=len(self._selected_clients)))
+
+    def access_mode(self) -> str:
+        return "full" if self.radio_full.isChecked() else "allowlist"
 
     def selected_permissions(self) -> tuple[str, ...]:
         return tuple(p for p, chk in self._perm_checks.items() if chk.isChecked())
 
     def allowed_clients(self) -> tuple[str, ...]:
-        return tuple(x.strip() for x in self.clients_edit.text().split(",") if x.strip())
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for cid, _haystack, _chk in self._client_rows:
+            if cid in self._selected_clients and cid not in seen:
+                ordered.append(cid)
+                seen.add(cid)
+        for cid in sorted(self._selected_clients - seen):
+            ordered.append(cid)
+        return tuple(ordered)
 
     def approved_tools(self) -> tuple[str, ...]:
-        return tuple(x.strip() for x in self.tools_edit.text().split(",") if x.strip())
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for tname in self._tool_checks:
+            if tname in self._selected_tools and tname not in seen:
+                ordered.append(tname)
+                seen.add(tname)
+        for tname in sorted(self._selected_tools - seen):
+            ordered.append(tname)
+        return tuple(ordered)
 
 
 class ExtensionsPage(PageScaffold):
@@ -140,11 +934,15 @@ class ExtensionsPage(PageScaffold):
         catalog_dir: Path | None = None,
         secret_store: SecretStore | None = None,
         redactor: SecretRedactor | None = None,
+        oauth_store_path_fn: Callable[[], Path] | None = None,
+        oauth_url_provider: Callable[[], str] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(scroll=False, parent=parent)
         self.content.setSpacing(10)
         self._base_dir = extensions_dir or (user_data_dir() / "extensions")
+        self._oauth_store_path_fn = oauth_store_path_fn or default_store_path
+        self._oauth_url_provider = oauth_url_provider
         self._redactor = redactor or SecretRedactor()
         self._store = ExtensionStore(
             self._base_dir,
@@ -441,13 +1239,26 @@ class ExtensionsPage(PageScaffold):
         approved = set(item.get("approved_tools") or [])
         granted = set(item.get("granted_permissions") or [])
         requested = set(item.get("requested_permissions") or [])
+        pver = int(item.get("policy_version") or EXTENSION_POLICY_LEGACY)
+        mode = normalize_extension_access_mode(item.get("access_mode"))
         tools = []
         for tool in item.get("tools") or []:
             name = str(tool.get("name") or "")
             if name:
-                tools.append(f"{name}  ·  {tr('reference.extension.approved' if name in approved else 'reference.extension.not_approved')}")
+                if pver >= EXTENSION_POLICY_EXPLICIT:
+                    is_ok = mode == "full" or name in approved
+                else:
+                    is_ok = bool(tool.get("read_only", True)) or name in approved
+                tools.append(f"{name}  ·  {tr('reference.extension.approved' if is_ok else 'reference.extension.not_approved')}")
         self.reference_tools.setPlainText(chr(10).join(tools) or tr("reference.extension.no_tools"))
-        permissions = [f"{name}  ·  {tr('reference.extension.granted' if name in granted else 'reference.extension.not_granted')}" for name in sorted(requested | granted)]
+        mode_line = tr("reference.extension.mode_full" if mode == "full" else "reference.extension.mode_allowlist")
+        if pver <= EXTENSION_POLICY_LEGACY:
+            mode_line = f"{mode_line} ({tr('reference.extension.mode_legacy')})"
+        permissions = [mode_line, ""]
+        permissions.extend(
+            f"{name}  ·  {tr('reference.extension.granted' if name in granted else 'reference.extension.not_granted')}"
+            for name in sorted(requested | granted)
+        )
         permissions.append("")
         permissions.append(tr("management.reference.extension_desc"))
         permissions.append(tr("management.reference.extension_note"))
@@ -462,18 +1273,20 @@ class ExtensionsPage(PageScaffold):
         self.logs_view.setPlainText("\n".join(lines))
 
     def install_zip_interactive(self) -> None:
-        dlg = InstallZipDialog(parent=self)
+        dlg = InstallZipDialog(manager=self.manager, parent=self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         try:
             res = self.manager.install_zip(
                 Path(dlg.path_edit.text().strip()),
-                expected_sha256=dlg.sha_edit.text().strip(),
+                expected_sha256=dlg.effective_expected_sha256(),
                 owner_confirmed=dlg.confirm_chk.isChecked(),
+                enable_after_install=False,
             )
             self._selected_id = res["id"]
             self.toast_requested.emit(tr("extensions.toast.installed", name=res["name"]))
             self.refresh_all()
+            self._edit_permissions_extension(res)
         except Exception as exc:  # noqa: BLE001
             SilentMessageBox.warning(self, tr("extensions.title"), str(exc))
 
@@ -502,14 +1315,32 @@ class ExtensionsPage(PageScaffold):
             self._toggle_extension(item)
 
     def _edit_permissions_extension(self, item: dict[str, Any]) -> None:
-        dlg = ExtensionPermissionsDialog(item, parent=self)
+        oauth_url = self._oauth_url_provider() if self._oauth_url_provider is not None else ""
+        clients, clients_err = load_oauth_clients_for_extension_dialog(
+            self._oauth_store_path_fn(), oauth_url
+        )
+        dlg = ExtensionPermissionsDialog(
+            item,
+            oauth_clients=clients,
+            clients_error=clients_err,
+            parent=self,
+        )
         if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        if clients_err:
+            SilentMessageBox.warning(
+                self,
+                tr("extensions.dlg.perms_title"),
+                tr("extensions.dlg.clients_load_error", reason=clients_err),
+            )
             return
         self.manager.set_permissions(
             item["id"],
             dlg.selected_permissions(),
             allowed_clients=dlg.allowed_clients(),
             approved_tools=dlg.approved_tools(),
+            access_mode=dlg.access_mode(),
+            policy_version=EXTENSION_POLICY_EXPLICIT,
         )
         self.toast_requested.emit(tr("extensions.toast.saved"))
         self.refresh_all()
@@ -520,14 +1351,19 @@ class ExtensionsPage(PageScaffold):
             self._edit_permissions_extension(item)
 
     def _update_zip_extension(self, item: dict[str, Any]) -> None:
-        dlg = InstallZipDialog(parent=self)
+        dlg = InstallZipDialog(
+            manager=self.manager,
+            expected_ext_id=str(item["id"]),
+            mode="update",
+            parent=self,
+        )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         try:
             res = self.manager.update_zip(
                 item["id"],
                 Path(dlg.path_edit.text().strip()),
-                expected_sha256=dlg.sha_edit.text().strip(),
+                expected_sha256=dlg.effective_expected_sha256(),
                 owner_confirmed=dlg.confirm_chk.isChecked(),
             )
             self.toast_requested.emit(tr("extensions.toast.updated", name=res["name"]))

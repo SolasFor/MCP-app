@@ -10,6 +10,18 @@ SDK_API_VERSION = "1.0"
 SUPPORTED_API_MAJOR = 1
 SUPPORTED_API_MINOR = 2
 
+EXTENSION_ACCESS_MODES = ("allowlist", "full")
+EXTENSION_POLICY_LEGACY = 1
+EXTENSION_POLICY_EXPLICIT = 2
+
+
+def normalize_extension_access_mode(value: str | None) -> str:
+    """Normalize extension access mode, failing closed to 'allowlist' on invalid input."""
+    clean = (value or "").strip().lower()
+    if clean in EXTENSION_ACCESS_MODES:
+        return clean
+    return "allowlist"
+
 ALLOWED_EXTENSION_PERMISSIONS = frozenset({
     "read_metrics",
     "git_read",
@@ -254,6 +266,8 @@ class InstalledExtension:
     granted_permissions: tuple[str, ...] = ()
     allowed_clients: tuple[str, ...] = ()
     approved_tools: tuple[str, ...] = ()
+    policy_version: int = EXTENSION_POLICY_LEGACY
+    access_mode: str = "allowlist"
     install_dir: str = ""
     data_dir: str = ""
     previous_version: str = ""
@@ -270,6 +284,8 @@ class InstalledExtension:
             "granted_permissions": list(self.granted_permissions),
             "allowed_clients": list(self.allowed_clients),
             "approved_tools": list(self.approved_tools),
+            "policy_version": int(self.policy_version),
+            "access_mode": normalize_extension_access_mode(self.access_mode),
             "install_dir": self.install_dir,
             "data_dir": self.data_dir,
             "previous_version": self.previous_version,
@@ -279,6 +295,16 @@ class InstalledExtension:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> InstalledExtension:
+        raw_ver = data.get("policy_version")
+        if raw_ver is None:
+            policy_version = EXTENSION_POLICY_LEGACY
+        else:
+            try:
+                policy_version = int(raw_ver)
+            except (TypeError, ValueError):
+                policy_version = EXTENSION_POLICY_EXPLICIT
+            if policy_version not in (EXTENSION_POLICY_LEGACY, EXTENSION_POLICY_EXPLICIT):
+                policy_version = EXTENSION_POLICY_EXPLICIT
         return cls(
             manifest=ExtensionManifest.from_dict(dict(data.get("manifest") or {})),
             enabled=bool(data.get("enabled", False)),
@@ -288,6 +314,8 @@ class InstalledExtension:
             granted_permissions=tuple(str(x) for x in (data.get("granted_permissions") or [])),
             allowed_clients=tuple(str(x) for x in (data.get("allowed_clients") or [])),
             approved_tools=tuple(str(x) for x in (data.get("approved_tools") or [])),
+            policy_version=policy_version,
+            access_mode=normalize_extension_access_mode(str(data.get("access_mode") or "allowlist")),
             install_dir=str(data.get("install_dir") or ""),
             data_dir=str(data.get("data_dir") or ""),
             previous_version=str(data.get("previous_version") or ""),

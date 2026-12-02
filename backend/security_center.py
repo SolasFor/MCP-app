@@ -16,6 +16,7 @@ from backend.desktop.models import (
     desktop_tool_permissions,
     effective_desktop_access,
 )
+from backend.extensions.manager import ExtensionManager
 from backend.extensions.models import InstalledExtension
 from backend.gateway.models import UpstreamServerProfile
 from backend.oauth_execution import PROFILE_FULL, PROFILE_SAFE, ExecutionApprovals
@@ -307,13 +308,17 @@ def _eval_extensions_for_client(
 ) -> dict[str, Any]:
     accessible: list[str] = []
     for ext in extensions:
-        if (
-            eff_profile != PROFILE_SAFE
-            and ext.enabled
-            and _PROFILE_RANK.get(eff_profile, 0) >= _PROFILE_RANK.get(ext.manifest.min_profile, 1)
-            and (not ext.allowed_clients or client_id in ext.allowed_clients)
+        allowed, _reason = ExtensionManager.is_client_allowed(
+            ext, client_id, eff_profile, require_enabled=True
+        )
+        if not allowed:
+            continue
+        if ext.manifest.tools and not any(
+            ExtensionManager.is_tool_allowed(ext, t, client_id, eff_profile)[0]
+            for t in ext.manifest.tools
         ):
-            accessible.append(ext.manifest.id)
+            continue
+        accessible.append(ext.manifest.id)
     return {
         "total": len(extensions),
         "accessible": len(accessible),

@@ -203,10 +203,9 @@ class GatewayRouter:
             if stale not in active_ids:
                 del self._server_tools[stale]
                 self._statuses.pop(stale, None)
-        statuses: list[GatewayServerStatus] = []
-        for prof in profiles:
-            statuses.append(await self.refresh_server(prof.server_id))
-        return statuses
+        if not profiles:
+            return []
+        return list(await asyncio.gather(*(self.refresh_server(prof.server_id) for prof in profiles)))
 
     def catalog_entries(self, server_id: str | None = None) -> list[UpstreamToolEntry]:
         """Return currently discovered upstream tool entries, optionally filtered by server."""

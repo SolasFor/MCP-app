@@ -37,6 +37,7 @@ from app.ui import theme
 from app.ui.i18n import LANG_RU, i18n
 from app.ui.main_window import MainWindow
 from app.ui.provider_wizards import ProviderConfigDialog
+from tests.fixtures.n07a_environment import isolated_env
 
 ROOT = Path(__file__).resolve().parents[2]
 OWNER = "ci-local-only-owner-token-12345"
@@ -90,20 +91,18 @@ class LiveLocalOnlyTransportTests(unittest.TestCase):
         self.base_url = ident.oauth_issuer
         self.resource_url = ident.oauth_resource_url
 
-        self.env = os.environ.copy()
-        self.env.update(
-            {
-                "MCP_PUBLIC_URL": self.resource_url,
-                "MCP_HOST": "127.0.0.1",
-                "MCP_PORT": str(self.port),
-                "MCP_SECRET_TOKEN": OWNER,
-                "MCP_ENABLE_OAUTH": "1",
-                "MCP_ALLOW_QUERY_TOKEN": "0",
-                "MCP_JSON_RESPONSE": "1",
-                "MCP_OAUTH_STORE_PATH": str(self.root_dir / "oauth" / "connections.sqlite3"),
-                "MCP_EXEC_AUDIT_PATH": str(self.root_dir / "logs" / "exec.jsonl"),
-                "MCP_SPOOL_DIR": str(self.root_dir / "spool"),
-            }
+        self.env = isolated_env(
+            self.root_dir,
+            MCP_PUBLIC_URL=self.resource_url,
+            MCP_HOST="127.0.0.1",
+            MCP_PORT=str(self.port),
+            MCP_SECRET_TOKEN=OWNER,
+            MCP_ENABLE_OAUTH="1",
+            MCP_ALLOW_QUERY_TOKEN="0",
+            MCP_JSON_RESPONSE="1",
+            MCP_OAUTH_STORE_PATH=str(self.root_dir / "oauth" / "connections.sqlite3"),
+            MCP_EXEC_AUDIT_PATH=str(self.root_dir / "logs" / "exec.jsonl"),
+            MCP_SPOOL_DIR=str(self.root_dir / "spool"),
         )
         self.proc: subprocess.Popen | None = None
         self._start_server()

@@ -14,7 +14,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
 
-from backend.extensions.models import ExtensionManifest
+from backend.extensions.models import ExtensionManifest, check_api_compatibility
 
 MAX_PACKAGE_FILES = 200
 MAX_PACKAGE_UNCOMPRESSED_BYTES = 25 * 1024 * 1024
@@ -32,6 +32,27 @@ class PackageVerificationResult:
     verified_by: str
     file_count: int
     total_bytes: int
+
+
+@dataclass(frozen=True)
+class PackagePreviewResult:
+    """Read-only inspection result for an extension ZIP before installation."""
+
+    zip_path: Path
+    package_sha256: str
+    structure_valid: bool
+    structure_error: str
+    manifest: ExtensionManifest | None
+    signature_status: str  # trusted | invalid | unsigned
+    signature_error: str
+    verified_by: str
+    requires_sha_pin: bool
+    file_count: int
+    total_bytes: int
+
+    @property
+    def can_install(self) -> bool:
+        return self.structure_valid and self.manifest is not None and self.signature_status != "invalid"
 
 
 def file_sha256(path: Path) -> str:
@@ -228,8 +249,11 @@ def _verify_trust(
     trusted_keys: dict[str, str],
     owner_confirmed: bool,
 ) -> str:
-    has_sig = CHECKSUMS_FILE in members and SIGNATURE_FILE in members
-    if has_sig:
+    has_checksums = CHECKSUMS_FILE in members
+    has_sig_file = SIGNATURE_FILE in members
+    if has_checksums or has_sig_file:
+        if not (has_checksums and has_sig_file):
+            raise PermissionError("Incomplete extension signature metadata")
         checksum_raw = members[CHECKSUMS_FILE]
         try:
             sig_obj = json.loads(members[SIGNATURE_FILE].decode("utf-8"))
@@ -263,6 +287,128 @@ def _verify_trust(
         return f"sha256:{pkg_sha[:16]}"
     raise PermissionError(
         "Refusing unverified extension archive: provide a trusted Ed25519 signature or explicit owner SHA-256 pin"
+    )
+
+
+def inspect_extension_zip(
+    zip_path: Path,
+    *,
+    trusted_keys: dict[str, str],
+) -> PackagePreviewResult:
+    """Safely inspect an extension ZIP in memory without extracting or running any code."""
+    archive = Path(zip_path).resolve()
+    if not archive.is_file():
+        return PackagePreviewResult(
+            zip_path=archive,
+            package_sha256="",
+            structure_valid=False,
+            structure_error=f"Extension package not found: {archive}",
+            manifest=None,
+            signature_status="invalid",
+            signature_error="Package file does not exist",
+            verified_by="",
+            requires_sha_pin=True,
+            file_count=0,
+            total_bytes=0,
+        )
+
+    pkg_sha = file_sha256(archive)
+    try:
+        with zipfile.ZipFile(archive, "r") as zf:
+            entries, declared_bytes = _validate_zip_entries(zf)
+            members: dict[str, bytes] = {}
+            actual_bytes = 0
+            for info in entries:
+                data = zf.read(info.filename)
+                actual_bytes += len(data)
+                if actual_bytes > MAX_PACKAGE_UNCOMPRESSED_BYTES:
+                    raise ValueError("Decompressed archive payload exceeds size limit")
+                members[_safe_rel_posix(info.filename).as_posix()] = data
+    except (OSError, zipfile.BadZipFile, ValueError) as exc:
+        return PackagePreviewResult(
+            zip_path=archive,
+            package_sha256=pkg_sha,
+            structure_valid=False,
+            structure_error=str(exc),
+            manifest=None,
+            signature_status="invalid",
+            signature_error=str(exc),
+            verified_by="",
+            requires_sha_pin=True,
+            file_count=0,
+            total_bytes=0,
+        )
+
+    if MANIFEST_FILE not in members:
+        return PackagePreviewResult(
+            zip_path=archive,
+            package_sha256=pkg_sha,
+            structure_valid=False,
+            structure_error=f"Extension package missing {MANIFEST_FILE}",
+            manifest=None,
+            signature_status="invalid",
+            signature_error=f"Missing {MANIFEST_FILE}",
+            verified_by="",
+            requires_sha_pin=True,
+            file_count=len(members),
+            total_bytes=actual_bytes or declared_bytes,
+        )
+
+    try:
+        manifest_obj: Any = json.loads(members[MANIFEST_FILE].decode("utf-8"))
+        manifest = ExtensionManifest.from_dict(manifest_obj)
+        if manifest.entrypoint not in members:
+            raise ValueError(f"Extension package missing declared entrypoint: {manifest.entrypoint!r}")
+        compat_ok, compat_msg = check_api_compatibility(manifest.api_version)
+        if not compat_ok:
+            raise ValueError(compat_msg)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        return PackagePreviewResult(
+            zip_path=archive,
+            package_sha256=pkg_sha,
+            structure_valid=False,
+            structure_error=str(exc),
+            manifest=None,
+            signature_status="invalid",
+            signature_error=str(exc),
+            verified_by="",
+            requires_sha_pin=True,
+            file_count=len(members),
+            total_bytes=actual_bytes or declared_bytes,
+        )
+
+    has_sig_meta = CHECKSUMS_FILE in members or SIGNATURE_FILE in members
+    if has_sig_meta:
+        try:
+            verified_by = _verify_trust(
+                members, pkg_sha, pin="", trusted_keys=trusted_keys, owner_confirmed=False
+            )
+            sig_status = "trusted"
+            sig_err = ""
+            requires_pin = False
+        except PermissionError as exc:
+            verified_by = ""
+            sig_status = "invalid"
+            sig_err = str(exc)
+            requires_pin = False
+    else:
+        verified_by = ""
+        sig_status = "unsigned"
+        sig_err = ""
+        requires_pin = True
+
+    return PackagePreviewResult(
+        zip_path=archive,
+        package_sha256=pkg_sha,
+        structure_valid=True,
+        structure_error="",
+        manifest=manifest,
+        signature_status=sig_status,
+        signature_error=sig_err,
+        verified_by=verified_by,
+        requires_sha_pin=requires_pin,
+        file_count=len(members),
+        total_bytes=actual_bytes or declared_bytes,
     )
 
 

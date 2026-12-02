@@ -148,6 +148,11 @@ jobs:
               Invoke-WebRequest -Uri "https://github.com/SolasFor/MCP-app/releases/download/v1.2.1/MCPApp-Setup-1.2.1.exe" -OutFile $InitialSetup -UseBasicParsing
               if ((Get-FileHash $InitialSetup -Algorithm SHA256).Hash.ToLowerInvariant() -ne "21eb015c519d109e5c1a0b192ce751e248613196bbf13fb82af783d21661de8d") { throw "Previous installer SHA256 mismatch" }
               $InitialVersion = "1.2.1"
+            } elseif ($version -eq "1.2.3") {
+              $InitialSetup = Join-Path $WorkDir "MCPApp-Setup-1.2.2.exe"
+              Invoke-WebRequest -Uri "https://github.com/SolasFor/MCP-app/releases/download/v1.2.2/MCPApp-Setup-1.2.2.exe" -OutFile $InitialSetup -UseBasicParsing
+              if ((Get-FileHash $InitialSetup -Algorithm SHA256).Hash.ToLowerInvariant() -ne "137a4d57ea1b0eedf7a3a6ba82defac3bc4d09d61831b8deee32e6c1b1f54a58") { throw "Previous installer SHA256 mismatch" }
+              $InitialVersion = "1.2.2"
             }
             $p1 = Start-Process -FilePath $InitialSetup -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/LOG=`"$WorkDir\install1.log`"") -Wait -PassThru
             if ($p1.ExitCode -ne 0) { throw "Initial silent install failed with exit code $($p1.ExitCode)" }
@@ -171,12 +176,14 @@ jobs:
             if (-not (Test-Path $KeyPath)) { throw "secrets.key not created after installed run" }
             $TokenHash1 = (Get-FileHash -Path $TokenPath -Algorithm SHA256).Hash
             Set-Content -Path (Join-Path $DataDir "settings.json") -Value '{"port": 18971}' -Encoding UTF8
-            if ($InitialVersion -eq "1.2.1" -and $version -eq "1.2.2") {
-              git fetch origin refs/tags/v1.2.1:refs/tags/v1.2.1
-              if ($LASTEXITCODE -ne 0 -or (git rev-parse 'v1.2.1^{commit}').Trim() -ne "088849450be88a5b3ab75ec6f54dacb637823b83") { throw "Previous release source pin mismatch" }
+            if ($InitialVersion -ne $version) {
+              $PreviousTag = "v$InitialVersion"
+              $PreviousCommit = if ($InitialVersion -eq "1.2.1") { "088849450be88a5b3ab75ec6f54dacb637823b83" } else { "ecb4840b2bfaf5be8e92b343510723a6b4f3d250" }
+              git fetch origin ("refs/tags/{0}:refs/tags/{0}" -f $PreviousTag)
+              if ($LASTEXITCODE -ne 0 -or (git rev-parse ($PreviousTag + "^{commit}")).Trim() -ne $PreviousCommit) { throw "Previous release source pin mismatch" }
               $OldSourceZip = Join-Path $WorkDir "old-source.zip"
               $OldSource = Join-Path $WorkDir "old-source"
-              git archive --format=zip --output=$OldSourceZip v1.2.1 app backend
+              git archive --format=zip --output=$OldSourceZip $PreviousTag app backend
               if ($LASTEXITCODE -ne 0) { throw "Previous source extraction failed" }
               Expand-Archive -LiteralPath $OldSourceZip -DestinationPath $OldSource
               & $VenvPy tools/release_upgrade_fixture.py seed $ProfileDir $OldSource --expected-version $InitialVersion
@@ -224,7 +231,7 @@ jobs:
             }
 
             Invoke-InstalledRuntimeCheck -Tag "upgrade" -Port 18973
-            if ($InitialVersion -eq "1.2.1" -and $version -eq "1.2.2") {
+            if ($InitialVersion -ne $version) {
               & $VenvPy tools/release_upgrade_fixture.py verify $ProfileDir (Get-Location).Path --expected-version $version
               if ($LASTEXITCODE -ne 0) { throw "OAuth migration fixture failed" }
             }

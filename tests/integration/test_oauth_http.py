@@ -29,6 +29,7 @@ from backend.tool_registry import (
     TASK_TOOLS,
     WORKSPACE_TOOLS,
 )
+from tests.fixtures.n07a_environment import isolated_env
 
 ROOT = Path(__file__).resolve().parents[2]
 OWNER = "ci-owner-token-not-for-production"
@@ -72,20 +73,20 @@ class OAuthHttpTests(unittest.TestCase):
         sock.close()
         cls.url = f"http://127.0.0.1:{cls.port}"
         cls._tempdir = tempfile.TemporaryDirectory()
-        env = os.environ.copy()
-        env.update({
-            "MCP_PUBLIC_URL": cls.url + "/mcp",
-            "MCP_PORT": str(cls.port),
-            "MCP_SECRET_TOKEN": OWNER,
-            "MCP_ENABLE_OAUTH": "1",
-            "MCP_ENABLE_ADVANCED": "1",  # must be overridden by read-only OAuth
-            "MCP_ENABLE_EXECUTION": "1",
-            "MCP_ALLOW_QUERY_TOKEN": "0",
-            "MCP_JSON_RESPONSE": "1",
-            "MCP_OAUTH_STORE_PATH": str(Path(cls._tempdir.name) / "oauth" / "state.sqlite3"),
-            "MCP_EXEC_AUDIT_PATH": str(Path(cls._tempdir.name) / "logs" / "mcp_execution_audit.jsonl"),
-            "MCP_SHARED_NOTES_DIR": str(Path(cls._tempdir.name) / "shared_notes"),
-        })
+        temp_root = Path(cls._tempdir.name)
+        env = isolated_env(
+            temp_root,
+            MCP_PUBLIC_URL=cls.url + "/mcp",
+            MCP_PORT=str(cls.port),
+            MCP_SECRET_TOKEN=OWNER,
+            MCP_ENABLE_OAUTH="1",
+            MCP_ENABLE_ADVANCED="1",  # must be overridden by read-only OAuth
+            MCP_ENABLE_EXECUTION="1",
+            MCP_ALLOW_QUERY_TOKEN="0",
+            MCP_JSON_RESPONSE="1",
+            MCP_EXEC_AUDIT_PATH=str(temp_root / "logs" / "mcp_execution_audit.jsonl"),
+            MCP_SHARED_NOTES_DIR=str(temp_root / "shared_notes"),
+        )
         cls._env = env
         cls._command = [
             sys.executable, "-m", "uvicorn", "backend.server:build_app", "--factory",

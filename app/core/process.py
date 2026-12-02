@@ -40,6 +40,7 @@ class ManagedProcess(QObject):
         self._proc: QProcess | None = None
         self._state = ProcState.STOPPED
         self._stop_requested = False
+        self._generation = 0
         self.identity: ProcessIdentity | None = None
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._buffer = ""
@@ -68,8 +69,10 @@ class ManagedProcess(QObject):
               env: dict[str, str] | None = None) -> None:
         if self.is_alive():
             return
+        self._generation += 1
+        generation = self._generation
         self._stop_requested = False
-        self.identity: ProcessIdentity | None = None
+        self.identity = None
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._buffer = ""
         self.healthy_since = None
@@ -93,10 +96,20 @@ class ManagedProcess(QObject):
         # Примечание: если у GUI нет консоли (.exe --windowed / pythonw), Qt сам ставит
         # CREATE_NO_WINDOW — чёрные окна консоли не всплывают.
 
-        proc.readyReadStandardOutput.connect(self._on_output)
-        proc.started.connect(self._on_started)
-        proc.errorOccurred.connect(self._on_error)
-        proc.finished.connect(self._on_finished)
+        proc.readyReadStandardOutput.connect(
+            lambda p=proc, g=generation: self._on_output() if p is self._proc and g == self._generation else None
+        )
+        proc.started.connect(
+            lambda p=proc, g=generation: self._on_started() if p is self._proc and g == self._generation else None
+        )
+        proc.errorOccurred.connect(
+            lambda err, p=proc, g=generation: self._on_error(err) if p is self._proc and g == self._generation else None
+        )
+        proc.finished.connect(
+            lambda code, status, p=proc, g=generation: (
+                self._on_finished(code, status) if p is self._proc and g == self._generation else None
+            )
+        )
 
         self._proc = proc
         self._set_state(ProcState.STARTING)
@@ -183,9 +196,16 @@ class ManagedProcess(QObject):
 
     # ------------------------------------------------------------------ helpers
     def _cleanup(self) -> None:
+        self._generation += 1
         if self._proc is not None:
-            self._proc.deleteLater()
+            proc = self._proc
             self._proc = None
+            for sig in (proc.readyReadStandardOutput, proc.started, proc.errorOccurred, proc.finished):
+                try:
+                    sig.disconnect()
+                except (TypeError, RuntimeError):
+                    pass
+            proc.deleteLater()
         self.healthy_since = None
 
     def _set_state(self, state: ProcState) -> None:

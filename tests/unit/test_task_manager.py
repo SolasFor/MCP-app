@@ -123,6 +123,7 @@ class TaskManagerUnitTests(unittest.TestCase):
                     max_global_concurrent=2,
                     max_per_client_concurrent=1,
                     poll_interval_seconds=0.05,
+                    auto_start=False,
                 )
                 try:
                     t_low, _ = await mgr.submit(
@@ -146,6 +147,11 @@ class TaskManagerUnitTests(unittest.TestCase):
                         priority=10,
                         title="revoked-task",
                     )
+                    for rec in (t_low, t_high, t_rev):
+                        current = store.get_task(rec.task_id)
+                        self.assertIsNotNone(current)
+                        assert current is not None
+                        self.assertEqual(current.status, STATUS_QUEUED)
                     revoked_clients.add("client-b")
 
                     # Cross-client isolation check across all operations
@@ -159,6 +165,8 @@ class TaskManagerUnitTests(unittest.TestCase):
                         mgr.cancel(t_low.task_id, owner_client_id="client-b")
                     with self.assertRaises(PermissionError):
                         mgr.read_artifacts(t_low.task_id, owner_client_id="client-b")
+
+                    mgr.ensure_started()
 
                     # Wait for all 3 to reach terminal state
                     deadline = time.monotonic() + 5.0
@@ -272,6 +280,142 @@ class TaskManagerUnitTests(unittest.TestCase):
                     self.assertFalse((root / "artifacts" / t1.task_id).exists())
                     self.assertFalse((root / "spool" / (t1.spool_run_id or t1.task_id)).exists())
                 finally:
+                    await mgr.close()
+                    runner.close()
+
+            asyncio.run(scenario())
+
+    def test_priority_order_under_occupied_slot_live_dispatcher(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = TaskStore(root / "tasks.sqlite3")
+            runner = ProcessRunner(spool_dir=root / "spool")
+            execution_order: list[str] = []
+
+            async def scenario() -> None:
+                blocker_started = asyncio.Event()
+                release_blocker = asyncio.Event()
+
+                async def fake_exec(rec, spec):
+                    execution_order.append(rec.title)
+                    if rec.title == "blocker":
+                        blocker_started.set()
+                        await release_blocker.wait()
+                    else:
+                        await asyncio.sleep(0.02)
+                    return CommandResult(
+                        exit_code=0,
+                        stdout=f"ok:{rec.title}",
+                        stderr="",
+                        timed_out=False,
+                        cancelled=False,
+                        truncated=False,
+                        stdout_bytes=8,
+                        stderr_bytes=0,
+                        run_id=rec.spool_run_id or rec.task_id,
+                        duration_ms=20,
+                    )
+
+                mgr = TaskManager(
+                    store,
+                    runner,
+                    artifacts_dir=root / "artifacts",
+                    command_executor=fake_exec,
+                    max_global_concurrent=2,
+                    max_per_client_concurrent=1,
+                    poll_interval_seconds=0.05,
+                )
+                try:
+                    t_block, _ = await mgr.submit(
+                        owner_client_id="client-a",
+                        profile="full",
+                        spec=TaskSpec(kind="windows", command="block", timeout=10),
+                        priority=0,
+                        title="blocker",
+                    )
+                    await asyncio.wait_for(blocker_started.wait(), timeout=2.0)
+
+                    t_low, _ = await mgr.submit(
+                        owner_client_id="client-a",
+                        profile="full",
+                        spec=TaskSpec(kind="windows", command="low", timeout=10),
+                        priority=1,
+                        title="low-prio",
+                    )
+                    t_med, _ = await mgr.submit(
+                        owner_client_id="client-a",
+                        profile="full",
+                        spec=TaskSpec(kind="windows", command="med", timeout=10),
+                        priority=10,
+                        title="med-prio",
+                    )
+                    t_high, _ = await mgr.submit(
+                        owner_client_id="client-a",
+                        profile="full",
+                        spec=TaskSpec(kind="windows", command="high", timeout=10),
+                        priority=50,
+                        title="high-prio",
+                    )
+                    release_blocker.set()
+
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        statuses = [store.get_task(t.task_id) for t in (t_block, t_low, t_med, t_high)]
+                        if all(s is not None and s.status == STATUS_SUCCEEDED for s in statuses):
+                            break
+                        await asyncio.sleep(0.02)
+
+                    self.assertEqual(execution_order, ["blocker", "high-prio", "med-prio", "low-prio"])
+                finally:
+                    release_blocker.set()
+                    await mgr.close()
+                    runner.close()
+
+            asyncio.run(scenario())
+
+    def test_submit_does_not_block_event_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = TaskStore(root / "tasks.sqlite3")
+            runner = ProcessRunner(spool_dir=root / "spool")
+            orig_create_task = store.create_task
+
+            def slow_create_task(*args, **kwargs):
+                time.sleep(0.18)
+                return orig_create_task(*args, **kwargs)
+
+            store.create_task = slow_create_task  # type: ignore[method-assign]
+
+            async def scenario() -> None:
+                mgr = TaskManager(
+                    store,
+                    runner,
+                    artifacts_dir=root / "artifacts",
+                    auto_start=False,
+                )
+                ticks = 0
+                stop_ticking = False
+
+                async def ticker() -> None:
+                    nonlocal ticks
+                    while not stop_ticking:
+                        ticks += 1
+                        await asyncio.sleep(0.02)
+
+                tick_task = asyncio.create_task(ticker())
+                try:
+                    rec, dedup = await mgr.submit(
+                        owner_client_id="client-a",
+                        profile="full",
+                        spec=TaskSpec(kind="windows", command="echo hi", timeout=10),
+                        title="nonblocking",
+                    )
+                    self.assertFalse(dedup)
+                    self.assertEqual(rec.status, STATUS_QUEUED)
+                    self.assertGreaterEqual(ticks, 3)
+                finally:
+                    stop_ticking = True
+                    await tick_task
                     await mgr.close()
                     runner.close()
 

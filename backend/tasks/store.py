@@ -31,6 +31,29 @@ _KEY_PREFIX_WIN = b"DPAPI1:"
 _KEY_PREFIX_POSIX = b"RAW1:"
 
 
+class IdempotencyConflictError(ValueError):
+    """Raised when an existing idempotency_key is reused with incompatible TaskSpec parameters."""
+
+    def __init__(self, message: str, *, existing_task_id: str, idempotency_key: str) -> None:
+        super().__init__(message)
+        self.existing_task_id = existing_task_id
+        self.idempotency_key = idempotency_key
+
+
+def _spec_idempotency_signature(spec: TaskSpec) -> tuple[Any, ...]:
+    return (
+        spec.kind,
+        spec.command,
+        spec.shell,
+        int(spec.timeout),
+        spec.host,
+        spec.user,
+        int(spec.port),
+        spec.workspace_id,
+        spec.workspace_command,
+    )
+
+
 def _load_or_create_task_key(db_path: Path) -> bytes:
     platform = get_platform()
     key_path = db_path.with_suffix(".key")
@@ -74,11 +97,10 @@ class TaskStore:
 
     @contextmanager
     def _db(self):
-        conn = sqlite3.connect(str(self.path), timeout=5.0, isolation_level=None)
+        conn = sqlite3.connect(str(self.path), timeout=10.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA busy_timeout=10000")
             yield conn
             if conn.in_transaction:
                 conn.commit()
@@ -91,6 +113,8 @@ class TaskStore:
 
     def _apply_migrations(self) -> None:
         with self._db() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
             db.execute("BEGIN IMMEDIATE")
             db.execute(
                 """
@@ -215,6 +239,21 @@ class TaskStore:
                     (owner_client_id, clean_idem),
                 ).fetchone()
                 if existing is not None:
+                    try:
+                        decrypted = self._cipher.decrypt(bytes(existing["spec_encrypted"])).decode("utf-8")
+                        existing_spec = TaskSpec.from_json(decrypted)
+                    except Exception as exc:
+                        raise IdempotencyConflictError(
+                            "Idempotency key cannot be verified against stored task specification",
+                            existing_task_id=str(existing["task_id"]),
+                            idempotency_key=clean_idem,
+                        ) from exc
+                    if _spec_idempotency_signature(existing_spec) != _spec_idempotency_signature(spec):
+                        raise IdempotencyConflictError(
+                            f"Idempotency key {clean_idem!r} was already used with different task parameters",
+                            existing_task_id=str(existing["task_id"]),
+                            idempotency_key=clean_idem,
+                        )
                     return self._row_to_record(existing), True
 
             queued_count = db.execute(
@@ -377,7 +416,7 @@ class TaskStore:
                       SELECT count(*) FROM tasks AS r
                       WHERE r.status = ? AND r.owner_client_id = q.owner_client_id
                   ) < ?
-                ORDER BY q.priority DESC, q.created_at ASC
+                ORDER BY q.priority DESC, q.created_at ASC, q.task_id ASC
                 LIMIT 1
                 """,
                 (STATUS_QUEUED, STATUS_RUNNING, max_per_client),

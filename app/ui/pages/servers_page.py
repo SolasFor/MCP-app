@@ -14,10 +14,14 @@ from PyQt6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
+    QGridLayout,
     QHBoxLayout,
+    QLabel,
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -26,10 +30,11 @@ from PyQt6.QtWidgets import (
 from app.core.redaction import SecretRedactor
 from app.core.secret_store import SecretStore
 from app.paths import user_data_dir
-from app.ui import tokens
+from app.ui import icons, theme, tokens
 from app.ui.components.cards import EmptyState, SectionHeader
 from app.ui.components.management_layout import ManagementTabs, management_list, management_split, management_toolbar
 from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, make_toolbar_menu_button
+from app.ui.components.modal_shell import CollapsibleSection, ModalFooter, make_field_label
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.safe_spin import SafeDoubleSpinBox, SafeSpinBox
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
@@ -216,146 +221,288 @@ class ServerProfileDialog(SilentDialog):
         self._workspaces = workspaces
         self.saved_profile: ServerProfile | None = None
         self.selected_workspaces: tuple[str, ...] = tuple(selected_workspaces)
+        self.workspace_checks: dict[str, QCheckBox] = {}
+        self.linked_workspaces_edit: QLineEdit | None = None
 
         self.setWindowTitle(tr("servers.dlg.title_add" if is_new else "servers.dlg.title_edit"))
-        self.setMinimumWidth(600)
+        self.setMinimumWidth(560)
 
-        layout = QVBoxLayout(self)
-        form = QFormLayout()
-        form.setSpacing(8)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
 
-        self.name_edit = QLineEdit(self._base.name)
-        self.name_edit.setObjectName("UiInput")
+        # Row 1: Name + Template side-by-side
+        row1 = QHBoxLayout()
+        row1.setSpacing(10)
+
+        name_col = QVBoxLayout()
+        name_col.setSpacing(4)
+        name_col.addWidget(make_field_label(tr("servers.dlg.name"), self))
+        self.name_edit = QLineEdit(self._base.name, self)
+        self.name_edit.setObjectName("ModalInput")
         self.name_edit.setReadOnly(not is_new)
-        form.addRow(tr("servers.dlg.name"), self.name_edit)
+        name_col.addWidget(self.name_edit)
 
-        self.display_edit = QLineEdit(self._base.display_name)
-        self.display_edit.setObjectName("UiInput")
-        form.addRow(tr("servers.dlg.display_name"), self.display_edit)
-
-        self.template_combo = SafeComboBox()
+        tpl_col = QVBoxLayout()
+        tpl_col.setSpacing(4)
+        tpl_col.addWidget(make_field_label(tr("servers.dlg.template"), self))
+        self.template_combo = SafeComboBox(self)
+        self.template_combo.setObjectName("ModalCombo")
         for tid in TEMPLATES:
             self.template_combo.addItem(tid, tid)
         self.template_combo.setCurrentIndex(max(self.template_combo.findData(self._base.template), 0))
-        form.addRow(tr("servers.dlg.template"), self.template_combo)
+        tpl_col.addWidget(self.template_combo)
 
+        row1.addLayout(name_col, 3)
+        row1.addLayout(tpl_col, 2)
+        root.addLayout(row1)
+
+        # Row 2: Executable + compact browse button
+        root.addWidget(make_field_label(tr("servers.dlg.executable"), self))
         exe_row = QHBoxLayout()
-        self.exe_edit = QLineEdit(self._base.argv[0] if self._base.argv else sys.executable)
-        self.exe_edit.setObjectName("UiInput")
-        self.exe_browse_btn = QPushButton(tr("servers.dlg.browse"))
+        exe_row.setSpacing(6)
+        self.exe_edit = QLineEdit(self._base.argv[0] if self._base.argv else sys.executable, self)
+        self.exe_edit.setObjectName("ModalInput")
+        self.exe_browse_btn = QPushButton(tr("servers.dlg.browse"), self)
+        self.exe_browse_btn.setObjectName("ModalSecondary")
+        self.exe_browse_btn.setAutoDefault(False)
+        self.exe_browse_btn.setIcon(icons.vector_icon("folder", theme.TEXT_MUTED, 14))
         self.exe_browse_btn.clicked.connect(self._browse_exe)
         exe_row.addWidget(self.exe_edit, 1)
         exe_row.addWidget(self.exe_browse_btn)
-        form.addRow(tr("servers.dlg.executable"), exe_row)
+        root.addLayout(exe_row)
 
+        # Row 3: Arguments
+        root.addWidget(make_field_label(tr("servers.dlg.args"), self))
         args_str = shlex.join(self._base.argv[1:]) if len(self._base.argv) > 1 else ""
-        self.args_edit = QLineEdit(args_str)
-        self.args_edit.setObjectName("UiInput")
-        form.addRow(tr("servers.dlg.args"), self.args_edit)
+        self.args_edit = QLineEdit(args_str, self)
+        self.args_edit.setObjectName("ModalInput")
+        root.addWidget(self.args_edit)
 
+        # Row 4: Working Directory + compact browse button
+        root.addWidget(make_field_label(tr("servers.dlg.cwd"), self))
         cwd_row = QHBoxLayout()
+        cwd_row.setSpacing(6)
         initial_cwd = self._base.cwd or (default_cwd if is_new else "")
-        self.cwd_edit = QLineEdit(initial_cwd)
-        self.cwd_edit.setObjectName("UiInput")
-        self.cwd_browse_btn = QPushButton(tr("servers.dlg.browse"))
+        self.cwd_edit = QLineEdit(initial_cwd, self)
+        self.cwd_edit.setObjectName("ModalInput")
+        self.cwd_browse_btn = QPushButton(tr("servers.dlg.browse"), self)
+        self.cwd_browse_btn.setObjectName("ModalSecondary")
+        self.cwd_browse_btn.setAutoDefault(False)
+        self.cwd_browse_btn.setIcon(icons.vector_icon("folder", theme.TEXT_MUTED, 14))
         self.cwd_browse_btn.clicked.connect(self._browse_cwd)
         cwd_row.addWidget(self.cwd_edit, 1)
         cwd_row.addWidget(self.cwd_browse_btn)
-        form.addRow(tr("servers.dlg.cwd"), cwd_row)
+        root.addLayout(cwd_row)
 
+        # Row 5: Host + Port side-by-side
         net_row = QHBoxLayout()
-        self.host_edit = QLineEdit(self._base.host or "127.0.0.1")
-        self.host_edit.setObjectName("UiInput")
-        self.port_spin = SafeSpinBox()
+        net_row.setSpacing(10)
+
+        host_col = QVBoxLayout()
+        host_col.setSpacing(4)
+        host_col.addWidget(make_field_label(tr("servers.dlg.host"), self))
+        self.host_edit = QLineEdit(self._base.host or "127.0.0.1", self)
+        self.host_edit.setObjectName("ModalInput")
+        host_col.addWidget(self.host_edit)
+
+        port_col = QVBoxLayout()
+        port_col.setSpacing(4)
+        port_col.addWidget(make_field_label(tr("servers.dlg.port"), self))
+        self.port_spin = SafeSpinBox(self)
+        self.port_spin.setObjectName("ModalSpin")
         self.port_spin.setRange(0, 65535)
         self.port_spin.setSpecialValueText("—")
         self.port_spin.setValue(int(self._base.port or 0))
-        net_row.addWidget(self.host_edit, 2)
-        net_row.addWidget(self.port_spin, 1)
-        form.addRow(f"{tr('servers.dlg.host')} / {tr('servers.dlg.port')}", net_row)
+        port_col.addWidget(self.port_spin)
 
-        self.expose_check = QCheckBox(tr("servers.dlg.expose"))
-        self.expose_check.setChecked(self._base.expose_externally)
-        form.addRow("", self.expose_check)
+        net_row.addLayout(host_col, 2)
+        net_row.addLayout(port_col, 1)
+        root.addLayout(net_row)
 
-        self.lifecycle_combo = SafeComboBox()
+        # Row 6: Interactive Linked Workspaces list (multi-select checkboxes)
+        if workspaces is not None:
+            root.addWidget(make_field_label(tr("servers.dlg.workspaces_list"), self))
+            self.workspaces_scroll = QScrollArea(self)
+            self.workspaces_scroll.setObjectName("ModalListBox")
+            self.workspaces_scroll.setWidgetResizable(True)
+            self.workspaces_scroll.setFrameShape(QFrame.Shape.NoFrame)
+            ws_vp = QWidget(self.workspaces_scroll)
+            ws_vp.setObjectName("ModalListViewport")
+            ws_lay = QVBoxLayout(ws_vp)
+            ws_lay.setContentsMargins(10, 8, 10, 8)
+            ws_lay.setSpacing(4)
+
+            selected_set = set(selected_workspaces)
+            if workspaces:
+                for wid, ws in sorted(workspaces.items(), key=lambda pair: (pair[1].name.lower(), pair[0])):
+                    label = f"{ws.name} ({wid})" if ws.name and ws.name != wid else wid
+                    chk = QCheckBox(label, ws_vp)
+                    chk.setObjectName("ModalCheck")
+                    chk.setToolTip(ws.root_path or wid)
+                    chk.setChecked(wid in selected_set)
+                    self.workspace_checks[wid] = chk
+                    ws_lay.addWidget(chk)
+            else:
+                empty_ws = QLabel(tr("servers.dlg.workspaces_empty"), ws_vp)
+                empty_ws.setObjectName("ModalMutedNote")
+                ws_lay.addWidget(empty_ws)
+            ws_lay.addStretch(1)
+            self.workspaces_scroll.setWidget(ws_vp)
+            self.workspaces_scroll.setMaximumHeight(124)
+            self.workspaces_scroll.setMinimumHeight(min(124, max(44, len(workspaces) * 28 + 18)))
+            root.addWidget(self.workspaces_scroll)
+
+        # Row 7: Collapsible Advanced section
+        self.advanced_section = CollapsibleSection(tr("modal.advanced"), expanded=False, parent=self)
+        adv = self.advanced_section.content_layout
+
+        adv_grid = QHBoxLayout()
+        adv_grid.setSpacing(10)
+
+        disp_col = QVBoxLayout()
+        disp_col.setSpacing(4)
+        disp_col.addWidget(make_field_label(tr("servers.dlg.display_name"), self))
+        self.display_edit = QLineEdit(self._base.display_name, self)
+        self.display_edit.setObjectName("ModalInput")
+        disp_col.addWidget(self.display_edit)
+
+        lc_col = QVBoxLayout()
+        lc_col.setSpacing(4)
+        lc_col.addWidget(make_field_label(tr("servers.dlg.lifecycle"), self))
+        self.lifecycle_combo = SafeComboBox(self)
+        self.lifecycle_combo.setObjectName("ModalCombo")
         for lc in LIFECYCLES:
             self.lifecycle_combo.addItem(lc, lc)
         self.lifecycle_combo.setCurrentIndex(max(self.lifecycle_combo.findData(self._base.lifecycle), 0))
-        form.addRow(tr("servers.dlg.lifecycle"), self.lifecycle_combo)
+        lc_col.addWidget(self.lifecycle_combo)
 
-        self._build_probe_and_restart_rows(form)
-        self._build_access_and_env_rows(form, workspaces, selected_workspaces)
-        self._finish_dialog_buttons(layout, form)
-
-    def _build_probe_and_restart_rows(self, form: QFormLayout) -> None:
-        probe_row = QHBoxLayout()
-        self.readiness_combo = SafeComboBox()
-        for rk in READINESS_KINDS:
-            self.readiness_combo.addItem(rk, rk)
-        self.readiness_combo.setCurrentIndex(
-            max(self.readiness_combo.findData(self._base.readiness.kind), 0)
-        )
-        self.health_path_edit = QLineEdit(self._base.readiness.http_path)
-        self.health_path_edit.setObjectName("UiInput")
-        self.readiness_timeout_spin = SafeDoubleSpinBox()
-        self.readiness_timeout_spin.setRange(1.0, 300.0)
-        self.readiness_timeout_spin.setValue(self._base.readiness.timeout_seconds)
-        probe_row.addWidget(self.readiness_combo, 1)
-        probe_row.addWidget(self.health_path_edit, 2)
-        probe_row.addWidget(self.readiness_timeout_spin, 1)
-        form.addRow(tr("servers.dlg.readiness_kind"), probe_row)
-
-        restart_row = QHBoxLayout()
-        self.restart_combo = SafeComboBox()
-        for rp in RESTART_POLICIES:
-            self.restart_combo.addItem(rp, rp)
-        self.restart_combo.setCurrentIndex(max(self.restart_combo.findData(self._base.restart.policy), 0))
-        self.max_restarts_spin = SafeSpinBox()
-        self.max_restarts_spin.setRange(0, 50)
-        self.max_restarts_spin.setValue(self._base.restart.max_attempts)
-        self.backoff_spin = SafeDoubleSpinBox()
-        self.backoff_spin.setRange(0.2, 60.0)
-        self.backoff_spin.setValue(self._base.restart.base_backoff_seconds)
-        restart_row.addWidget(self.restart_combo, 2)
-        restart_row.addWidget(self.max_restarts_spin, 1)
-        restart_row.addWidget(self.backoff_spin, 1)
-        form.addRow(tr("servers.dlg.restart_policy"), restart_row)
-
-    def _build_access_and_env_rows(
-        self,
-        form: QFormLayout,
-        workspaces: dict[str, WorkspaceProfile] | None,
-        selected_workspaces: tuple[str, ...],
-    ) -> None:
-        self.deps_edit = QLineEdit(", ".join(self._base.depends_on))
-        self.deps_edit.setObjectName("UiInput")
-        form.addRow(tr("servers.dlg.deps"), self.deps_edit)
-
-        self.min_profile_combo = SafeComboBox()
+        mp_col = QVBoxLayout()
+        mp_col.setSpacing(4)
+        mp_col.addWidget(make_field_label(tr("servers.dlg.min_profile"), self))
+        self.min_profile_combo = SafeComboBox(self)
+        self.min_profile_combo.setObjectName("ModalCombo")
         for mp in SERVER_MIN_PROFILES:
             self.min_profile_combo.addItem(mp, mp)
         self.min_profile_combo.setCurrentIndex(
             max(self.min_profile_combo.findData(self._base.min_profile), 0)
         )
-        form.addRow(tr("servers.dlg.min_profile"), self.min_profile_combo)
+        mp_col.addWidget(self.min_profile_combo)
 
-        self.allowed_clients_edit = QLineEdit(", ".join(self._base.allowed_clients))
-        self.allowed_clients_edit.setObjectName("UiInput")
-        form.addRow(tr("servers.dlg.allowed_clients"), self.allowed_clients_edit)
+        adv_grid.addLayout(disp_col, 2)
+        adv_grid.addLayout(lc_col, 1)
+        adv_grid.addLayout(mp_col, 1)
+        adv.addLayout(adv_grid)
 
-        self.pre_start_edit = QLineEdit(self._base.pre_start_task_command)
-        self.pre_start_edit.setObjectName("UiInput")
-        form.addRow(tr("servers.dlg.pre_start_task"), self.pre_start_edit)
+        self._build_probe_and_restart_rows(adv)
+        self._build_access_and_env_rows(adv, selected_workspaces)
+        root.addWidget(self.advanced_section)
 
-        self.plain_env_edit = QPlainTextEdit(
-            "\n".join(f"{k}={v}" for k, v in sorted(self._base.env.items()))
+        # Footer
+        primary_label = tr("servers.dlg.btn_add" if is_new else "servers.dlg.btn_save")
+        self.footer = ModalFooter(
+            cancel_text=tr("common.cancel"),
+            primary_text=primary_label,
+            parent=self,
         )
-        self.plain_env_edit.setFixedHeight(56)
-        form.addRow(tr("servers.dlg.plain_env"), self.plain_env_edit)
+        self.cancel_btn = self.footer.cancel_btn
+        self.save_btn = self.footer.primary_btn
+        self.cancel_btn.clicked.connect(self.reject)
+        self.save_btn.clicked.connect(self._on_accept)
+        root.addWidget(self.footer)
 
-        self.secret_env_edit = QPlainTextEdit()
-        self.secret_env_edit.setFixedHeight(56)
+    def _build_probe_and_restart_rows(self, adv: QVBoxLayout) -> None:
+        adv.addWidget(make_field_label(tr("servers.dlg.readiness_kind"), self))
+        probe_row = QHBoxLayout()
+        probe_row.setSpacing(6)
+        self.readiness_combo = SafeComboBox(self)
+        self.readiness_combo.setObjectName("ModalCombo")
+        for rk in READINESS_KINDS:
+            self.readiness_combo.addItem(rk, rk)
+        self.readiness_combo.setCurrentIndex(
+            max(self.readiness_combo.findData(self._base.readiness.kind), 0)
+        )
+        self.health_path_edit = QLineEdit(self._base.readiness.http_path, self)
+        self.health_path_edit.setObjectName("ModalInput")
+        self.readiness_timeout_spin = SafeDoubleSpinBox(self)
+        self.readiness_timeout_spin.setObjectName("ModalSpin")
+        self.readiness_timeout_spin.setRange(1.0, 300.0)
+        self.readiness_timeout_spin.setValue(self._base.readiness.timeout_seconds)
+        probe_row.addWidget(self.readiness_combo, 1)
+        probe_row.addWidget(self.health_path_edit, 2)
+        probe_row.addWidget(self.readiness_timeout_spin, 1)
+        adv.addLayout(probe_row)
+
+        adv.addWidget(make_field_label(tr("servers.dlg.restart_policy"), self))
+        restart_row = QHBoxLayout()
+        restart_row.setSpacing(6)
+        self.restart_combo = SafeComboBox(self)
+        self.restart_combo.setObjectName("ModalCombo")
+        for rp in RESTART_POLICIES:
+            self.restart_combo.addItem(rp, rp)
+        self.restart_combo.setCurrentIndex(max(self.restart_combo.findData(self._base.restart.policy), 0))
+        self.max_restarts_spin = SafeSpinBox(self)
+        self.max_restarts_spin.setObjectName("ModalSpin")
+        self.max_restarts_spin.setRange(0, 50)
+        self.max_restarts_spin.setValue(self._base.restart.max_attempts)
+        self.backoff_spin = SafeDoubleSpinBox(self)
+        self.backoff_spin.setObjectName("ModalSpin")
+        self.backoff_spin.setRange(0.2, 60.0)
+        self.backoff_spin.setValue(self._base.restart.base_backoff_seconds)
+        restart_row.addWidget(self.restart_combo, 2)
+        restart_row.addWidget(self.max_restarts_spin, 1)
+        restart_row.addWidget(self.backoff_spin, 1)
+        adv.addLayout(restart_row)
+
+    def _build_access_and_env_rows(
+        self,
+        adv: QVBoxLayout,
+        selected_workspaces: tuple[str, ...],
+    ) -> None:
+        dep_row = QHBoxLayout()
+        dep_row.setSpacing(10)
+
+        deps_col = QVBoxLayout()
+        deps_col.setSpacing(4)
+        deps_col.addWidget(make_field_label(tr("servers.dlg.deps"), self))
+        self.deps_edit = QLineEdit(", ".join(self._base.depends_on), self)
+        self.deps_edit.setObjectName("ModalInput")
+        deps_col.addWidget(self.deps_edit)
+
+        clients_col = QVBoxLayout()
+        clients_col.setSpacing(4)
+        clients_col.addWidget(make_field_label(tr("servers.dlg.allowed_clients"), self))
+        self.allowed_clients_edit = QLineEdit(", ".join(self._base.allowed_clients), self)
+        self.allowed_clients_edit.setObjectName("ModalInput")
+        clients_col.addWidget(self.allowed_clients_edit)
+
+        dep_row.addLayout(deps_col, 1)
+        dep_row.addLayout(clients_col, 1)
+        adv.addLayout(dep_row)
+
+        adv.addWidget(make_field_label(tr("servers.dlg.pre_start_task"), self))
+        self.pre_start_edit = QLineEdit(self._base.pre_start_task_command, self)
+        self.pre_start_edit.setObjectName("ModalInput")
+        adv.addWidget(self.pre_start_edit)
+
+        env_row = QHBoxLayout()
+        env_row.setSpacing(10)
+
+        plain_col = QVBoxLayout()
+        plain_col.setSpacing(4)
+        plain_col.addWidget(make_field_label(tr("servers.dlg.plain_env"), self))
+        self.plain_env_edit = QPlainTextEdit(
+            "\n".join(f"{k}={v}" for k, v in sorted(self._base.env.items())),
+            self,
+        )
+        self.plain_env_edit.setFixedHeight(64)
+        plain_col.addWidget(self.plain_env_edit)
+
+        sec_col = QVBoxLayout()
+        sec_col.setSpacing(4)
+        sec_col.addWidget(make_field_label(tr("servers.dlg.secret_env"), self))
+        self.secret_env_edit = QPlainTextEdit(self)
+        self.secret_env_edit.setFixedHeight(64)
         existing_keys = sorted(self._base.env_secret_refs)
         hint = (
             f"{tr('servers.dlg.secret_hint')} ({', '.join(existing_keys)})"
@@ -363,35 +510,35 @@ class ServerProfileDialog(SilentDialog):
             else tr("servers.dlg.secret_hint")
         )
         self.secret_env_edit.setPlaceholderText(hint)
-        form.addRow(tr("servers.dlg.secret_env"), self.secret_env_edit)
+        sec_col.addWidget(self.secret_env_edit)
 
-        self.linked_workspaces_edit: QLineEdit | None = None
-        if workspaces is not None:
-            self.linked_workspaces_edit = QLineEdit(", ".join(selected_workspaces))
-            self.linked_workspaces_edit.setObjectName("UiInput")
-            form.addRow(tr("servers.dlg.linked_workspaces"), self.linked_workspaces_edit)
+        env_row.addLayout(plain_col, 1)
+        env_row.addLayout(sec_col, 1)
+        adv.addLayout(env_row)
 
-        flags_row = QHBoxLayout()
-        self.enabled_check = QCheckBox(tr("servers.dlg.enabled"))
+        flags_grid = QGridLayout()
+        flags_grid.setContentsMargins(0, 2, 0, 0)
+        flags_grid.setHorizontalSpacing(14)
+        flags_grid.setVerticalSpacing(6)
+        self.enabled_check = QCheckBox(tr("servers.dlg.enabled"), self)
+        self.enabled_check.setObjectName("ModalCheck")
         self.enabled_check.setChecked(self._base.enabled)
-        self.autostart_check = QCheckBox(tr("servers.dlg.autostart"))
+        self.autostart_check = QCheckBox(tr("servers.dlg.autostart"), self)
+        self.autostart_check.setObjectName("ModalCheck")
         self.autostart_check.setChecked(self._base.autostart)
-        self.workspace_scoped_check = QCheckBox(tr("servers.dlg.workspace_scoped"))
+        self.expose_check = QCheckBox(tr("servers.dlg.expose"), self)
+        self.expose_check.setObjectName("ModalCheck")
+        self.expose_check.setChecked(self._base.expose_externally)
+        self.workspace_scoped_check = QCheckBox(tr("servers.dlg.workspace_scoped"), self)
+        self.workspace_scoped_check.setObjectName("ModalCheck")
         self.workspace_scoped_check.setChecked(self._base.workspace_scoped or bool(selected_workspaces))
-        flags_row.addWidget(self.enabled_check)
-        flags_row.addWidget(self.autostart_check)
-        flags_row.addWidget(self.workspace_scoped_check)
-        flags_row.addStretch(1)
-        form.addRow("", flags_row)
-
-    def _finish_dialog_buttons(self, layout: QVBoxLayout, form: QFormLayout) -> None:
-        layout.addLayout(form)
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.accepted.connect(self._on_accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        flags_grid.addWidget(self.enabled_check, 0, 0)
+        flags_grid.addWidget(self.autostart_check, 0, 1)
+        flags_grid.addWidget(self.expose_check, 1, 0)
+        flags_grid.addWidget(self.workspace_scoped_check, 1, 1)
+        flags_grid.setColumnStretch(0, 1)
+        flags_grid.setColumnStretch(1, 1)
+        adv.addLayout(flags_grid)
 
     def _browse_exe(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, tr("servers.dlg.executable"))
@@ -403,7 +550,7 @@ class ServerProfileDialog(SilentDialog):
         if path:
             self.cwd_edit.setText(path)
 
-    def _build_profile_from_inputs(self, name: str) -> ServerProfile:
+    def _build_profile_from_inputs(self, name: str, *, persist_secrets: bool = False) -> ServerProfile:
         exe = self.exe_edit.text().strip()
         extra_args = shlex.split(self.args_edit.text().strip()) if self.args_edit.text().strip() else []
         port_val = int(self.port_spin.value()) or None
@@ -423,8 +570,9 @@ class ServerProfileDialog(SilentDialog):
             max_backoff_seconds=max(float(self.backoff_spin.value()) * 4.0, 30.0),
         )
         secret_refs = dict(self._base.env_secret_refs)
-        for k, v in _parse_env_lines(self.secret_env_edit.toPlainText()).items():
-            secret_refs[k] = self._store.set_env_secret(name, k, v)
+        if persist_secrets:
+            for k, v in _parse_env_lines(self.secret_env_edit.toPlainText()).items():
+                secret_refs[k] = self._store.set_env_secret(name, k, v)
         return ServerProfile(
             name=name,
             display_name=self.display_edit.text().strip() or name,
@@ -451,10 +599,16 @@ class ServerProfileDialog(SilentDialog):
             description=self._base.description,
         )
 
-    def _validate_selected_workspaces(self) -> tuple[str, ...]:
-        if self.linked_workspaces_edit is None or self._workspaces is None:
+    def selected_workspace_ids(self) -> tuple[str, ...]:
+        """Return currently checked workspace IDs from the interactive checklist."""
+        if not self.workspace_checks:
             return self.selected_workspaces
-        chosen_ws = _parse_csv(self.linked_workspaces_edit.text())
+        return tuple(wid for wid, chk in self.workspace_checks.items() if chk.isChecked())
+
+    def _validate_selected_workspaces(self) -> tuple[str, ...]:
+        if self._workspaces is None:
+            return self.selected_workspaces
+        chosen_ws = self.selected_workspace_ids()
         unknown_ws = [wid for wid in chosen_ws if wid not in self._workspaces]
         if unknown_ws:
             raise ValueError(f"Unknown workspace(s): {', '.join(unknown_ws)}")
@@ -463,14 +617,17 @@ class ServerProfileDialog(SilentDialog):
     def _on_accept(self) -> None:
         name = self.name_edit.text().strip()
         try:
-            profile = self._build_profile_from_inputs(name)
+            # Validate before persisting any secrets so failed/cancelled edits leave SecretStore untouched
+            profile = self._build_profile_from_inputs(name, persist_secrets=False)
             profile.validate()
             profiles = self._store.load_profiles(strict=False)
             if self._is_new and profile.name in profiles:
                 raise ValueError(f"Server '{profile.name}' already exists")
             profiles[profile.name] = profile
             validate_dependencies(profiles)
-            self.selected_workspaces = self._validate_selected_workspaces()
+            chosen_ws = self._validate_selected_workspaces()
+            profile = self._build_profile_from_inputs(name, persist_secrets=True)
+            self.selected_workspaces = chosen_ws
         except Exception as exc:
             SilentMessageBox.warning(self, tr("servers.title"), str(exc))
             return

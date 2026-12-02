@@ -428,14 +428,18 @@ class ProcessRunner:
             except asyncio.TimeoutError:
                 timed_out = True
                 if lifecycle == "controlled":
-                    self._terminate_controlled(job, identity, process, grace_seconds=0.3)
+                    await asyncio.to_thread(
+                        self._terminate_controlled, job, identity, process, 0.3
+                    )
                 try:
                     await asyncio.wait_for(process.wait(), timeout=2.0)
                 except (asyncio.TimeoutError, Exception):  # noqa: BLE001
                     pass
             except asyncio.CancelledError:
                 if lifecycle == "controlled":
-                    self._terminate_controlled(job, identity, process, grace_seconds=0.2)
+                    await asyncio.to_thread(
+                        self._terminate_controlled, job, identity, process, 0.2
+                    )
                 try:
                     await asyncio.wait_for(process.wait(), timeout=1.0)
                 except (asyncio.TimeoutError, Exception):  # noqa: BLE001

@@ -17,6 +17,7 @@ import paramiko
 
 from app.core.redaction import SecretRedactor
 from app.core.secret_store import SecretStore
+from tests.fixtures.n07a_environment import isolated_server
 from backend.remote.discovery import (
     discover_ssh_endpoints_in_cidr,
     discover_tailscale_ssh_peers,
@@ -825,12 +826,11 @@ Host !blocked srv-ok
             probe_ssh_host_key(self.srv.host, self.srv.port, cancel_event=ev)
 
         # 4. Legacy _sync_ssh_exec rejects host/user option injection
-        from backend.server import _sync_ssh_exec
-
-        with self.assertRaises(ValueError):
-            _sync_ssh_exec("-oProxyCommand=calc.exe", "ops", "echo ok", 22, 5)
-        with self.assertRaises(ValueError):
-            _sync_ssh_exec("127.0.0.1", "-oBad", "echo ok", 22, 5)
+        with isolated_server(self.root / "srv_iso") as srv:
+            with self.assertRaises(ValueError):
+                srv._sync_ssh_exec("-oProxyCommand=calc.exe", "ops", "echo ok", 22, 5)
+            with self.assertRaises(ValueError):
+                srv._sync_ssh_exec("127.0.0.1", "-oBad", "echo ok", 22, 5)
 
         # 5. IPv6 known_hosts formatting & canonical matching work regardless of firewall policy
         v6_kh = self.root / "v6_kh"

@@ -23,6 +23,7 @@ from backend.gateway.store import GatewayConfigStore
 from backend.oauth_execution import ExecutionApprovals
 from backend.oauth_provider import LocalConsentOAuthProvider
 from backend.oauth_store import OAuthStore
+from tests.fixtures.n07a_environment import isolated_env
 
 
 def _sha256_bytes(path: Path) -> str:
@@ -792,37 +793,25 @@ class N06Step4AdminApiAndLiveEnforcementTests(unittest.TestCase):
         self.assertEqual(tc.post("/api/v1/security/desktop-policy", json={"enabled": True}, headers=rw_hdr).status_code, 200)
 
     def test_live_server_admin_revoke_emergency_stop_and_service_manager(self) -> None:
-        import os
         import subprocess
         import sys
 
         repo_root = str(Path(__file__).resolve().parents[2])
         with tempfile.TemporaryDirectory() as tmp:
-            env = os.environ.copy()
-            env["APPDATA"] = tmp
-            env["LOCALAPPDATA"] = str(Path(tmp) / "local")
-            env["PYTHONPATH"] = repo_root
-            env["MCP_SECRET_TOKEN"] = "owner-secret-tok-123"
-            env["MCP_ADMIN_TOKEN"] = "admin-secret-tok-123"
-            env["MCP_PUBLIC_URL"] = "https://n06-live.example/mcp"
-            env["MCP_OAUTH_STORE_PATH"] = str(Path(tmp) / "oauth" / "connections.sqlite3")
-            env["MCP_DESKTOP_POLICY_PATH"] = str(Path(tmp) / "desktop" / "policy.json")
-            env["MCP_WORKSPACES_CONFIG_PATH"] = str(Path(tmp) / "workspaces" / "workspaces.json")
-            env["MCP_MANAGED_SERVERS_PATH"] = str(Path(tmp) / "servers" / "managed_servers.json")
-            env["MCP_DEVICES_CONFIG_PATH"] = str(Path(tmp) / "remote" / "devices.json")
-            env["MCP_EXTENSIONS_DIR"] = str(Path(tmp) / "extensions")
-            env["MCP_GATEWAY_CONFIG_PATH"] = str(Path(tmp) / "gateway" / "servers.json")
-            env["MCP_TASKS_DB_PATH"] = str(Path(tmp) / "tasks" / "tasks.sqlite3")
-            env["MCP_TASKS_ARTIFACTS_DIR"] = str(Path(tmp) / "tasks" / "artifacts")
-            env["MCP_SPOOL_DIR"] = str(Path(tmp) / "tasks" / "spool")
-            env["MCP_AUTOMATION_DIR"] = str(Path(tmp) / "automation")
-            env["MCP_LOGS_DIR"] = str(Path(tmp) / "logs")
-            env["MCP_SECURITY_AUDIT_PATH"] = str(Path(tmp) / "logs" / "security_events.jsonl")
-            env["MCP_ENABLE_OAUTH"] = "1"
-            env["MCP_ENABLE_ADVANCED"] = "1"
-            env["MCP_ENABLE_EXECUTION"] = "1"
-            env["MCP_LOGGING_ENABLED"] = "0"
-            env["MCP_DEFAULT_ACCESS_PROFILE"] = "allowlist"
+            tpath = Path(tmp)
+            env = isolated_env(
+                tpath,
+                PYTHONPATH=repo_root,
+                MCP_ISOLATION_ROOT=tmp,
+                MCP_SECRET_TOKEN="owner-secret-tok-123",
+                MCP_ADMIN_TOKEN="admin-secret-tok-123",
+                MCP_PUBLIC_URL="https://n06-live.example/mcp",
+                MCP_OAUTH_STORE_PATH=str(tpath / "oauth" / "connections.sqlite3"),
+                MCP_ENABLE_ADVANCED="1",
+                MCP_ENABLE_EXECUTION="1",
+                MCP_LOGGING_ENABLED="0",
+                MCP_DEFAULT_ACCESS_PROFILE="allowlist",
+            )
 
             script = r'''
 import asyncio
@@ -830,12 +819,15 @@ import json
 import os
 import traceback
 from pathlib import Path
+srv = None
 try:
     from starlette.testclient import TestClient
     from mcp.server.auth.provider import AccessToken
     from mcp.shared.auth import OAuthClientInformationFull
     from pydantic import AnyHttpUrl
+    from tests.fixtures.n07a_environment import assert_server_isolated, close_server
     import backend.server as srv
+    assert_server_isolated(srv, Path(os.environ["MCP_ISOLATION_ROOT"]))
     from backend.automation.scheduler import ScheduleSpec
     from backend.desktop.models import DesktopPolicy
     from backend.gateway.models import ISOLATION_PER_CLIENT, UpstreamServerProfile
@@ -976,23 +968,24 @@ try:
 except Exception:
     traceback.print_exc()
     raise
+finally:
+    if srv is not None:
+        close_server(srv)
 '''
-            proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=30)
+            proc = subprocess.run(
+                [sys.executable, "-c", script], cwd=tpath, env=env, capture_output=True, text=True, timeout=30
+            )
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
             self.assertIn("SERVER_ADMIN_LIVE_OK", proc.stdout)
 
     def test_service_manager_passes_audit_path_and_logs_emergency_and_token_events(self) -> None:
-        import os
         import subprocess
         import sys
 
         repo_root = str(Path(__file__).resolve().parents[2])
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            env = os.environ.copy()
-            env["APPDATA"] = tmp
-            env["LOCALAPPDATA"] = str(Path(tmp) / "local")
-            env["PYTHONPATH"] = repo_root
-            env["QT_QPA_PLATFORM"] = "offscreen"
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            env = isolated_env(tpath, PYTHONPATH=repo_root, QT_QPA_PLATFORM="offscreen")
             script = r'''
 import json
 from pathlib import Path
@@ -1022,7 +1015,9 @@ assert {"emergency_stop_triggered", "emergency_stop_cleared", "owner_token_rotat
 assert "new-owner-secret-value-456" not in json.dumps(events)
 print("SERVICE_MGR_AUDIT_OK")
 '''
-            proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=30)
+            proc = subprocess.run(
+                [sys.executable, "-c", script], cwd=tpath, env=env, capture_output=True, text=True, timeout=30
+            )
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
             self.assertIn("SERVICE_MGR_AUDIT_OK", proc.stdout)
 

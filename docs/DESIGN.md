@@ -166,6 +166,14 @@ Updater v1.2.2: distinguish informational GitHub release metadata from installat
 - Security / Clients: remove the generic Filter menu that contains actions rather than predicates; row context menu retains temporary grant, permissions, reset and revoke. Keep explicit navigation and permissions. Preserve actual task, audit, tool and log filters.
 - Devices: supersede the Stage A scope-strip decision; All and Remote were identical, Local only displayed an informational empty state. Remove the strip and keep functional search.
 
+## Stage A2 Extension Permissions Dialog (2026-12-02)
+- `ExtensionPermissionsDialog(SilentDialog)` (`app/ui/pages/extensions_page.py`, tokens/QSS in `app/ui/theme.py`) replaces comma-separated client/tool text fields with a native PyQt6 layout:
+  1. **Access mode**: `#ExtModeRadio` (`allowlist` default vs `full`) with inline muted descriptions and a compact amber `#ExtWarnBanner` shown only when `full` is selected (without sound). Legacy `policy_version=1` extensions with unrestricted empty `allowed_clients` show `#ExtInfoBanner` explaining migration to explicit v2 on Save.
+  2. **Allowed clients**: rounded `#ExtSearchInput` live filter (preserves hidden checked clients), `#ExtPillBtn` Select all / Clear selection, `#ExtCounter` (`Selected: N`), and bounded `#ExtListBox` scroll list using circular `#ExtCheckItem` indicators (explicitly overriding global `QCheckBox` toggle switches) populated from read-only `OAuthStore` (fail-closed `#ExtErrorBanner` + disabled Save if DB load fails).
+  3. **Allowed tools**: visible in `allowlist` mode, hidden while preserving selection in `full` mode, showing declared manifest tools with `#ExtToolTag` (`Read-only`) / `#ExtToolTagMutating` (`Mutating`) badges.
+  4. **Extension capabilities (manifest)**: separate compact grid of `#ExtCheckItem` controls for `granted_permissions`.
+  5. **Footer**: `#Ghost` Cancel and neutral high-emphasis `#Accent` (`BTN_EMPHASIS`) Save button. Supports RU/EN, Dark/Light/System, keyboard focus rings, Enter/Esc, and 100–200% DPI.
+
 
 ## Updater and release policy
 See [auto-update.md](auto-update.md), [offline-release.md](offline-release.md) and [ROADMAP.md](../ROADMAP.md). Historical design and previous stage planning: [archive](archive/DESIGN-through-v1.2.2.md).

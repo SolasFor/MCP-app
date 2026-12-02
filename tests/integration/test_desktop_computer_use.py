@@ -21,6 +21,7 @@ from app.ui.i18n import LANG_EN, LANG_RU, i18n
 from app.ui.main_window import MainWindow
 from backend.desktop.models import DesktopPolicy
 from backend.tool_registry import DESKTOP_TOOLS
+from tests.fixtures.n07a_environment import assert_server_isolated, isolated_server
 from tests.unit.test_desktop_security import _FakeBackend
 
 
@@ -140,18 +141,15 @@ class DesktopComputerUseIntegrationTests(unittest.TestCase):
 
     def test_mcp_desktop_tools_pipeline_and_image_content(self) -> None:
         import asyncio
-        import sys
-        import backend as backend_pkg
         from mcp.server.auth.provider import AccessToken
         from mcp.shared.auth import OAuthClientInformationFull
 
         from backend.oauth_execution import ExecutionApprovals
         from backend.oauth_store import OAuthStore
 
-        was_loaded = "backend.server" in sys.modules
-        from backend import server
-
-        try:
+        srv_root = self.root / "srv_iso"
+        with isolated_server(srv_root) as server:
+            assert_server_isolated(server, srv_root)
             self.assertEqual(len(DESKTOP_TOOLS), 13)
             fake = _FakeBackend()
             policy_store = server.DesktopPolicyStore(self.policy_path)
@@ -219,16 +217,6 @@ class DesktopComputerUseIntegrationTests(unittest.TestCase):
                 asyncio.run(server.desktop_drag(10, 10, 50, 50))
                 asyncio.run(server.desktop_keypress("Enter", hwnd=101))
                 self.assertTrue(any(c[0] == "keypress" for c in fake.calls))
-        finally:
-            if not was_loaded:
-                server.PROCESS_RUNNER.close()
-                server.EXEC_AUDIT.close()
-                server.REMOTE_MANAGER.close()
-                server.EXTENSION_MANAGER.shutdown_all()
-                server.MANAGED_SERVERS.close()
-                sys.modules.pop("backend.server", None)
-                if hasattr(backend_pkg, "server"):
-                    delattr(backend_pkg, "server")
 
 
 if __name__ == "__main__":

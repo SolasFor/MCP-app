@@ -172,21 +172,36 @@ class ExtensionsSecurityUnitTests(unittest.TestCase):
         src = _write_ext_dir(self.root / "perm_src")
         pkg = self.root / "perm.zip"
         create_extension_zip(src, pkg, private_key_b64=priv, key_id="dev-key")
-        self.mgr.install_zip(pkg, grant_permissions=("read_metrics",), enable_after_install=True, allowed_clients=("client-a",))
+        installed = self.mgr.install_zip(
+            pkg,
+            grant_permissions=("read_metrics",),
+            enable_after_install=True,
+            allowed_clients=("client-a",),
+        )
+        self.assertEqual(installed["policy_version"], 2)
+        self.assertEqual(installed["access_mode"], "allowlist")
+        self.assertEqual(installed["approved_tools"], [])
 
         with self.assertRaises(ValueError):
             self.mgr.set_secret("demo_ext", "UNDECLARED_SECRET", "val")
 
-        # Safe profile & disallowed client both fail closed
+        # Safe profile, disallowed client, and unapproved tool in v2 allowlist all fail closed
         with self.assertRaises(PermissionError):
             self.mgr.call_tool("demo_ext", "read_ping", client_id="client-a", client_profile="safe")
         with self.assertRaises(PermissionError):
             self.mgr.call_tool("demo_ext", "read_ping", client_id="client-b", client_profile="allowlist")
+        with self.assertRaises(PermissionError):
+            self.mgr.call_tool("demo_ext", "read_ping", client_id="client-a", client_profile="allowlist")
         # Ungranted permission (`git_write`) denied even for owner
         with self.assertRaises(PermissionError):
             self.mgr.call_tool("demo_ext", "mutate_repo", client_id="owner", client_profile="full")
-        # Even once permission is granted, allowlist client cannot call mutating tool without explicit approval
-        self.mgr.set_permissions("demo_ext", ("read_metrics", "git_write"), allowed_clients=("client-a",))
+        # Approving only `read_ping` leaves `mutate_repo` denied even for allowed client
+        self.mgr.set_permissions(
+            "demo_ext",
+            ("read_metrics", "git_write"),
+            allowed_clients=("client-a",),
+            approved_tools=("read_ping",),
+        )
         with self.assertRaises(PermissionError):
             self.mgr.call_tool("demo_ext", "mutate_repo", client_id="client-a", client_profile="allowlist")
         res = self.mgr.call_tool("demo_ext", "read_ping", client_id="client-a", client_profile="allowlist")

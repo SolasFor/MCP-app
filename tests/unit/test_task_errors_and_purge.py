@@ -38,6 +38,7 @@ from backend.tasks.errors import (
     build_task_error_result,
     classify_task_exception,
 )
+from tests.fixtures.n07a_environment import isolated_server
 
 
 class TaskErrorsAndPurgeTests(unittest.TestCase):
@@ -181,75 +182,74 @@ class TaskErrorsAndPurgeTests(unittest.TestCase):
     def test_server_task_start_default_timeout_and_structured_error(self) -> None:
         from unittest.mock import MagicMock
 
-        from backend import server as srv
+        with isolated_server(self.root / "srv_iso") as srv:
+            mock_prov = MagicMock()
+            mock_prov.store = object()
+            mock_exec = MagicMock()
+            mock_exec.emergency_stopped.return_value = False
+            mock_exec.client_approved.return_value = True
+            mock_exec.profile_for.return_value = "allowlist"
+            mock_exec.can_request.return_value = True
 
-        mock_prov = MagicMock()
-        mock_prov.store = object()
-        mock_exec = MagicMock()
-        mock_exec.emergency_stopped.return_value = False
-        mock_exec.client_approved.return_value = True
-        mock_exec.profile_for.return_value = "allowlist"
-        mock_exec.can_request.return_value = True
+            async def _run_case() -> None:
+                local_store = TaskStore(self.root / "srv_tasks.sqlite3")
+                local_mgr = TaskManager(
+                    local_store,
+                    self.runner,
+                    artifacts_dir=self.root / "srv_artifacts",
+                    spool=self.spool,
+                    redactor=self.redactor,
+                    command_executor=lambda rec, spec: srv._task_command_executor(rec, spec),
+                )
+                with patch.object(srv, "TASK_STORE", local_store), patch.object(
+                    srv, "TASK_MANAGER", local_mgr
+                ), patch.object(srv, "oauth_provider", mock_prov), patch.object(
+                    srv, "oauth_execution", mock_exec
+                ), patch(
+                    "backend.server.require_execution_permission", return_value="client-allow"
+                ):
+                    try:
+                        # Omitting timeout in allowlist defaults cleanly to 15s and queues without error
+                        res = await srv.task_start(
+                            command="echo hello-task",
+                            kind="windows",
+                            title="Smoke echo",
+                        )
+                        self.assertNotIsInstance(res, CallToolResult)
+                        self.assertEqual(res["timeout_seconds"], 15)
+                        tid = res["task_id"]
 
-        async def _run_case() -> None:
-            local_store = TaskStore(self.root / "srv_tasks.sqlite3")
-            local_mgr = TaskManager(
-                local_store,
-                self.runner,
-                artifacts_dir=self.root / "srv_artifacts",
-                spool=self.spool,
-                redactor=self.redactor,
-                command_executor=lambda rec, spec: srv._task_command_executor(rec, spec),
-            )
-            with patch.object(srv, "TASK_STORE", local_store), patch.object(
-                srv, "TASK_MANAGER", local_mgr
-            ), patch.object(srv, "oauth_provider", mock_prov), patch.object(
-                srv, "oauth_execution", mock_exec
-            ), patch(
-                "backend.server.require_execution_permission", return_value="client-allow"
-            ):
-                try:
-                    # Omitting timeout in allowlist defaults cleanly to 15s and queues without error
-                    res = await srv.task_start(
-                        command="echo hello-task",
-                        kind="windows",
-                        title="Smoke echo",
-                    )
-                    self.assertNotIsInstance(res, CallToolResult)
-                    self.assertEqual(res["timeout_seconds"], 15)
-                    tid = res["task_id"]
+                        for _ in range(50):
+                            st = await srv.task_status(tid)
+                            if isinstance(st, dict) and st.get("status") in TERMINAL_STATUSES:
+                                break
+                            await asyncio.sleep(0.05)
 
-                    for _ in range(50):
-                        st = await srv.task_status(tid)
-                        if isinstance(st, dict) and st.get("status") in TERMINAL_STATUSES:
-                            break
-                        await asyncio.sleep(0.05)
+                        # Explicit excessive timeout under allowlist still fails with structured MCP error
+                        err_res = await srv.task_start(
+                            command="echo too-long",
+                            kind="windows",
+                            timeout=60,
+                        )
+                        self.assertIsInstance(err_res, CallToolResult)
+                        self.assertTrue(err_res.is_error)
+                        self.assertEqual(
+                            err_res.structured_content["error"]["code"],  # type: ignore[index]
+                            TASK_INVALID_TIMEOUT,
+                        )
 
-                    # Explicit excessive timeout under allowlist still fails with structured MCP error
-                    err_res = await srv.task_start(
-                        command="echo too-long",
-                        kind="windows",
-                        timeout=60,
-                    )
-                    self.assertIsInstance(err_res, CallToolResult)
-                    self.assertTrue(err_res.is_error)
-                    self.assertEqual(
-                        err_res.structured_content["error"]["code"],  # type: ignore[index]
-                        TASK_INVALID_TIMEOUT,
-                    )
+                        # Missing task returns TASK_NOT_FOUND CallToolResult
+                        missing_res = await srv.task_status("tsk_does_not_exist")
+                        self.assertIsInstance(missing_res, CallToolResult)
+                        self.assertTrue(missing_res.is_error)
+                        self.assertEqual(
+                            missing_res.structured_content["error"]["code"],  # type: ignore[index]
+                            TASK_NOT_FOUND,
+                        )
+                    finally:
+                        await local_mgr.close()
 
-                    # Missing task returns TASK_NOT_FOUND CallToolResult
-                    missing_res = await srv.task_status("tsk_does_not_exist")
-                    self.assertIsInstance(missing_res, CallToolResult)
-                    self.assertTrue(missing_res.is_error)
-                    self.assertEqual(
-                        missing_res.structured_content["error"]["code"],  # type: ignore[index]
-                        TASK_NOT_FOUND,
-                    )
-                finally:
-                    await local_mgr.close()
-
-        asyncio.run(_run_case())
+            asyncio.run(_run_case())
 
 
 if __name__ == "__main__":

@@ -232,6 +232,8 @@ class MainWindow(QMainWindow):
         self.extensions_page = ExtensionsPage(
             extensions_dir=manager.extensions_dir(),
             redactor=manager._redactor,
+            oauth_store_path_fn=self._oauth_store_path,
+            oauth_url_provider=self._effective_oauth_url,
         )
         self.devices_page = DevicesPage(
             config_path=manager.devices_config_path(),
@@ -713,12 +715,35 @@ class MainWindow(QMainWindow):
     # ================================================================== status & services
     def _on_overall_visual_sync(self) -> None:
         state = self.manager.overall
-        sidebar_label = tr(f"sidebar.server.{state.value}")
-        _overall_text, color = theme.overall_label_color(state.value)
-        pending = state.value in theme.PENDING
+        phase = str(getattr(self.manager, "recovery_phase", "") or "")
+        phase_color = {
+            "healthy": theme.OK,
+            "stopped": theme.IDLE,
+            "starting": theme.WARN,
+            "unknown": theme.WARN,
+            "degraded": theme.WARN,
+            "offline": theme.WARN,
+            "backoff": theme.WARN,
+            "recovering": theme.WARN,
+            "stopping": theme.WARN,
+            "exhausted": theme.ERR,
+            "blocked": theme.ERR,
+        }
+        phase_pending = {"starting", "unknown", "backoff", "recovering", "stopping"}
+        if phase in phase_color:
+            sidebar_label = tr(f"sidebar.phase.{phase}")
+            color = phase_color[phase]
+            pending = phase in phase_pending
+        else:
+            sidebar_label = tr(f"sidebar.server.{state.value}")
+            _overall_text, color = theme.overall_label_color(state.value)
+            pending = state.value in theme.PENDING
         host = urlsplit(self.manager.public_url).hostname if self.manager.public_url else ""
-        quick = self.settings.is_quick_tunnel
-        detail = host or tr("common.quick_short" if quick else "common.named_short")
+        if self.manager.active_provider == PROVIDER_LOCAL:
+            detail = self.manager.connection_identity.local_url
+        else:
+            quick = self.settings.is_quick_tunnel
+            detail = host or tr("common.quick_short" if quick else "common.named_short")
         self.sidebar.set_engine_status(sidebar_label, detail, color, pending)
         self._refresh_services(refresh_connections=False)
 
@@ -830,12 +855,31 @@ class MainWindow(QMainWindow):
         self.home_page.tunnel_row.set_detail(detail)
 
         overall_state = m.overall
-        hero_title = tr(f"home.hero.{overall_state.value}")
+        phase = str(getattr(m, "recovery_phase", "") or "")
+        hero_key_by_phase = {
+            "healthy": "home.hero.running",
+            "stopped": "home.hero.stopped",
+            "starting": "home.hero.starting",
+            "unknown": "home.hero.checking",
+            "degraded": "home.hero.degraded_public",
+            "offline": "home.hero.offline",
+            "backoff": "home.hero.reconnecting",
+            "recovering": "home.hero.reconnecting",
+            "stopping": "home.hero.stopping",
+            "exhausted": "home.hero.error",
+            "blocked": "home.hero.error",
+        }
+        hero_title = tr(hero_key_by_phase.get(phase, f"home.hero.{overall_state.value}"))
         _lbl, dot_color = theme.overall_label_color(overall_state.value)
+        pending_hero = (
+            phase in ("starting", "unknown", "backoff", "recovering", "stopping")
+            if phase in hero_key_by_phase
+            else overall_state.value in theme.PENDING
+        )
         self.home_page.set_hero_status(
             title=hero_title,
             dot_color=dot_color,
-            pending=overall_state.value in theme.PENDING,
+            pending=pending_hero,
             local_addr=display_endpoint,
             tunnel_line=tunnel_line,
             running=m.is_active,
@@ -847,6 +891,7 @@ class MainWindow(QMainWindow):
     def _refresh_connections_panel(self) -> None:
         m, s = self.manager, self.settings
         pid = m.active_provider
+        self._on_overall_visual_sync()
         self.connections_page.refresh_providers(active_provider=pid)
         snapshot = dict(m.recovery_snapshot)
         snapshot["local_url"] = m.connection_identity.local_url
@@ -1483,6 +1528,7 @@ class MainWindow(QMainWindow):
         self.show()
         self.raise_()
         self.activateWindow()
+        self._on_overall(self.manager.overall)
 
     @property
     def update_manager(self) -> UpdateManager:

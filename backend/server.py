@@ -31,6 +31,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
 if __package__:
+    from .auth_log_aggregator import AggregatedAuthEvent, AuthRejectionAggregator
     from .transport_config import transport_allowlists, validate_mcp_path, validate_public_url
     from .oauth_provider import (
         SECURITY_HEADERS,
@@ -188,6 +189,7 @@ if __package__:
         parse_allowed_command, workspace_path,
     )
 else:
+    from auth_log_aggregator import AggregatedAuthEvent, AuthRejectionAggregator
     from transport_config import transport_allowlists, validate_mcp_path, validate_public_url
     from oauth_provider import (
         SECURITY_HEADERS,
@@ -365,11 +367,12 @@ _DEFAULT_LOGS_BASE = default_logs_dir().resolve()
 _DEFAULT_LOGS_BASE.mkdir(parents=True, exist_ok=True)
 AUDIT_LOG = _DEFAULT_LOGS_BASE / "mcp_audit.log"
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[logging.FileHandler(AUDIT_LOG, encoding="utf-8"), logging.StreamHandler()],
-)
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        handlers=[logging.FileHandler(AUDIT_LOG, encoding="utf-8"), logging.StreamHandler()],
+    )
 logger = logging.getLogger("MCPApp")
 # The dedicated audit log stays local to the server's user data directory.
 # It contains no commands/arguments, stdout, OAuth tokens or SSH credentials.
@@ -628,6 +631,38 @@ def _token_ok(token: str) -> bool:
     return hmac.compare_digest(token.encode(), SECRET_TOKEN.encode())
 
 
+_AUTH_LOG_AGGREGATOR = AuthRejectionAggregator(window_seconds=60.0, max_keys=128, summary_threshold=30)
+
+
+def _emit_aggregated_auth_events(events: list[AggregatedAuthEvent]) -> None:
+    for ev in events:
+        if ev.category == "invalid_bearer":
+            logger.warning("%s ← %s", ev.message, ev.peer)
+            _LOGGING_MGR.warning(
+                "oauth",
+                f"{ev.message} peer={ev.peer}",
+                event_code="mcp_auth_rejected_summary" if ev.is_summary else "mcp_auth_rejected",
+            )
+            try:
+                SECURITY_AUDIT.record_event(
+                    category="auth",
+                    event="mcp_auth_rejected_summary" if ev.is_summary else "mcp_auth_rejected",
+                    outcome="denied",
+                    actor="client",
+                    reason=ev.message,
+                    details={"http_status": ev.status, "count": ev.count},
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            logger.info("%s ← %s", ev.message, ev.peer)
+            _LOGGING_MGR.info(
+                "oauth",
+                f"{ev.message} peer={ev.peer}",
+                event_code="mcp_unauthenticated_summary" if ev.is_summary else "mcp_unauthenticated",
+            )
+
+
 class HybridAuthMiddleware:
     """Стоит ПЕРЕД авторизацией MCP SDK.
 
@@ -652,15 +687,6 @@ class HybridAuthMiddleware:
         if path == HEALTH_PATH:
             await JSONResponse({"status": "ok"})(scope, receive, send)
             return
-        # GET streams are optional in Streamable HTTP. Cloudflare Quick Tunnel
-        # does not support SSE; avoid hanging clients in JSON-only mode.
-        if JSON_RESPONSE and path.rstrip("/") == MCP_PATH and scope.get("method") == "GET":
-            await Response(
-                "SSE unavailable on JSON-only transport",
-                status_code=405,
-                headers={"Allow": "POST, DELETE"},
-            )(scope, receive, send)
-            return
 
         client = scope.get("client") or ("?", 0)
         headers = Headers(scope=scope)
@@ -675,6 +701,16 @@ class HybridAuthMiddleware:
         auth_header = headers.get("authorization", "")
 
         is_bearer = auth_header.lower().startswith("bearer ")
+        # GET streams are optional in Streamable HTTP. Cloudflare Quick Tunnel
+        # does not support SSE; avoid hanging clients in JSON-only mode, while
+        # still returning standard 401 + WWW-Authenticate to unauthenticated probes.
+        if is_bearer and JSON_RESPONSE and path.rstrip("/") == MCP_PATH and scope.get("method") == "GET":
+            await Response(
+                "SSE unavailable on JSON-only transport",
+                status_code=405,
+                headers={"Allow": "POST, DELETE"},
+            )(scope, receive, send)
+            return
         # A standard OAuth access token necessarily differs from the local
         # owner's token. Only the installed SDK can validate its signature,
         # expiry, resource and client consent. Watch the final HTTP response.
@@ -699,31 +735,27 @@ class HybridAuthMiddleware:
             if message["type"] == "http.response.start":
                 status = message["status"]
                 if path.rstrip("/") == MCP_PATH and status in (401, 403):
+                    method = str(scope.get("method") or "GET")
+                    peer = str(client[0] or "?")
                     if is_bearer:
-                        logger.warning(
-                            "MCP авторизация отклонена HTTP %d ← %s %s %s",
-                            status, client[0], scope.get("method"), path,
-                        )
-                        _LOGGING_MGR.warning(
-                            "oauth",
-                            f"MCP Bearer rejected HTTP {status} method={scope.get('method')} path={path}",
-                            event_code="mcp_auth_rejected",
-                        )
-                        try:
-                            SECURITY_AUDIT.record_event(
-                                category="auth",
-                                event="mcp_auth_rejected",
-                                outcome="denied",
-                                actor="client",
-                                reason=f"MCP Bearer rejected HTTP {status}",
-                                details={"http_status": status},
+                        _emit_aggregated_auth_events(
+                            _AUTH_LOG_AGGREGATOR.record(
+                                category="invalid_bearer",
+                                status=status,
+                                method=method,
+                                path=path,
+                                peer=peer,
                             )
-                        except Exception:  # noqa: BLE001
-                            pass
-                    elif scope.get("method") not in ("HEAD", "OPTIONS"):
-                        logger.info(
-                            "MCP запрос без Bearer отклонён HTTP %d ← %s %s",
-                            status, client[0], scope.get("method"),
+                        )
+                    elif method not in ("HEAD", "OPTIONS"):
+                        _emit_aggregated_auth_events(
+                            _AUTH_LOG_AGGREGATOR.record(
+                                category="missing_bearer",
+                                status=status,
+                                method=method,
+                                path=path,
+                                peer=peer,
+                            )
                         )
                 elif is_oauth_path and status >= 400:
                     lvl = "ERROR" if status >= 500 else "WARNING"
@@ -1450,7 +1482,10 @@ async def _oauth_windows_run(
             run_id=run_id,
         )
         if result.timed_out:
-            return f"❌ Команда превысила лимит {timeout} секунд."
+            return (
+                f"❌ Команда превысила лимит {timeout} секунд "
+                "(используйте task_start для длительных операций в фоне)."
+            )
         return (
             f"Exit code: {result.exit_code}\n"
             f"STDOUT:\n{result.stdout}\n"
@@ -1525,6 +1560,16 @@ async def oauth_windows_command(
             duration_ms=int((time.monotonic() - started) * 1000),
         )
         return "❌ Эта Windows-команда недоступна в выбранном режиме."
+    except (RuntimeError, TimeoutError) as exc:
+        EXEC_AUDIT.record(
+            client_id=client_id, kind="windows", profile=profile,
+            event="failed", command=command, action_id=action_id,
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
+        return (
+            f"❌ Ошибка очереди или ожидания выполнения ({type(exc).__name__}). "
+            "Для длительных команд используйте task_start."
+        )
     except BaseException:
         EXEC_AUDIT.record(
             client_id=client_id, kind="windows", profile=profile,
@@ -2832,20 +2877,32 @@ async def desktop_wait_for_element(
 
 def _ext_call_error(exc: Exception) -> dict:
     if isinstance(exc, PermissionError):
-        return {"error": f"Extension denied: {exc}"}
+        return {"error": f"Extension denied: {exc}", "category": "permission"}
+    if isinstance(exc, TimeoutError):
+        return {
+            "error": REDACTOR.redact_text(str(exc)) or "Extension call timed out",
+            "category": "timeout_extension",
+            "code": "EXTENSION_TIMEOUT",
+            "suggestion": "Retry the extension tool or check extension logs via extension_logs.",
+        }
     return {"error": REDACTOR.redact_text(str(exc)) or type(exc).__name__}
 
 
 @_conditional_tool(OAUTH_ENABLED)
 async def extension_list(query: str = "") -> dict:
     """List installed extensions and the local official catalog."""
-    require_execution_permission(
+    client_id = require_execution_permission(
         EXT_LIST, oauth_provider.store if oauth_provider else None, oauth_execution
     )
+    profile_mode = oauth_execution.profile_for(client_id) if oauth_execution else "full"
     try:
         return await asyncio.to_thread(
             lambda: {
-                "installed": EXTENSION_MANAGER.list_extensions(query=query),
+                "installed": EXTENSION_MANAGER.list_extensions(
+                    query=query,
+                    client_id=client_id,
+                    client_profile=profile_mode,
+                ),
                 "catalog": EXTENSION_MANAGER.list_catalog(query=query),
             }
         )
@@ -2856,11 +2913,17 @@ async def extension_list(query: str = "") -> dict:
 @_conditional_tool(OAUTH_ENABLED)
 async def extension_info(extension_id: str) -> dict:
     """Inspect metadata, permissions, tools, and worker status for one installed extension."""
-    require_execution_permission(
+    client_id = require_execution_permission(
         EXT_INFO, oauth_provider.store if oauth_provider else None, oauth_execution
     )
+    profile_mode = oauth_execution.profile_for(client_id) if oauth_execution else "full"
     try:
-        return await asyncio.to_thread(EXTENSION_MANAGER.info, extension_id)
+        return await asyncio.to_thread(
+            EXTENSION_MANAGER.info,
+            extension_id,
+            client_id=client_id,
+            client_profile=profile_mode,
+        )
     except (OSError, ValueError, KeyError, PermissionError, RuntimeError) as exc:
         return _ext_call_error(exc)
 
@@ -3390,7 +3453,7 @@ async def _task_command_executor(rec: TaskRecord, spec: TaskSpec) -> CommandResu
                 writer.write("stdout", immediate.encode("utf-8", errors="replace"))
             return immediate or "❌ Пустая команда."
         try:
-            async with PROCESS_RUNNER.request_slot():
+            async with PROCESS_RUNNER.request_slot(queue_timeout=30.0):
                 return await PROCESS_RUNNER.run_command(
                     argv,
                     cwd=WORKSPACE_DIR,
@@ -3401,6 +3464,7 @@ async def _task_command_executor(rec: TaskRecord, spec: TaskSpec) -> CommandResu
                     output_offset=0,
                     output_limit=MAX_OUTPUT_LEN,
                     pre_dispatch_check=pre_dispatch,
+                    queue_timeout=30.0,
                     run_id=rec.spool_run_id or rec.task_id,
                 )
         finally:
@@ -3412,7 +3476,7 @@ async def _task_command_executor(rec: TaskRecord, spec: TaskSpec) -> CommandResu
         rec.owner_client_id, target, command=spec.command, expected_profile=profile
     )
     _verify_ssh_task_trust_pin(spec, trust_policy)
-    async with PROCESS_RUNNER.request_slot():
+    async with PROCESS_RUNNER.request_slot(queue_timeout=30.0):
         out = await PROCESS_RUNNER.run_ssh(
             lambda cancel_ev, reg_cb: _sync_ssh_exec(
                 spec.host, spec.user, spec.command, spec.port, spec.timeout,
@@ -3422,6 +3486,7 @@ async def _task_command_executor(rec: TaskRecord, spec: TaskSpec) -> CommandResu
             ),
             client_id=rec.owner_client_id,
             pre_dispatch_check=pre_dispatch,
+            queue_timeout=30.0,
             run_id=rec.spool_run_id or rec.task_id,
         )
     writer = PROCESS_RUNNER.spool.create_spool(rec.spool_run_id or rec.task_id)
@@ -3717,7 +3782,7 @@ async def task_status(task_id: str) -> dict[str, Any]:
                 message="Параметр task_id не может быть пустым.",
                 suggestion="Укажите идентификатор задачи, полученный от task_start или task_list.",
             )
-        return TASK_MANAGER.status_dict(task_id.strip(), owner_client_id=client_id)
+        return await asyncio.to_thread(TASK_MANAGER.status_dict, task_id.strip(), owner_client_id=client_id)
     except BaseException as exc:
         return _task_tool_error_response(
             exc, tool_name=TASK_STATUS, task_id=task_id if isinstance(task_id, str) else None, profile=profile, lookup_operation=True
@@ -3742,7 +3807,10 @@ async def task_list(status: str = "", limit: int = 50) -> dict[str, Any]:
                     details={"status": status, "allowed_statuses": sorted(ALL_STATUSES)},
                     suggestion="Передайте пустую строку или один из допустимых статусов: queued, running, succeeded, failed, cancelled, interrupted.",
                 )
-        return {"tasks": TASK_MANAGER.list_dicts(owner_client_id=client_id, status=status or None, limit=limit)}
+        items = await asyncio.to_thread(
+            TASK_MANAGER.list_dicts, owner_client_id=client_id, status=status or None, limit=limit
+        )
+        return {"tasks": items}
     except BaseException as exc:
         return _task_tool_error_response(exc, tool_name=TASK_LIST, profile=profile)
 
@@ -3774,8 +3842,13 @@ async def task_output(
                 details={"stream": stream},
                 suggestion="Используйте stream='stdout' или stream='stderr'.",
             )
-        return TASK_MANAGER.read_output(
-            task_id.strip(), owner_client_id=client_id, stream=stream, offset=offset, limit=limit,
+        return await asyncio.to_thread(
+            TASK_MANAGER.read_output,
+            task_id.strip(),
+            owner_client_id=client_id,
+            stream=stream,
+            offset=offset,
+            limit=limit,
         )
     except BaseException as exc:
         return _task_tool_error_response(
@@ -3798,7 +3871,7 @@ async def task_result(task_id: str) -> dict[str, Any]:
                 message="Параметр task_id не может быть пустым.",
                 suggestion="Укажите идентификатор задачи, полученный от task_start или task_list.",
             )
-        return TASK_MANAGER.result_dict(task_id.strip(), owner_client_id=client_id)
+        return await asyncio.to_thread(TASK_MANAGER.result_dict, task_id.strip(), owner_client_id=client_id)
     except BaseException as exc:
         return _task_tool_error_response(
             exc, tool_name=TASK_RESULT, task_id=task_id if isinstance(task_id, str) else None, profile=profile, lookup_operation=True
@@ -3821,7 +3894,7 @@ async def task_cancel(task_id: str) -> dict[str, Any]:
                 suggestion="Укажите идентификатор активной задачи из task_list.",
             )
         clean_id = task_id.strip()
-        cur = TASK_MANAGER._require_owned_task(clean_id, client_id)
+        cur = await asyncio.to_thread(TASK_MANAGER._require_owned_task, clean_id, client_id)
         if cur.status in TERMINAL_STATUSES:
             raise TaskToolError(
                 code=TASK_INVALID_STATE,
@@ -3829,7 +3902,7 @@ async def task_cancel(task_id: str) -> dict[str, Any]:
                 details={"task_id": clean_id, "status": cur.status},
                 suggestion="Отменять можно только задачи в состоянии queued или running.",
             )
-        return TASK_MANAGER.cancel(clean_id, owner_client_id=client_id)
+        return await asyncio.to_thread(TASK_MANAGER.cancel, clean_id, owner_client_id=client_id)
     except BaseException as exc:
         return _task_tool_error_response(
             exc, tool_name=TASK_CANCEL, task_id=task_id if isinstance(task_id, str) else None, profile=profile, lookup_operation=True
@@ -3852,7 +3925,7 @@ async def task_restart(task_id: str) -> dict[str, Any]:
                 suggestion="Укажите идентификатор завершённой задачи из task_list.",
             )
         clean_id = task_id.strip()
-        old = TASK_MANAGER._require_owned_task(clean_id, client_id)
+        old = await asyncio.to_thread(TASK_MANAGER._require_owned_task, clean_id, client_id)
         if old.status not in TERMINAL_STATUSES:
             raise TaskToolError(
                 code=TASK_INVALID_STATE,
@@ -3860,7 +3933,7 @@ async def task_restart(task_id: str) -> dict[str, Any]:
                 details={"task_id": clean_id, "status": old.status},
                 suggestion="Дождитесь завершения задачи или сначала остановите её через task_cancel.",
             )
-        spec = TASK_STORE.get_spec(clean_id)
+        spec = await asyncio.to_thread(TASK_STORE.get_spec, clean_id)
         if spec is None:
             raise TaskToolError(
                 code=TASK_NOT_FOUND,
@@ -3898,8 +3971,13 @@ async def task_artifacts(
             )
         clean_id = task_id.strip()
         try:
-            return TASK_MANAGER.read_artifacts(
-                clean_id, owner_client_id=client_id, artifact_name=artifact_name, offset=offset, limit=limit,
+            return await asyncio.to_thread(
+                TASK_MANAGER.read_artifacts,
+                clean_id,
+                owner_client_id=client_id,
+                artifact_name=artifact_name,
+                offset=offset,
+                limit=limit,
             )
         except FileNotFoundError as exc:
             raise TaskToolError(
@@ -3954,6 +4032,7 @@ def _connect_legacy_ssh_client(
     actual_user: str | None,
     key_filename: str | None,
     trust_policy: SSHTrustPolicy | None,
+    connect_timeout: int = 10,
 ) -> None:
     live_policy = REMOTE_MANAGER.resolve_legacy_ssh_trust_policy(
         effective_host=actual_host,
@@ -3968,13 +4047,14 @@ def _connect_legacy_ssh_client(
         known_hosts_path=live_policy.known_hosts_path,
         pinned=live_policy.pinned,
     )
+    clamped_connect = min(10, max(3, int(connect_timeout)))
     connect_kwargs: dict[str, Any] = {
         "hostname": actual_host,
         "port": actual_port,
         "username": actual_user,
         "key_filename": key_filename,
-        "timeout": 10,
-        "banner_timeout": 10,
+        "timeout": clamped_connect,
+        "banner_timeout": clamped_connect,
     }
     if transport_factory is not None:
         connect_kwargs["transport_factory"] = transport_factory
@@ -4025,19 +4105,27 @@ def _sync_ssh_exec(
             return "❌ SSH command cancelled."
         if register_transport is not None:
             register_transport(client, None)
-        _connect_legacy_ssh_client(
-            client,
-            actual_host=actual_host,
-            actual_port=actual_port,
-            actual_user=actual_user,
-            key_filename=key_filename,
-            trust_policy=trust_policy,
-        )
+        try:
+            _connect_legacy_ssh_client(
+                client,
+                actual_host=actual_host,
+                actual_port=actual_port,
+                actual_user=actual_user,
+                key_filename=key_filename,
+                trust_policy=trust_policy,
+                connect_timeout=min(10, max(3, int(timeout))),
+            )
+        except TimeoutError:
+            return "❌ SSH connection timed out."
         if cancel_event is not None and cancel_event.is_set():
             return "❌ SSH command cancelled."
         _, stdout, stderr = client.exec_command(command, timeout=timeout)
         deadline = time.monotonic() + min(max(timeout, 1), 600)
         channel = stdout.channel
+        try:
+            channel.settimeout(1.0)
+        except Exception:  # noqa: BLE001
+            pass
         if register_transport is not None:
             register_transport(client, channel)
         out, err = bytearray(), bytearray()
@@ -4316,7 +4404,13 @@ def _policy_fingerprint() -> tuple[Any, ...]:
         gw_stat = (st.st_mtime_ns, st.st_size)
     except OSError:
         gw_stat = None
-    return (oauth_stat, desktop_stat, gw_stat)
+    ext_stat = None
+    try:
+        st = EXTENSION_MANAGER.store.registry_path.stat()
+        ext_stat = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        ext_stat = None
+    return (oauth_stat, desktop_stat, gw_stat, ext_stat)
 
 
 def build_app():
@@ -4335,12 +4429,16 @@ def build_app():
 
             async def _watch() -> None:
                 last_fp = _policy_fingerprint()
+                ticks = 0
                 while not stop_event.is_set():
                     try:
                         await asyncio.wait_for(stop_event.wait(), timeout=0.4)
                         break
                     except asyncio.TimeoutError:
                         pass
+                    ticks += 1
+                    if ticks % 12 == 0:
+                        _emit_aggregated_auth_events(_AUTH_LOG_AGGREGATOR.flush_due())
                     cur_fp = _policy_fingerprint()
                     if cur_fp != last_fp:
                         last_fp = cur_fp

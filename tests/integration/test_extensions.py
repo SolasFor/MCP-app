@@ -25,6 +25,7 @@ from app.ui.pages.extensions_page import ExtensionsPage
 from backend.extensions.manager import ExtensionManager
 from backend.extensions.packaging import create_extension_zip, generate_signing_keypair
 from backend.extensions.store import ExtensionStore
+from tests.fixtures.n07a_environment import assert_server_isolated, isolated_server
 
 
 def _make_signed_ext(
@@ -100,6 +101,7 @@ class ExtensionsIntegrationTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self) -> None:
+        i18n.set_language(LANG_RU)
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.redactor = SecretRedactor(["CORE_SUPER_SECRET_TOKEN"])
@@ -169,7 +171,11 @@ class ExtensionsIntegrationTests(unittest.TestCase):
         cat = {c["id"] for c in self.mgr.list_catalog()}
         self.assertTrue({"system_monitor", "git_manager", "docker_manager", "browser_automation"} <= cat)
 
-        self.mgr.install_official("system_monitor", enable_after_install=True)
+        official_info = self.mgr.install_official("system_monitor", enable_after_install=True)
+        self.assertEqual(official_info["policy_version"], 2)
+        self.assertEqual(official_info["access_mode"], "allowlist")
+        self.assertEqual(official_info["allowed_clients"], [])
+        self.assertEqual(official_info["approved_tools"], [])
         metrics = self.mgr.call_tool("system_monitor", "system_metrics")["result"]
         self.assertGreater(metrics["ram_total_mb"], 0)
 
@@ -187,42 +193,78 @@ class ExtensionsIntegrationTests(unittest.TestCase):
         self.assertEqual(gst["changed_count"], 0)
 
         # Verify backend.server extension_* OAuth tools enforce profiles & return live extension output
-        from backend import server
-        from backend.oauth_execution import ExecutionApprovals
-        from backend.oauth_store import OAuthStore
-
-        store = OAuthStore(
-            self.root / "srv_oauth.sqlite3",
-            issuer=server.BASE_URL,
-            resource_url=server.RESOURCE_URL,
-        )
-        exec_app = ExecutionApprovals(store, default_profile="safe")
-        store.save_client(
-            OAuthClientInformationFull(
-                client_id="ext-client",
-                client_name="Ext Client",
-                redirect_uris=["http://127.0.0.1:19995/cb"],
-                token_endpoint_auth_method="none",
-            )
-        )
-        store.mark_approved("ext-client")
-        exec_app.set_client_profile("ext-client", "allowlist")
-        tok = AccessToken(token="t", client_id="ext-client", scopes=["mcp:read"], resource=server.RESOURCE_URL)
-        fake_prov = type("_P", (), {"store": store})()
-        with patch("backend.tool_permissions.get_access_token", return_value=tok), patch.object(
-            server, "EXTENSION_STORE", self.store
-        ), patch.object(server, "EXTENSION_MANAGER", self.mgr), patch.object(
-            server, "oauth_provider", fake_prov
-        ), patch.object(
-            server, "oauth_execution", exec_app
+        outer_appdata = self.root / "outer_sentinel_appdata"
+        outer_local = self.root / "outer_sentinel_localappdata"
+        outer_home = self.root / "outer_sentinel_home"
+        canary_client = "canary-ext-client-isolation-test"
+        srv_root = self.root / "srv_iso"
+        with patch.dict(
+            os.environ,
+            {
+                "APPDATA": str(outer_appdata),
+                "LOCALAPPDATA": str(outer_local),
+                "USERPROFILE": str(outer_home),
+                "HOME": str(outer_home),
+            },
+            clear=False,
         ):
-            listed = asyncio.run(server.extension_list())
-            self.assertTrue(any(x["id"] == "system_monitor" for x in listed["installed"]))
-            called = asyncio.run(server.extension_call_tool("system_monitor", "system_metrics", {}))
-            self.assertGreater(called["result"]["cpu_count"], 0)
-            # extension_enable requires full profile
-            with self.assertRaises(PermissionError):
-                asyncio.run(server.extension_enable("system_monitor"))
+            with isolated_server(srv_root, MCP_SECRET_TOKEN="canary-ext-owner-token-isolation") as server:
+                assert_server_isolated(server, srv_root)
+                from backend.oauth_execution import ExecutionApprovals
+                from backend.oauth_store import OAuthStore
+
+                store = OAuthStore(
+                    self.root / "srv_oauth.sqlite3",
+                    issuer=server.BASE_URL,
+                    resource_url=server.RESOURCE_URL,
+                )
+                exec_app = ExecutionApprovals(store, default_profile="safe")
+                store.save_client(
+                    OAuthClientInformationFull(
+                        client_id=canary_client,
+                        client_name="Ext Client",
+                        redirect_uris=["http://127.0.0.1:19995/cb"],
+                        token_endpoint_auth_method="none",
+                    )
+                )
+                store.mark_approved(canary_client)
+                exec_app.set_client_profile(canary_client, "allowlist")
+                tok = AccessToken(token="t", client_id=canary_client, scopes=["mcp:read"], resource=server.RESOURCE_URL)
+                fake_prov = type("_P", (), {"store": store})()
+                with patch("backend.tool_permissions.get_access_token", return_value=tok), patch.object(
+                    server, "EXTENSION_STORE", self.store
+                ), patch.object(server, "EXTENSION_MANAGER", self.mgr), patch.object(
+                    server, "oauth_provider", fake_prov
+                ), patch.object(
+                    server, "oauth_execution", exec_app
+                ):
+                    # Fresh official installs default to v2 deny-by-default for OAuth clients until owner grants access.
+                    listed_before = asyncio.run(server.extension_list())
+                    self.assertFalse(any(x["id"] == "system_monitor" for x in listed_before["installed"]))
+                    denied_call = asyncio.run(server.extension_call_tool("system_monitor", "system_metrics", {}))
+                    self.assertEqual(denied_call.get("category"), "permission")
+                    self.assertIn("Extension denied", str(denied_call.get("error") or ""))
+
+                    # Explicit owner grant enables scoped discovery and tool call while keeping profile limits.
+                    self.mgr.set_permissions(
+                        "system_monitor",
+                        tuple(official_info["granted_permissions"]),
+                        allowed_clients=(canary_client,),
+                        approved_tools=("system_metrics",),
+                        access_mode="allowlist",
+                    )
+                    listed = asyncio.run(server.extension_list())
+                    self.assertTrue(any(x["id"] == "system_monitor" for x in listed["installed"]))
+                    called = asyncio.run(server.extension_call_tool("system_monitor", "system_metrics", {}))
+                    self.assertGreater(called["result"]["cpu_count"], 0)
+                    # extension_enable requires full profile
+                    with self.assertRaises(PermissionError):
+                        asyncio.run(server.extension_enable("system_monitor"))
+
+        self.assertFalse((outer_appdata / "MCPApp").exists())
+        self.assertFalse(outer_appdata.exists())
+        self.assertFalse(outer_local.exists())
+        self.assertFalse(outer_home.exists())
 
     def test_headless_extensions_gui_catalog_toggle_and_i18n(self) -> None:
         page = ExtensionsPage(

@@ -175,7 +175,7 @@ def make_tool_middleware(
                             "(check client access scenario, Computer Use opt-in, or tool restrictions)."
                         ),
                     )
-                if gateway_router is not None and isinstance(name, str):
+                if gateway_router is not None and isinstance(name, str) and name not in registry.registered_names():
                     await gateway_router.ensure_initialized()
                     await gateway_router.sync_dirty()
                     if gateway_router.is_gateway_tool(name):

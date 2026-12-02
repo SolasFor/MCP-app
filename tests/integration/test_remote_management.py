@@ -25,6 +25,7 @@ from backend.remote.manager import RemoteManager
 from backend.remote.models import DevicePermissions, DeviceProfile
 from backend.remote.store import DeviceStore
 from tests.fixtures.local_ssh_server import LocalSSHServer
+from tests.fixtures.n07a_environment import assert_server_isolated, isolated_server
 
 
 class RemoteManagementIntegrationTests(unittest.TestCase):
@@ -157,51 +158,53 @@ class RemoteManagementIntegrationTests(unittest.TestCase):
         self.assertIn("cannot be confirmed", dst["disconnect_note"])
 
     def test_oauth_cross_client_isolation_via_server_tools(self) -> None:
-        from backend import server
         from backend.oauth_execution import ExecutionApprovals
         from backend.oauth_store import OAuthStore
 
-        store = OAuthStore(
-            self.root / "srv_oauth.sqlite3",
-            issuer=server.BASE_URL,
-            resource_url=server.RESOURCE_URL,
-        )
-        exec_app = ExecutionApprovals(store, default_profile="safe")
-        for cid in ("rm-allowed", "rm-denied"):
-            store.save_client(
-                OAuthClientInformationFull(
-                    client_id=cid,
-                    client_name=cid,
-                    redirect_uris=["http://127.0.0.1:19996/cb"],
-                    token_endpoint_auth_method="none",
-                )
+        srv_root = self.root / "srv_iso"
+        with isolated_server(srv_root) as server:
+            assert_server_isolated(server, srv_root)
+            store = OAuthStore(
+                self.root / "srv_oauth.sqlite3",
+                issuer=server.BASE_URL,
+                resource_url=server.RESOURCE_URL,
             )
-            store.mark_approved(cid)
-            exec_app.set_client_profile(cid, "allowlist")
+            exec_app = ExecutionApprovals(store, default_profile="safe")
+            for cid in ("rm-allowed", "rm-denied"):
+                store.save_client(
+                    OAuthClientInformationFull(
+                        client_id=cid,
+                        client_name=cid,
+                        redirect_uris=["http://127.0.0.1:19996/cb"],
+                        token_endpoint_auth_method="none",
+                    )
+                )
+                store.mark_approved(cid)
+                exec_app.set_client_profile(cid, "allowlist")
 
-        fake_prov = type("_P", (), {"store": store})()
-        with patch.object(server, "REMOTE_STORE", self.store), patch.object(
-            server, "REMOTE_MANAGER", self.mgr
-        ), patch.object(server, "oauth_provider", fake_prov), patch.object(
-            server, "oauth_execution", exec_app
-        ):
-            tok_ok = AccessToken(token="t1", client_id="rm-allowed", scopes=["mcp:read"], resource=server.RESOURCE_URL)
-            with patch("backend.tool_permissions.get_access_token", return_value=tok_ok):
-                listed = asyncio.run(server.device_list())
-                self.assertEqual(len(listed["devices"]), 1)
-                res = asyncio.run(server.ssh_execute("box1", "echo ok"))
-                self.assertEqual(res["exit_code"], 0)
-                self.assertEqual(res["stdout"].strip(), "ok")
-                # Cross-check that secret is not present in output or device_info
-                info = asyncio.run(server.device_info("box1"))
-                self.assertNotIn("cipass-secret", str(info))
+            fake_prov = type("_P", (), {"store": store})()
+            with patch.object(server, "REMOTE_STORE", self.store), patch.object(
+                server, "REMOTE_MANAGER", self.mgr
+            ), patch.object(server, "oauth_provider", fake_prov), patch.object(
+                server, "oauth_execution", exec_app
+            ):
+                tok_ok = AccessToken(token="t1", client_id="rm-allowed", scopes=["mcp:read"], resource=server.RESOURCE_URL)
+                with patch("backend.tool_permissions.get_access_token", return_value=tok_ok):
+                    listed = asyncio.run(server.device_list())
+                    self.assertEqual(len(listed["devices"]), 1)
+                    res = asyncio.run(server.ssh_execute("box1", "echo ok"))
+                    self.assertEqual(res["exit_code"], 0)
+                    self.assertEqual(res["stdout"].strip(), "ok")
+                    # Cross-check that secret is not present in output or device_info
+                    info = asyncio.run(server.device_info("box1"))
+                    self.assertNotIn("cipass-secret", str(info))
 
-            tok_bad = AccessToken(token="t2", client_id="rm-denied", scopes=["mcp:read"], resource=server.RESOURCE_URL)
-            with patch("backend.tool_permissions.get_access_token", return_value=tok_bad):
-                denied_list = asyncio.run(server.device_list())
-                self.assertEqual(denied_list["devices"], [])
-                denied_exec = asyncio.run(server.ssh_execute("box1", "echo ok"))
-                self.assertIn("denied", denied_exec["error"].lower())
+                tok_bad = AccessToken(token="t2", client_id="rm-denied", scopes=["mcp:read"], resource=server.RESOURCE_URL)
+                with patch("backend.tool_permissions.get_access_token", return_value=tok_bad):
+                    denied_list = asyncio.run(server.device_list())
+                    self.assertEqual(denied_list["devices"], [])
+                    denied_exec = asyncio.run(server.ssh_execute("box1", "echo ok"))
+                    self.assertIn("denied", denied_exec["error"].lower())
 
     def test_headless_devices_gui_health_and_i18n(self) -> None:
         page = DevicesPage(

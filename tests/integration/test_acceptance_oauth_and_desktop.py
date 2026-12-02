@@ -33,6 +33,7 @@ from backend.oauth_execution import ExecutionApprovals
 from backend.oauth_store import OAuthStore
 from backend.tool_permissions import FORBIDDEN_TOOL, make_tool_middleware
 from backend.tool_registry import ALL_REGISTERED_OAUTH_TOOLS, DESKTOP_TOOLS, DESKTOP_VIEW_TOOLS
+from tests.fixtures.n07a_environment import assert_server_isolated, isolated_env, isolated_server
 from tests.unit.test_desktop_security import _FakeBackend
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -88,22 +89,20 @@ class AcceptanceOAuthAndDesktopTests(unittest.TestCase):
             return int(sock.getsockname()[1])
 
     def _start_uvicorn(self, port: int, owner_token: str, oauth_db: Path, desktop_policy: Path, audit: Path) -> subprocess.Popen:
-        env = os.environ.copy()
         url = f"http://127.0.0.1:{port}"
-        env.update(
-            {
-                "MCP_PUBLIC_URL": url + "/mcp",
-                "MCP_HOST": "127.0.0.1",
-                "MCP_PORT": str(port),
-                "MCP_SECRET_TOKEN": owner_token,
-                "MCP_ENABLE_OAUTH": "1",
-                "MCP_ALLOW_QUERY_TOKEN": "0",
-                "MCP_JSON_RESPONSE": "1",
-                "MCP_DEFAULT_ACCESS_PROFILE": "allowlist",
-                "MCP_OAUTH_STORE_PATH": str(oauth_db),
-                "MCP_DESKTOP_POLICY_PATH": str(desktop_policy),
-                "MCP_EXEC_AUDIT_PATH": str(audit),
-            }
+        env = isolated_env(
+            oauth_db.parent.parent,
+            MCP_PUBLIC_URL=url + "/mcp",
+            MCP_HOST="127.0.0.1",
+            MCP_PORT=str(port),
+            MCP_SECRET_TOKEN=owner_token,
+            MCP_ENABLE_OAUTH="1",
+            MCP_ALLOW_QUERY_TOKEN="0",
+            MCP_JSON_RESPONSE="1",
+            MCP_DEFAULT_ACCESS_PROFILE="allowlist",
+            MCP_OAUTH_STORE_PATH=str(oauth_db),
+            MCP_DESKTOP_POLICY_PATH=str(desktop_policy),
+            MCP_EXEC_AUDIT_PATH=str(audit),
         )
         proc = subprocess.Popen(
             [
@@ -339,111 +338,112 @@ class AcceptanceOAuthAndDesktopTests(unittest.TestCase):
                 proc2.wait(timeout=5)
 
     def test_task8_task9_task10_live_permissions_desktop_gating_and_server_info(self) -> None:
-        from backend import server as srv
-
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            port = self._free_port()
-            issuer = f"http://127.0.0.1:{port}"
-            resource = f"{issuer}/mcp"
-            oauth_db = root / "oauth" / "connections.sqlite3"
-            desktop_path = root / "desktop" / "policy.json"
+            srv_root = root / "srv_iso"
+            with isolated_server(srv_root) as srv:
+                assert_server_isolated(srv, srv_root)
+                port = self._free_port()
+                issuer = f"http://127.0.0.1:{port}"
+                resource = f"{issuer}/mcp"
+                oauth_db = root / "oauth" / "connections.sqlite3"
+                desktop_path = root / "desktop" / "policy.json"
 
-            store = OAuthStore(oauth_db, issuer, resource)
-            store.bind_owner(OWNER_A)
-            exec_app = ExecutionApprovals(store, default_profile="allowlist")
-            policy_store = DesktopPolicyStore(desktop_path)
-            fake_desktop = _FakeBackend()
-            desk_mgr = DesktopManager(policy_store, fake_desktop, redactor=srv.REDACTOR)
-            store.save_client(
-                OAuthClientInformationFull(
-                    client_id="live-perm-client",
-                    client_name="Live Perm Client",
-                    redirect_uris=[CALLBACK],
-                    token_endpoint_auth_method="none",
+                store = OAuthStore(oauth_db, issuer, resource)
+                store.bind_owner(OWNER_A)
+                exec_app = ExecutionApprovals(store, default_profile="allowlist")
+                policy_store = DesktopPolicyStore(desktop_path)
+                fake_desktop = _FakeBackend()
+                desk_mgr = DesktopManager(policy_store, fake_desktop, redactor=srv.REDACTOR)
+                store.save_client(
+                    OAuthClientInformationFull(
+                        client_id="live-perm-client",
+                        client_name="Live Perm Client",
+                        redirect_uris=[CALLBACK],
+                        token_endpoint_auth_method="none",
+                    )
                 )
-            )
-            store.mark_approved("live-perm-client")
-            tok = AccessToken(token="tok-live", client_id="live-perm-client", scopes=["mcp:read"], resource=resource)
+                store.mark_approved("live-perm-client")
+                tok = AccessToken(token="tok-live", client_id="live-perm-client", scopes=["mcp:read"], resource=resource)
 
-            async def _exercise() -> None:
-                from mcp.types import ListToolsResult, Tool
+                async def _exercise() -> None:
+                    from mcp.types import ListToolsResult, Tool
 
-                mw = make_tool_middleware(store, exec_app, desktop_policy_store=policy_store)
+                    mw = make_tool_middleware(store, exec_app, desktop_policy_store=policy_store)
 
-                async def _list_all(_req):  # noqa: ANN001
-                    return ListToolsResult(tools=[Tool(name=n, inputSchema={"type": "object"}) for n in sorted(ALL_REGISTERED_OAUTH_TOOLS)])
+                    async def _list_all(_req):  # noqa: ANN001
+                        return ListToolsResult(tools=[Tool(name=n, inputSchema={"type": "object"}) for n in sorted(ALL_REGISTERED_OAUTH_TOOLS)])
 
-                async def _call_ok(req):  # noqa: ANN001
-                    return {"called": req.params["name"]}
+                    async def _call_ok(req):  # noqa: ANN001
+                        return {"called": req.params["name"]}
 
-                with patch("backend.tool_permissions.get_access_token", return_value=tok), patch(
-                    "backend.server.get_access_token", return_value=tok
-                ), patch("backend.server.OAUTH_ENABLED", True), patch(
-                    "backend.server.oauth_provider", type("_P", (), {"store": store})()
-                ), patch("backend.server.oauth_execution", exec_app), patch(
-                    "backend.server.DESKTOP_POLICY_STORE", policy_store
-                ), patch("backend.server.DESKTOP_MANAGER", desk_mgr):
-                    # Task 10: server_info in allowlist + desktop disabled
-                    info = srv.server_info()
-                    self.assertIn("profile=allowlist", info)
-                    self.assertIn("computer_use=disabled", info)
-                    self.assertIn("server_mode=standard", info)
-                    self.assertNotIn(OWNER_A, info)
-                    self.assertNotIn(str(root), info)
+                    with patch("backend.tool_permissions.get_access_token", return_value=tok), patch(
+                        "backend.server.get_access_token", return_value=tok
+                    ), patch("backend.server.OAUTH_ENABLED", True), patch(
+                        "backend.server.oauth_provider", type("_P", (), {"store": store})()
+                    ), patch("backend.server.oauth_execution", exec_app), patch(
+                        "backend.server.DESKTOP_POLICY_STORE", policy_store
+                    ), patch("backend.server.DESKTOP_MANAGER", desk_mgr):
+                        # Task 10: server_info in allowlist + desktop disabled
+                        info = srv.server_info()
+                        self.assertIn("profile=allowlist", info)
+                        self.assertIn("computer_use=disabled", info)
+                        self.assertIn("server_mode=standard", info)
+                        self.assertNotIn(OWNER_A, info)
+                        self.assertNotIn(str(root), info)
 
-                    # Task 9: Desktop disabled -> 0 desktop_* tools
-                    listed = {t.name for t in (await mw(_Ctx("tools/list"), _list_all)).tools}
-                    self.assertEqual(listed & DESKTOP_TOOLS, set())
-                    self.assertNotIn("oauth_managed_server", listed)
+                        # Task 9: Desktop disabled -> 0 desktop_* tools
+                        listed = {t.name for t in (await mw(_Ctx("tools/list"), _list_all)).tools}
+                        self.assertEqual(listed & DESKTOP_TOOLS, set())
+                        self.assertNotIn("oauth_managed_server", listed)
 
-                    # Task 9: Enable view-only -> only 5 view tools + server_info computer_use=view
-                    policy_store.save(
-                        DesktopPolicy(enabled=True, allow_screen_capture=True, allow_input_control=False)
-                    )
-                    listed_view = {t.name for t in (await mw(_Ctx("tools/list"), _list_all)).tools}
-                    self.assertEqual(listed_view & DESKTOP_TOOLS, DESKTOP_VIEW_TOOLS)
-                    self.assertIn("computer_use=view", srv.server_info())
-                    with self.assertRaises(Exception) as cm_click:
-                        await mw(_Ctx("tools/call", {"name": "desktop_click", "arguments": {}}), _call_ok)
-                    self.assertEqual(getattr(cm_click.exception, "code", None), FORBIDDEN_TOOL)
+                        # Task 9: Enable view-only -> only 5 view tools + server_info computer_use=view
+                        policy_store.save(
+                            DesktopPolicy(enabled=True, allow_screen_capture=True, allow_input_control=False)
+                        )
+                        listed_view = {t.name for t in (await mw(_Ctx("tools/list"), _list_all)).tools}
+                        self.assertEqual(listed_view & DESKTOP_TOOLS, DESKTOP_VIEW_TOOLS)
+                        self.assertIn("computer_use=view", srv.server_info())
+                        with self.assertRaises(Exception) as cm_click:
+                            await mw(_Ctx("tools/call", {"name": "desktop_click", "arguments": {}}), _call_ok)
+                        self.assertEqual(getattr(cm_click.exception, "code", None), FORBIDDEN_TOOL)
 
-                    # Task 9: Enable control -> all 13 desktop tools + server_info computer_use=control
-                    policy_store.save(
-                        DesktopPolicy(enabled=True, allow_screen_capture=True, allow_input_control=True)
-                    )
-                    listed_ctrl = {t.name for t in (await mw(_Ctx("tools/list"), _list_all)).tools}
-                    self.assertEqual(listed_ctrl & DESKTOP_TOOLS, DESKTOP_TOOLS)
-                    self.assertIn("computer_use=control", srv.server_info())
+                        # Task 9: Enable control -> all 13 desktop tools + server_info computer_use=control
+                        policy_store.save(
+                            DesktopPolicy(enabled=True, allow_screen_capture=True, allow_input_control=True)
+                        )
+                        listed_ctrl = {t.name for t in (await mw(_Ctx("tools/list"), _list_all)).tools}
+                        self.assertEqual(listed_ctrl & DESKTOP_TOOLS, DESKTOP_TOOLS)
+                        self.assertIn("computer_use=control", srv.server_info())
 
-                    # Task 8: Same token, live transitions allowlist -> full -> safe -> allowlist -> safe
-                    exec_app.set_client_profile("live-perm-client", "full")
-                    listed_full = {t.name for t in (await mw(_Ctx("tools/list"), _list_all)).tools}
-                    self.assertIn("oauth_managed_server", listed_full)
-                    self.assertIn("profile=full", srv.server_info())
+                        # Task 8: Same token, live transitions allowlist -> full -> safe -> allowlist -> safe
+                        exec_app.set_client_profile("live-perm-client", "full")
+                        listed_full = {t.name for t in (await mw(_Ctx("tools/list"), _list_all)).tools}
+                        self.assertIn("oauth_managed_server", listed_full)
+                        self.assertIn("profile=full", srv.server_info())
 
-                    # Add temp grant, then downgrade to safe -> clears grants & hides all elevated + desktop tools
-                    exec_app.grant_temporary_access("live-perm-client", profile="full", ttl_seconds=60)
-                    exec_app.set_client_profile("live-perm-client", "safe")
-                    listed_safe = {t.name for t in (await mw(_Ctx("tools/list"), _list_all)).tools}
-                    self.assertEqual(listed_safe, {"server_info"})
-                    self.assertEqual(exec_app.active_temporary_grants("live-perm-client"), [])
-                    self.assertIn("profile=safe", srv.server_info())
-                    self.assertIn("computer_use=disabled", srv.server_info())
-                    with self.assertRaises(Exception) as cm_win:
-                        await mw(_Ctx("tools/call", {"name": "oauth_windows_command", "arguments": {"command": "whoami"}}), _call_ok)
-                    self.assertEqual(getattr(cm_win.exception, "code", None), FORBIDDEN_TOOL)
+                        # Add temp grant, then downgrade to safe -> clears grants & hides all elevated + desktop tools
+                        exec_app.grant_temporary_access("live-perm-client", profile="full", ttl_seconds=60)
+                        exec_app.set_client_profile("live-perm-client", "safe")
+                        listed_safe = {t.name for t in (await mw(_Ctx("tools/list"), _list_all)).tools}
+                        self.assertEqual(listed_safe, {"server_info"})
+                        self.assertEqual(exec_app.active_temporary_grants("live-perm-client"), [])
+                        self.assertIn("profile=safe", srv.server_info())
+                        self.assertIn("computer_use=disabled", srv.server_info())
+                        with self.assertRaises(Exception) as cm_win:
+                            await mw(_Ctx("tools/call", {"name": "oauth_windows_command", "arguments": {"command": "whoami"}}), _call_ok)
+                        self.assertEqual(getattr(cm_win.exception, "code", None), FORBIDDEN_TOOL)
 
-                    # Back to allowlist -> works again + emergency stop locks everything fail-closed
-                    exec_app.set_client_profile("live-perm-client", "allowlist")
-                    listed_back = {t.name for t in (await mw(_Ctx("tools/list"), _list_all)).tools}
-                    self.assertEqual(listed_back & DESKTOP_TOOLS, DESKTOP_TOOLS)
-                    policy_store.set_emergency_stop(True, "test")
-                    listed_stopped = {t.name for t in (await mw(_Ctx("tools/list"), _list_all)).tools}
-                    self.assertEqual(listed_stopped & DESKTOP_TOOLS, set())
-                    self.assertIn("computer_use=disabled", srv.server_info())
+                        # Back to allowlist -> works again + emergency stop locks everything fail-closed
+                        exec_app.set_client_profile("live-perm-client", "allowlist")
+                        listed_back = {t.name for t in (await mw(_Ctx("tools/list"), _list_all)).tools}
+                        self.assertEqual(listed_back & DESKTOP_TOOLS, DESKTOP_TOOLS)
+                        policy_store.set_emergency_stop(True, "test")
+                        listed_stopped = {t.name for t in (await mw(_Ctx("tools/list"), _list_all)).tools}
+                        self.assertEqual(listed_stopped & DESKTOP_TOOLS, set())
+                        self.assertIn("computer_use=disabled", srv.server_info())
 
-            asyncio.run(_exercise())
+                asyncio.run(_exercise())
 
             # Verify ServiceManager._restart_if_running restarts server only & preserves active quick tunnel URL
             settings = Settings()

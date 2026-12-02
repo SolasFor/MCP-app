@@ -45,6 +45,22 @@ ALL_TASK_ERROR_CODES: frozenset[str] = frozenset({
     TASK_INTERNAL_ERROR,
 })
 
+_DEFAULT_CATEGORY_BY_CODE: dict[str, str] = {
+    TASK_NOT_FOUND: "not_found",
+    TASK_ACCESS_DENIED: "permission",
+    TASK_INVALID_ARGUMENT: "validation",
+    TASK_INVALID_TIMEOUT: "validation",
+    TASK_COMMAND_NOT_ALLOWED: "permission",
+    TASK_INVALID_STATE: "state",
+    TASK_QUEUE_FULL: "queue",
+    TASK_EXECUTABLE_NOT_FOUND: "execution",
+    TASK_PROCESS_START_FAILED: "execution",
+    TASK_TIMEOUT: "timeout",
+    TASK_CANCELLED: "cancelled",
+    TASK_STORAGE_ERROR: "storage",
+    TASK_INTERNAL_ERROR: "internal",
+}
+
 _ABS_PATH_RE = re.compile(r"(?:[A-Za-z]:\\[^\s\"',;]+|/(?:home|Users|var|etc|tmp|opt|usr|srv)/[^\s\"',;]+)")
 
 
@@ -90,10 +106,13 @@ class TaskToolError(Exception):
     details: dict[str, Any] = field(default_factory=dict)
     suggestion: str = ""
     internal_reason: str = ""
+    category: str = ""
 
     def __post_init__(self) -> None:
         if self.code not in ALL_TASK_ERROR_CODES:
             self.code = TASK_INTERNAL_ERROR
+        if not self.category:
+            self.category = _DEFAULT_CATEGORY_BY_CODE.get(self.code, "internal")
         super().__init__(self.message)
 
 
@@ -102,14 +121,19 @@ def build_task_error_payload(
     *,
     redactor: SecretRedactor | None = None,
 ) -> dict[str, Any]:
+    safe_details = sanitize_details(err.details, redactor=redactor)
+    error_obj: dict[str, Any] = {
+        "code": err.code,
+        "category": err.category or _DEFAULT_CATEGORY_BY_CODE.get(err.code, "internal"),
+        "message": sanitize_public_text(err.message, redactor=redactor),
+        "details": safe_details,
+        "suggestion": sanitize_public_text(err.suggestion, redactor=redactor),
+    }
+    if safe_details.get("task_id"):
+        error_obj["task_id"] = safe_details["task_id"]
     return {
         "success": False,
-        "error": {
-            "code": err.code,
-            "message": sanitize_public_text(err.message, redactor=redactor),
-            "details": sanitize_details(err.details, redactor=redactor),
-            "suggestion": sanitize_public_text(err.suggestion, redactor=redactor),
-        },
+        "error": error_obj,
     }
 
 
@@ -190,9 +214,19 @@ def classify_task_exception(
         )
 
     if isinstance(exc, RuntimeError):
+        if "concurrency queue timeout" in low or "too many concurrent" in low:
+            return TaskToolError(
+                code=TASK_QUEUE_FULL,
+                category="timeout_queue",
+                message="Превышено время ожидания слота выполнения фоновой задачи.",
+                details={"task_id": task_id} if task_id else {},
+                suggestion="Дождитесь завершения текущих задач или уменьшите число одновременных запусков.",
+                internal_reason=msg,
+            )
         if "quota exceeded" in low or "too many" in low or "queue" in low:
             return TaskToolError(
                 code=TASK_QUEUE_FULL,
+                category="queue",
                 message="Очередь фоновых задач для клиента заполнена.",
                 details={},
                 suggestion="Дождитесь завершения активных задач или остановите ненужные через task_cancel.",
@@ -201,11 +235,27 @@ def classify_task_exception(
         if "only terminal" in low or "restart" in low or "state" in low or "cancel" in low:
             return TaskToolError(
                 code=TASK_INVALID_STATE,
+                category="state",
                 message="Операция недопустима для текущего состояния задачи.",
                 details={"task_id": task_id} if task_id else {},
                 suggestion="Проверьте статус задачи через task_status.",
                 internal_reason=msg,
             )
+
+    from backend.tasks.store import IdempotencyConflictError
+
+    if isinstance(exc, IdempotencyConflictError):
+        return TaskToolError(
+            code=TASK_INVALID_ARGUMENT,
+            category="idempotency_conflict",
+            message="Ключ idempotency_key уже использован с другими параметрами задачи.",
+            details={
+                "idempotency_key": exc.idempotency_key,
+                "existing_task_id": exc.existing_task_id,
+            },
+            suggestion="Используйте новый idempotency_key или повторите запрос с исходными параметрами задачи.",
+            internal_reason=msg,
+        )
 
     if isinstance(exc, FileNotFoundError):
         return TaskToolError(

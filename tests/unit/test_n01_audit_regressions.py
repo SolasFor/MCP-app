@@ -33,6 +33,7 @@ from backend.remote.models import DeviceProfile
 from backend.remote.ssh_client import SSHConnectionManager
 from backend.remote.store import DeviceStore
 from backend.tool_registry import EXEC_SSH, EXEC_WINDOWS
+from tests.fixtures.n07a_environment import isolated_server
 from backend.workspaces.history import WorkspaceHistory
 
 
@@ -111,35 +112,8 @@ class I18nGatewayRegressionTests(unittest.TestCase):
 
 class SchedulerAndSftpSecurityTests(unittest.TestCase):
     def test_scheduler_permission_check_enforces_allowlist_and_gateway(self) -> None:
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            env = {
-                "MCP_SECRET_TOKEN": "sched-test-secret-0123456789abcdef",
-                "MCP_PUBLIC_URL": "https://sched-test.example.com/mcp",
-                "MCP_ENABLE_OAUTH": "1",
-                "MCP_OAUTH_STORE_PATH": str(root / "oauth.sqlite3"),
-                "MCP_GATEWAY_CONFIG_PATH": str(root / "gateway.json"),
-                "MCP_MANAGED_SERVERS_PATH": str(root / "servers.json"),
-                "MCP_WORKSPACES_CONFIG_PATH": str(root / "workspaces.json"),
-                "MCP_WORKSPACES_HISTORY_DIR": str(root / "ws_history"),
-                "MCP_DESKTOP_POLICY_PATH": str(root / "desktop_policy.json"),
-                "MCP_EXTENSIONS_DIR": str(root / "extensions"),
-                "MCP_DEVICES_CONFIG_PATH": str(root / "devices.json"),
-                "MCP_AUTOMATION_DIR": str(root / "automation"),
-                "MCP_SECRETS_DIR": str(root / "secrets"),
-                "MCP_TASKS_DB_PATH": str(root / "tasks.sqlite3"),
-                "MCP_TASKS_ARTIFACTS_DIR": str(root / "artifacts"),
-                "MCP_SPOOL_DIR": str(root / "spool"),
-                "MCP_LOGS_DIR": str(root / "logs"),
-            }
-            old_cwd = os.getcwd()
-            with patch.dict(os.environ, env, clear=False):
-                os.chdir(root)
-                try:
-                    import backend.server as srv
-                finally:
-                    os.chdir(old_cwd)
-
             store = OAuthStore(root / "oauth.sqlite3", "https://sched.example", "https://sched.example/mcp")
             store.save_client(
                 OAuthClientInformationFull(
@@ -165,6 +139,11 @@ class SchedulerAndSftpSecurityTests(unittest.TestCase):
             gateway_stub.list_authorized_tools.return_value = [gw_tool]
 
             with (
+                isolated_server(
+                    root / "srv_iso",
+                    MCP_SECRET_TOKEN="sched-test-secret-0123456789abcdef",
+                    MCP_PUBLIC_URL="https://sched-test.example.com/mcp",
+                ) as srv,
                 patch.object(srv, "oauth_provider", provider_stub),
                 patch.object(srv, "oauth_execution", approvals),
                 patch.object(srv, "GATEWAY_ROUTER", gateway_stub),

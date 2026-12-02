@@ -76,7 +76,7 @@ from app.core.process import ManagedProcess, ProcState
 from app.core.reconnect import BackoffPolicy, RecoveryBudget
 from app.core.redaction import SecretRedactor
 from app.core.secret_store import SecretStore
-from app.core.tunnel_log import classify_tunnel_error, classify_tunnel_event
+from app.core.tunnel_log import TunnelLogDisplayFilter, classify_tunnel_error, classify_tunnel_event
 from app.core.tunnels import (
     ALL_PROVIDERS,
     CloudflareNamedProvider,
@@ -102,6 +102,11 @@ APP = "app"  # источник служебных сообщений в лог�
 
 SERVER_READY_TIMEOUT_MS = 20_000
 QUICK_URL_TIMEOUT_MS = 60_000  # столько ждём, пока trycloudflare.com выдаст адрес
+TUNNEL_STARTUP_GRACE_MS = 30_000
+HEALTH_DEGRADE_THRESHOLD = 2
+HEALTH_RESTART_THRESHOLD = 3
+PUBLIC_FRESH_S = 30.0
+AUTH_FRESH_S = 150.0
 MAX_RESTARTS = 5
 STABLE_UPTIME_S = 60  # проработал здоровым дольше — счётчик перезапусков сбрасывается
 VALID_PROTOCOLS = {"http2", "quic", "auto"}
@@ -176,6 +181,7 @@ class ServiceManager(QObject):
         self._quic_hint_shown = False
         self._cancel_hint_shown = False
         self._origin_hint_shown = False
+        self._tunnel_log_filter = TunnelLogDisplayFilter(window_seconds=60.0)
 
         # Мосты к Cloudflare через прокси. Лог из фоновых потоков мостов: emit сигнала
         # потокобезопасен, Qt доставит строку в поток GUI очередью.
@@ -189,6 +195,9 @@ class ServiceManager(QObject):
         self._quick_wait = QTimer(self)
         self._quick_wait.setSingleShot(True)
         self._quick_wait.timeout.connect(self._on_quick_url_timeout)
+
+        self._tunnel_grace = QTimer(self)
+        self._tunnel_grace.setSingleShot(True)
 
         self._retry_timer = QTimer(self)
         self._retry_timer.setSingleShot(True)
@@ -208,6 +217,9 @@ class ServiceManager(QObject):
         self._budget = RecoveryBudget(self._backoff)
         self._observations: dict[str, HealthObservation] = {}
         self._bad_health = {SERVER: 0, TUNNEL: 0}
+        self._public_bad_count = 0
+        self._auth_bad_count = 0
+        self._recovery_grace_generation = 0
         self._failure_count = 0
         self._last_failure = ""
         self._blocked_reason = ""
@@ -278,6 +290,71 @@ class ServiceManager(QObject):
     @property
     def overall(self) -> Overall:
         return self._overall
+
+    @property
+    def recovery_phase(self) -> str:
+        return self._recovery_phase
+
+    @property
+    def component_states(self) -> dict[str, str]:
+        """Separate truthful states for backend, tunnel provider, and public MCP transport."""
+        now = time.monotonic()
+        if not self._want_running and not self.server.is_alive() and not self.tunnel.is_alive():
+            return {"backend": "stopped", "tunnel": "stopped", "mcp_transport": "stopped"}
+
+        local_obs = self._observations.get("local")
+        if self.server.state == ProcState.FAILED:
+            backend_state = "error"
+        elif self.server.state == ProcState.STOPPING:
+            backend_state = "stopping"
+        elif self.server.state == ProcState.RUNNING and (local_obs is None or local_obs.ok):
+            backend_state = "running"
+        elif self.server.is_alive():
+            backend_state = "degraded" if self._bad_health.get(SERVER, 0) >= HEALTH_DEGRADE_THRESHOLD else "starting"
+        else:
+            backend_state = "stopped"
+
+        if self.active_provider == PROVIDER_LOCAL:
+            tunnel_state = "local"
+        elif self.active_provider == PROVIDER_NONE:
+            tunnel_state = "stopped"
+        elif self.active_provider == PROVIDER_TAILSCALE:
+            tunnel_state = (
+                "connected"
+                if (self._tailscale_active and self._bad_health.get(TUNNEL, 0) == 0)
+                else ("degraded" if self._tailscale_active else ("starting" if self._want_running else "stopped"))
+            )
+        elif self.tunnel.state == ProcState.FAILED:
+            tunnel_state = "error"
+        elif self.tunnel.state == ProcState.STOPPING:
+            tunnel_state = "stopping"
+        elif self.tunnel.state == ProcState.RUNNING:
+            tunnel_state = "connected"
+        elif self.tunnel.is_alive():
+            tunnel_state = "degraded" if self._bad_health.get(TUNNEL, 0) >= HEALTH_DEGRADE_THRESHOLD else "starting"
+        else:
+            tunnel_state = "stopped"
+
+        if self._blocked_reason:
+            mcp_state = "blocked"
+        elif self._budget.exhausted:
+            mcp_state = "exhausted"
+        elif not self._want_running:
+            mcp_state = "stopping" if (self.server.is_alive() or self.tunnel.is_alive()) else "stopped"
+        elif self._retry_timer.isActive() or self._retry_starting or self._recovery_component_pending:
+            mcp_state = "recovering"
+        elif self.active_provider == PROVIDER_LOCAL:
+            mcp_state = "connected" if (backend_state == "running" and self._fresh_ok("local", now)) else "checking"
+        elif backend_state != "running" or tunnel_state != "connected":
+            mcp_state = "starting"
+        elif self._fresh_ok("public", now) and self._fresh_ok("auth", now):
+            mcp_state = "connected"
+        elif self._observations.get("public"):
+            mcp_state = "degraded"
+        else:
+            mcp_state = "checking"
+
+        return {"backend": backend_state, "tunnel": tunnel_state, "mcp_transport": mcp_state}
 
     @property
     def is_active(self) -> bool:
@@ -724,13 +801,17 @@ class ServiceManager(QObject):
         self._last_failure = ""
         self._observations.clear()
         self._bad_health = {SERVER: 0, TUNNEL: 0}
+        self._public_bad_count = 0
+        self._auth_bad_count = 0
         self._connected_since = None
         self._retry_starting = False
+        self._tunnel_grace.stop()
         self._provider_cancel = threading.Event()
         self._quic_hint_shown = False
         self._cancel_hint_shown = False
         self._origin_hint_shown = False
         self._proxy_hint_shown = False
+        self._tunnel_log_filter.reset()
         self._set_quick_url("")
         self._runtime_provider_url = ""
         self._tailscale_active = False
@@ -1144,8 +1225,11 @@ class ServiceManager(QObject):
             self._log(f"⚠ Через прокси туннель работает только по HTTP/2 — tunnel_protocol={configured} "
                       "из settings.json сейчас не применяется.")
         self._provision_failed = False
+        if self.active_provider == PROVIDER_CF_NAMED and self.public_url:
+            self.health.set_public_endpoint(self.public_url, path_only=False)
         self.tunnel.start(exe, self.tunnel_args(), env=self._tunnel_env())
         self.health.check_tunnel = True
+        self._tunnel_grace.start(TUNNEL_STARTUP_GRACE_MS)
         if self.is_quick and not self._quick_url:
             self._quick_wait.start(QUICK_URL_TIMEOUT_MS)
 
@@ -1319,6 +1403,17 @@ class ServiceManager(QObject):
         if not self._want_running or self._budget.exhausted or self._blocked_reason:
             return
         proc = self._procs[name]
+        if (
+            not (self.active_provider == PROVIDER_TAILSCALE and name == TUNNEL)
+            and proc.is_alive()
+            and proc.state == ProcState.RUNNING
+            and self._bad_health.get(name, 0) == 0
+        ):
+            # Component recovered on its own before the backoff timer fired; do not kill it.
+            self._retry_starting = False
+            self.health.probe_public_now()
+            self._recompute()
+            return
         self._retry_starting = True
         self._record_connection("retry", "warn", name)
         if self.active_provider == PROVIDER_TAILSCALE and name == TUNNEL:
@@ -1400,11 +1495,23 @@ class ServiceManager(QObject):
         if name == SERVER and self._health_log_marker in line:
             return  # свои же проверки раз в 2 с не засоряют лог
         safe_line = self.redact_text(line)
-        self.log_line.emit(name, safe_line)
         if name == TUNNEL:
-            self._logging.log("tunnel", infer_level(safe_line), safe_line, event_code="tunnel_stdout")
-        elif name == SERVER and " | backend " not in safe_line:
-            self._logging.log("backend", infer_level(safe_line), safe_line, event_code="backend_stdout")
+            if self.active_provider != PROVIDER_NGROK:
+                tunnel_ok = self.tunnel.state == ProcState.RUNNING and self._bad_health.get(TUNNEL, 0) == 0
+                decision = self._tunnel_log_filter.process(safe_line, tunnel_healthy=tunnel_ok)
+                # Always keep the redacted raw line in persistent tunnel.log; filter noisy repeats from GUI only.
+                self._logging.log("tunnel", decision.persist_level, safe_line, event_code="tunnel_stdout")
+                if not decision.suppress_raw:
+                    self.log_line.emit(name, safe_line)
+                elif decision.display_line:
+                    self.log_line.emit(name, decision.display_line)
+            else:
+                self.log_line.emit(name, safe_line)
+                self._logging.log("tunnel", infer_level(safe_line), safe_line, event_code="tunnel_stdout")
+        else:
+            self.log_line.emit(name, safe_line)
+            if name == SERVER and " | backend " not in safe_line:
+                self._logging.log("backend", infer_level(safe_line), safe_line, event_code="backend_stdout")
         if name != TUNNEL:
             return
         if self.active_provider == PROVIDER_NGROK:
@@ -1479,10 +1586,22 @@ class ServiceManager(QObject):
     def _on_server_health(self, ok: bool) -> None:
         if not self._want_running or self._blocked_reason:
             return
-        self.server.mark_health(ok)
         if ok and self.server.is_alive():
+            self.server.mark_health(True)
             self._server_wait.stop()
             self._bad_health[SERVER] = 0
+            if self._retry_timer.isActive() and self._retry_component == SERVER:
+                self._retry_timer.stop()
+                self._retry_component = ""
+                self._budget.deadline = None
+                self._retry_starting = False
+            elif (
+                self._retry_starting
+                and not self._recovery_component_pending
+                and not self._retry_timer.isActive()
+                and (self.active_provider == PROVIDER_LOCAL or self.tunnel.state == ProcState.RUNNING or self._tailscale_active)
+            ):
+                self._retry_starting = False
             if self.active_provider != PROVIDER_LOCAL and not self._retry_timer.isActive() and not self._budget.exhausted:
                 if self.active_provider == PROVIDER_TAILSCALE:
                     if not self._tailscale_active:
@@ -1491,31 +1610,79 @@ class ServiceManager(QObject):
                     self._start_tunnel()
         elif self.server.is_alive() and not self._server_wait.isActive():
             self._bad_health[SERVER] += 1
-            if self._bad_health[SERVER] >= 3:
+            if self._bad_health[SERVER] >= HEALTH_DEGRADE_THRESHOLD:
+                self.server.mark_health(False)
+            if self._bad_health[SERVER] >= HEALTH_RESTART_THRESHOLD:
                 self._schedule_restart(SERVER, 0)
+        elif not self.server.is_alive():
+            self.server.mark_health(False)
         self._recompute()
 
     def _on_tunnel_health(self, ok: bool) -> None:
         if not self._want_running or self._blocked_reason:
             return
-        self.tunnel.mark_health(ok)
         if ok:
             self._bad_health[TUNNEL] = 0
-        elif self.tunnel.is_alive() and not self._quick_wait.isActive():
+            self._tunnel_grace.stop()
+            self.tunnel.mark_health(True)
+            if self._retry_timer.isActive() and self._retry_component == TUNNEL:
+                self._retry_timer.stop()
+                self._retry_component = ""
+                self._budget.deadline = None
+                self._retry_starting = False
+            elif (
+                self._retry_starting
+                and not self._recovery_component_pending
+                and not self._retry_timer.isActive()
+                and self.server.state == ProcState.RUNNING
+            ):
+                self._retry_starting = False
+            if self.active_provider == PROVIDER_CF_NAMED and self.public_url:
+                self.health.set_public_endpoint(self.public_url, path_only=False)
+                if not self._fresh_ok("public", time.monotonic()):
+                    self.health.probe_public_now()
+        elif self.tunnel.is_alive() and not self._quick_wait.isActive() and not self._tunnel_grace.isActive():
             self._bad_health[TUNNEL] += 1
-            if self._bad_health[TUNNEL] >= 3 and self._network_online is not False:
+            if self._bad_health[TUNNEL] >= HEALTH_DEGRADE_THRESHOLD:
+                self.tunnel.mark_health(False)
+            if self._bad_health[TUNNEL] >= HEALTH_RESTART_THRESHOLD and self._network_online is not False:
                 self._schedule_restart(TUNNEL, 0)
+        elif not self.tunnel.is_alive():
+            self.tunnel.mark_health(False)
         self._recompute()
 
     def _on_health_observation(self, observation: HealthObservation) -> None:
         if not self._want_running:
             return
+        if observation.target in ("public", "auth"):
+            if not observation.ok:
+                self._last_failure = observation.outcome
+                # Endpoint failure alone is not proof the owned daemon needs a restart.
+                if observation.outcome in ("tls_error", "redirect_refused", "auth_error"):
+                    self._observations[observation.target] = observation
+                    self._block_recovery(observation.outcome)
+                    return
+                now = observation.checked_at or time.monotonic()
+                prev = self._observations.get(observation.target)
+                fresh_window = AUTH_FRESH_S if observation.target == "auth" else PUBLIC_FRESH_S
+                if observation.target == "public":
+                    self._public_bad_count += 1
+                    bad_count = self._public_bad_count
+                else:
+                    self._auth_bad_count += 1
+                    bad_count = self._auth_bad_count
+                # Require consecutive transient failures before degrading a confirmed healthy endpoint.
+                if prev is not None and prev.ok and (now - prev.checked_at) <= fresh_window and bad_count < 2:
+                    self._recompute()
+                    return
+            else:
+                if observation.target == "public":
+                    self._public_bad_count = 0
+                else:
+                    self._auth_bad_count = 0
+                if self._last_failure in ("dns_error", "timeout", "connect_error", "http_error", "response_too_large"):
+                    self._last_failure = ""
         self._observations[observation.target] = observation
-        if observation.target in ("public", "auth") and not observation.ok:
-            self._last_failure = observation.outcome
-            # Endpoint failure alone is not proof the owned daemon needs a restart.
-            if observation.outcome in ("tls_error", "redirect_refused", "auth_error"):
-                self._block_recovery(observation.outcome)
         self._recompute()
 
     def _on_server_ready_timeout(self) -> None:
@@ -1526,6 +1693,10 @@ class ServiceManager(QObject):
         if name == TUNNEL:
             self.connections.ownership.clear_process(self.active_provider)
             self._quick_wait.stop()
+            self._tunnel_grace.stop()
+            self._bad_health[TUNNEL] = 0
+            self._public_bad_count = 0
+            self._auth_bad_count = 0
             self._observations.pop("provider", None)
             self._observations.pop("public", None)
             self._observations.pop("auth", None)
@@ -1659,9 +1830,13 @@ class ServiceManager(QObject):
         self._budget.deadline = None
         self._connected_since = None
         self._observations.clear()
+        self._bad_health = {SERVER: 0, TUNNEL: 0}
+        self._public_bad_count = 0
+        self._auth_bad_count = 0
         self._diagnosing = False
         self._server_wait.stop()
         self._quick_wait.stop()
+        self._tunnel_grace.stop()
         self._external_poll.stop()
         self._retry_timer.stop()
         self.health.stop()
@@ -1674,6 +1849,7 @@ class ServiceManager(QObject):
             return
         self._record_connection("resume_hint", "warn")
         self.health.probe_now()
+        self._recovery_grace_generation = self._run_id
         if not self._recovery_timer.isActive():
             self._recovery_timer.start()
 
@@ -1686,11 +1862,12 @@ class ServiceManager(QObject):
             return
         self._record_connection("network_changed", "warn", summary)
         self.health.probe_now()
+        self._recovery_grace_generation = self._run_id
         if not self._recovery_timer.isActive():
             self._recovery_timer.start()
 
     def _on_recovery_grace_timeout(self) -> None:
-        if not self._want_running:
+        if not self._want_running or self._recovery_grace_generation != self._run_id:
             return
         # A network/clock hint is not proof that a process needs restarting.
         self.health.probe_now()
@@ -1883,13 +2060,14 @@ class ServiceManager(QObject):
 
     def _fresh_ok(self, target: str, now: float) -> bool:
         observation = self._observations.get(target)
-        return bool(observation and observation.ok and now - observation.checked_at <= 30.0)
+        window = AUTH_FRESH_S if target == "auth" else PUBLIC_FRESH_S
+        return bool(observation and observation.ok and now - observation.checked_at <= window)
 
     @property
     def recovery_snapshot(self) -> dict[str, Any]:
         now = time.monotonic()
         observation = self._observations.get("public" if self.active_provider != PROVIDER_LOCAL else "local")
-        fresh = observation is not None and now - observation.checked_at <= 30.0
+        fresh = observation is not None and now - observation.checked_at <= PUBLIC_FRESH_S
         return {
             "state": self._recovery_phase, "provider": self.active_provider,
             "enabled": self.settings.auto_restart, "wanted": self._want_running,
@@ -1901,8 +2079,15 @@ class ServiceManager(QObject):
             "latency_ms": observation.latency_ms if fresh and observation.ok else None,
             "stale": observation is not None and not fresh,
             "failures": self._failure_count if self._failure_count else None,
-            "observations": {target: obs.outcome if now - obs.checked_at <= 30 else "stale"
-                             for target, obs in self._observations.items()},
+            "components": self.component_states,
+            "observations": {
+                target: (
+                    obs.outcome
+                    if now - obs.checked_at <= (AUTH_FRESH_S if target == "auth" else PUBLIC_FRESH_S)
+                    else "stale"
+                )
+                for target, obs in self._observations.items()
+            },
             "history": self._history.rows(), "history_error": self._history.error,
         }
 
@@ -1956,8 +2141,15 @@ class ServiceManager(QObject):
             phase = "degraded" if self._observations.get("public") else "unknown"
         else:
             phase = "starting"
-        overall = {"stopped": Overall.STOPPED, "stopping": Overall.STOPPING, "healthy": Overall.RUNNING,
-                   "starting": Overall.STARTING, "exhausted": Overall.ERROR, "blocked": Overall.ERROR}.get(phase, Overall.DEGRADED)
+        overall = {
+            "stopped": Overall.STOPPED,
+            "stopping": Overall.STOPPING,
+            "healthy": Overall.RUNNING,
+            "starting": Overall.STARTING,
+            "unknown": Overall.STARTING,
+            "exhausted": Overall.ERROR,
+            "blocked": Overall.ERROR,
+        }.get(phase, Overall.DEGRADED)
         if overall != self._overall:
             self._overall = overall
             self.overall_state_changed.emit(overall)

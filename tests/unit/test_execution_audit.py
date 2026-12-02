@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from backend.execution_audit import ExecutionAudit, classify_command_output
+from tests.fixtures.n07a_environment import isolated_server
 
 
 class ExecutionAuditTests(unittest.TestCase):
@@ -62,9 +63,13 @@ class ExecutionAuditTests(unittest.TestCase):
 
 
 class HybridAuthMiddlewareTests(unittest.TestCase):
-    @staticmethod
-    async def send_response(status: int, authorization: str = "Bearer valid-oauth-access"):
-        from backend.server import HybridAuthMiddleware, MCP_PATH
+    def setUp(self) -> None:
+        self._root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.server = self.enterContext(isolated_server(self._root / "srv_iso"))
+
+    async def send_response(self, status: int, authorization: str = "Bearer valid-oauth-access"):
+        HybridAuthMiddleware = self.server.HybridAuthMiddleware
+        MCP_PATH = self.server.MCP_PATH
         sent = []
         async def application(scope, receive, send):
             await send({"type": "http.response.start", "status": status, "headers": []})
@@ -82,15 +87,13 @@ class HybridAuthMiddlewareTests(unittest.TestCase):
         return sent
 
     def test_oauth_bearer_does_not_generate_false_warning_after_http_200(self):
-        from backend import server
-        with patch.object(server.logger, "warning") as warnings:
+        with patch.object(self.server.logger, "warning") as warnings:
             result = asyncio.run(self.send_response(200))
         warnings.assert_not_called()
         self.assertEqual(result[0]["status"], 200)
 
     def test_oauth_bearer_actual_401_generates_warning_without_token(self):
-        from backend import server
-        with patch.object(server.logger, "warning") as warnings:
+        with patch.object(self.server.logger, "warning") as warnings:
             result = asyncio.run(self.send_response(401, "Bearer SECRET_NOT_VALID"))
         self.assertEqual(result[0]["status"], 401)
         self.assertEqual(warnings.call_count, 1)

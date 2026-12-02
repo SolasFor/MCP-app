@@ -258,6 +258,10 @@ class LogView(QPlainTextEdit):
     def _infer_level(line: str, explicit: str | None = None) -> str:
         if explicit and explicit.upper() in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
             return explicit.upper()
+        if line.startswith("ℹ "):
+            return "INFO"
+        if line.startswith("⚠ ") and "✖" not in line:
+            return "WARNING"
         if "[CRITICAL]" in line or "CRITICAL" in line:
             return "CRITICAL"
         if _ERR_RE.search(line):

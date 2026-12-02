@@ -18,7 +18,6 @@ import unittest
 import urllib.request
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -33,6 +32,7 @@ from app.ui.pages.logs_page import LogsPage
 from app.ui.pages.settings_page import SettingsPage
 from app.ui.pages.tasks_page import TasksPage
 from backend.automation import BackupManager, ScheduleSpec, StagedUpdater, UpdateCandidate
+from tests.fixtures.n07a_environment import assert_server_isolated, isolated_env, isolated_server
 from backend.automation.monitoring import MetricsRegistry
 
 
@@ -50,128 +50,89 @@ class AutomationMonitoringIntegrationTests(unittest.TestCase):
     def test_server_legacy_automation_api_retired_and_backup_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
-            env = {
-                "MCP_SECRET_TOKEN": "int-owner-secret-token-1234",
-                "MCP_ADMIN_TOKEN": "int-admin-write-token-5678",
-                "MCP_PUBLIC_URL": "https://stage11.example.com/mcp",
-                "MCP_ENABLE_OAUTH": "1",
-                "MCP_OAUTH_STORE_PATH": str(tpath / "oauth" / "state.sqlite3"),
-                "MCP_GATEWAY_CONFIG_PATH": str(tpath / "gateway" / "servers.json"),
-                "MCP_MANAGED_SERVERS_PATH": str(tpath / "servers" / "managed_servers.json"),
-                "MCP_WORKSPACES_CONFIG_PATH": str(tpath / "workspaces" / "workspaces.json"),
-                "MCP_WORKSPACES_HISTORY_DIR": str(tpath / "workspaces" / "history"),
-                "MCP_DESKTOP_POLICY_PATH": str(tpath / "desktop" / "policy.json"),
-                "MCP_EXTENSIONS_DIR": str(tpath / "extensions"),
-                "MCP_DEVICES_CONFIG_PATH": str(tpath / "remote" / "devices.json"),
-                "MCP_AUTOMATION_DIR": str(tpath / "automation"),
-                "MCP_SECRETS_DIR": str(tpath / "secrets"),
-                "MCP_TASKS_DB_PATH": str(tpath / "tasks" / "tasks.sqlite3"),
-                "MCP_TASKS_ARTIFACTS_DIR": str(tpath / "tasks" / "artifacts"),
-                "MCP_SPOOL_DIR": str(tpath / "tasks" / "spool"),
-            }
-            old_cwd = os.getcwd()
-            os.chdir(tpath)
-            srv = None
-            try:
-                with patch.dict(os.environ, env, clear=False):
-                    import importlib
-                    import backend.server as srv_mod
+            with isolated_server(
+                tpath,
+                MCP_SECRET_TOKEN="int-owner-secret-token-1234",
+                MCP_ADMIN_TOKEN="int-admin-write-token-5678",
+                MCP_PUBLIC_URL="https://stage11.example.com/mcp",
+            ) as srv:
+                assert_server_isolated(srv, tpath)
 
-                    srv = importlib.reload(srv_mod)
+                # 1. Playground allowed & denied calls + metrics + zero leftover SQLite clients
+                before_clients = len(srv.oauth_provider.store.list_clients())
+                allowed_res = asyncio.run(
+                    srv.invoke_playground_tool("server_info", {}, profile="safe")
+                )
+                self.assertTrue(allowed_res["allowed"])
+                self.assertFalse(allowed_res["is_error"])
 
-                    # 1. Playground allowed & denied calls + metrics + zero leftover SQLite clients
-                    before_clients = len(srv.oauth_provider.store.list_clients())
-                    allowed_res = asyncio.run(
-                        srv.invoke_playground_tool("server_info", {}, profile="safe")
+                denied_res = asyncio.run(
+                    srv.invoke_playground_tool(
+                        "oauth_windows_command", {"command": "whoami"}, profile="safe"
                     )
-                    self.assertTrue(allowed_res["allowed"])
-                    self.assertFalse(allowed_res["is_error"])
+                )
+                self.assertFalse(denied_res["allowed"])
 
-                    denied_res = asyncio.run(
-                        srv.invoke_playground_tool(
-                            "oauth_windows_command", {"command": "whoami"}, profile="safe"
-                        )
-                    )
-                    self.assertFalse(denied_res["allowed"])
+                allowed_dev = asyncio.run(
+                    srv.invoke_playground_tool("device_list", {}, profile="allowlist")
+                )
+                self.assertTrue(allowed_dev["allowed"])
+                self.assertFalse(allowed_dev["is_error"])
+                self.assertEqual(len(srv.oauth_provider.store.list_clients()), before_clients)
 
-                    allowed_dev = asyncio.run(
-                        srv.invoke_playground_tool("device_list", {}, profile="allowlist")
-                    )
-                    self.assertTrue(allowed_dev["allowed"])
-                    self.assertFalse(allowed_dev["is_error"])
-                    self.assertEqual(len(srv.oauth_provider.store.list_clients()), before_clients)
+                snap = srv.METRICS_REGISTRY.snapshot()
+                self.assertGreaterEqual(snap["total_requests"], 3)
+                self.assertGreaterEqual(snap["error_requests"], 1)
 
-                    snap = srv.METRICS_REGISTRY.snapshot()
-                    self.assertGreaterEqual(snap["total_requests"], 3)
-                    self.assertGreaterEqual(snap["error_requests"], 1)
+                # 2. Live scheduler startup + event + revoke flow
+                srv.AUTOMATION_SCHEDULER.upsert_schedule(
+                    ScheduleSpec(
+                        schedule_id="evt-check",
+                        name="On Tunnel",
+                        trigger_type="event",
+                        event_name="tunnel.ready",
+                        tool_name="server_info",
+                    )
+                )
+                ev_runs = srv.AUTOMATION_SCHEDULER.emit_event("tunnel.ready")
+                self.assertEqual(len(ev_runs), 1)
+                self.assertEqual(ev_runs[0]["status"], "succeeded")
 
-                    # 2. Live scheduler startup + event + revoke flow
-                    srv.AUTOMATION_SCHEDULER.upsert_schedule(
-                        ScheduleSpec(
-                            schedule_id="evt-check",
-                            name="On Tunnel",
-                            trigger_type="event",
-                            event_name="tunnel.ready",
-                            tool_name="server_info",
-                        )
-                    )
-                    ev_runs = srv.AUTOMATION_SCHEDULER.emit_event("tunnel.ready")
-                    self.assertEqual(len(ev_runs), 1)
-                    self.assertEqual(ev_runs[0]["status"], "succeeded")
-
-                    # 3. Local Admin REST API scoped access & secret redaction
-                    admin_app = srv.build_local_admin_app(read_only_token="int-admin-ro-token")
-                    tc = TestClient(
-                        admin_app, base_url="http://127.0.0.1:8001", client=("127.0.0.1", 52000)
-                    )
-                    self.assertEqual(tc.get("/api/v1/monitoring").status_code, 401)
-                    self.assertEqual(
-                        tc.post(
-                            "/api/v1/schedules/evt-check/run",
-                            headers={"Authorization": "Bearer int-admin-ro-token"},
-                        ).status_code,
-                        403,
-                    )
-                    self.assertEqual(
-                        tc.get(
-                            "/api/v1/monitoring",
-                            headers={"Authorization": "Bearer int-admin-ro-token", "Cf-Ray": "abc"},
-                        ).status_code,
-                        403,
-                    )
-                    mon_resp = tc.get(
+                # 3. Local Admin REST API scoped access & secret redaction
+                admin_app = srv.build_local_admin_app(read_only_token="int-admin-ro-token")
+                tc = TestClient(
+                    admin_app, base_url="http://127.0.0.1:8001", client=("127.0.0.1", 52000)
+                )
+                self.assertEqual(tc.get("/api/v1/monitoring").status_code, 401)
+                self.assertEqual(
+                    tc.post(
+                        "/api/v1/schedules/evt-check/run",
+                        headers={"Authorization": "Bearer int-admin-ro-token"},
+                    ).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    tc.get(
                         "/api/v1/monitoring",
-                        headers={"Authorization": "Bearer int-admin-ro-token"},
-                    )
-                    self.assertEqual(mon_resp.status_code, 410)
-                    self.assertEqual(mon_resp.json()["code"], "automation_retired")
-                    diag_resp = tc.get(
-                        "/api/v1/diagnostics/export",
-                        headers={"Authorization": "Bearer int-admin-ro-token"},
-                    )
-                    self.assertEqual(diag_resp.status_code, 410)
-                    self.assertEqual(diag_resp.json()["code"], "automation_retired")
-                    # The legacy endpoints do not read providers or archives after retirement.
-                    self.assertNotIn("int-owner-secret-token-1234", diag_resp.text)
-                    self.assertNotIn("int-admin-write-token-5678", diag_resp.text)
-            finally:
-                import backend as backend_pkg
-                import logging
-
-                for h in list(logging.getLogger().handlers):
-                    if isinstance(h, logging.FileHandler):
-                        h.close()
-                        logging.getLogger().removeHandler(h)
-                if srv is not None:
-                    srv.PROCESS_RUNNER.close()
-                    srv.EXEC_AUDIT.close()
-                    srv.REMOTE_MANAGER.close()
-                    srv.EXTENSION_MANAGER.shutdown_all()
-                    srv.MANAGED_SERVERS.close()
-                sys.modules.pop("backend.server", None)
-                if hasattr(backend_pkg, "server"):
-                    delattr(backend_pkg, "server")
-                os.chdir(old_cwd)
+                        headers={"Authorization": "Bearer int-admin-ro-token", "Cf-Ray": "abc"},
+                    ).status_code,
+                    403,
+                )
+                mon_resp = tc.get(
+                    "/api/v1/monitoring",
+                    headers={"Authorization": "Bearer int-admin-ro-token"},
+                )
+                self.assertEqual(mon_resp.status_code, 410)
+                self.assertEqual(mon_resp.json()["code"], "automation_retired")
+                diag_resp = tc.get(
+                    "/api/v1/diagnostics/export",
+                    headers={"Authorization": "Bearer int-admin-ro-token"},
+                )
+                self.assertEqual(diag_resp.status_code, 410)
+                self.assertEqual(diag_resp.json()["code"], "automation_retired")
+                # The legacy endpoints do not read providers or archives after retirement.
+                self.assertNotIn("int-owner-secret-token-1234", diag_resp.text)
+                self.assertNotIn("int-admin-write-token-5678", diag_resp.text)
 
     def test_backup_restore_and_signed_updater_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -218,28 +179,14 @@ class AutomationMonitoringIntegrationTests(unittest.TestCase):
         repo_root = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
-            env = dict(os.environ)
-            env.update({
-                "MCP_HOST": "127.0.0.1",
-                "MCP_PORT": str(port),
-                "MCP_SECRET_TOKEN": "headless-smoke-token-987654",
-                "MCP_PUBLIC_URL": f"http://127.0.0.1:{port}/mcp",
-                "MCP_ENABLE_OAUTH": "1",
-                "MCP_OAUTH_STORE_PATH": str(tpath / "oauth" / "state.sqlite3"),
-                "MCP_GATEWAY_CONFIG_PATH": str(tpath / "gateway" / "servers.json"),
-                "MCP_MANAGED_SERVERS_PATH": str(tpath / "servers" / "managed_servers.json"),
-                "MCP_WORKSPACES_CONFIG_PATH": str(tpath / "workspaces" / "workspaces.json"),
-                "MCP_WORKSPACES_HISTORY_DIR": str(tpath / "workspaces" / "history"),
-                "MCP_DESKTOP_POLICY_PATH": str(tpath / "desktop" / "policy.json"),
-                "MCP_EXTENSIONS_DIR": str(tpath / "extensions"),
-                "MCP_DEVICES_CONFIG_PATH": str(tpath / "remote" / "devices.json"),
-                "MCP_AUTOMATION_DIR": str(tpath / "automation"),
-                "MCP_SECRETS_DIR": str(tpath / "secrets"),
-                "MCP_TASKS_DB_PATH": str(tpath / "tasks" / "tasks.sqlite3"),
-                "MCP_TASKS_ARTIFACTS_DIR": str(tpath / "tasks" / "artifacts"),
-                "MCP_SPOOL_DIR": str(tpath / "tasks" / "spool"),
-                "PYTHONPATH": str(repo_root),
-            })
+            env = isolated_env(
+                tpath,
+                MCP_HOST="127.0.0.1",
+                MCP_PORT=str(port),
+                MCP_SECRET_TOKEN="headless-smoke-token-987654",
+                MCP_PUBLIC_URL=f"http://127.0.0.1:{port}/mcp",
+                PYTHONPATH=str(repo_root),
+            )
             proc = subprocess.Popen(
                 [sys.executable, str(repo_root / "main.py"), "--headless"],
                 cwd=str(tpath),

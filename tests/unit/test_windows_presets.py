@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+import tempfile
 import unittest
+from pathlib import Path
 
 from backend.oauth_execution import DEFAULT_WINDOWS_ALLOWLIST, windows_whitelisted
+from tests.fixtures.n07a_environment import isolated_server
 
 
 class WindowsPresetTests(unittest.TestCase):
@@ -35,18 +38,18 @@ class WindowsPresetTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows-specific executable test")
     def test_builtin_echo_is_not_a_shell(self):
-        from backend.server import _oauth_windows_run
-        response = asyncio.run(_oauth_windows_run("echo hello & whoami", full=False))
-        self.assertEqual(response, "hello & whoami")
+        with tempfile.TemporaryDirectory() as td, isolated_server(Path(td) / "srv_iso") as srv:
+            response = asyncio.run(srv._oauth_windows_run("echo hello & whoami", full=False))
+            self.assertEqual(response, "hello & whoami")
 
     @unittest.skipUnless(os.name == "nt", "Windows-specific executable test")
     def test_whoami_runs_from_system32_without_shell(self):
-        from backend.server import _restricted_windows_argv, _oauth_windows_run
-        argv = _restricted_windows_argv("whoami")
-        self.assertEqual(len(argv), 1)
-        self.assertTrue(argv[0].lower().endswith("system32\\whoami.exe"))
-        output = asyncio.run(_oauth_windows_run("whoami", full=False))
-        self.assertIn("Exit code: 0", output)
+        with tempfile.TemporaryDirectory() as td, isolated_server(Path(td) / "srv_iso") as srv:
+            argv = srv._restricted_windows_argv("whoami")
+            self.assertEqual(len(argv), 1)
+            self.assertTrue(argv[0].lower().endswith("system32\\whoami.exe"))
+            output = asyncio.run(srv._oauth_windows_run("whoami", full=False))
+            self.assertIn("Exit code: 0", output)
 
 
 if __name__ == "__main__":

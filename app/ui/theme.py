@@ -1031,6 +1031,152 @@ QCheckBox::indicator:checked { image: url("$TOGGLE_ON"); }
 QCheckBox::indicator:disabled { image: url("$TOGGLE_OFF_DISABLED"); }
 QCheckBox::indicator:checked:disabled { image: url("$TOGGLE_ON_DISABLED"); }
 
+/* ---------- extension permissions dialog ---------- */
+QRadioButton#ExtModeRadio {
+    spacing: 8px;
+    padding: 2px 0;
+    color: $TEXT_STRONG;
+    font-size: 13px;
+    font-weight: 500;
+}
+QRadioButton#ExtModeRadio:disabled { color: $TEXT_FAINT; }
+QRadioButton#ExtModeRadio::indicator {
+    width: 16px;
+    height: 16px;
+    image: url("$EXT_RADIO_OFF");
+}
+QRadioButton#ExtModeRadio::indicator:checked { image: url("$EXT_RADIO_ON"); }
+QRadioButton#ExtModeRadio::indicator:disabled { image: url("$EXT_RADIO_OFF_DISABLED"); }
+QRadioButton#ExtModeRadio::indicator:checked:disabled { image: url("$EXT_RADIO_ON_DISABLED"); }
+QRadioButton#ExtModeRadio:focus { color: $TEXT_STRONG; outline: none; }
+
+QCheckBox#ExtCheckItem {
+    spacing: 8px;
+    padding: 3px 4px;
+    border-radius: 5px;
+    color: $TEXT_STRONG;
+    font-size: 13px;
+}
+QCheckBox#ExtCheckItem:hover { background: $CONTROL; }
+QCheckBox#ExtCheckItem:focus { background: $ACTIVE; }
+QCheckBox#ExtCheckItem:disabled { color: $TEXT_FAINT; }
+QCheckBox#ExtCheckItem::indicator {
+    width: 16px;
+    height: 16px;
+    image: url("$EXT_CHECK_OFF");
+}
+QCheckBox#ExtCheckItem::indicator:checked { image: url("$EXT_CHECK_ON"); }
+QCheckBox#ExtCheckItem::indicator:disabled { image: url("$EXT_CHECK_OFF_DISABLED"); }
+QCheckBox#ExtCheckItem::indicator:checked:disabled { image: url("$EXT_CHECK_ON_DISABLED"); }
+
+QFrame#ExtDivider {
+    background: $HAIRLINE;
+    border: none;
+    max-height: 1px;
+    min-height: 1px;
+}
+QLineEdit#ExtSearchInput {
+    background: $INPUT;
+    color: $TEXT_STRONG;
+    border: 1px solid $BORDER;
+    border-radius: 15px;
+    padding: 5px 12px;
+    min-height: 20px;
+    font-size: 12px;
+}
+QLineEdit#ExtSearchInput:hover { border-color: $BORDER_STRONG; }
+QLineEdit#ExtSearchInput:focus { border-color: $LINK; }
+
+QPushButton#ExtPillBtn {
+    background: $CONTROL;
+    color: $TEXT;
+    border: 1px solid $BORDER;
+    border-radius: 13px;
+    padding: 4px 12px;
+    min-height: 18px;
+    font-size: 12px;
+    font-weight: 500;
+}
+QPushButton#ExtPillBtn:hover {
+    background: $CONTROL_HOVER;
+    border-color: $BORDER_STRONG;
+    color: $TEXT_STRONG;
+}
+QPushButton#ExtPillBtn:pressed { background: $CONTROL_PRESSED; }
+QPushButton#ExtPillBtn:focus { border-color: $LINK; }
+QPushButton#ExtPillBtn:disabled {
+    color: $TEXT_FAINT;
+    background: $SURFACE;
+    border-color: $HAIRLINE;
+}
+
+QScrollArea#ExtListBox {
+    background: $SURFACE;
+    border: 1px solid $BORDER;
+    border-radius: 9px;
+}
+QWidget#ExtListViewport { background: transparent; }
+
+QLabel#ExtSectionTitle {
+    color: $TEXT_MUTED;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#ExtCounter {
+    color: $TEXT_MUTED;
+    font-size: 12px;
+}
+QLabel#ExtModeDesc {
+    color: $TEXT_MUTED;
+    font-size: 12px;
+}
+QLabel#ExtToolDesc {
+    color: $TEXT_MUTED;
+    font-size: 11px;
+}
+QLabel#ExtToolTag {
+    background: $CONTROL;
+    color: $TEXT_MUTED;
+    border: 1px solid $BORDER;
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-size: 11px;
+    font-weight: 500;
+}
+QLabel#ExtToolTagMutating {
+    background: $WARN_SOFT_BG;
+    color: $WARN;
+    border: 1px solid $WARN_SOFT_BORDER;
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QLabel#ExtWarnBanner {
+    background: $WARN_SOFT_BG;
+    color: $WARN;
+    border: 1px solid $WARN_SOFT_BORDER;
+    border-radius: 7px;
+    padding: 7px 10px;
+    font-size: 12px;
+}
+QLabel#ExtInfoBanner {
+    background: $CONTROL;
+    color: $TEXT_MUTED;
+    border: 1px solid $BORDER;
+    border-radius: 7px;
+    padding: 7px 10px;
+    font-size: 12px;
+}
+QLabel#ExtErrorBanner {
+    background: $ERR_SOFT_BG;
+    color: $ERR;
+    border: 1px solid $ERR_SOFT_BORDER;
+    border-radius: 7px;
+    padding: 7px 10px;
+    font-size: 12px;
+}
+
 /* ---------- log viewer ---------- */
 QPlainTextEdit#Log {
     background: $INPUT;
@@ -1130,6 +1276,60 @@ def _draw_chevron(scale: int, color: str) -> QImage:
     return image
 
 
+def _draw_ext_radio(checked: bool, scale: int, disabled: bool, active: tok.ThemeTokens) -> QImage:
+    size = 16 * scale
+    image = QImage(size, size, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    p = QPainter(image)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setOpacity(0.45 if disabled else 1.0)
+    margin = 1.5 * scale
+    rect = QRectF(margin, margin, size - 2 * margin, size - 2 * margin)
+    if checked:
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(active.text_strong))
+        p.drawEllipse(rect)
+        dot_r = 2.6 * scale
+        cx = size / 2.0
+        p.setBrush(QColor(active.surface if active.name == "light" else active.bg))
+        p.drawEllipse(QRectF(cx - dot_r, cx - dot_r, 2 * dot_r, 2 * dot_r))
+    else:
+        pen = QPen(QColor(active.border_strong), 1.4 * scale)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(rect)
+    p.end()
+    return image
+
+
+def _draw_ext_check(checked: bool, scale: int, disabled: bool, active: tok.ThemeTokens) -> QImage:
+    size = 16 * scale
+    image = QImage(size, size, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    p = QPainter(image)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setOpacity(0.45 if disabled else 1.0)
+    margin = 1.5 * scale
+    rect = QRectF(margin, margin, size - 2 * margin, size - 2 * margin)
+    if checked:
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(active.text_strong))
+        p.drawEllipse(rect)
+        pen = QPen(QColor(active.surface if active.name == "light" else active.bg), 1.7 * scale)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.drawLine(QPointF(size * 0.29, size * 0.52), QPointF(size * 0.44, size * 0.67))
+        p.drawLine(QPointF(size * 0.44, size * 0.67), QPointF(size * 0.72, size * 0.35))
+    else:
+        pen = QPen(QColor(active.border_strong), 1.4 * scale)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(rect)
+    p.end()
+    return image
+
+
 _TOGGLE_CACHE: dict[tuple[str, str], dict[str, str]] = {}
 _QSS_CACHE: dict[tuple[str, str], str] = {}
 _PALETTE_CACHE: dict[str, QPalette] = {}
@@ -1140,7 +1340,7 @@ def _toggle_images(active: tok.ThemeTokens) -> dict[str, str]:
 
     folder = user_data_dir() / "ui"
     suffix = active.name
-    cache_key = (str(folder), f"v2_{suffix}")
+    cache_key = (str(folder), f"v3_{suffix}")
     cached = _TOGGLE_CACHE.get(cache_key)
     if cached is not None and all(Path(p).exists() for p in cached.values()):
         return cached
@@ -1160,6 +1360,22 @@ def _toggle_images(active: tok.ThemeTokens) -> dict[str, str]:
         if not base_2x.exists():
             _draw_toggle(on, 2, disabled, active).save(str(base_2x))
         paths[key] = Path(base).as_posix()
+
+    for prefix, draw_fn in (("EXT_RADIO", _draw_ext_radio), ("EXT_CHECK", _draw_ext_check)):
+        for state, checked, disabled in (
+            ("OFF", False, False),
+            ("ON", True, False),
+            ("OFF_DISABLED", False, True),
+            ("ON_DISABLED", True, True),
+        ):
+            key = f"{prefix}_{state}"
+            base = folder / f"v3_{key.lower()}_{suffix}.png"
+            base_2x = base.with_name(base.stem + "@2x.png")
+            if not base.exists():
+                draw_fn(checked, 1, disabled, active).save(str(base))
+            if not base_2x.exists():
+                draw_fn(checked, 2, disabled, active).save(str(base_2x))
+            paths[key] = Path(base).as_posix()
 
     chevron = folder / f"v2_chevron_down_{suffix}.png"
     chevron_2x = chevron.with_name(chevron.stem + "@2x.png")

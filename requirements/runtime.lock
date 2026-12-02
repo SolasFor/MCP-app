@@ -1,5 +1,5 @@
 # Pinned runtime dependencies for reproducible builds and CI (Python 3.12 / 3.13).
-# Regenerated from verified runtime closure; dev/build tools live in requirements-dev.txt / requirements-build.txt.
+# Regenerated from verified runtime closure; dev/build tools live in requirements/dev.txt / requirements/build.txt.
 annotated-types==0.8.0
 anyio==4.16.0
 attrs==26.1.0

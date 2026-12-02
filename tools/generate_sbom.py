@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT))
 
 from app import APP_NAME, __version__  # noqa: E402
 
-LOCK_FILE = ROOT / "requirements.lock"
+LOCK_FILE = ROOT / "requirements/runtime.lock"
 CLOUDFLARED_MANIFEST = ROOT / "packaging" / "cloudflared.json"
 
 

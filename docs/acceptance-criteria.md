@@ -1,7 +1,7 @@
 # Критерии приёмки N00–N13
 
 Все критерии дополняют AGENTS.md, docs/maintenance-audit.md и ROADMAP.md. Для каждого этапа: baseline SHA, изменённые файлы, команды/exit codes, negative tests, реальные результаты, остаточный риск, статус TODO/IN_PROGRESS/BLOCKED/VERIFIED/MERGED/RELEASED. Непроведённое = NOT_RUN. Не изменять тесты ради зелёного статуса.
-Current status (2026-12-02): N07A–N07D MERGED (PR #45–#48); latest release **v1.2.2** published (PR #51–#53). Build `46756156153`, transport `46756156242` and release verify/publish `46764564406` passed. Signed updater acceptance `46750911701` passed all eight Installed/Portable scenarios. This does not claim pixel-perfect parity, physical power-loss testing or separate native desktop certification on Windows 10 and Windows 11; see PROGRESS.md and docs/deferred-review.md. N08–N11 remain TODO and must not start without separate owner approval; N12 is cancelled.
+Current status (2026-12-02): N07A–N07D MERGED (PR #45–#48); latest release **v1.2.2** published (PR #51–#53). Build `46756156153`, transport `46756156242` and release verify/publish `46764564406` passed. Signed updater acceptance `46750911701` passed all eight Installed/Portable scenarios. This does not claim pixel-perfect parity, physical power-loss testing or separate native desktop certification on Windows 10 and Windows 11; see ROADMAP.md and docs/deferred-review.md. N08–N11 remain TODO and must not start without separate owner approval; N12 is cancelled.
 
 | Этап | Минимальное доказательство |
 |---|---|
@@ -50,7 +50,7 @@ N06A: каждый кандидат — pinned commit/tag, LICENSE/NOTICE, ко�
 - `test_n07_provider_security`: same-origin ciphertext/DB unchanged, новый Quick issuer не получает чужие client/token/grant scopes; Tailscale одинаковый порт/подменённая цель не доказывают ownership.
 - Loopback HealthMonitor: 401 protected readiness, no credentials/cookies, redirects refused, TLS self-signed refused, response >64 KiB rejected, stop/restart stale callbacks discarded, local-only no external calls.
 - Connections read-only refresh/theme/retranslate, RU/EN parity, demo rendering Dark/Light/System, DPI 100–200%; скриншоты явно демонстрационные, не доказательство live provider.
-- Полные unit/integration/E2E, static/licenses/audit, isolated frozen version/selftest/headless health/401 и CI/RC ссылки: PROGRESS.md. Независимая приёмка, физический sleep/network и real external providers не заменяются этими тестами.
+- Полные unit/integration/E2E, static/licenses/audit, isolated frozen version/selftest/headless health/401 и CI/RC ссылки: ROADMAP.md. Независимая приёмка, физический sleep/network и real external providers не заменяются этими тестами.
 
 ## N07A-N07D acceptance criteria (completed stages; PR #45-#48 merged; exact pixel parity not claimed)
 - N07A: scheduler прекращает запуск; UI не содержит расписаний, Playground и старой панели мониторинга. Данные не удалены; legacy endpoints/tool callers проверены на совместимый понятный отказ. TaskManager, security audit, N02 BackupManager/updater и N07 recovery не регрессируют; новые функции резервного копирования запрещены.

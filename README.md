@@ -66,7 +66,7 @@
 
 ![MCP Gateway — светлая тема](docs/screenshots/n07cd-parity/04-gateway-light-desktop.png)
 
-[Все 11 вкладок в обеих темах и двух размерах окна](docs/screenshots/n07cd-parity/) · [Дизайн-система](DESIGN.md)
+[Все 11 вкладок в обеих темах и двух размерах окна](docs/screenshots/n07cd-parity/) · [Дизайн-система](docs/DESIGN.md)
 
 Снимки сделаны реальным Qt-интерфейсом на изолированных демонстрационных данных, а не на действующих пользовательских подключениях. Они не являются доказательством полного пиксельного совпадения с референсами.
 
@@ -117,7 +117,7 @@ Python 3.12+, Windows 10/11:
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.lock
+.\.venv\Scripts\python.exe -m pip install -r requirements/runtime.lock
 .\.venv\Scripts\python.exe main.py
 ```
 
@@ -129,10 +129,10 @@ python -m venv .venv
 powershell -File packaging\build.ps1 -Python python
 ```
 
-Сборка использует закреплённые версии `requirements.lock` и `requirements-build.txt`, проверенный cloudflared, PyInstaller onedir и Inno Setup 6. Создаёт EXE, Portable ZIP, установщик, лицензионные материалы, SHA-256 и SBOM. Для полного релиза требуется также отдельная проверка соответствующих исходников и условий распространения нативных зависимостей. Не используйте собственную подпись как способ обойти производственные ограничения автообновлений.
+Сборка использует закреплённые версии `requirements/runtime.lock` и `requirements/build.txt`, проверенный cloudflared, PyInstaller onedir и Inno Setup 6. Создаёт EXE, Portable ZIP, установщик, лицензионные материалы, SHA-256 и SBOM. Для полного релиза требуется также отдельная проверка соответствующих исходников и условий распространения нативных зависимостей. Не используйте собственную подпись как способ обойти производственные ограничения автообновлений.
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements/dev.txt
 $env:QT_QPA_PLATFORM = 'offscreen'
 .\.venv\Scripts\python.exe -m unittest discover -s tests/unit -p 'test_*.py'
 .\.venv\Scripts\python.exe -m unittest discover -s tests/integration -p 'test_*.py'
@@ -140,7 +140,7 @@ $env:QT_QPA_PLATFORM = 'offscreen'
 .\.venv\Scripts\python.exe -m mypy
 ```
 
-[CI](.github/workflows/) · [ROADMAP](ROADMAP.md) · [PROGRESS](PROGRESS.md) · [Архитектура и критерии приёмки](docs/acceptance-criteria.md)
+[CI](.github/workflows/) · [ROADMAP](ROADMAP.md) · [Архитектура и критерии приёмки](docs/acceptance-criteria.md)
 
 ## Лицензия
 

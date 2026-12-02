@@ -1,4 +1,4 @@
-> **Scope:** historical audit results below are evidence for their original baselines, not fresh acceptance of v1.2.2. See [current release acceptance](releases/v1.2.2-updater-acceptance.md) and [PROGRESS.md](../PROGRESS.md).
+> **Scope:** historical audit results below are evidence for their original baselines, not fresh acceptance of v1.2.2. See [current release acceptance](releases/v1.2.2-updater-acceptance.md) and [ROADMAP.md](../ROADMAP.md).
 
 # Полный аудит MCP App после v1.0.0
 
@@ -14,14 +14,14 @@
 | P1-2 | Хранилища и процессы | атомарные записи, миграции, ошибки диска/ACL, SQLite, DPAPI, задачи, spool, subprocess, shutdown, tray, логи и редактирование секретов |
 | P1-3 | Транспорты | четыре UI-провайдера, сохранение настроек, reconnect, прокси, OAuth Named/Quick, ошибки сети; внешние live smoke только с разрешением |
 | P1-4 | Дополнительные модули | Computer Use, workspaces, extensions, remote management, automation: авторизация каждого вызова, отказ, изоляция и обработка исключений |
-| P2 | UI/UX | DESIGN.md, PyQt6, темы, RU/EN, 100–200% DPI, длинные данные, клавиатура, контекстные меню, отсутствие лишних анимаций и блокировки UI |
+| P2 | UI/UX | docs/DESIGN.md, PyQt6, темы, RU/EN, 100–200% DPI, длинные данные, клавиатура, контекстные меню, отсутствие лишних анимаций и блокировки UI |
 | P0-release | Сборка и обновление | lint/types/audit, unit/integration, CI, реальная Windows-сборка, EXE startup/selftest, installer upgrade, SHA-256, SBOM, подпись если доступна, release notes |
 
 ## Инструменты и квота
 
 - Обычная модель или встроенный Orchestrator по выбору владельца; Ponytail для минимальных изменений. Superpowers — systematic-debugging, TDD или verification-before-completion по необходимости, без автоматического подключения всего набора.
 - Context7 — только для незнакомого API; Chrome DevTools — OAuth/браузер; Cloudflare — транспорт и документация, не менять инфраструктуру.
-- Impeccable — UX, Emil Design Eng — взаимодействия, Break UI — крайние данные, Remove Animations — при необходимости. DESIGN.md и Qt-компоненты важнее веб-шаблонов. Не загружать все дизайн-Skills одновременно.
+- Impeccable — UX, Emil Design Eng — взаимодействия, Break UI — крайние данные, Remove Animations — при необходимости. docs/DESIGN.md и Qt-компоненты важнее веб-шаблонов. Не загружать все дизайн-Skills одновременно.
 - SonarQube — дополнительный контроль качества и безопасности, не замена Ruff, mypy, pip-audit, unittest и ручному security review. CLI доступен отдельно от MCP. Перед использованием проверять sonar --version и sonar auth status. Не отправлять исходники/секреты внешнему сервису без согласия. Vercel и Swarm не нужны для основного прохода.
 - Swarm допускается по отдельному запросу на независимый read-only аудит нескольких областей; не совмещать с параллельной правкой одних файлов.
 - Не выполнять глобальную переустановку зависимостей. Использовать Python проекта, реальные команды CI, ограничивать лог-вывод.
@@ -53,12 +53,12 @@
 - P0: проследить все вызовы restrict_path_acl, поведение при False/PermissionError, создание временных файлов, защищённые DACL и доступ владельца. Проверить упаковку pywin32 в EXE; реальный одноимённый ПК/пользователь и повреждённый профиль требуют отдельной тестовой среды. Не менять профиль рабочего компьютера.
 - Контроль покрытия: app/platform, app/core, app/ui, backend/server.py, backend/oauth*, backend/tool_permissions.py, backend/gateway, backend/tasks, backend/servers, backend/workspaces, backend/desktop, backend/extensions, backend/remote, backend/automation, packaging, CI и документация. Отметить каждый модуль как проверенный, не требующий исправления, исправленный либо заблокированный.
 - До интеграционных тестов проверить fixtures и изоляцию APPDATA/LOCALAPPDATA, сетевых портов, дочерних процессов и внешних сервисов. Не запускать реальные пользовательские команды, туннели или Computer Use в основном профиле ради теста.
-- Если лимит заканчивается: сохранить краткий checkpoint в PROGRESS.md и продолжить с первого незакрытого критерия, не повторяя весь анализ.
+- Если лимит заканчивается: сохранить краткий checkpoint в ROADMAP.md и продолжить с первого незакрытого критерия, не повторяя весь анализ.
 - Финальный независимый review: новая независимая беседа выбранной модели или ChatGPT с зафиксированным diff. Swarm только по отдельному запросу, преимущественно read-only, максимум 2–3 независимых области плюс верификация; все изменения интегрирует один агент.
 
 ## Отчёт
 
-Для каждого этапа: findings (P0/P1/P2, файл/строка, воспроизведение), минимальный diff, проверки PASS/FAIL/NOT_RUN/BLOCKED, остаточный риск. Сначала исправить P0; не выпускать обновление при незакрытом P0. В PROGRESS.md записывать только подтверждённые результаты, сохраняя историю.
+Для каждого этапа: findings (P0/P1/P2, файл/строка, воспроизведение), минимальный diff, проверки PASS/FAIL/NOT_RUN/BLOCKED, остаточный риск. Сначала исправить P0; не выпускать обновление при незакрытом P0. В ROADMAP.md записывать только подтверждённые результаты, сохраняя историю.
 
 ## Результаты выполненного комплексного аудита (2026-11-26, `v1.0.1`)
 
@@ -70,7 +70,7 @@
 | P1-2 | PASS | Все JSON/секретные хранилища переведены на `atomic_io` и `try_init_private_dir`; закрыты утечки pipe/потоков воркера расширений при рестарте/таймауте (`extensions/runtime.py`); проверены Job Objects, `output_stream` со спулингом, SQLite `busy_timeout`, `SecretRedactor` и `LoggingManager`. |
 | P1-3 | PASS (локально) / BLOCKED (live cloud) | Проверены 4 публичных UI-провайдера, сохранность конфигурации кастомного домена при переключениях, режимы прокси (`none`/`auto`/`manual`), добавлено `30s`-кэширование `tailscale status --json` без блокировки GUI. Внешние облачные/платные туннели не изменялись (`BLOCKED` без отдельного разрешения). |
 | P1-4 | PASS | Исправлен литеральный NUL (`"\x00"`), NTFS ADS (`:`) и имена устройств Windows в `security_policy.py`; проверены fail-closed ограничения `workspaces`, `servers`, `desktop` (UIPI/UAC/locked desktop + пер-клиентские overrides), `extensions` (Ed25519/SHA-256), `remote` (`RejectPolicy`, SFTP root/symlink) и `automation` (loopback-only Admin API, `paused_revoked`, `auto_install_enabled=False`). |
-| P2 | PASS | Проверены `DESIGN.md`, `SafeComboBox`, `SafeSpinBox`, `AppContextMenu`, `ClientPermissionsDialog`, локализованы стандартные кнопки `SilentMessageBox` (`RU`/`EN`), синхронизированы `728` ключей `i18n`, проверен рендеринг при `100%–200%` DPI (`tools/capture_ui_screenshots.py`). |
+| P2 | PASS | Проверены `docs/DESIGN.md`, `SafeComboBox`, `SafeSpinBox`, `AppContextMenu`, `ClientPermissionsDialog`, локализованы стандартные кнопки `SilentMessageBox` (`RU`/`EN`), синхронизированы `728` ключей `i18n`, проверен рендеринг при `100%–200%` DPI (`tools/capture_ui_screenshots.py`). |
 | P0-release | PASS (portable + EXE) / NOT_RUN (`Setup.exe` локально) / BLOCKED (Authenticode, SonarQube) | `ruff`, `mypy` (`win32` + `linux`, 74 файла), `check_licenses.py` (`38/38`), `pip-audit` (0 CVE), `206` unit + `76` integration + `2` Playwright E2E, реальная сборка `dist/MCPApp/MCPApp.exe`, `MCPApp-1.0.1-portable.zip`, `SBOM.cdx.json`, `SHA256SUMS.txt` и живые smoke-тесты EXE. Локальный `ISCC.exe` не установлен (`Setup.exe` собирается в GitHub Actions CI); сертификат `.pfx` и авторизация SonarQube отсутствуют (`BLOCKED`). |
 
 ## Результаты baseline-аудита N01 (2026-11-27, база `v1.0.2`, ветка `feat/n01-baseline-audit`)

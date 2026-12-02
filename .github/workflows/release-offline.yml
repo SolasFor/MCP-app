@@ -62,7 +62,7 @@ jobs:
           python-version: '3.12'
       - name: Install pinned dependencies
         run: |
-          python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements-release.lock
+          python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements/release.lock
       - name: Verify exact candidate or manifest refresh approval
         env:
           TMPDIR: ${{ runner.temp }}
@@ -173,7 +173,7 @@ jobs:
           python-version: '3.12'
       - name: Install pinned dependencies
         run: |
-          python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements-release.lock
+          python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements/release.lock
       - name: Reverify exact target immediately before publication
         env:
           TMPDIR: ${{ runner.temp }}

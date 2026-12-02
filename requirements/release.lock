@@ -1,5 +1,5 @@
 # Release workflow: exact runtime pins, official PyPI non-yanked wheel SHA256 hashes.
-# Refresh with reviewed requirements.lock changes. Source distributions are prohibited.
+# Refresh with reviewed requirements/runtime.lock changes. Source distributions are prohibited.
 --only-binary=:all:
 annotated-types==0.8.0 \
     --hash=sha256:f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0

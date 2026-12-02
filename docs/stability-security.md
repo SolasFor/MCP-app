@@ -137,6 +137,6 @@ redaction и удаление URL до записи, refresh read-only.
 
 Доказательства: `test_n07_recovery`, `test_n07_provider_security`,
 `test_n07_connection_recovery` (включая реальное падение принадлежащего loopback backend,
-TLS refusal, bounded HTTP и Stop/cancel), полные gates и frozen smoke — в PROGRESS.md.
+TLS refusal, bounded HTTP и Stop/cancel), полные gates и frozen smoke — в ROADMAP.md.
 Внешние providers/физический sleep-network smoke: NOT_RUN. N02 signing/trust/crypto
 rollback и GPL/LGPL release gates остаются BLOCKED; полномочия full не являются sandbox.

@@ -1,12 +1,12 @@
 # Сторонние компоненты и лицензии (MCP App v1.2.0)
 
-Проверка совместимости лицензий выполняется автоматически скриптом [`tools/check_licenses.py`](../tools/check_licenses.py) по зафиксированному списку зависимостей [`requirements.lock`](../requirements.lock) и манифесту [`packaging/cloudflared.json`](../packaging/cloudflared.json). Полный машиночитаемый перечень компонентов с версиями, PURL и лицензиями генерируется в `SBOM.cdx.json` ([`tools/generate_sbom.py`](../tools/generate_sbom.py)).
+Проверка совместимости лицензий выполняется автоматически скриптом [`tools/check_licenses.py`](../tools/check_licenses.py) по зафиксированному списку зависимостей [`requirements/runtime.lock`](../requirements/runtime.lock) и манифесту [`packaging/cloudflared.json`](../packaging/cloudflared.json). Полный машиночитаемый перечень компонентов с версиями, PURL и лицензиями генерируется в `SBOM.cdx.json` ([`tools/generate_sbom.py`](../tools/generate_sbom.py)).
 
 ## Статус лицензии проекта и итоги N06A (`2026-11-29`)
 
 - 2026-11-30: владелец согласовал `GPL-3.0-only`. В релизной ветке добавлен неизменённый официальный текст GPLv3 в `LICENSE`.
 - Для v1.2.0 проверены корневая GPLv3, уведомления зависимостей, соответствующие исходники, нативная поставка и обновление установщика. См. [отчёт технической приёмки](releases/v1.2.0-compliance.md). Лицензии сторонних компонентов сохранены; Microsoft CRT устанавливается отдельно, автоматически неподписанные обновления не устанавливаются.
-- По результатам сравнительного аудита **N06A** ([`docs/technology-reuse.md`](technology-reuse.md)): **0 новых сторонних зависимостей** добавлено в `requirements.txt` / `requirements.lock` и **0 файлов стороннего исходного кода (`PORT`)** заимствовано для этапов `N07–N11`.
+- По результатам сравнительного аудита **N06A** ([`docs/technology-reuse.md`](technology-reuse.md)): **0 новых сторонних зависимостей** добавлено в `requirements/runtime.txt` / `requirements/runtime.lock` и **0 файлов стороннего исходного кода (`PORT`)** заимствовано для этапов `N07–N11`.
 
 ## Ключевые лицензионные обязательства (сводка)
 
@@ -25,7 +25,7 @@
 
 ## Полный перечень проверенных runtime-компонентов (`38/38`, `tools/check_licenses.py`)
 
-| # | Компонент | Версия (`requirements.lock` / manifest) | Лицензия (по метаданным) | Источник / категория |
+| # | Компонент | Версия (`requirements/runtime.lock` / manifest) | Лицензия (по метаданным) | Источник / категория |
 |---|---|---|---|---|
 | 1 | `annotated-types` | `0.8.0` | `MIT` | PyPI (`pydantic`) |
 | 2 | `anyio` | `4.16.0` | `MIT` | PyPI (`mcp` / `starlette`) |

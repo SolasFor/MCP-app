@@ -1,7 +1,7 @@
 # Зависимости приложения (то, что попадает в MCPApp.exe).
 # Для воспроизводимой сборки зафиксируйте версии из рабочего окружения:
-#     pip freeze > requirements.lock
-# build.ps1 возьмёт requirements.lock, если он есть.
+#     pip freeze > requirements/runtime.lock
+# build.ps1 возьмёт requirements/runtime.lock, если он есть.
 
 # --- GUI-оболочка ---
 PyQt6>=6.6

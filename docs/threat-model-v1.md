@@ -43,7 +43,7 @@ This document summarizes the security architecture, trust boundaries, verified m
    - **Current updater boundary (v1.2.2):** production update trust is pinned to the owner's Ed25519 public root and signed schema-v2 manifests; exact source artifacts authenticate rollback/recovery. Authenticode is not required for updater trust. EXE/installer publisher signing remains separate, so SmartScreen warnings may still occur. First migration from v1.2.1 to v1.2.2 is manual. See `docs/auto-update.md`.
 
 7. **Supply Chain**:
-   - Python runtime pinned via `requirements.lock` (38 verified packages; zero known CVEs reported by `pip-audit` at verification time; license policy enforced via `tools/check_licenses.py`).
+   - Python runtime pinned via `requirements/runtime.lock` (38 verified packages; zero known CVEs reported by `pip-audit` at verification time; license policy enforced via `tools/check_licenses.py`).
    - Embedded `cloudflared.exe` (`2026.11.2`) pinned by SHA-256 and verified Cloudflare Authenticode certificate (`packaging/cloudflared.json`).
    - CycloneDX SBOM (`SBOM.cdx.json`) and `SHA256SUMS.txt` generated per build.
    - **Current Signing Gap**: Release executables are **unsigned** locally and in CI because no owner Authenticode `.pfx` certificate is configured (`BLOCKED`).

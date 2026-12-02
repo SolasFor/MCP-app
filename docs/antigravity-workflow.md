@@ -11,7 +11,7 @@
 
 ## Перед каждой задачей
 
-1. Прочитай `AGENTS.md`, `ROADMAP.md`, `PROGRESS.md`, `DESIGN.md` и применимые документы. Для UI учитывай `DESIGN.md`; для updater — `docs/auto-update.md` и `docs/offline-release.md`; для полного аудита — `docs/maintenance-audit.md` и `.agents/skills/mcp-app-audit/SKILL.md`.
+1. Прочитай `AGENTS.md`, `ROADMAP.md`, `docs/DESIGN.md` и применимые документы. Для UI учитывай `docs/DESIGN.md`; для updater — `docs/auto-update.md` и `docs/offline-release.md`; для полного аудита — `docs/maintenance-audit.md` и `.agents/skills/mcp-app-audit/SKILL.md`.
 2. Проверь `git status`, текущую ветку, HEAD/upstream, worktrees и релевантные PR/CI. Сверь версию `pyproject.toml`, тег и последний опубликованный GitHub Release. Сохрани все пользовательские изменения.
 3. Не переключай ветку молча. Для изменений используй отдельную feature-ветку/worktree, если владелец явно не поручил ограниченную работу на текущей ветке. Не удаляй ветки/worktrees и не переписывай историю автоматически.
 4. Определи scope, риски, минимальные проверки и критерии приёмки до реализации. Не начинай следующий этап ROADMAP до отдельной приёмки текущего.
@@ -24,7 +24,7 @@
 | Ponytail Lite | Небольшие локальные исправления | Не упрощать обработку ошибок и проверки безопасности |
 | Superpowers | Сложная отладка, TDD и архитектурные решения | Один системный подход, без дублирования оркестрации |
 | Graphify | Поиск связей и blast radius | Только локальный AST; индекс не заменяет чтение кода и тесты |
-| UI/UX Pro Max / Impeccable / Break UI | UX и граничные состояния интерфейса | `DESIGN.md`, native PyQt6 и текущие theme tokens имеют приоритет |
+| UI/UX Pro Max / Impeccable / Break UI | UX и граничные состояния интерфейса | `docs/DESIGN.md`, native PyQt6 и текущие theme tokens имеют приоритет |
 | Context7 | Неизвестные API/библиотеки | Документация read-only; не отправлять секреты |
 | SonarCloud | PR Quality Gate | Исправлять root cause; не ослаблять quality gate |
 | GitHub / `gh` | Ветки, PR, CI, релизы | Не обходить branch protection; не публиковать без разрешения |
@@ -36,12 +36,12 @@
 
 - Реализуй минимальный согласованный scope. Сохраняй публичные MCP API, OAuth issuer isolation, токены, разрешения, пользовательские данные и Safe / Allowlist / Full Access. Не добавляй новые функции резервного копирования и не ослабляй security checks ради зелёных тестов.
 - Сначала targeted tests, затем обязательные unit/integration/static/license/SBOM/dependency/Windows build gates в соответствии с изменением. Для реальных Windows, SSH, tunnel и GUI сценариев не подменяй live проверки моками; непроведённое отмечай `NOT_RUN`, недоступное — `BLOCKED`.
-- Проверяй diff, ссылки, миграции и сохранность пользовательских данных. Обновляй `PROGRESS.md` и соответствующие документы только фактическими результатами. Не заявляй VERIFIED без доказательств.
+- Проверяй diff, ссылки, миграции и сохранность пользовательских данных. Обновляй `ROADMAP.md` и соответствующие документы только фактическими результатами. Не заявляй VERIFIED без доказательств.
 - Никаких commit, push, merge, tag, release, внешних DNS/ACL/SSH изменений, новых публичных маршрутов, платных сервисов или изменений глобальных настроек без явного разрешения владельца.
 
 ## Текущий baseline и ограничения
 
-- Последний опубликованный релиз — **v1.2.2**; tag/commit `ecb4840b2bfaf5be8e92b343510723a6b4f3d250`. PR #51–#53 объединены. Build `46756156153`, transport checks `46756156242` и release verify/publish `46764564406` успешны. Подробности — `PROGRESS.md` и `docs/releases/v1.2.2-*.md`.
+- Последний опубликованный релиз — **v1.2.2**; tag/commit `ecb4840b2bfaf5be8e92b343510723a6b4f3d250`. PR #51–#53 объединены. Build `46756156153`, transport checks `46756156242` и release verify/publish `46764564406` успешны. Подробности — `ROADMAP.md` и `docs/releases/v1.2.2-*.md`.
 - N00–N07D завершены. Текущая граница — Stage A post-release maintenance. N08–N11 — TODO и не начинаются без отдельного разрешения владельца; N12 CANCELLED; N13 — итоговая комплексная регрессия.
 - Updater использует owner-pinned Ed25519 schema-v2 trust, expiry/key validity/revocation, anti-downgrade, SHA-256/size и signed exact-source rollback. Проверка/загрузка выполняются только по явному действию; фонового polling/download нет. Первый переход с v1.2.1 на v1.2.2 — вручную. Authenticode не является корнем доверия updater.
 - Windows 10/11 — единственная поддерживаемая продуктовая платформа. Linux runner в offline release workflow используется только для криптографической публикации, не для заявления Linux support.

@@ -22,7 +22,7 @@ from app import __version__  # noqa: E402
 
 def pinned_packages() -> list[tuple[str, str]]:
     result = []
-    for raw in (ROOT / "requirements.lock").read_text(encoding="utf-8").splitlines():
+    for raw in (ROOT / "requirements/runtime.lock").read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -32,7 +32,7 @@ def pinned_packages() -> list[tuple[str, str]]:
         if not match:
             raise ValueError(f"Expected exact pin: {line}")
         result.append((match[1], match[2]))
-    for raw in (ROOT / "requirements-build.txt").read_text(encoding="utf-8").splitlines():
+    for raw in (ROOT / "requirements/build.txt").read_text(encoding="utf-8").splitlines():
         if raw.startswith("pyinstaller=="):
             result.append(("pyinstaller", raw.split("==", 1)[1].strip()))
     return result

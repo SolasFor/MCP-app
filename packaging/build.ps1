@@ -47,12 +47,12 @@ if (-not (Test-Path $Py)) {
 & $Py -m pip install --upgrade pip --quiet
 Check "pip upgrade"
 
-if (Test-Path "requirements.lock") {
-    Write-Host "Using requirements.lock (pinned versions)"
-    & $Py -m pip install -r requirements.lock -r requirements-build.txt --quiet
+if (Test-Path "requirements/runtime.lock") {
+    Write-Host "Using requirements/runtime.lock (pinned versions)"
+    & $Py -m pip install -r requirements/runtime.lock -r requirements/build.txt --quiet
 } else {
-    Write-Host "requirements.lock not found - installing latest versions from requirements.txt" -ForegroundColor Yellow
-    & $Py -m pip install -r requirements.txt -r requirements-build.txt --quiet
+    Write-Host "requirements/runtime.lock not found - installing latest versions from requirements/runtime.txt" -ForegroundColor Yellow
+    & $Py -m pip install -r requirements/runtime.txt -r requirements/build.txt --quiet
 }
 Check "dependency install"
 

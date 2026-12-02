@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-LOCK_FILE = ROOT / "requirements.lock"
+LOCK_FILE = ROOT / "requirements/runtime.lock"
 CLOUDFLARED_MANIFEST = ROOT / "packaging" / "cloudflared.json"
 
 ALLOWED_TOKENS = (

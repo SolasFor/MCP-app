@@ -8,8 +8,7 @@ on:
       - "backend/**"
       - "tools/**"
       - "main.py"
-      - "requirements*.txt"
-      - "requirements.lock"
+      - "requirements/**"
       - "packaging/**"
       - ".github/workflows/rc-windows.yml"
   workflow_dispatch:

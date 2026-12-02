@@ -67,4 +67,4 @@
 - `tools/smoke_n07_frozen.py`: изолированный EXE version/selftest/headless, health 200, unauthenticated MCP 401, повторный старт с неизменным owner token.
 - Live Cloudflare/ngrok/Tailscale, физический sleep/resume/network-switch и независимая приёмка владельца — **NOT_RUN**, не заменяются mocks или demo screenshots. N02 trust/signing/rollback и GPL/LGPL release gates остаются **BLOCKED**. Merge/release и N08 не выполнялись.
 
-Связанные документы: [OAuth persistence](oauth-persistence.md), [Quick OAuth](oauth-quick-tunnel.md), [свой домен](custom-domain.md), [прокси](proxy.md), [стабильность](stability-security.md), [PROGRESS](../PROGRESS.md).
+Связанные документы: [OAuth persistence](oauth-persistence.md), [Quick OAuth](oauth-quick-tunnel.md), [свой домен](custom-domain.md), [прокси](proxy.md), [стабильность](stability-security.md), [PROGRESS](../ROADMAP.md).

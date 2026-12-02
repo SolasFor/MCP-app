@@ -17,7 +17,7 @@
   · <a href="docs/tool-reference.md">Документация</a>
 </p>
 
-> Документация актуализирована для **v1.2.2**. Стабильные сборки доступны в [Releases](https://github.com/SolasFor/MCP-app/releases). [Техническая проверка комплекта поставки v1.2.2](docs/releases/v1.2.2-compliance.md) · [Приёмка подписанного updater](docs/releases/v1.2.2-updater-acceptance.md).
+> Документация актуализирована для **v1.2.3**. Стабильные сборки доступны в [Releases](https://github.com/SolasFor/MCP-app/releases). [Техническая проверка комплекта поставки v1.2.3](docs/releases/v1.2.3-compliance.md) · [Приёмка подписанного updater](docs/releases/v1.2.3-updater-acceptance.md).
 
 ![Главная — тёмная тема](docs/screenshots/n07cd-parity/01-home-dark-desktop.png)
 
@@ -144,4 +144,4 @@ $env:QT_QPA_PLATFORM = 'offscreen'
 
 ## Лицензия
 
-Исходный код MCP App — [GNU General Public License v3.0 only](LICENSE), SPDX: `GPL-3.0-only`. Сторонние библиотеки сохраняют свои лицензии. [Сторонние компоненты](docs/third-party-licenses.md) · [Источники зависимостей](packaging/license-sources.json) · [Проверка комплекта распространения](docs/releases/v1.2.2-compliance.md). Лицензионные тексты и сведения об исходниках включаются в каталог `licenses-and-source` бинарной поставки.
+Исходный код MCP App — [GNU General Public License v3.0 only](LICENSE), SPDX: `GPL-3.0-only`. Сторонние библиотеки сохраняют свои лицензии. [Сторонние компоненты](docs/third-party-licenses.md) · [Источники зависимостей](packaging/license-sources.json) · [Проверка комплекта распространения](docs/releases/v1.2.3-compliance.md). Лицензионные тексты и сведения об исходниках включаются в каталог `licenses-and-source` бинарной поставки.

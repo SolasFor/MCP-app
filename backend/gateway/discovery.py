@@ -568,7 +568,9 @@ async def run_upstream_oauth_flow(
             secret_ref,
         )
     except asyncio.CancelledError:
-        return RemoteProbeResult(status="error", message="OAuth flow cancelled."), ""
+        if cancel_event is not None:
+            cancel_event.set()
+        raise
     except Exception as exc:  # noqa: BLE001
         return RemoteProbeResult(status="error", message=SecretRedactor().redact_text(str(exc))[:260]), ""
     finally:

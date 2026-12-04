@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -83,6 +84,63 @@ class UpstreamServerProfile:
         if self.max_response_bytes < 1024 or self.max_response_bytes > 16 * 1024 * 1024:
             errors.append("max_response_bytes must be within 1 KiB..16 MiB.")
         return errors
+
+    def is_tool_allowed(self, raw_tool_name: str) -> bool:
+        """Evaluate global per-server tool allow/deny filters without altering server trust state."""
+        if not raw_tool_name:
+            return False
+        if raw_tool_name in self.denied_tools:
+            return False
+        if self.allowed_tools and raw_tool_name not in self.allowed_tools:
+            return False
+        return True
+
+    def with_tool_permission(
+        self,
+        raw_tool_name: str,
+        allowed: bool,
+        *,
+        known_tools: Iterable[str] = (),
+    ) -> "UpstreamServerProfile":
+        """Return a copy with a single tool's global permission updated without widening others."""
+        tool = (raw_tool_name or "").strip()
+        if not tool:
+            raise ValueError("Tool name must be non-empty.")
+
+        allowed_list = list(dict.fromkeys(t for t in self.allowed_tools if t))
+        denied_list = list(dict.fromkeys(t for t in self.denied_tools if t))
+        known = tuple(dict.fromkeys(t.strip() for t in known_tools if t and t.strip()))
+
+        if not allowed:
+            if tool not in denied_list:
+                denied_list.append(tool)
+            if allowed_list:
+                remaining_active = [t for t in allowed_list if t != tool and t not in denied_list]
+                if remaining_active:
+                    allowed_list = [t for t in allowed_list if t != tool]
+                else:
+                    # Keep allowed_tools non-empty with a denied sentinel so turning off the last
+                    # allowed tool never falls back to allow-all semantics.
+                    allowed_list = [tool]
+            elif known and all(k in denied_list for k in known):
+                # Turning off all known tools locks down future rediscovered tools as well.
+                allowed_list = [tool]
+        else:
+            denied_list = [t for t in denied_list if t != tool]
+            if allowed_list:
+                if tool not in allowed_list:
+                    allowed_list.append(tool)
+                cleaned = [t for t in allowed_list if t not in denied_list]
+                if cleaned:
+                    allowed_list = cleaned
+
+        return UpstreamServerProfile.from_dict(
+            {
+                **self.to_dict(),
+                "allowed_tools": allowed_list,
+                "denied_tools": denied_list,
+            }
+        )
 
     def to_dict(self) -> dict[str, Any]:
         raw = asdict(self)

@@ -399,6 +399,27 @@ class StageA23UiPolishTests(unittest.TestCase):
                 row_keys = {spec.key for spec in gpage._build_row_menu(0)}
                 self.assertEqual(row_keys, {"discover", "toggle", "edit", "copy_id", "delete"})
 
+                # Inline tool toggle stays synchronized with GatewayServerDialog without auto-enabling server
+                from backend.gateway.models import UpstreamToolEntry
+
+                gpage._catalog_by_server["remote_alpha"] = [
+                    UpstreamToolEntry("remote_alpha__alpha", "remote_alpha", "alpha", "", {}),
+                    UpstreamToolEntry("remote_alpha__beta", "remote_alpha", "beta", "", {}),
+                ]
+                gpage.reload()
+                gpage.server_table.selectRow(0)
+                self.app.processEvents()
+                alpha_sw = gpage._tool_switches["alpha"]
+                self.assertTrue(alpha_sw.isEnabled())
+                self.assertTrue(alpha_sw.isChecked())
+                alpha_sw.setChecked(False)
+                self.app.processEvents()
+                updated_prof = gpage.store.get("remote_alpha")
+                assert updated_prof is not None
+                self.assertFalse(updated_prof.enabled)
+                self.assertIn("alpha", updated_prof.denied_tools)
+                saved_stdio = updated_prof
+
                 # Edit dialog preserves existing secrets when left blank and does not leak them
                 edit_dlg = GatewayServerDialog(gpage.store, existing=saved_stdio, is_new=False, parent=gpage)
                 try:

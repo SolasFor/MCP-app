@@ -153,6 +153,11 @@ jobs:
               Invoke-WebRequest -Uri "https://github.com/SolasFor/MCP-app/releases/download/v1.2.2/MCPApp-Setup-1.2.2.exe" -OutFile $InitialSetup -UseBasicParsing
               if ((Get-FileHash $InitialSetup -Algorithm SHA256).Hash.ToLowerInvariant() -ne "137a4d57ea1b0eedf7a3a6ba82defac3bc4d09d61831b8deee32e6c1b1f54a58") { throw "Previous installer SHA256 mismatch" }
               $InitialVersion = "1.2.2"
+            } elseif ($version -eq "1.2.4") {
+              $InitialSetup = Join-Path $WorkDir "MCPApp-Setup-1.2.3.exe"
+              Invoke-WebRequest -Uri "https://github.com/SolasFor/MCP-app/releases/download/v1.2.3/MCPApp-Setup-1.2.3.exe" -OutFile $InitialSetup -UseBasicParsing
+              if ((Get-FileHash $InitialSetup -Algorithm SHA256).Hash.ToLowerInvariant() -ne "71f84bf5c7a8d225a559490d9a149db4a2f3033a517db224181bc0198c0f505c") { throw "Previous installer SHA256 mismatch" }
+              $InitialVersion = "1.2.3"
             }
             $p1 = Start-Process -FilePath $InitialSetup -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/LOG=`"$WorkDir\install1.log`"") -Wait -PassThru
             if ($p1.ExitCode -ne 0) { throw "Initial silent install failed with exit code $($p1.ExitCode)" }
@@ -178,7 +183,13 @@ jobs:
             Set-Content -Path (Join-Path $DataDir "settings.json") -Value '{"port": 18971}' -Encoding UTF8
             if ($InitialVersion -ne $version) {
               $PreviousTag = "v$InitialVersion"
-              $PreviousCommit = if ($InitialVersion -eq "1.2.1") { "088849450be88a5b3ab75ec6f54dacb637823b83" } else { "ecb4840b2bfaf5be8e92b343510723a6b4f3d250" }
+              $CommitMap = @{
+                "1.2.1" = "088849450be88a5b3ab75ec6f54dacb637823b83"
+                "1.2.2" = "ecb4840b2bfaf5be8e92b343510723a6b4f3d250"
+                "1.2.3" = "99b30c98527b190491c5dd2a3769457bc7525fbf"
+              }
+              $PreviousCommit = $CommitMap[$InitialVersion]
+              if (-not $PreviousCommit) { throw "No pinned release commit for $InitialVersion" }
               git fetch origin ("refs/tags/{0}:refs/tags/{0}" -f $PreviousTag)
               if ($LASTEXITCODE -ne 0 -or (git rev-parse ($PreviousTag + "^{commit}")).Trim() -ne $PreviousCommit) { throw "Previous release source pin mismatch" }
               $OldSourceZip = Join-Path $WorkDir "old-source.zip"

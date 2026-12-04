@@ -676,6 +676,7 @@ class SecurityCenterService:
     ) -> list[dict[str, Any]]:
         if not online or self.gateway_router is None:
             return []
+        self.gateway_router.store.reload_if_changed()
         out: list[dict[str, Any]] = []
         eval_principal = _EvalPrincipal(cid, tok_scopes if has_active_tok else ("mcp:read",))
         for gw_entry in self.gateway_router.catalog_entries():

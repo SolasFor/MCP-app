@@ -440,6 +440,8 @@ class MainWindow(QMainWindow):
         s.emergency_action_requested.connect(self._on_security_emergency_action)
         s.security_mutated.connect(self._on_security_center_mutated)
         self.clients_page.clients_mutated.connect(lambda: self.security_page.refresh_snapshot_async())
+        self.extensions_page.secrets_changed.connect(self.manager.refresh_extension_secrets)
+        self.extensions_page.toast_requested.connect(self.toasts.show_toast)
 
         self.logs_page.viewer.copy_requested.connect(self._copy)
         self.logs_page.status_message.connect(self.toasts.show_toast)

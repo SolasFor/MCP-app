@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.2.4] - Release candidate (dev)
+- Added opt-in Extension SDK 1.3 (`api_version: "1.3"`) with trusted `app.caller_context` (`client_id`, `profile`, `scope` bound to OAuth issuer/resource), pre-IPC caller revalidation, and `initialize` API version handshake enforcement while preserving SDK 1.0–1.2 compatibility.
+- Added contextual worker lifecycle enforcement and periodic reconciliation stopping opt-in workers on permission edits, client revocation, profile changes, temporary grant expiry/revocation, `extension_call_tool` denial, emergency stop, and declared secret updates.
+- Hardened `ExtensionProcessHost` with anonymous Windows Job Objects (preventing cross-manager name collisions) and non-blocking `stop()` waking hung RPC calls immediately.
+- Added owner-local `ExtensionSecretsDialog` (`Extensions -> Secrets…`, RU/EN) backed by DPAPI `SecretStore` without adding any remote MCP secret read/write tools; wired `ExtensionsPage.secrets_changed` redactor refresh in `MainWindow` and aligned default `ExtensionStore` secret vault path to `<root>/secrets`.
+- Hardened cross-process secret change detection using vault/key content SHA-256 stamps (catching same-length edits and restarting both SDK 1.3 and legacy SDK 1.0–1.2 workers without spawning duplicate workers in the GUI manager).
+- Fixed JSON-safe secret redaction on extension tool results and enforced fail-closed v2 allowlist downgrade in `update_zip` when a legacy unrestricted extension lowers `min_profile` from `full` or introduces new tools.
+- Made MCP Gateway inline tool switches interactive in `GatewayPage` backed by `UpstreamServerProfile` (`allowed_tools`/`denied_tools`) and `GatewayConfigStore`, with safe all-tools-off lockdown (never falling back to allow-all on rediscovery), live cross-process disk reload, `tools/list_changed` notifications, post-connect pre-dispatch re-authorization, dialog synchronization, and save-error rollback while preserving per-client restrictions and server approval/enabled states.
+- Prepared `rc-windows.yml`, `tools/accept_signed_update.py` (`1.2.3 -> 1.2.4`), and `v1.2.4-updater-acceptance.md` for Windows CI, Inno Setup 6, and signed updater acceptance.
+- Preserved existing OAuth clients, tokens, permissions, settings, and data migrations.
+
 ## [1.2.3] - Release candidate
 - Stabilize Cloudflare transport health, bounded recovery and connection status.
 - Improve task timeouts, cancellation, idempotency, execution errors and SQLite queue handling.

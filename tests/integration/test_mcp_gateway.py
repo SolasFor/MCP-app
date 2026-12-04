@@ -28,9 +28,11 @@ from starlette.responses import JSONResponse
 
 from app.core.redaction import SecretRedactor
 from app.core.secret_store import SecretStore
+from app.ui import theme
 from app.ui.components.silent_dialog import SilentMessageBox
-from app.ui.i18n import LANG_RU, i18n
-from app.ui.pages.gateway_page import GatewayPage
+from app.ui.components.toggle_switch import ToggleSwitch
+from app.ui.i18n import LANG_EN, LANG_RU, i18n, tr
+from app.ui.pages.gateway_page import GatewayPage, GatewayServerDialog
 from backend.gateway.models import (
     AUTH_BEARER,
     ISOLATION_PER_CLIENT,
@@ -39,6 +41,7 @@ from backend.gateway.models import (
     TRANSPORT_STDIO,
     TRANSPORT_STREAMABLE_HTTP,
     UpstreamServerProfile,
+    UpstreamToolEntry,
 )
 from backend.gateway.router import GatewayRouter
 from backend.gateway.security import GATEWAY_HOP_HEADER, GATEWAY_ID_HEADER, check_loop_headers
@@ -463,6 +466,355 @@ class GatewayIntegrationTests(unittest.TestCase):
             with patch.object(SilentMessageBox, "question", return_value=SilentMessageBox.StandardButton.Yes):
                 page._delete_selected()
             self.assertIsNone(page.store.get("stdio_gui"))
+            page.close()
+
+    def test_gateway_page_interactive_tool_toggles_persistence_sync_and_error_rollback(self) -> None:
+        i18n.set_language(LANG_RU)
+        theme.apply(self.app, theme.THEME_DARK)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "gateway" / "servers.json"
+            with patch.dict(os.environ, {"MCP_SECRETS_DIR": str(root / "secrets")}):
+                page = GatewayPage(config_path=cfg_path)
+                try:
+                    for sid, label in (("srv_a", "Server A"), ("srv_b", "Server B")):
+                        self.assertEqual(
+                            page.store.upsert(
+                                UpstreamServerProfile(
+                                    server_id=sid,
+                                    name=label,
+                                    transport=TRANSPORT_STDIO,
+                                    command=sys.executable,
+                                    args=(str(STDIO_FIXTURE),),
+                                    approved_by_owner=True,
+                                    enabled=True,
+                                )
+                            ),
+                            [],
+                        )
+                    page.reload()
+                    statuses = page.refresh_servers_sync()
+                    self.assertEqual([st.health for st in statuses], ["healthy", "healthy"])
+
+                    page.server_table.selectRow(0)
+                    self.app.processEvents()
+                    self.assertIn("echo_text", page._tool_switches)
+                    self.assertIn("collide", page._tool_switches)
+
+                    # All switches interactive (no read-only lock) and localized across RU/EN & themes.
+                    for sw in page._tool_switches.values():
+                        self.assertIsInstance(sw, ToggleSwitch)
+                        self.assertTrue(sw.isEnabled())
+                        self.assertFalse(bool(sw.property("referenceReadOnly")))
+                        self.assertTrue(sw.isChecked())
+                    for lang in (LANG_EN, LANG_RU):
+                        i18n.set_language(lang)
+                        for mode in theme.THEME_MODES:
+                            theme.apply(self.app, mode)
+                            page.retranslate()
+                            page.apply_theme()
+                            self.assertEqual(page.tool_policy_note.text(), tr("gateway.reference.policy_note"))
+                            self.assertNotIn("gateway.reference.", page._tool_switches["echo_text"].toolTip())
+
+                    # 1. Disable single tool on srv_a -> srv_b identical tool remains enabled.
+                    page._tool_switches["echo_text"].setChecked(False)
+                    self.app.processEvents()
+                    prof_a = page.store.get("srv_a")
+                    prof_b = page.store.get("srv_b")
+                    assert prof_a is not None and prof_b is not None
+                    self.assertFalse(prof_a.is_tool_allowed("echo_text"))
+                    self.assertTrue(prof_a.is_tool_allowed("collide"))
+                    self.assertTrue(prof_b.is_tool_allowed("echo_text"))
+                    self.assertTrue(prof_b.is_tool_allowed("collide"))
+
+                    # Rediscovery preserves disabled tool and does not widen permissions.
+                    page.refresh_servers_sync("srv_a")
+                    self.app.processEvents()
+                    self.assertFalse(page._tool_switches["echo_text"].isChecked())
+                    self.assertTrue(page._tool_switches["collide"].isChecked())
+
+                    # Fresh GatewayPage instance (simulated restart) preserves persisted switch state.
+                    restarted = GatewayPage(config_path=cfg_path)
+                    try:
+                        restarted._catalog_by_server = {
+                            k: list(v) for k, v in page._catalog_by_server.items()
+                        }
+                        restarted.reload()
+                        restarted.server_table.selectRow(0)
+                        self.app.processEvents()
+                        self.assertFalse(restarted._tool_switches["echo_text"].isChecked())
+                        self.assertTrue(restarted._tool_switches["collide"].isChecked())
+
+                        # 2. Disable ALL remaining tools of srv_a.
+                        for raw_name, sw in list(restarted._tool_switches.items()):
+                            if sw.isChecked():
+                                sw.setChecked(False)
+                                self.app.processEvents()
+                                self.assertIn(raw_name, restarted.store.get("srv_a").denied_tools)  # type: ignore[union-attr]
+                        prof_all_off = restarted.store.get("srv_a")
+                        assert prof_all_off is not None
+                        self.assertTrue(prof_all_off.allowed_tools)
+                        for entry in restarted._catalog_by_server["srv_a"]:
+                            self.assertFalse(prof_all_off.is_tool_allowed(entry.raw_name))
+                        self.assertFalse(prof_all_off.is_tool_allowed("brand_new_future_tool"))
+
+                        # Re-enable ONLY one tool -> others remain disabled.
+                        restarted._tool_switches["collide"].setChecked(True)
+                        self.app.processEvents()
+                        prof_one = restarted.store.get("srv_a")
+                        assert prof_one is not None
+                        self.assertTrue(prof_one.is_tool_allowed("collide"))
+                        self.assertFalse(prof_one.is_tool_allowed("echo_text"))
+                        self.assertFalse(prof_one.is_tool_allowed("brand_new_future_tool"))
+
+                        # 3. Dialog synchronization (inline toggle -> dialog -> inline toggle).
+                        dlg = GatewayServerDialog(restarted.store, existing=prof_one, is_new=False, parent=restarted)
+                        try:
+                            self.assertIn("collide", dlg.allowed_tools_edit.text())
+                            self.assertIn("echo_text", dlg.denied_tools_edit.text())
+                            dlg.allowed_tools_edit.setText("echo_text, collide")
+                            dlg.denied_tools_edit.setText("")
+                            dlg._on_accept()
+                            restarted.reload()
+                            restarted.server_table.selectRow(0)
+                            self.app.processEvents()
+                            self.assertTrue(restarted._tool_switches["echo_text"].isChecked())
+                            self.assertTrue(restarted._tool_switches["collide"].isChecked())
+                            self.assertFalse(restarted._tool_switches["render_preview"].isChecked())
+                        finally:
+                            dlg.close()
+
+                        # 4. Save error reverts toggle and shows informative message.
+                        err_events: list[tuple[str, str]] = []
+                        restarted.status_message.connect(lambda msg, lvl: err_events.append((msg, lvl)))
+                        with (
+                            patch.object(restarted.store, "save", side_effect=OSError("disk full")),
+                            patch.object(SilentMessageBox, "warning") as warn_mock,
+                        ):
+                            restarted._tool_switches["echo_text"].setChecked(False)
+                            self.app.processEvents()
+                        warn_mock.assert_called_once()
+                        self.assertTrue(restarted._tool_switches["echo_text"].isChecked())
+                        self.assertTrue(restarted.store.get("srv_a").is_tool_allowed("echo_text"))  # type: ignore[union-attr]
+                        self.assertTrue(any(lvl == "err" and "disk full" in msg for msg, lvl in err_events))
+
+                        # 5. Disabled/unapproved server preserves enabled=False / approved_by_owner=False.
+                        restarted.store.upsert(
+                            UpstreamServerProfile(
+                                server_id="srv_inactive",
+                                name="Inactive",
+                                transport=TRANSPORT_STDIO,
+                                command="python",
+                                enabled=False,
+                                approved_by_owner=False,
+                            )
+                        )
+                        restarted._catalog_by_server["srv_inactive"] = [
+                            UpstreamToolEntry("srv_inactive__ping", "srv_inactive", "ping", "", {}),
+                        ]
+                        restarted.reload()
+                        restarted.server_table.selectRow(2)
+                        self.app.processEvents()
+                        self.assertEqual(
+                            restarted.tool_policy_note.text(),
+                            tr("gateway.reference.policy_note_inactive"),
+                        )
+                        restarted._tool_switches["ping"].setChecked(False)
+                        self.app.processEvents()
+                        inactive_prof = restarted.store.get("srv_inactive")
+                        assert inactive_prof is not None
+                        self.assertFalse(inactive_prof.enabled)
+                        self.assertFalse(inactive_prof.approved_by_owner)
+                        self.assertFalse(inactive_prof.is_tool_allowed("ping"))
+                    finally:
+                        restarted.close()
+                finally:
+                    page.close()
+
+    def test_gateway_live_tool_toggle_list_changed_per_client_and_post_connect_recheck(self) -> None:
+        from tests.fixtures.n07a_environment import isolated_server
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with isolated_server(root / "srv_iso") as backend_srv:
+                store = backend_srv.GATEWAY_STORE
+                gui_store = GatewayConfigStore(store.path, secret_store=store.secrets)
+
+                for sid, label in (("srv_a", "Stdio A"), ("srv_b", "Stdio B")):
+                    self.assertEqual(
+                        gui_store.upsert(
+                            UpstreamServerProfile(
+                                server_id=sid,
+                                name=label,
+                                transport=TRANSPORT_STDIO,
+                                command=sys.executable,
+                                args=(str(STDIO_FIXTURE),),
+                                min_profile="allowlist",
+                                approved_by_owner=True,
+                                enabled=True,
+                            )
+                        ),
+                        [],
+                    )
+
+                oauth_db = backend_srv.oauth_provider.store
+                execution = backend_srv.oauth_execution
+                assert oauth_db is not None and execution is not None
+                for cid in ("c_allow", "c_safe", "c_restricted"):
+                    oauth_db.save_client(
+                        OAuthClientInformationFull(
+                            client_id=cid,
+                            client_name=cid,
+                            redirect_uris=[AnyUrl("http://127.0.0.1/cb")],
+                            scope="mcp:read",
+                        )
+                    )
+                    oauth_db.mark_approved(cid)
+                execution.set_client_profile("c_allow", "allowlist")
+                execution.set_client_profile("c_safe", "safe")
+                execution.set_client_profile("c_restricted", "allowlist")
+                execution.set_client_tool_policy("c_restricted", denied_tools=["srv_a__echo_text"])
+
+                p_allow = AccessToken(token="t1", client_id="c_allow", scopes=["mcp:read"])
+                p_safe = AccessToken(token="t2", client_id="c_safe", scopes=["mcp:read"])
+                p_restricted = AccessToken(token="t3", client_id="c_restricted", scopes=["mcp:read"])
+                p_no_scope = AccessToken(token="t4", client_id="c_allow", scopes=["other"])
+
+                class _FakeSession:
+                    def __init__(self) -> None:
+                        self.list_changed_count = 0
+
+                    async def send_tool_list_changed(self) -> None:
+                        self.list_changed_count += 1
+
+                class _Ctx:
+                    def __init__(self, method: str, params=None, session=None) -> None:  # noqa: ANN001
+                        self.method = method
+                        self.params = params or {}
+                        self.session = session
+
+                async def _noop_next(_ctx):  # noqa: ANN001
+                    return {"tools": []}
+
+                router = backend_srv.GATEWAY_ROUTER
+                tracker = backend_srv.SESSION_TRACKER
+                mw = make_tool_middleware(
+                    oauth_db,
+                    execution,
+                    gateway_router=router,
+                    session_tracker=tracker,
+                )
+
+                async def _scenario() -> None:
+                    session = _FakeSession()
+                    try:
+                        # 1. Live client lists tools; session_tracker records full gateway baseline.
+                        with patch("backend.tool_permissions.get_access_token", return_value=p_allow):
+                            res0 = await mw(_Ctx("tools/list", session=session), _noop_next)
+                        names0 = {t.name for t in res0["tools"]}
+                        self.assertIn("srv_a__echo_text", names0)
+                        self.assertIn("srv_a__collide", names0)
+                        self.assertIn("srv_b__echo_text", names0)
+
+                        # 2. Separate-process GUI disables srv_a/echo_text -> policy fingerprint & list_changed fire.
+                        fp_before = backend_srv._policy_fingerprint()
+                        srv_a_known = [e.raw_name for e in router.catalog_entries("srv_a")]
+                        gui_store.set_tool_enabled("srv_a", "echo_text", False, known_tools=srv_a_known)
+                        self.assertNotEqual(backend_srv._policy_fingerprint(), fp_before)
+                        await tracker.check_and_notify()
+                        self.assertEqual(session.list_changed_count, 1)
+
+                        with patch("backend.tool_permissions.get_access_token", return_value=p_allow):
+                            res1 = await mw(_Ctx("tools/list", session=session), _noop_next)
+                            names1 = {t.name for t in res1["tools"]}
+                            self.assertNotIn("srv_a__echo_text", names1)
+                            self.assertIn("srv_b__echo_text", names1)
+
+                            # Direct call using previously known namespaced_name MUST fail closed.
+                            with self.assertRaises(Exception) as cm_denied:
+                                await mw(
+                                    _Ctx("tools/call", {"name": "srv_a__echo_text", "arguments": {"text": "x"}}, session),
+                                    _noop_next,
+                                )
+                            self.assertEqual(getattr(cm_denied.exception, "code", None), FORBIDDEN_TOOL)
+
+                            # Identical raw tool on srv_b STILL works.
+                            res_b = await mw(
+                                _Ctx("tools/call", {"name": "srv_b__echo_text", "arguments": {"text": "ok"}}, session),
+                                _noop_next,
+                            )
+                            self.assertIn("stdio:ok", res_b.content[0].text)
+
+                        # 3. Unlock dynamic tool on srv_a before disabling all known tools & before sync_dirty().
+                        with patch("backend.tool_permissions.get_access_token", return_value=p_allow):
+                            await mw(
+                                _Ctx("tools/call", {"name": "srv_a__unlock_dynamic_tool", "arguments": {}}, session),
+                                _noop_next,
+                            )
+                        await asyncio.sleep(0.15)
+                        for raw_name in srv_a_known:
+                            gui_store.set_tool_enabled("srv_a", raw_name, False, known_tools=srv_a_known)
+                        await tracker.check_and_notify()
+                        self.assertEqual(session.list_changed_count, 2)
+
+                        # Rediscovery on srv_a discovers dynamic_ping, but MUST NOT widen permissions.
+                        await router.sync_dirty()
+                        await router.refresh_server("srv_a")
+                        with patch("backend.tool_permissions.get_access_token", return_value=p_allow):
+                            res_all_off = await mw(_Ctx("tools/list", session=session), _noop_next)
+                        names_all_off = {t.name for t in res_all_off["tools"]}
+                        self.assertFalse(any(n.startswith("srv_a__") for n in names_all_off))
+                        self.assertIn("srv_b__echo_text", names_all_off)
+
+                        # 4. Re-enable ONLY echo_text on srv_a -> only echo_text returns; dynamic_ping remains blocked.
+                        gui_store.set_tool_enabled("srv_a", "echo_text", True, known_tools=srv_a_known)
+                        await tracker.check_and_notify()
+                        self.assertEqual(session.list_changed_count, 3)
+                        with patch("backend.tool_permissions.get_access_token", return_value=p_allow):
+                            res_one_on = await mw(_Ctx("tools/list", session=session), _noop_next)
+                        srv_a_visible = {t.name for t in res_one_on["tools"] if t.name.startswith("srv_a__")}
+                        self.assertEqual(srv_a_visible, {"srv_a__echo_text"})
+
+                        # 5. Per-client restrictions, scopes, & emergency stop stay enforced even when global toggle is ON.
+                        for denied_principal in (p_safe, p_restricted, p_no_scope):
+                            self.assertFalse(
+                                any(t.name == "srv_a__echo_text" for t in router.list_authorized_tools(denied_principal, execution))
+                            )
+                            with self.assertRaises(PermissionError):
+                                await router.call_authorized_tool("srv_a__echo_text", {"text": "nope"}, denied_principal, execution)
+
+                        oauth_db.set_emergency_stop(True)
+                        with self.assertRaises(PermissionError):
+                            await router.call_authorized_tool("srv_a__echo_text", {"text": "nope"}, p_allow, execution)
+                        oauth_db.set_emergency_stop(False)
+
+                        # 6. Post-connect re-check: revoke tool permission mid-_get_or_connect before handle.call_tool.
+                        orig_get_or_connect = router._get_or_connect
+                        called_upstream = 0
+
+                        async def _racing_connect(prof, client_id):  # noqa: ANN001
+                            handle = await orig_get_or_connect(prof, client_id)
+                            orig_call = handle.call_tool
+
+                            async def _wrapped_call(raw_name, arguments):  # noqa: ANN001
+                                nonlocal called_upstream
+                                called_upstream += 1
+                                return await orig_call(raw_name, arguments)
+
+                            handle.call_tool = _wrapped_call  # type: ignore[method-assign]
+                            gui_store.set_tool_enabled("srv_a", "echo_text", False, known_tools=srv_a_known)
+                            return handle
+
+                        with patch.object(router, "_get_or_connect", side_effect=_racing_connect):
+                            with self.assertRaises(PermissionError):
+                                await router.call_authorized_tool(
+                                    "srv_a__echo_text", {"text": "race"}, p_allow, execution
+                                )
+                        self.assertEqual(called_upstream, 0)
+                    finally:
+                        await router.close_all()
+
+                asyncio.run(_scenario())
 
 
 if __name__ == "__main__":

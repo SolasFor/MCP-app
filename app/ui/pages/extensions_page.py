@@ -37,7 +37,7 @@ from app.ui.components.management_layout import (
     compact_management_button, ManagementPanel, ManagementTabs, SelectionSummary, management_guide_button, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
 )
 from app.ui.components.context_menu import MenuActionSpec
-from app.ui.components.modal_shell import ModalFooter, ZipDropZone, make_field_label
+from app.ui.components.modal_shell import ModalFooter, PasswordLineEdit, ZipDropZone, make_field_label
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
 from app.ui.components.table import DataTable
 from app.ui.i18n import tr
@@ -922,10 +922,103 @@ class ExtensionPermissionsDialog(SilentDialog):
         return tuple(ordered)
 
 
+class ExtensionSecretsDialog(SilentDialog):
+    """Owner-local dialog for writing or clearing declared extension secrets in SecretStore."""
+
+    def __init__(
+        self,
+        info: dict[str, Any],
+        *,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._info = dict(info)
+        self._secret_keys = [str(k).strip() for k in (info.get("secret_keys") or []) if str(k).strip()]
+        self._configured = {
+            str(k).strip() for k in (info.get("configured_secret_keys") or []) if str(k).strip()
+        }
+        self.setWindowTitle(f"{tr('extensions.dlg.secrets_title')} — {info['name']}")
+        self.setMinimumWidth(520)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(10)
+
+        desc = QLabel(tr("extensions.dlg.secrets_desc"), self)
+        desc.setObjectName("ModalMutedNote")
+        desc.setWordWrap(True)
+        root.addWidget(desc)
+
+        self._inputs: dict[str, PasswordLineEdit] = {}
+        self._clears: dict[str, QCheckBox] = {}
+        for key in self._secret_keys:
+            card = QFrame(self)
+            card.setObjectName("ModalInfoCard")
+            lay = QVBoxLayout(card)
+            lay.setContentsMargins(12, 10, 12, 10)
+            lay.setSpacing(6)
+
+            hdr = QHBoxLayout()
+            hdr.setContentsMargins(0, 0, 0, 0)
+            hdr.setSpacing(8)
+            key_lbl = make_field_label(key, card)
+            is_set = key in self._configured
+            status_badge = Badge(
+                tr("extensions.dlg.secret_set" if is_set else "extensions.dlg.secret_unset"),
+                variant="ok" if is_set else "neutral",
+                parent=card,
+            )
+            hdr.addWidget(key_lbl, 1)
+            hdr.addWidget(status_badge, 0)
+            lay.addLayout(hdr)
+
+            pwd = PasswordLineEdit(tr("extensions.dlg.secret_placeholder"), parent=card)
+            lay.addWidget(pwd)
+            self._inputs[key] = pwd
+
+            if is_set:
+                clr = QCheckBox(tr("extensions.dlg.secret_clear"), card)
+                clr.setObjectName("ModalCheck")
+                clr.toggled.connect(lambda checked, edit=pwd: edit.setEnabled(not checked))
+                lay.addWidget(clr)
+                self._clears[key] = clr
+
+            root.addWidget(card)
+
+        self.footer = ModalFooter(
+            cancel_text=tr("extensions.dlg.cancel"),
+            primary_text=tr("extensions.dlg.save"),
+            parent=self,
+        )
+        self.cancel_btn = self.footer.cancel_btn
+        self.save_btn = self.footer.primary_btn
+        self.cancel_btn.clicked.connect(self.reject)
+        self.save_btn.clicked.connect(self.accept)
+        root.addWidget(self.footer)
+        theme.apply_to_widget(self)
+
+    def secret_updates(self) -> dict[str, str]:
+        """Return only keys where the owner entered a new non-empty value."""
+        updates: dict[str, str] = {}
+        for key, edit in self._inputs.items():
+            clear_chk = self._clears.get(key)
+            if clear_chk is not None and clear_chk.isChecked():
+                continue
+            val = edit.text()
+            if val:
+                updates[key] = val
+        return updates
+
+    def secret_clears(self) -> tuple[str, ...]:
+        """Return declared keys explicitly marked for removal."""
+        return tuple(key for key, chk in self._clears.items() if chk.isChecked())
+
+
 class ExtensionsPage(PageScaffold):
     """Local Extensions catalog, verified package installation, permissions, UI, rollback & logs."""
 
     toast_requested = pyqtSignal(str)
+    secrets_changed = pyqtSignal()
 
     def __init__(
         self,
@@ -1154,7 +1247,7 @@ class ExtensionsPage(PageScaffold):
             return []
         ext_id = str(item["id"])
         enabled = bool(item.get("enabled"))
-        return [
+        actions = [
             MenuActionSpec(
                 key="toggle",
                 label=tr("extensions.btn.disable") if enabled else tr("extensions.btn.enable"),
@@ -1167,6 +1260,17 @@ class ExtensionsPage(PageScaffold):
                 callback=lambda i=item: self._edit_permissions_extension(i),
                 icon_name="shield",
             ),
+        ]
+        if item.get("secret_keys"):
+            actions.append(
+                MenuActionSpec(
+                    key="secrets",
+                    label=tr("extensions.btn.secrets"),
+                    callback=lambda i=item: self._edit_secrets_extension(i),
+                    icon_name="key",
+                )
+            )
+        actions.extend([
             MenuActionSpec(
                 key="update",
                 label=tr("extensions.btn.update"),
@@ -1194,7 +1298,8 @@ class ExtensionsPage(PageScaffold):
                 danger=True,
                 separator_before=True,
             ),
-        ]
+        ])
+        return actions
 
     def _build_catalog_row_menu(self, row: int) -> list[MenuActionSpec]:
         cat = self._catalog_at(row)
@@ -1349,6 +1454,32 @@ class ExtensionsPage(PageScaffold):
         item = self._selected_installed()
         if item:
             self._edit_permissions_extension(item)
+
+    def _edit_secrets_extension(self, item: dict[str, Any]) -> None:
+        if not item.get("secret_keys"):
+            return
+        dlg = ExtensionSecretsDialog(item, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        updates = dlg.secret_updates()
+        clears = dlg.secret_clears()
+        if not updates and not clears:
+            return
+        try:
+            for key in clears:
+                self.manager.delete_secret(item["id"], key)
+            for key, value in updates.items():
+                self.manager.set_secret(item["id"], key, value)
+            self.secrets_changed.emit()
+            self.toast_requested.emit(tr("extensions.toast.secrets_saved", name=item["name"]))
+            self.refresh_all()
+        except Exception as exc:  # noqa: BLE001
+            SilentMessageBox.warning(self, tr("extensions.title"), str(exc))
+
+    def edit_secrets_selected(self) -> None:
+        item = self._selected_installed()
+        if item:
+            self._edit_secrets_extension(item)
 
     def _update_zip_extension(self, item: dict[str, Any]) -> None:
         dlg = InstallZipDialog(

@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from app.core.secret_store import SecretStore
 from backend.gateway.models import (
@@ -162,6 +163,98 @@ class GatewaySecurityTests(unittest.TestCase):
             )
             self.assertEqual(errs, [])
             self.assertNotIn("bearer-top-secret-123", store.export_redacted_json())
+
+    def test_tool_permission_transitions_all_off_no_widening_and_reload(self) -> None:
+        # 1. Default denylist mode -> turning off all known tools locks down future tools too.
+        base = UpstreamServerProfile(
+            server_id="srv_a",
+            name="Server A",
+            transport=TRANSPORT_STDIO,
+            command="python",
+            enabled=True,
+            approved_by_owner=True,
+        )
+        known = ("alpha", "beta")
+        p1 = base.with_tool_permission("alpha", False, known_tools=known)
+        self.assertFalse(p1.is_tool_allowed("alpha"))
+        self.assertTrue(p1.is_tool_allowed("beta"))
+        self.assertEqual(p1.allowed_tools, ())
+
+        p2 = p1.with_tool_permission("beta", False, known_tools=known)
+        self.assertFalse(p2.is_tool_allowed("alpha"))
+        self.assertFalse(p2.is_tool_allowed("beta"))
+        # Newly discovered tool after turning off all known tools must NOT become allowed.
+        self.assertFalse(p2.is_tool_allowed("gamma_new"))
+        self.assertTrue(p2.allowed_tools)
+
+        # Turning one tool ON enables ONLY that tool.
+        p3 = p2.with_tool_permission("alpha", True, known_tools=known)
+        self.assertTrue(p3.is_tool_allowed("alpha"))
+        self.assertFalse(p3.is_tool_allowed("beta"))
+        self.assertFalse(p3.is_tool_allowed("gamma_new"))
+
+        # 2. Explicit allowlist mode -> turning off last allowed tool never becomes allow-all.
+        allow_prof = UpstreamServerProfile(
+            server_id="srv_allow",
+            name="Allow Server",
+            transport=TRANSPORT_STDIO,
+            command="python",
+            enabled=False,
+            approved_by_owner=False,
+            allowed_tools=("only_one",),
+        )
+        all_off = allow_prof.with_tool_permission("only_one", False, known_tools=("only_one", "other"))
+        self.assertFalse(all_off.is_tool_allowed("only_one"))
+        self.assertFalse(all_off.is_tool_allowed("other"))
+        self.assertFalse(all_off.is_tool_allowed("future"))
+        self.assertFalse(all_off.enabled)
+        self.assertFalse(all_off.approved_by_owner)
+
+        re_enabled = all_off.with_tool_permission("other", True, known_tools=("only_one", "other"))
+        self.assertFalse(re_enabled.is_tool_allowed("only_one"))
+        self.assertTrue(re_enabled.is_tool_allowed("other"))
+        self.assertFalse(re_enabled.is_tool_allowed("future"))
+        self.assertFalse(re_enabled.enabled)
+        self.assertFalse(re_enabled.approved_by_owner)
+
+        # 3. Persistence across store restart, two-server isolation, same-length reload, & save rollback.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            secrets = SecretStore(root / "secrets")
+            cfg_path = root / "gateway" / "servers.json"
+            store = GatewayConfigStore(cfg_path, secret_store=secrets)
+            for sid in ("srv_1", "srv_2"):
+                self.assertEqual(
+                    store.upsert(
+                        UpstreamServerProfile(
+                            server_id=sid,
+                            name=sid,
+                            transport=TRANSPORT_STDIO,
+                            command="python",
+                            enabled=True,
+                            approved_by_owner=True,
+                        )
+                    ),
+                    [],
+                )
+
+            store.set_tool_enabled("srv_1", "collide", False, known_tools=("collide", "keep"))
+            self.assertFalse(store.get("srv_1").is_tool_allowed("collide"))  # type: ignore[union-attr]
+            self.assertTrue(store.get("srv_1").is_tool_allowed("keep"))  # type: ignore[union-attr]
+            self.assertTrue(store.get("srv_2").is_tool_allowed("collide"))  # type: ignore[union-attr]
+
+            # Fresh store sees persisted state + another store instance detects updates via reload_if_changed.
+            other_proc_store = GatewayConfigStore(cfg_path, secret_store=secrets)
+            self.assertFalse(other_proc_store.get("srv_1").is_tool_allowed("collide"))  # type: ignore[union-attr]
+            store.set_tool_enabled("srv_1", "collide", True, known_tools=("collide", "keep"))
+            self.assertTrue(other_proc_store.reload_if_changed())
+            self.assertTrue(other_proc_store.get("srv_1").is_tool_allowed("collide"))  # type: ignore[union-attr]
+
+            # Save error rolls back in-memory profile & disk stamp cleanly.
+            with patch.object(store, "save", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    store.set_tool_enabled("srv_1", "collide", False, known_tools=("collide", "keep"))
+            self.assertTrue(store.get("srv_1").is_tool_allowed("collide"))  # type: ignore[union-attr]
 
 
 if __name__ == "__main__":

@@ -1153,12 +1153,13 @@ def _scheduler_check_owner_gateway(tool_name: str, owner_profile: str) -> str | 
     entry = catalog.get(tool_name)
     if entry is None:
         return f"Unknown gateway tool: {tool_name}"
+    GATEWAY_ROUTER.store.reload_if_changed()
     prof = GATEWAY_ROUTER.store.get(entry.server_id)
     if prof is None or not prof.enabled or not prof.approved_by_owner:
         return "Upstream gateway server is disabled or unapproved"
     if _SCHED_PROFILE_RANK.get(owner_profile, 0) < _SCHED_PROFILE_RANK.get(prof.min_profile, 99):
         return f"Owner profile '{owner_profile}' cannot invoke gateway tool {tool_name}"
-    if entry.raw_name in prof.denied_tools or (prof.allowed_tools and entry.raw_name not in prof.allowed_tools):
+    if not prof.is_tool_allowed(entry.raw_name):
         return f"Gateway tool {tool_name} is disallowed by server policy"
     return None
 
@@ -2940,6 +2941,18 @@ async def extension_call_tool(
     )
     assert oauth_execution is not None
     profile_mode = oauth_execution.profile_for(client_id)
+    caller_store = oauth_provider.store if oauth_provider else None
+    caller_namespace = (caller_store.issuer, caller_store.resource_url) if caller_store else None
+
+    def revalidate_caller() -> tuple[str, str]:
+        assert oauth_execution is not None
+        current_store = oauth_provider.store if oauth_provider else None
+        current_namespace = (current_store.issuer, current_store.resource_url) if current_store else None
+        if current_namespace != caller_namespace:
+            raise PermissionError("OAuth issuer/resource changed")
+        cid = require_execution_permission(EXT_CALL_TOOL, current_store, oauth_execution)
+        return cid, oauth_execution.profile_for(cid)
+
     try:
         return await asyncio.to_thread(
             EXTENSION_MANAGER.call_tool,
@@ -2948,6 +2961,8 @@ async def extension_call_tool(
             arguments or {},
             client_id=client_id,
             client_profile=profile_mode,
+            caller_namespace=caller_namespace,
+            validate_caller=revalidate_caller,
         )
     except (OSError, ValueError, KeyError, PermissionError, RuntimeError, TimeoutError) as exc:
         return _ext_call_error(exc)
@@ -4301,8 +4316,15 @@ async def _invoke_owner_scheduled_tool_async(spec: ScheduleSpec, args: dict[str,
             raise PermissionError(gw_err)
         entry = GATEWAY_ROUTER._catalog[spec.tool_name]
         prof = GATEWAY_ROUTER.store.get(entry.server_id)
-        assert prof is not None
+        if prof is None:
+            raise PermissionError("Upstream gateway server is unavailable")
         handle = await GATEWAY_ROUTER._get_or_connect(prof, "owner")
+        gw_err = _scheduler_check_owner_gateway(spec.tool_name, owner_profile)
+        if gw_err:
+            raise PermissionError(gw_err)
+        prof = GATEWAY_ROUTER.store.get(entry.server_id)
+        if prof is None:
+            raise PermissionError("Upstream gateway server is unavailable")
         raw_res = await handle.call_tool(entry.raw_name, args)
         return GATEWAY_ROUTER._sanitize_result(raw_res, prof.max_response_bytes)
 
@@ -4398,12 +4420,7 @@ def _policy_fingerprint() -> tuple[Any, ...]:
         desktop_stat = (st.st_mtime_ns, st.st_size)
     except OSError:
         desktop_stat = None
-    gw_stat = None
-    try:
-        st = GATEWAY_STORE.path.stat()
-        gw_stat = (st.st_mtime_ns, st.st_size)
-    except OSError:
-        gw_stat = None
+    gw_stat = GATEWAY_STORE.disk_stamp()
     ext_stat = None
     try:
         st = EXTENSION_MANAGER.store.registry_path.stat()
@@ -4411,6 +4428,29 @@ def _policy_fingerprint() -> tuple[Any, ...]:
     except OSError:
         ext_stat = None
     return (oauth_stat, desktop_stat, gw_stat, ext_stat)
+
+
+def _contextual_extension_client_valid(
+    client_id: str, previous_profile: str, namespace: tuple[str, str]
+) -> bool:
+    """Revocation-only check for already authorized work, never a grant of access."""
+    store = oauth_provider.store if oauth_provider else None
+    execution = oauth_execution
+    if store is None or execution is None or namespace != (store.issuer, store.resource_url):
+        return False
+    if execution.emergency_stopped() or not execution.client_approved(client_id):
+        return False
+    profile = execution.profile_for(client_id)
+    if profile != previous_profile or profile not in ("allowlist", "full"):
+        return False
+    policy = execution.client_tool_policy(client_id)
+    denied = set(policy.get("denied_tools", ()))
+    only = set(policy.get("allowed_tools_only", ()))
+    return "*" not in denied and EXT_CALL_TOOL not in denied and (not only or EXT_CALL_TOOL in only)
+
+
+def _contextual_extension_emergency() -> bool:
+    return oauth_execution is not None and oauth_execution.emergency_stopped()
 
 
 def build_app():
@@ -4439,6 +4479,16 @@ def build_app():
                     ticks += 1
                     if ticks % 12 == 0:
                         _emit_aggregated_auth_events(_AUTH_LOG_AGGREGATOR.flush_due())
+                    try:
+                        await asyncio.to_thread(
+                            EXTENSION_MANAGER.reconcile_contextual_workers,
+                            _contextual_extension_client_valid,
+                            _contextual_extension_emergency,
+                        )
+                    except (OSError, RuntimeError, TimeoutError):
+                        # Keep watching and retry; do not log untrusted provider data.
+                        if ticks % 12 == 0:
+                            logger.warning("Contextual extension revocation check failed; retrying")
                     cur_fp = _policy_fingerprint()
                     if cur_fp != last_fp:
                         last_fp = cur_fp
@@ -4572,6 +4622,7 @@ class _SecurityAdminController:
             except (KeyError, PermissionError, RuntimeError):
                 pass
         await GATEWAY_ROUTER.disconnect_client(cid)
+        await asyncio.to_thread(EXTENSION_MANAGER.stop_contextual_workers, cid)
         await SESSION_TRACKER.check_and_notify()
         SECURITY_AUDIT.record_event(
             category="revoke",
@@ -4601,6 +4652,7 @@ class _SecurityAdminController:
             DESKTOP_POLICY_STORE.set_client_override(cid, "inherit")
         except ValueError:
             pass
+        await asyncio.to_thread(EXTENSION_MANAGER.stop_contextual_workers, cid)
         await SESSION_TRACKER.check_and_notify()
         SECURITY_AUDIT.record_event(
             category="policy",
@@ -4641,6 +4693,7 @@ class _SecurityAdminController:
                 denied_tools=list(tp.get("denied_tools") or ()),
                 allowed_tools_only=list(tp.get("allowed_tools_only") or ()),
             )
+        await asyncio.to_thread(EXTENSION_MANAGER.stop_contextual_workers, cid)
         await SESSION_TRACKER.check_and_notify()
         eff = approvals.profile_for(cid)
         SECURITY_AUDIT.record_event(
@@ -4693,6 +4746,7 @@ class _SecurityAdminController:
         removed = approvals.revoke_temporary_grant(clean_gid)
         if not removed:
             raise KeyError(f"Unknown temporary grant: {clean_gid!r}")
+        await asyncio.to_thread(EXTENSION_MANAGER.stop_contextual_workers)
         await SESSION_TRACKER.check_and_notify()
         SECURITY_AUDIT.record_event(
             category="access",
@@ -4722,6 +4776,8 @@ class _SecurityAdminController:
                 cid = str(cli.get("client_id") or "")
                 if cid:
                     await GATEWAY_ROUTER.disconnect_client(cid)
+        if active:
+            await asyncio.to_thread(EXTENSION_MANAGER.stop_contextual_workers)
         await SESSION_TRACKER.check_and_notify()
         SECURITY_AUDIT.record_event(
             category="emergency",

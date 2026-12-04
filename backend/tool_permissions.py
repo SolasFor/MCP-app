@@ -224,6 +224,12 @@ def make_tool_middleware(
             await gateway_router.ensure_initialized()
             await gateway_router.sync_dirty()
             extra_tools = gateway_router.list_authorized_tools(principal, execution)
+            if session_tracker is not None and getattr(ctx, "session", None) is not None:
+                session_tracker.observe(
+                    ctx.session,
+                    principal,
+                    allowed | frozenset(t.name for t in extra_tools),
+                )
         if isinstance(result, ListToolsResult):
             filtered = [tool for tool in result.tools if tool.name in allowed]
             return result.model_copy(

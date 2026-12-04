@@ -8,7 +8,7 @@ from typing import Any
 
 SDK_API_VERSION = "1.0"
 SUPPORTED_API_MAJOR = 1
-SUPPORTED_API_MINOR = 2
+SUPPORTED_API_MINOR = 3
 
 EXTENSION_ACCESS_MODES = ("allowlist", "full")
 EXTENSION_POLICY_LEGACY = 1
@@ -82,6 +82,12 @@ def check_api_compatibility(api_version: str) -> tuple[bool, str]:
             f"(max supported {SUPPORTED_API_MAJOR}.{SUPPORTED_API_MINOR})"
         )
     return True, "ok"
+
+
+def supports_caller_context(api_version: str) -> bool:
+    """API 1.3 opt-in; legacy workers receive exactly their original IPC shape."""
+    ok, _ = check_api_compatibility(api_version)
+    return ok and int(api_version.strip().split(".")[1]) >= 3
 
 
 def validate_entrypoint(entrypoint: str) -> str:

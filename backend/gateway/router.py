@@ -130,6 +130,7 @@ class GatewayRouter:
 
     async def refresh_server(self, server_id: str, client_id: str | None = "__discovery__") -> GatewayServerStatus:
         """Connect/query one server with full fault isolation so one outage never affects others."""
+        self.store.reload_if_changed()
         profile = self.store.get(server_id)
         if profile is None:
             raise KeyError(f"Unknown gateway server: {server_id!r}")
@@ -268,9 +269,9 @@ class GatewayRouter:
             return False
         if profile.allowed_clients and client_id not in profile.allowed_clients:
             return False
-        if raw_tool_name in profile.denied_tools:
+        if raw_tool_name and not profile.is_tool_allowed(raw_tool_name):
             return False
-        if profile.allowed_tools and raw_tool_name not in profile.allowed_tools:
+        if not raw_tool_name:
             return False
         tool_pol = execution.client_tool_policy(client_id)
         denied = set(tool_pol.get("denied_tools", ()))
@@ -286,6 +287,7 @@ class GatewayRouter:
         principal: Any,
         execution: ExecutionApprovals | None,
     ) -> list[MCPTool]:
+        self.store.reload_if_changed()
         visible: list[MCPTool] = []
         for entry in self._catalog.values():
             prof = self.store.get(entry.server_id)
@@ -309,6 +311,7 @@ class GatewayRouter:
         principal: Any,
         execution: ExecutionApprovals | None,
     ) -> UpstreamToolEntry:
+        self.store.reload_if_changed()
         entry = self._catalog.get(namespaced_name)
         if entry is None:
             raise PermissionError(f"Unknown gateway tool: {namespaced_name!r}")
@@ -328,9 +331,15 @@ class GatewayRouter:
     ) -> CallToolResult:
         entry = self.authorize_tool_call(namespaced_name, principal, execution)
         prof = self.store.get(entry.server_id)
-        assert prof is not None
+        if prof is None:
+            raise PermissionError("OAuth client is not authorized for this upstream gateway tool.")
         client_id = str(getattr(principal, "client_id", ""))
         handle = await self._get_or_connect(prof, client_id)
+        # Re-verify authorization immediately before upstream dispatch (catches mid-connect toggle/revocation).
+        entry = self.authorize_tool_call(namespaced_name, principal, execution)
+        prof = self.store.get(entry.server_id)
+        if prof is None:
+            raise PermissionError("OAuth client is not authorized for this upstream gateway tool.")
         raw_res = await handle.call_tool(entry.raw_name, arguments)
         return self._sanitize_result(raw_res, prof.max_response_bytes)
 
@@ -380,6 +389,7 @@ class GatewayRouter:
         return value
 
     def status_snapshot(self) -> list[GatewayServerStatus]:
+        self.store.reload_if_changed()
         return [
             self._statuses.get(
                 p.server_id,

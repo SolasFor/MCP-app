@@ -226,10 +226,12 @@ class GatewayPage(PageScaffold):
         super().__init__(scroll=False, parent=parent)
         self.content.setSpacing(10)
         self._config_path = config_path or (user_data_dir() / "gateway" / "servers.json")
+        self._redactor = redactor or SecretRedactor()
         self.store = GatewayConfigStore(self._config_path)
         self._statuses: dict[str, GatewayServerStatus] = {}
         self._catalog_by_server: dict[str, list[UpstreamToolEntry]] = {}
         self._row_server_ids: list[str] = []
+        self._tool_switches: dict[str, ToggleSwitch] = {}
 
         self.search_edit = QLineEdit()
         self.search_edit.setObjectName("UiInput")
@@ -464,9 +466,14 @@ class GatewayPage(PageScaffold):
         self.reference_tool_scroll.setVisible(not visible)
         self.tool_search.setVisible(not visible)
 
+    def _update_tool_policy_note(self, profile: UpstreamServerProfile | None) -> None:
+        inactive = profile is not None and (not profile.enabled or not profile.approved_by_owner)
+        self.tool_policy_note.setText(
+            tr("gateway.reference.policy_note_inactive" if inactive else "gateway.reference.policy_note")
+        )
+
     def _render_reference_tools(self) -> None:
-        # Read-only presentation of the existing global server policy. A switch
-        # does not grant effective client rights; changes still use the old dialog.
+        self._tool_switches.clear()
         while self.reference_tool_rows.count():
             item = self.reference_tool_rows.takeAt(0)
             widget = item.widget() if item is not None else None
@@ -476,12 +483,14 @@ class GatewayPage(PageScaffold):
                 widget.deleteLater()
         sid = self._selected_server_id()
         profile = self.store.get(sid) if sid else None
+        self._update_tool_policy_note(profile)
         entries = self._catalog_by_server.get(sid, []) if sid else []
         query = self.tool_search.text().strip().casefold()
         matched = [entry for entry in entries if query in entry.raw_name.casefold()]
         self.tool_count.setText(tr("management.reference.count", count=len(matched)))
         self.configure_tools_btn.setEnabled(profile is not None)
         self.rediscover_tools_btn.setEnabled(profile is not None)
+        inactive = profile is None or not profile.enabled or not profile.approved_by_owner
         for entry in matched[:250]:
             row = QWidget()
             row.setObjectName("ReferenceKV")
@@ -493,21 +502,73 @@ class GatewayPage(PageScaffold):
             name.setTextFormat(Qt.TextFormat.PlainText)
             name.setObjectName("ReferenceToolName")
             name.setWordWrap(True)
-            allowed = bool(profile and profile.enabled and profile.approved_by_owner and entry.raw_name not in profile.denied_tools and (not profile.allowed_tools or entry.raw_name in profile.allowed_tools))
-            indicator = ToggleSwitch()
-            indicator.setChecked(allowed)
-            indicator.setEnabled(False)
-            indicator.setProperty("referenceReadOnly", True)
-            indicator.setToolTip(tr("gateway.reference.readonly"))
-            indicator.setAccessibleName(entry.raw_name + ": " + tr("gateway.reference.readonly"))
+            allowed = bool(profile is not None and profile.is_tool_allowed(entry.raw_name))
+            switch = ToggleSwitch()
+            switch.blockSignals(True)
+            switch.setChecked(allowed)
+            switch.blockSignals(False)
+            switch.setEnabled(profile is not None)
+            switch.setProperty("gatewayServerId", sid or "")
+            switch.setProperty("gatewayToolName", entry.raw_name)
+            tip = tr(
+                "gateway.reference.toggle_tip_inactive" if inactive else "gateway.reference.toggle_tip",
+                tool=entry.raw_name,
+            )
+            switch.setToolTip(tip)
+            switch.setAccessibleName(tip)
+            if sid:
+                switch.toggled.connect(
+                    lambda checked, s=sid, t=entry.raw_name, w=switch: self._on_tool_toggled(s, t, checked, w)
+                )
+            self._tool_switches[entry.raw_name] = switch
             layout.addWidget(name, 1)
-            layout.addWidget(indicator)
+            layout.addWidget(switch)
             self.reference_tool_rows.addWidget(row)
         if len(matched) > 250:
             more = QLabel(tr("gateway.reference.narrow_search", count=len(matched)))
             more.setWordWrap(True)
             self.reference_tool_rows.addWidget(more)
         self.reference_tool_rows.addStretch(1)
+
+    def _on_tool_toggled(
+        self,
+        server_id: str,
+        raw_tool_name: str,
+        enabled: bool,
+        switch: ToggleSwitch,
+    ) -> None:
+        known_tools = [entry.raw_name for entry in self._catalog_by_server.get(server_id, ())]
+        try:
+            updated = self.store.set_tool_enabled(
+                server_id,
+                raw_tool_name,
+                enabled,
+                known_tools=known_tools,
+            )
+        except Exception as exc:  # noqa: BLE001
+            try:
+                self.store.reload_if_changed()
+            except OSError:
+                pass
+            actual_profile = self.store.get(server_id)
+            actual_state = bool(actual_profile is not None and actual_profile.is_tool_allowed(raw_tool_name))
+            switch.blockSignals(True)
+            switch.setChecked(actual_state)
+            switch.blockSignals(False)
+            self._update_tool_policy_note(actual_profile)
+            detail = self._redactor.redact_text(str(exc))
+            msg = tr("gateway.reference.save_error", tool=raw_tool_name, reason=detail)
+            self.status_message.emit(msg, "err")
+            SilentMessageBox.warning(self, tr("gateway.title"), msg)
+            return
+
+        actual_state = updated.is_tool_allowed(raw_tool_name)
+        if switch.isChecked() != actual_state:
+            switch.blockSignals(True)
+            switch.setChecked(actual_state)
+            switch.blockSignals(False)
+        self._update_tool_policy_note(updated)
+        self.config_changed.emit()
 
     def _on_server_selected(self) -> None:
         sid = self._selected_server_id()
@@ -570,6 +631,7 @@ class GatewayPage(PageScaffold):
             self.config_changed.emit()
 
     def _edit_server(self, sid: str) -> None:
+        self.store.reload_if_changed()
         prof = self.store.get(sid)
         if prof is None:
             return
@@ -584,6 +646,7 @@ class GatewayPage(PageScaffold):
             self._edit_server(sid)
 
     def _toggle_server(self, sid: str) -> None:
+        self.store.reload_if_changed()
         prof = self.store.get(sid)
         if prof is None:
             return
@@ -748,7 +811,8 @@ class GatewayPage(PageScaffold):
         )
         self.tool_list_title.setText(tr("gateway.reference.tools"))
         self.tool_search.setPlaceholderText(tr("gateway.reference.search"))
-        self.tool_policy_note.setText(tr("gateway.reference.readonly"))
+        sid = self._selected_server_id()
+        self._update_tool_policy_note(self.store.get(sid) if sid else None)
         self.configure_tools_btn.setText(tr("gateway.btn.edit"))
         self.rediscover_tools_btn.setText(tr("gateway.menu.discover"))
         self.schema_toggle_btn.setText(tr("gateway.reference.schema"))
@@ -767,6 +831,8 @@ class GatewayPage(PageScaffold):
     def apply_theme(self) -> None:
         self.tool_search_icon.setIcon(icons.vector_icon("search", theme.TEXT_MUTED, 15))
         self.empty_state.apply_theme()
+        for sw in self.reference_tool_host.findChildren(ToggleSwitch):
+            sw.apply_theme()
         mono = tokens.FONT_MONO
         for view in (self.schema_view, self.logs_view):
             view.setStyleSheet(f"font-family: {mono}; font-size: 11px;")

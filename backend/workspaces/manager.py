@@ -949,8 +949,8 @@ class WorkspaceManager:
             try:
                 rec = self.task_store.get_task(task_id)
                 if rec is not None and rec.cancel_requested:
-                    self.runner.cancel_run(task_id)
-                    return
+                    if await asyncio.to_thread(self.runner.cancel_run, task_id):
+                        return
             except Exception:  # noqa: BLE001
                 pass
             await asyncio.sleep(0.05)

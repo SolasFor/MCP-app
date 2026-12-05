@@ -449,6 +449,7 @@ class MainWindow(QMainWindow):
         st = self.settings_page
         st.theme_mode_selected.connect(self.set_theme_mode)
         st.language_selected.connect(self.set_language)
+        st.font_settings_changed.connect(self._on_font_settings_changed)
         st.autostart_toggled.connect(self._on_autostart)
         st.start_on_launch_toggled.connect(self._on_start_on_launch)
         st.minimize_toggled.connect(self._on_minimize_toggled)
@@ -551,7 +552,7 @@ class MainWindow(QMainWindow):
             "gateway": "gateway tools инструменты",
             "tasks": "tasks queue jobs задачи",
             "logs": "logs audit аудит журналы",
-            "settings": "settings backup restore updates updater резервные копии бэкап обновления",
+            "settings": "settings backup restore updates updater font typography шрифт размер резервные копии бэкап обновления",
         }
         for spec in NAV_SPECS:
             keywords = keywords_map.get(spec.page_id, spec.page_id)
@@ -673,6 +674,26 @@ class MainWindow(QMainWindow):
         self._save_settings()
         self._sync_theme_controls()
         self.toasts.show_toast(tr("toast.lang_changed"), "info")
+
+    def _on_font_settings_changed(self, cfg_dict: dict[str, Any]) -> None:
+        s = self.settings
+        s.ui_font_family = str(cfg_dict.get("ui_font_family") or "")
+        s.mono_font_family = str(cfg_dict.get("mono_font_family") or "")
+        raw_size = cfg_dict.get("ui_font_size", s.ui_font_size)
+        if isinstance(raw_size, int) and not isinstance(raw_size, bool):
+            s.ui_font_size = raw_size
+        s.sanitize()
+        app_inst = QApplication.instance()
+        theme.manager().set_typography(
+            s.ui_font_family,
+            s.mono_font_family,
+            s.ui_font_size,
+            app_inst if isinstance(app_inst, QApplication) else None,
+        )
+        self._save_settings()
+        self.settings_page.sync_font_settings(s)
+        toast_key = "toast.font_reset" if cfg_dict.get("reset") else "toast.font_changed"
+        self.toasts.show_toast(tr(toast_key), "info")
 
     def _on_theme_changed(self, *_args: object) -> None:
         self._apply_theme()

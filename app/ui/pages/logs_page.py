@@ -17,7 +17,7 @@ from PyQt6.QtWidgets import (
 from app.core.admin_client import LocalAdminClient
 from app.core.redaction import SecretRedactor
 from app.paths import user_data_dir
-from app.ui import tokens
+from app.ui import theme
 from app.ui.components.cards import Section
 from app.ui.components.log_viewer import LogViewerWidget
 from app.ui.components.management_layout import ManagementTabs
@@ -150,6 +150,7 @@ class LogsPage(PageScaffold):
 
     def apply_theme(self) -> None:
         self.viewer.apply_theme()
-        mono = tokens.FONT_MONO
+        mono = theme.FONT_MONO
+        mono_px = max(9, theme.manager().ui_font_size - 2)
         for view in (self.audit_view,):
-            view.setStyleSheet(f"font-family: {mono}; font-size: 11px;")
+            view.setStyleSheet(f"font-family: {mono}; font-size: {mono_px}px;")

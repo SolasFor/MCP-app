@@ -30,7 +30,7 @@ from PyQt6.QtWidgets import (
 from app.core.redaction import SecretRedactor
 from app.core.secret_store import SecretStore
 from app.paths import user_data_dir
-from app.ui import icons, theme, tokens
+from app.ui import icons, theme
 from app.ui.components.cards import EmptyState, SectionHeader
 from app.ui.components.management_layout import ManagementTabs, management_list, management_split, management_toolbar
 from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, make_toolbar_menu_button
@@ -1273,6 +1273,7 @@ class ServersPage(PageScaffold):
 
     def apply_theme(self) -> None:
         self.empty_state.apply_theme()
-        mono = tokens.FONT_MONO
+        mono = theme.FONT_MONO
+        mono_px = max(9, theme.manager().ui_font_size - 2)
         for view in (self.logs_view, self.info_view):
-            view.setStyleSheet(f"font-family: {mono}; font-size: 11px;")
+            view.setStyleSheet(f"font-family: {mono}; font-size: {mono_px}px;")

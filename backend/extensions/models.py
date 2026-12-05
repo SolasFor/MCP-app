@@ -47,6 +47,9 @@ _ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,47}$")
 _VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$")
 _API_VERSION_RE = re.compile(r"^(\d+)\.(\d+)$")
 _TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
+_OWNER_SETTING_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{1,47}$")
+_OWNER_JSON_PATH_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}(?:\.[a-z][a-z0-9_]{0,31}){0,3}$")
+_OWNER_CHOICE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 
 
 def validate_extension_id(ext_id: str) -> str:
@@ -178,6 +181,67 @@ class DeclarativeUIComponent:
 
 
 @dataclass(frozen=True)
+class OwnerSettingSpec:
+    """Owner-local configuration choice rendered strictly inside the local desktop UI."""
+
+    key: str
+    config_file: str = "owner-config.json"
+    json_path: str = ""
+    type: str = "choice"
+    choices: tuple[str, ...] = ()
+    default: str = ""
+    title: str = ""
+    description: str = ""
+
+    def __post_init__(self) -> None:
+        if not _OWNER_SETTING_KEY_RE.match(self.key):
+            raise ValueError(f"Invalid owner setting key: {self.key!r}")
+        if self.config_file != "owner-config.json":
+            raise ValueError(f"Unsupported owner setting config_file: {self.config_file!r}")
+        if not _OWNER_JSON_PATH_RE.match(self.json_path):
+            raise ValueError(f"Invalid owner setting json_path: {self.json_path!r}")
+        if self.type != "choice":
+            raise ValueError(f"Unsupported owner setting type: {self.type!r}")
+        if not (1 <= len(self.choices) <= 16):
+            raise ValueError("Owner setting must declare 1..16 choices")
+        for choice in self.choices:
+            if not _OWNER_CHOICE_RE.match(choice):
+                raise ValueError(f"Invalid owner setting choice: {choice!r}")
+        if len(set(self.choices)) != len(self.choices):
+            raise ValueError("Duplicate owner setting choice")
+        if self.default not in self.choices:
+            raise ValueError(f"Default choice {self.default!r} must be listed in choices")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "key": self.key,
+            "config_file": self.config_file,
+            "json_path": self.json_path,
+            "type": self.type,
+            "choices": list(self.choices),
+            "default": self.default,
+            "title": self.title,
+            "description": self.description,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> OwnerSettingSpec:
+        raw_choices = data.get("choices") or []
+        if not isinstance(raw_choices, list):
+            raise ValueError("Owner setting 'choices' must be an array")
+        return cls(
+            key=str(data.get("key") or "").strip(),
+            config_file=str(data.get("config_file") or "owner-config.json").strip(),
+            json_path=str(data.get("json_path") or "").strip(),
+            type=str(data.get("type") or "choice").strip(),
+            choices=tuple(str(c).strip() for c in raw_choices if str(c).strip()),
+            default=str(data.get("default") or "").strip(),
+            title=str(data.get("title") or "").strip(),
+            description=str(data.get("description") or "").strip(),
+        )
+
+
+@dataclass(frozen=True)
 class ExtensionManifest:
     """Validated manifest.json describing an MCP-app out-of-process extension."""
 
@@ -193,6 +257,7 @@ class ExtensionManifest:
     tools: tuple[ExtensionToolSpec, ...] = ()
     ui_components: tuple[DeclarativeUIComponent, ...] = ()
     secret_keys: tuple[str, ...] = ()
+    owner_settings: tuple[OwnerSettingSpec, ...] = ()
     min_profile: str = "allowlist"
 
     def __post_init__(self) -> None:
@@ -217,9 +282,14 @@ class ExtensionManifest:
         for key in self.secret_keys:
             if not key.strip() or len(key) > 64 or "/" in key or "\\" in key:
                 raise ValueError(f"Invalid secret key declaration: {key!r}")
+        seen_setting_keys: set[str] = set()
+        for setting in self.owner_settings:
+            if setting.key in seen_setting_keys:
+                raise ValueError(f"Duplicate owner setting key: {setting.key!r}")
+            seen_setting_keys.add(setting.key)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "id": self.id,
             "name": self.name,
             "version": self.version,
@@ -234,6 +304,9 @@ class ExtensionManifest:
             "secret_keys": list(self.secret_keys),
             "min_profile": self.min_profile,
         }
+        if self.owner_settings:
+            out["owner_settings"] = [s.to_dict() for s in self.owner_settings]
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ExtensionManifest:
@@ -241,8 +314,9 @@ class ExtensionManifest:
             raise ValueError("Manifest JSON must be an object")
         raw_tools = data.get("tools") or []
         raw_ui = data.get("ui_components") or []
-        if not isinstance(raw_tools, list) or not isinstance(raw_ui, list):
-            raise ValueError("Manifest 'tools' and 'ui_components' must be arrays")
+        raw_owner_settings = data.get("owner_settings") or []
+        if not isinstance(raw_tools, list) or not isinstance(raw_ui, list) or not isinstance(raw_owner_settings, list):
+            raise ValueError("Manifest 'tools', 'ui_components', and 'owner_settings' must be arrays")
         return cls(
             id=str(data.get("id") or "").strip(),
             name=str(data.get("name") or "").strip(),
@@ -256,6 +330,9 @@ class ExtensionManifest:
             tools=tuple(ExtensionToolSpec.from_dict(item) for item in raw_tools if isinstance(item, dict)),
             ui_components=tuple(DeclarativeUIComponent.from_dict(item) for item in raw_ui if isinstance(item, dict)),
             secret_keys=tuple(str(k).strip() for k in (data.get("secret_keys") or []) if str(k).strip()),
+            owner_settings=tuple(
+                OwnerSettingSpec.from_dict(item) for item in raw_owner_settings if isinstance(item, dict)
+            ),
             min_profile=str(data.get("min_profile") or "allowlist").strip(),
         )
 

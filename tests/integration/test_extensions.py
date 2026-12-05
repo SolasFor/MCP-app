@@ -22,7 +22,7 @@ from app.core.redaction import SecretRedactor
 from app.core.secret_store import SecretStore
 from app.ui import theme
 from app.ui.i18n import LANG_EN, LANG_RU, i18n
-from app.ui.pages.extensions_page import ExtensionSecretsDialog, ExtensionsPage
+from app.ui.pages.extensions_page import ExtensionOwnerSettingsDialog, ExtensionSecretsDialog, ExtensionsPage
 from backend.extensions.manager import ExtensionManager
 from backend.extensions.packaging import create_extension_zip, generate_signing_keypair
 from backend.extensions.store import ExtensionStore
@@ -443,6 +443,126 @@ class ExtensionsIntegrationTests(unittest.TestCase):
                     page._edit_secrets_extension(info2)
             self.assertEqual(page.manager.configured_secret_keys("secret_ext"), ())
             self.assertFalse(page.manager.call_tool("secret_ext", "status")["result"]["configured"])
+        finally:
+            page.shutdown()
+
+    def test_headless_extensions_owner_settings_dialog_switches_profile_mode(self) -> None:
+        src = self.root / "oset_ui_src"
+        src.mkdir()
+        (src / "manifest.json").write_text(
+            json.dumps({
+                "id": "oset_ui_ext",
+                "name": "Owner Settings UI",
+                "version": "1.0.0",
+                "api_version": "1.3",
+                "entrypoint": "main.py",
+                "owner_settings": [
+                    {
+                        "key": "opencode_profile_mode",
+                        "config_file": "owner-config.json",
+                        "json_path": "opencode.profile_mode",
+                        "type": "choice",
+                        "choices": ["isolated", "existing"],
+                        "default": "isolated",
+                        "title": "OpenCode Profile Mode",
+                    }
+                ],
+                "tools": [{"name": "ping", "read_only": True}],
+            }),
+            encoding="utf-8",
+        )
+        (src / "main.py").write_text(
+            "from backend.extensions.sdk import ExtensionApp\n"
+            "app = ExtensionApp('oset_ui_ext', '1.0.0', api_version='1.3')\n"
+            "@app.tool('ping')\n"
+            "def ping(): return {'ok': True}\n"
+            "if __name__ == '__main__': raise SystemExit(app.run_stdio())\n",
+            encoding="utf-8",
+        )
+        priv, pub = generate_signing_keypair()
+        pkg = self.root / "oset_ui_ext.zip"
+        create_extension_zip(src, pkg, private_key_b64=priv, key_id="oset-ui")
+
+        page = ExtensionsPage(
+            extensions_dir=self.root / "gui_oset_ext",
+            secret_store=SecretStore(self.root / "gui_oset_secrets"),
+            redactor=self.redactor,
+        )
+        try:
+            page._store.add_trusted_key("oset-ui", pub)
+            page.manager.install_zip(pkg, enable_after_install=True, allowed_clients=("owner",))
+            page.refresh_all()
+            actions = page._build_installed_row_menu(0)
+            self.assertTrue(any(a.key == "owner_settings" for a in actions))
+
+            for lang in (LANG_RU, LANG_EN):
+                i18n.set_language(lang)
+                for mode in (theme.THEME_DARK, theme.THEME_LIGHT):
+                    theme.apply(self.app, mode)
+                    info = page.manager.info("oset_ui_ext")
+                    dlg = ExtensionOwnerSettingsDialog(info, parent=page)
+                    combo = dlg._combos["opencode_profile_mode"]
+                    combo.setCurrentIndex(combo.findData("existing"))
+                    with patch.object(
+                        ExtensionOwnerSettingsDialog,
+                        "exec",
+                        return_value=ExtensionOwnerSettingsDialog.DialogCode.Accepted,
+                    ), patch("app.ui.pages.extensions_page.ExtensionOwnerSettingsDialog", return_value=dlg):
+                        page._edit_owner_settings_extension(info)
+                    dlg.close()
+
+            self.assertEqual(
+                page.manager.get_owner_settings("oset_ui_ext")[0]["current_value"],
+                "existing",
+            )
+            cfg_path = page._store.data_dir("oset_ui_ext") / "owner-config.json"
+            self.assertEqual(
+                json.loads(cfg_path.read_text(encoding="utf-8"))["opencode"]["profile_mode"],
+                "existing",
+            )
+
+            # Seed independent isolated and existing settings; UI toggle preserves both profiles across switches
+            distinct_profiles = {
+                "isolated": {
+                    "provider": "agentrouter",
+                    "allowed_providers": ["agentrouter"],
+                    "allowed_models": ["agentrouter/gpt-6.2-astra"],
+                    "default_model": "agentrouter/gpt-6.2-astra",
+                    "auth_mode": "profile_db",
+                },
+                "existing": {
+                    "provider": "numes",
+                    "allowed_providers": ["numes", "opencode"],
+                    "allowed_models": [
+                        "numes/deepseek/deepseek-v4.1-flash:free",
+                        "opencode/big-pickle",
+                    ],
+                    "default_model": "opencode/big-pickle",
+                    "auth_mode": "existing_profile",
+                },
+            }
+            cfg_path.write_text(
+                json.dumps({
+                    "live_enabled": True,
+                    "opencode": {"enabled": True, "profile_mode": "existing", "profiles": distinct_profiles},
+                }),
+                encoding="utf-8",
+            )
+            for next_mode in ("isolated", "existing"):
+                info = page.manager.info("oset_ui_ext")
+                dlg = ExtensionOwnerSettingsDialog(info, parent=page)
+                combo = dlg._combos["opencode_profile_mode"]
+                combo.setCurrentIndex(combo.findData(next_mode))
+                with patch.object(
+                    ExtensionOwnerSettingsDialog,
+                    "exec",
+                    return_value=ExtensionOwnerSettingsDialog.DialogCode.Accepted,
+                ), patch("app.ui.pages.extensions_page.ExtensionOwnerSettingsDialog", return_value=dlg):
+                    page._edit_owner_settings_extension(info)
+                dlg.close()
+                saved_oc = json.loads(cfg_path.read_text(encoding="utf-8"))["opencode"]
+                self.assertEqual(saved_oc["profile_mode"], next_mode)
+                self.assertEqual(saved_oc["profiles"], distinct_profiles)
         finally:
             page.shutdown()
 

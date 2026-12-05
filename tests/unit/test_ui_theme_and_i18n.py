@@ -14,6 +14,7 @@ from app.ui.i18n import LANG_EN, LANG_RU, Translator, keys_for
 
 class UiTokensAndI18nTests(unittest.TestCase):
     def tearDown(self) -> None:
+        theme.manager().set_typography()
         theme.manager().set_mode(theme.THEME_DARK)
 
     def test_dark_and_light_tokens_meet_wcag_aa_contrast(self) -> None:
@@ -92,6 +93,54 @@ class UiTokensAndI18nTests(unittest.TestCase):
                 self.assertFalse(broken.sidebar_collapsed)
                 self.assertEqual(broken.window_width, 1120)
                 self.assertEqual(broken.window_height, 760)
+
+    def test_font_settings_sanitize_and_theme_manager_typography(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            path.write_text(json.dumps({"theme_mode": "dark"}), encoding="utf-8")
+            with patch.object(Settings, "path", return_value=path):
+                loaded = Settings.load()
+                self.assertEqual(loaded.ui_font_family, "")
+                self.assertEqual(loaded.mono_font_family, "")
+                self.assertEqual(loaded.ui_font_size, 13)
+
+                path.write_text(
+                    json.dumps({
+                        "ui_font_family": 'Segoe UI"; background: red;',
+                        "mono_font_family": "Consolas\n{color:red}",
+                        "ui_font_size": 99,
+                    }),
+                    encoding="utf-8",
+                )
+                sanitized = Settings.load()
+                self.assertEqual(sanitized.ui_font_family, "")
+                self.assertEqual(sanitized.mono_font_family, "")
+                self.assertEqual(sanitized.ui_font_size, 13)
+
+                path.write_text(
+                    json.dumps({
+                        "ui_font_family": "Inter",
+                        "mono_font_family": "Consolas",
+                        "ui_font_size": 16,
+                    }),
+                    encoding="utf-8",
+                )
+                custom = Settings.load()
+                self.assertEqual(custom.ui_font_family, "Inter")
+                self.assertEqual(custom.mono_font_family, "Consolas")
+                self.assertEqual(custom.ui_font_size, 16)
+
+        mgr = theme.manager()
+        applied = mgr.set_typography("Inter", "Consolas", 16)
+        self.assertEqual(applied, ("Inter", "Consolas", 16))
+        qss_page = theme.page_stylesheet()
+        self.assertIn('"Inter"', qss_page)
+        self.assertIn('"Consolas"', qss_page)
+        self.assertIn("font-size: 16px;", qss_page)
+
+        reset_res = mgr.set_typography()
+        self.assertEqual(reset_res, ("", "", 13))
+        self.assertIn("font-size: 13px;", theme.page_stylesheet())
 
 
 if __name__ == "__main__":

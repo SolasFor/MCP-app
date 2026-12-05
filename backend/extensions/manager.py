@@ -4,12 +4,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
+import stat
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
 
+from app.core.atomic_io import atomic_write_json
 from app.core.redaction import SecretRedactor
 from backend.extensions.models import (
     ALLOWED_EXTENSION_PERMISSIONS,
@@ -34,6 +37,107 @@ from backend.extensions.packaging import (
 )
 from backend.extensions.runtime import ExtensionProcessHost
 from backend.extensions.store import ExtensionStore, official_extensions_dir
+
+_OPENCODE_PROFILE_KEYS = (
+    "provider",
+    "allowed_providers",
+    "allowed_models",
+    "default_model",
+    "auth_mode",
+)
+_OPENCODE_AGENTROUTER_MODEL_RE = re.compile(r"^agentrouter/[a-zA-Z0-9_.-]{1,128}$")
+_DEFAULT_OPENCODE_MODEL = "agentrouter/gpt-6.2-sol"
+
+
+def _normalize_opencode_profile_entry(mode: str, raw: dict[str, Any]) -> dict[str, Any]:
+    raw_models = raw.get("allowed_models")
+    if mode == "isolated":
+        cur_auth = str(raw.get("auth_mode") or "")
+        auth_mode = cur_auth if cur_auth in ("secret_store", "profile_db") else "secret_store"
+        filtered_models = (
+            [
+                m
+                for m in raw_models
+                if isinstance(m, str) and _OPENCODE_AGENTROUTER_MODEL_RE.fullmatch(m) is not None
+            ]
+            if isinstance(raw_models, list)
+            else []
+        )
+        if not filtered_models:
+            filtered_models = [_DEFAULT_OPENCODE_MODEL]
+        default_model = raw.get("default_model")
+        if not isinstance(default_model, str) or default_model not in filtered_models:
+            default_model = filtered_models[0]
+        return {
+            "provider": "agentrouter",
+            "allowed_providers": ["agentrouter"],
+            "allowed_models": filtered_models,
+            "default_model": default_model,
+            "auth_mode": auth_mode,
+        }
+
+    raw_provs = raw.get("allowed_providers")
+    if isinstance(raw_provs, list):
+        allowed_providers = [p for p in raw_provs if isinstance(p, str) and p.strip()]
+    else:
+        allowed_providers = []
+    raw_prov = raw.get("provider")
+    if not allowed_providers:
+        allowed_providers = (
+            [raw_prov] if isinstance(raw_prov, str) and raw_prov.strip() else ["agentrouter"]
+        )
+    provider = (
+        raw_prov
+        if isinstance(raw_prov, str) and raw_prov in allowed_providers
+        else allowed_providers[0]
+    )
+    allowed_models = (
+        [m for m in raw_models if isinstance(m, str) and m.strip()]
+        if isinstance(raw_models, list)
+        else []
+    )
+    if not allowed_models:
+        allowed_models = [_DEFAULT_OPENCODE_MODEL]
+    default_model = raw.get("default_model")
+    if not isinstance(default_model, str) or default_model not in allowed_models:
+        default_model = allowed_models[0]
+    return {
+        "provider": provider,
+        "allowed_providers": allowed_providers,
+        "allowed_models": allowed_models,
+        "default_model": default_model,
+        "auth_mode": "existing_profile",
+    }
+
+
+def _switch_opencode_profile_mode(
+    oc_node: dict[str, Any], target_mode: str, *, prev_mode: str
+) -> None:
+    raw_profiles = oc_node.get("profiles")
+    if raw_profiles is None:
+        profiles: dict[str, dict[str, Any]] = {}
+    elif not isinstance(raw_profiles, dict):
+        raise ValueError("Invalid container for 'opencode.profiles' in owner-config.json")
+    else:
+        profiles = {}
+        for pk, pv in raw_profiles.items():
+            if pk not in ("isolated", "existing") or not isinstance(pv, dict):
+                raise ValueError(f"Invalid opencode profile entry {pk!r} in owner-config.json")
+            profiles[pk] = dict(pv)
+
+    flat_fields = {k: oc_node[k] for k in _OPENCODE_PROFILE_KEYS if k in oc_node}
+    if prev_mode not in profiles:
+        profiles[prev_mode] = _normalize_opencode_profile_entry(prev_mode, flat_fields)
+    if target_mode not in profiles:
+        other_mode = "isolated" if target_mode == "existing" else "existing"
+        profiles[target_mode] = _normalize_opencode_profile_entry(
+            target_mode, profiles.get(other_mode, {})
+        )
+
+    for key in _OPENCODE_PROFILE_KEYS:
+        oc_node.pop(key, None)
+    oc_node["profile_mode"] = target_mode
+    oc_node["profiles"] = profiles
 
 
 def _redact_json_values(value: Any, redactor: SecretRedactor) -> Any:
@@ -231,6 +335,8 @@ class ExtensionManager:
                 record["configured_secret_keys"] = list(
                     self.store.configured_secret_keys(ext.manifest.id, ext.manifest.secret_keys)
                 )
+                if ext.manifest.owner_settings:
+                    record["owner_settings"] = self.get_owner_settings(ext.manifest.id)
             items.append(record)
         return items
 
@@ -655,6 +761,96 @@ class ExtensionManager:
             removed = self.store.delete_secret(clean, key)
             self._restart_running_host_on_secret_change_locked(ext, clean)
             return removed
+
+    @staticmethod
+    def _ensure_not_reparse(path: Path) -> None:
+        if not path.exists() and not path.is_symlink():
+            return
+        info = path.lstat()
+        reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        if stat.S_ISLNK(info.st_mode) or (getattr(info, "st_file_attributes", 0) & reparse):
+            raise PermissionError(f"Refusing symlink/reparse path: {path}")
+
+    @classmethod
+    def _read_owner_config_file(cls, cfg_path: Path) -> dict[str, Any]:
+        cls._ensure_not_reparse(cfg_path.parent)
+        cls._ensure_not_reparse(cfg_path)
+        if not cfg_path.exists():
+            return {}
+        if not cfg_path.is_file():
+            raise ValueError("owner-config.json must be a regular file")
+        if cfg_path.stat().st_size > 32768:
+            raise ValueError("owner-config.json exceeds 32768 bytes")
+        raw = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, dict):
+            raise ValueError("owner-config.json must contain a JSON object")
+        return raw
+
+    def get_owner_settings(self, ext_id: str) -> list[dict[str, Any]]:
+        """Read declared owner-local settings and their current owner-config.json values."""
+        clean = validate_extension_id(ext_id)
+        ext = self.store.get(clean)
+        if ext is None:
+            raise KeyError(f"Extension not installed: {clean}")
+        if not ext.manifest.owner_settings:
+            return []
+        data_dir = Path(ext.data_dir or self.store.data_dir(clean))
+        cfg_path = data_dir / "owner-config.json"
+        try:
+            cfg = self._read_owner_config_file(cfg_path)
+        except (OSError, PermissionError, ValueError):
+            cfg = {}
+        out: list[dict[str, Any]] = []
+        for spec in ext.manifest.owner_settings:
+            cur: Any = cfg
+            for part in spec.json_path.split("."):
+                cur = cur.get(part) if isinstance(cur, dict) else None
+            val = cur if isinstance(cur, str) and cur in spec.choices else spec.default
+            out.append({**spec.to_dict(), "current_value": val})
+        return out
+
+    def set_owner_setting(self, ext_id: str, key: str, value: str) -> dict[str, Any]:
+        """Atomically persist one owner-local extension setting and stop active workers."""
+        clean = validate_extension_id(ext_id)
+        with self._lock:
+            ext = self.store.get(clean)
+            if ext is None:
+                raise KeyError(f"Extension not installed: {clean}")
+            spec = next((s for s in ext.manifest.owner_settings if s.key == key), None)
+            if spec is None:
+                raise ValueError(f"Undeclared owner setting {key!r} for extension {clean!r}")
+            if value not in spec.choices:
+                raise ValueError(f"Invalid value {value!r} for owner setting {key!r}")
+            data_dir = Path(ext.data_dir or self.store.data_dir(clean))
+            data_dir.mkdir(parents=True, exist_ok=True)
+            cfg_path = data_dir / spec.config_file
+            cfg = self._read_owner_config_file(cfg_path)
+            parts = spec.json_path.split(".")
+            target: dict[str, Any] = cfg
+            for part in parts[:-1]:
+                existing_node = target.get(part)
+                if existing_node is None:
+                    existing_node = {}
+                    target[part] = existing_node
+                elif not isinstance(existing_node, dict):
+                    raise ValueError(f"Invalid container for {spec.json_path!r} in owner-config.json")
+                target = existing_node
+            prev_raw = target.get(parts[-1])
+            target[parts[-1]] = value
+            if spec.json_path == "opencode.profile_mode":
+                oc_node = cfg.get("opencode")
+                if isinstance(oc_node, dict):
+                    prev_mode = prev_raw if prev_raw in ("isolated", "existing") else "isolated"
+                    _switch_opencode_profile_mode(oc_node, value, prev_mode=prev_mode)
+            atomic_write_json(cfg_path, cfg, indent=2, restrict_acl=True)
+            # Stop any active worker immediately so active sessions do not cross profile modes.
+            self._stop_host_locked(clean)
+            self.store.append_log(
+                clean,
+                f"Owner setting updated locally: {spec.key}={value}",
+                redactor=self._redactor,
+            )
+            return {**spec.to_dict(), "current_value": value}
 
     # ------------------------------------------------------------------ Lifecycle & Execution
     def _host_for_locked(self, ext: InstalledExtension) -> ExtensionProcessHost:

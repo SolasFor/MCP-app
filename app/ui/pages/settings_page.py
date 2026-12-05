@@ -21,7 +21,13 @@ from PyQt6.QtWidgets import (
 )
 
 from app import __version__
-from app.config import LOG_LEVEL_NAMES, Settings
+from app.config import (
+    DEFAULT_UI_FONT_SIZE,
+    LOG_LEVEL_NAMES,
+    MAX_UI_FONT_SIZE,
+    MIN_UI_FONT_SIZE,
+    Settings,
+)
 from app.core import autostart
 from app.core.logging_manager import get_logging_manager
 from app.core.redaction import SecretRedactor
@@ -43,6 +49,7 @@ from backend.automation.backup_updater import BackupManager
 class SettingsPage(PageScaffold):
     theme_mode_selected = pyqtSignal(str)
     language_selected = pyqtSignal(str)
+    font_settings_changed = pyqtSignal(dict)
     autostart_toggled = pyqtSignal(bool)
     start_on_launch_toggled = pyqtSignal(bool)
     minimize_toggled = pyqtSignal(bool)
@@ -135,6 +142,7 @@ class SettingsPage(PageScaffold):
         self.category_combo.currentIndexChanged.connect(self._category_combo_changed)
         self._connect_update_controller()
         self.sync_selections(settings.theme_mode, settings.language, settings.sidebar_collapsed)
+        self.sync_font_settings(settings)
         self.sync_logging_settings(settings)
         self._apply_updater_snapshot(self._update_controller.snapshot())
         self.retranslate()
@@ -231,6 +239,65 @@ class SettingsPage(PageScaffold):
         self.lang_label = self._lang_row.title_label
         app_sec.body.addWidget(self._lang_row)
         app_sec.body.addWidget(Divider())
+
+        self.ui_font_combo = SafeComboBox()
+        self.ui_font_combo.setObjectName("UiFontCombo")
+        self.ui_font_combo.setMinimumWidth(220)
+        self.ui_font_combo.addItem("", "")
+        for fam in theme.available_ui_font_families():
+            self.ui_font_combo.addItem(fam, fam)
+        self.ui_font_combo.currentIndexChanged.connect(lambda _idx: self._emit_font_settings())
+        self._ui_font_row = SettingRow("", self.ui_font_combo)
+        self._ui_font_row.setMinimumHeight(60)
+        app_sec.body.addWidget(self._ui_font_row)
+        app_sec.body.addWidget(Divider())
+
+        self.mono_font_combo = SafeComboBox()
+        self.mono_font_combo.setObjectName("MonoFontCombo")
+        self.mono_font_combo.setMinimumWidth(220)
+        self.mono_font_combo.addItem("", "")
+        for fam in theme.available_mono_font_families():
+            self.mono_font_combo.addItem(fam, fam)
+        self.mono_font_combo.currentIndexChanged.connect(lambda _idx: self._emit_font_settings())
+        self._mono_font_row = SettingRow("", self.mono_font_combo)
+        self._mono_font_row.setMinimumHeight(60)
+        app_sec.body.addWidget(self._mono_font_row)
+        app_sec.body.addWidget(Divider())
+
+        size_controls = QWidget()
+        s_box = QHBoxLayout(size_controls)
+        s_box.setContentsMargins(0, 0, 0, 0)
+        s_box.setSpacing(8)
+        self.ui_font_size_spin = SafeSpinBox()
+        self.ui_font_size_spin.setObjectName("UiFontSizeSpin")
+        self.ui_font_size_spin.setRange(MIN_UI_FONT_SIZE, MAX_UI_FONT_SIZE)
+        self.ui_font_size_spin.setSuffix(" px")
+        self.ui_font_size_spin.valueChanged.connect(lambda _val: self._emit_font_settings())
+        self.font_reset_btn = QPushButton()
+        self.font_reset_btn.setObjectName("Secondary")
+        self.font_reset_btn.clicked.connect(self._reset_font_settings)
+        s_box.addWidget(self.ui_font_size_spin)
+        s_box.addWidget(self.font_reset_btn)
+        self._font_size_row = SettingRow("", size_controls)
+        self._font_size_row.setMinimumHeight(60)
+        app_sec.body.addWidget(self._font_size_row)
+        app_sec.body.addWidget(Divider())
+
+        self._font_preview_box = QFrame()
+        self._font_preview_box.setObjectName("Card")
+        pv_layout = QVBoxLayout(self._font_preview_box)
+        pv_layout.setContentsMargins(12, 10, 12, 10)
+        pv_layout.setSpacing(6)
+        self._font_preview_hdr = QLabel()
+        self._font_preview_hdr.setObjectName("Muted")
+        self._font_preview_ui = QLabel()
+        self._font_preview_ui.setWordWrap(True)
+        self._font_preview_mono = QLabel()
+        self._font_preview_mono.setWordWrap(True)
+        pv_layout.addWidget(self._font_preview_hdr)
+        pv_layout.addWidget(self._font_preview_ui)
+        pv_layout.addWidget(self._font_preview_mono)
+        app_sec.body.addWidget(self._font_preview_box)
 
         return app_sec
 
@@ -699,6 +766,75 @@ class SettingsPage(PageScaffold):
             for w in widgets:
                 w.blockSignals(False)
 
+    def _refresh_font_preview(self) -> None:
+        ui_fam = str(self.ui_font_combo.currentData() or "")
+        mono_fam = str(self.mono_font_combo.currentData() or "")
+        size_px = int(self.ui_font_size_spin.value())
+        mono_px = max(9, size_px - 1)
+        ui_css = theme.build_ui_font_css(ui_fam)
+        mono_css = theme.build_mono_font_css(mono_fam)
+        self._font_preview_ui.setStyleSheet(
+            f"font-family: {ui_css}; font-size: {size_px}px; color: {theme.TEXT_STRONG};"
+        )
+        self._font_preview_mono.setStyleSheet(
+            f"font-family: {mono_css}; font-size: {mono_px}px; color: {theme.TEXT_MUTED};"
+        )
+
+    def _emit_font_settings(self, *, reset: bool = False) -> None:
+        self._refresh_font_preview()
+        self.font_settings_changed.emit({
+            "ui_font_family": str(self.ui_font_combo.currentData() or ""),
+            "mono_font_family": str(self.mono_font_combo.currentData() or ""),
+            "ui_font_size": int(self.ui_font_size_spin.value()),
+            "reset": reset,
+        })
+
+    def _reset_font_settings(self) -> None:
+        widgets = (self.ui_font_combo, self.mono_font_combo, self.ui_font_size_spin)
+        for w in widgets:
+            w.blockSignals(True)
+        try:
+            self.ui_font_combo.setCurrentIndex(0)
+            self.mono_font_combo.setCurrentIndex(0)
+            self.ui_font_size_spin.setValue(DEFAULT_UI_FONT_SIZE)
+        finally:
+            for w in widgets:
+                w.blockSignals(False)
+        self._emit_font_settings(reset=True)
+
+    @staticmethod
+    def _select_combo_family(combo: SafeComboBox, family: str) -> None:
+        idx = combo.findData(family)
+        if idx < 0 and family:
+            combo.addItem(family, family)
+            idx = combo.findData(family)
+        combo.setCurrentIndex(max(0, idx))
+
+    def sync_font_settings(self, settings: Settings) -> None:
+        widgets = (self.ui_font_combo, self.mono_font_combo, self.ui_font_size_spin)
+        for w in widgets:
+            w.blockSignals(True)
+        try:
+            self._select_combo_family(
+                self.ui_font_combo, str(getattr(settings, "ui_font_family", "") or "")
+            )
+            self._select_combo_family(
+                self.mono_font_combo, str(getattr(settings, "mono_font_family", "") or "")
+            )
+            raw_size = getattr(settings, "ui_font_size", DEFAULT_UI_FONT_SIZE)
+            size_val = (
+                raw_size
+                if isinstance(raw_size, int)
+                and not isinstance(raw_size, bool)
+                and MIN_UI_FONT_SIZE <= raw_size <= MAX_UI_FONT_SIZE
+                else DEFAULT_UI_FONT_SIZE
+            )
+            self.ui_font_size_spin.setValue(size_val)
+        finally:
+            for w in widgets:
+                w.blockSignals(False)
+        self._refresh_font_preview()
+
     def sync_selections(self, theme_mode: str, language: str, sidebar_collapsed: bool) -> None:
         if theme_mode in self.theme_buttons:
             self.theme_buttons[theme_mode].setChecked(True)
@@ -739,6 +875,19 @@ class SettingsPage(PageScaffold):
         self.lang_label.setText(tr("settings.lang.label"))
         self.lang_buttons[LANG_RU].setText(tr("settings.lang.ru"))
         self.lang_buttons[LANG_EN].setText(tr("settings.lang.en"))
+        self._ui_font_row.set_texts(tr("settings.font.ui_label"), tr("settings.font.ui_hint"))
+        self._mono_font_row.set_texts(tr("settings.font.mono_label"), tr("settings.font.mono_hint"))
+        self._font_size_row.set_texts(tr("settings.font.size_label"), tr("settings.font.size_hint"))
+        self.ui_font_combo.setItemText(0, tr("settings.font.default_system"))
+        self.mono_font_combo.setItemText(0, tr("settings.font.default_mono"))
+        self.ui_font_combo.setAccessibleName(tr("settings.font.ui_label"))
+        self.mono_font_combo.setAccessibleName(tr("settings.font.mono_label"))
+        self.ui_font_size_spin.setAccessibleName(tr("settings.font.size_label"))
+        self.font_reset_btn.setText(tr("settings.font.reset"))
+        self._font_preview_hdr.setText(tr("settings.font.preview_label"))
+        self._font_preview_ui.setText(tr("settings.font.preview_ui"))
+        self._font_preview_mono.setText(tr("settings.font.preview_mono"))
+        self._refresh_font_preview()
 
         self.startup_title.setText(tr("settings.category.general"))
         self.startup_subtitle.setText(tr("settings.startup.title"))
@@ -799,3 +948,4 @@ class SettingsPage(PageScaffold):
             self.logging_archive_enabled,
         ):
             sw.apply_theme()
+        self._refresh_font_preview()

@@ -707,7 +707,168 @@ if __name__ == "__main__":
                 validate_caller=deny_caller,
             )
 
+    def test_owner_settings_local_only_atomic_validation_and_worker_stop(self) -> None:
+        ext_dir = self.root / "owner_set_src"
+        ext_dir.mkdir(parents=True, exist_ok=True)
+        (ext_dir / "manifest.json").write_text(
+            json.dumps({
+                "id": "owner_set_ext",
+                "name": "Owner Settings Ext",
+                "version": "1.0.0",
+                "api_version": "1.3",
+                "entrypoint": "main.py",
+                "permissions": [],
+                "owner_settings": [
+                    {
+                        "key": "opencode_profile_mode",
+                        "config_file": "owner-config.json",
+                        "json_path": "opencode.profile_mode",
+                        "type": "choice",
+                        "choices": ["isolated", "existing"],
+                        "default": "isolated",
+                        "title": "OpenCode Profile Mode",
+                        "description": "Choose isolated or existing profile.",
+                    }
+                ],
+                "tools": [{"name": "ping", "read_only": True}],
+            }),
+            encoding="utf-8",
+        )
+        (ext_dir / "main.py").write_text(
+            "from backend.extensions.sdk import ExtensionApp\n"
+            "app = ExtensionApp('owner_set_ext', '1.0.0', api_version='1.3')\n"
+            "@app.tool('ping')\n"
+            "def ping(): return {'ok': True}\n"
+            "if __name__ == '__main__': raise SystemExit(app.run_stdio())\n",
+            encoding="utf-8",
+        )
+        priv, pub = generate_signing_keypair()
+        self.store.add_trusted_key("oset-key", pub)
+        pkg = self.root / "owner_set_ext.zip"
+        create_extension_zip(ext_dir, pkg, private_key_b64=priv, key_id="oset-key")
+        self.mgr.install_zip(
+            pkg,
+            enable_after_install=True,
+            allowed_clients=("client-a",),
+            approved_tools=("ping",),
+        )
 
+        # Visible to owner info, hidden from remote OAuth client view.
+        owner_info = self.mgr.info("owner_set_ext")
+        self.assertEqual(len(owner_info["owner_settings"]), 1)
+        self.assertEqual(owner_info["owner_settings"][0]["current_value"], "isolated")
+        client_info = self.mgr.info("owner_set_ext", client_id="client-a", client_profile="full")
+        self.assertNotIn("owner_settings", client_info)
+
+        # Preserve existing owner-config.json fields & stop running worker on switch.
+        data_dir = Path(owner_info["runtime"]["extension_id"] and self.store.data_dir("owner_set_ext"))
+        cfg_path = data_dir / "owner-config.json"
+        cfg_path.write_text(
+            json.dumps({
+                "live_enabled": True,
+                "projects": {"demo": r"D:\temp\demo"},
+                "opencode": {"enabled": True, "allowed_providers": ["agentrouter"]},
+            }),
+            encoding="utf-8",
+        )
+        self.mgr.call_tool("owner_set_ext", "ping", client_id="client-a", client_profile="full")
+        self.assertEqual(self.mgr.status("owner_set_ext").state, "running")
+
+        updated = self.mgr.set_owner_setting("owner_set_ext", "opencode_profile_mode", "existing")
+        self.assertEqual(updated["current_value"], "existing")
+        self.assertEqual(self.mgr.status("owner_set_ext").state, "stopped")
+
+        persisted = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertTrue(persisted["live_enabled"])
+        self.assertEqual(persisted["projects"], {"demo": r"D:\temp\demo"})
+        self.assertEqual(persisted["opencode"]["profile_mode"], "existing")
+        self.assertEqual(persisted["opencode"]["profiles"]["existing"]["auth_mode"], "existing_profile")
+        self.assertEqual(persisted["opencode"]["profiles"]["existing"]["allowed_providers"], ["agentrouter"])
+        self.assertEqual(persisted["opencode"]["profiles"]["isolated"]["auth_mode"], "secret_store")
+        for flat_key in ("provider", "allowed_providers", "allowed_models", "default_model", "auth_mode"):
+            self.assertNotIn(flat_key, persisted["opencode"])
+
+        updated_iso = self.mgr.set_owner_setting("owner_set_ext", "opencode_profile_mode", "isolated")
+        self.assertEqual(updated_iso["current_value"], "isolated")
+        persisted2 = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted2["opencode"]["profiles"]["isolated"]["auth_mode"], "secret_store")
+        self.assertEqual(persisted2["opencode"]["profiles"]["isolated"]["provider"], "agentrouter")
+        self.assertEqual(persisted2["opencode"]["profiles"]["isolated"]["allowed_providers"], ["agentrouter"])
+
+        # Legacy flat existing config migrates cleanly, derives restricted isolated without widening,
+        # and repeated toggling preserves independent existing and isolated profiles without data loss.
+        cfg_path.write_text(
+            json.dumps({
+                "live_enabled": True,
+                "projects": {"demo": r"D:\temp\demo"},
+                "opencode": {
+                    "enabled": True,
+                    "profile_mode": "existing",
+                    "auth_mode": "existing_profile",
+                    "provider": "numes",
+                    "allowed_providers": ["numes", "opencode", "agentrouter"],
+                    "allowed_models": [
+                        "numes/deepseek/deepseek-v4.1-flash:free",
+                        "opencode/big-pickle",
+                        "agentrouter/gpt-6.2-sol",
+                    ],
+                    "default_model": "numes/deepseek/deepseek-v4.1-flash:free",
+                },
+            }),
+            encoding="utf-8",
+        )
+        self.mgr.call_tool("owner_set_ext", "ping", client_id="client-a", client_profile="full")
+        self.assertEqual(self.mgr.status("owner_set_ext").state, "running")
+        self.mgr.set_owner_setting("owner_set_ext", "opencode_profile_mode", "isolated")
+        self.assertEqual(self.mgr.status("owner_set_ext").state, "stopped")
+        persisted3 = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted3["opencode"]["profile_mode"], "isolated")
+        iso3 = persisted3["opencode"]["profiles"]["isolated"]
+        ex3 = persisted3["opencode"]["profiles"]["existing"]
+        self.assertEqual(iso3["auth_mode"], "secret_store")
+        self.assertEqual(iso3["provider"], "agentrouter")
+        self.assertEqual(iso3["allowed_providers"], ["agentrouter"])
+        self.assertEqual(iso3["allowed_models"], ["agentrouter/gpt-6.2-sol"])
+        self.assertEqual(iso3["default_model"], "agentrouter/gpt-6.2-sol")
+        self.assertEqual(ex3["auth_mode"], "existing_profile")
+        self.assertEqual(ex3["provider"], "numes")
+        self.assertEqual(ex3["allowed_providers"], ["numes", "opencode", "agentrouter"])
+        self.assertEqual(ex3["default_model"], "numes/deepseek/deepseek-v4.1-flash:free")
+
+        # Customize isolated profile_db & models, then toggle existing <-> isolated repeatedly
+        persisted3["opencode"]["profiles"]["isolated"] = {
+            "provider": "agentrouter",
+            "allowed_providers": ["agentrouter"],
+            "allowed_models": ["agentrouter/gpt-6.2-astra", "agentrouter/gpt-6.2-sol"],
+            "default_model": "agentrouter/gpt-6.2-astra",
+            "auth_mode": "profile_db",
+        }
+        cfg_path.write_text(json.dumps(persisted3), encoding="utf-8")
+        for target_mode in ("existing", "isolated", "existing", "isolated", "existing"):
+            self.mgr.call_tool("owner_set_ext", "ping", client_id="client-a", client_profile="full")
+            self.assertEqual(self.mgr.status("owner_set_ext").state, "running")
+            self.mgr.set_owner_setting("owner_set_ext", "opencode_profile_mode", target_mode)
+            self.assertEqual(self.mgr.status("owner_set_ext").state, "stopped")
+            cur = json.loads(cfg_path.read_text(encoding="utf-8"))["opencode"]
+            self.assertEqual(cur["profile_mode"], target_mode)
+            self.assertEqual(cur["profiles"]["isolated"], persisted3["opencode"]["profiles"]["isolated"])
+            self.assertEqual(cur["profiles"]["existing"], ex3)
+
+        # Invalid choice, undeclared key, or unsupported manifest config_file rejected.
+        with self.assertRaises(ValueError):
+            self.mgr.set_owner_setting("owner_set_ext", "opencode_profile_mode", "unsafe")
+        with self.assertRaises(ValueError):
+            self.mgr.set_owner_setting("owner_set_ext", "other_key", "isolated")
+        from backend.extensions.models import OwnerSettingSpec
+
+        with self.assertRaises(ValueError):
+            OwnerSettingSpec(
+                key="bad_cfg",
+                config_file="../evil.json",
+                json_path="a.b",
+                choices=("a",),
+                default="a",
+            )
 
 
 if __name__ == "__main__":

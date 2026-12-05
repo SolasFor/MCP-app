@@ -194,6 +194,8 @@ class ProcessRunner:
             weakref.WeakKeyDictionary()
         )
         self._active_commands: dict[str, ControlledProcessInfo] = {}
+        self._starting_commands: set[str] = set()
+        self._early_cancels: set[str] = set()
         self._active_managed: dict[str, ManagedHandle] = {}
         self._independent_processes: dict[str, IndependentProcessInfo] = {}
         self._active_ssh: dict[str, ActiveSSHHandle] = {}
@@ -299,11 +301,16 @@ class ProcessRunner:
         """Execute a command with bounded parallel output streaming and tree cleanup."""
         run_id = run_id or secrets.token_hex(8)
         started = time.monotonic()
+        with self._lock:
+            self._starting_commands.add(run_id)
         conc = self._concurrency()
 
         try:
             await asyncio.wait_for(conc.cmd_sem.acquire(), timeout=max(0.1, queue_timeout))
         except asyncio.TimeoutError as exc:
+            with self._lock:
+                self._starting_commands.discard(run_id)
+                self._early_cancels.discard(run_id)
             raise RuntimeError("Command concurrency queue timeout") from exc
 
         job: ProcessJobHandle | None = None
@@ -324,6 +331,25 @@ class ProcessRunner:
                 raise PermissionError("Emergency stop is active")
             if pre_dispatch_check is not None:
                 pre_dispatch_check()
+            with self._lock:
+                early_before_spawn = run_id in self._early_cancels
+                if early_before_spawn:
+                    self._starting_commands.discard(run_id)
+                    self._early_cancels.discard(run_id)
+            if early_before_spawn:
+                return CommandResult(
+                    exit_code=None,
+                    stdout="",
+                    stderr="",
+                    timed_out=False,
+                    cancelled=True,
+                    truncated=False,
+                    stdout_bytes=0,
+                    stderr_bytes=0,
+                    run_id=run_id,
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    spool_id=spool_writer.run_id if spool_writer is not None else None,
+                )
 
             child_env = sanitize_child_env(extra_env=env)
             flags = self.platform.subprocess_creation_flags(
@@ -373,6 +399,7 @@ class ProcessRunner:
                 )
 
             pid = getattr(process, "pid", None)
+            early_after_spawn = False
             if isinstance(pid, int) and pid > 0:
                 identity = self.platform.capture_process_identity(pid)
                 if lifecycle == "controlled":
@@ -392,8 +419,15 @@ class ProcessRunner:
                     )
                     with self._lock:
                         self._active_commands[run_id] = cmd_info
+                        self._starting_commands.discard(run_id)
+                        early_after_spawn = run_id in self._early_cancels
+                        self._early_cancels.discard(run_id)
+                        if early_after_spawn:
+                            cmd_info.cancel_requested = True
                 else:
                     with self._lock:
+                        self._starting_commands.discard(run_id)
+                        self._early_cancels.discard(run_id)
                         self._independent_processes[run_id] = IndependentProcessInfo(
                             run_id=run_id,
                             client_id=client_id,
@@ -402,6 +436,13 @@ class ProcessRunner:
                             started_at=time.time(),
                             process=process,
                         )
+            else:
+                with self._lock:
+                    self._starting_commands.discard(run_id)
+                    early_after_spawn = run_id in self._early_cancels
+                    self._early_cancels.discard(run_id)
+            if early_after_spawn and lifecycle == "controlled":
+                await asyncio.to_thread(self._terminate_controlled, job, identity, process, 0.3)
             if on_started is not None:
                 on_started(run_id, pid if isinstance(pid, int) and pid > 0 else None)
 
@@ -481,6 +522,8 @@ class ProcessRunner:
             )
         finally:
             with self._lock:
+                self._starting_commands.discard(run_id)
+                self._early_cancels.discard(run_id)
                 self._active_commands.pop(run_id, None)
             if job is not None:
                 self.platform.close_job(job)
@@ -651,6 +694,9 @@ class ProcessRunner:
         with self._lock:
             cmd = self._active_commands.get(run_id)
             ssh = self._active_ssh.get(run_id)
+            if cmd is None and ssh is None and run_id in self._starting_commands:
+                self._early_cancels.add(run_id)
+                return True
         if ssh is not None:
             ssh.cancel()
             return True

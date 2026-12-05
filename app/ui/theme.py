@@ -8,9 +8,15 @@ from pathlib import Path
 from string import Template
 
 from PyQt6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QGuiApplication, QImage, QPainter, QPalette, QPen
+from PyQt6.QtGui import QColor, QFont, QFontDatabase, QGuiApplication, QImage, QPainter, QPalette, QPen
 from PyQt6.QtWidgets import QApplication, QDialog, QMenu, QStyleFactory, QWidget
 
+from app.config import (
+    DEFAULT_UI_FONT_SIZE,
+    MAX_UI_FONT_SIZE,
+    MIN_UI_FONT_SIZE,
+    sanitize_font_family,
+)
 from app.ui import tokens as tok
 from app.ui.i18n import tr
 
@@ -366,10 +372,10 @@ QLabel#ReferenceDialogMessage { font-size: 13px; color: $TEXT; }
 QLabel#ReferenceCompactHeading { font-size: 12px; font-weight: 600; color: $TEXT_STRONG; border-top: 1px solid $HAIRLINE; padding-top: 4px; }
 QLabel#ReferenceCompactCallout { font-size: 11px; color: $TEXT_MUTED; border: 1px solid $BORDER; border-left: 3px solid $WARN; border-radius: 5px; padding: 5px 8px; }
 QLabel#ReferenceDetailHeading { font-size: 13px; font-weight: 600; color: $TEXT_STRONG; border-top: 1px solid $HAIRLINE; padding-top: 15px; }
-QLabel#ReferenceToolName { font-family: Consolas; font-size: 12px; color: $TEXT_MUTED; }
+QLabel#ReferenceToolName { font-family: $FONT_MONO; font-size: 12px; color: $TEXT_MUTED; }
 QLabel#ReferenceDetailText { font-size: 11.5px; color: $TEXT_MUTED; }
-QLabel#ReferenceWorkspaceCode { background: $INPUT; border: 1px solid $HAIRLINE; border-radius: 6px; padding: 12px; font-family: Consolas; font-size: 11.5px; color: $TEXT_MUTED; min-height: 38px; }
-QLabel#ReferenceDetailCode { background: $INPUT; border: 1px solid $HAIRLINE; border-radius: 6px; padding: 12px; font-family: Consolas; font-size: 11.5px; color: $TEXT_MUTED; min-height: 70px; }
+QLabel#ReferenceWorkspaceCode { background: $INPUT; border: 1px solid $HAIRLINE; border-radius: 6px; padding: 12px; font-family: $FONT_MONO; font-size: 11.5px; color: $TEXT_MUTED; min-height: 38px; }
+QLabel#ReferenceDetailCode { background: $INPUT; border: 1px solid $HAIRLINE; border-radius: 6px; padding: 12px; font-family: $FONT_MONO; font-size: 11.5px; color: $TEXT_MUTED; min-height: 70px; }
 QLabel#ReferenceCallout { font-size: 11px; color: $TEXT_MUTED; border: 1px solid $BORDER; border-left: 3px solid $WARN; border-radius: 5px; padding: 10px 12px; }
 QLabel#ReferenceRecordCount { font-size: 11px; color: $TEXT_MUTED; padding: 0 2px; }
 QFrame#ReferenceInspector QTabBar::tab { padding: 8px 4px; margin-right: 8px; font-size: 12px; font-weight: 400; min-width: 0; }
@@ -1718,8 +1724,77 @@ def _draw_ext_check(checked: bool, scale: int, disabled: bool, active: tok.Theme
 
 
 _TOGGLE_CACHE: dict[tuple[str, str], dict[str, str]] = {}
-_QSS_CACHE: dict[tuple[str, str, str], str] = {}
+_QSS_CACHE: dict[tuple[str, str, str, str, str, int], str] = {}
 _PALETTE_CACHE: dict[str, QPalette] = {}
+_FONT_SIZE_RE = re.compile(r"font-size:\s*(\d+(?:\.\d+)?)px")
+
+
+def build_ui_font_css(family: str) -> str:
+    clean = sanitize_font_family(family)
+    return f'"{clean}", {tok.FONT_UI}' if clean else tok.FONT_UI
+
+
+def build_mono_font_css(family: str) -> str:
+    clean = sanitize_font_family(family)
+    return f'"{clean}", {tok.FONT_MONO}' if clean else tok.FONT_MONO
+
+
+def build_ui_families(family: str) -> list[str]:
+    clean = sanitize_font_family(family)
+    if not clean:
+        return list(tok.SANS_FAMILIES)
+    out = [clean]
+    for fallback in tok.SANS_FAMILIES:
+        if fallback != clean:
+            out.append(fallback)
+    return out
+
+
+def available_ui_font_families() -> list[str]:
+    """Return sorted QFontDatabase UI font families merged with built-in sans fallbacks."""
+    seen: list[str] = []
+    for raw in (*QFontDatabase.families(), *tok.SANS_FAMILIES):
+        if raw.startswith("@"):
+            continue
+        clean = sanitize_font_family(raw)
+        if clean and clean == raw and clean not in seen:
+            seen.append(clean)
+    return sorted(seen, key=str.casefold)
+
+
+def available_mono_font_families() -> list[str]:
+    """Return sorted fixed-pitch QFontDatabase font families merged with mono fallbacks."""
+    seen: list[str] = []
+    for raw in QFontDatabase.families():
+        if raw.startswith("@"):
+            continue
+        clean = sanitize_font_family(raw)
+        if clean and clean == raw and QFontDatabase.isFixedPitch(clean) and clean not in seen:
+            seen.append(clean)
+    for raw in tok.MONO_FAMILIES:
+        clean = sanitize_font_family(raw)
+        if clean and clean not in seen:
+            seen.append(clean)
+    return sorted(seen, key=str.casefold)
+
+
+def _normalize_font_size(size: object) -> int:
+    if isinstance(size, bool) or not isinstance(size, int):
+        return DEFAULT_UI_FONT_SIZE
+    return max(MIN_UI_FONT_SIZE, min(MAX_UI_FONT_SIZE, size))
+
+
+def _scale_qss_fonts(qss: str, delta: int) -> str:
+    if delta == 0:
+        return qss
+
+    def _repl(match: re.Match[str]) -> str:
+        scaled = max(9.0, min(32.0, float(match.group(1)) + delta))
+        if abs(scaled - round(scaled)) < 1e-6:
+            return f"font-size: {int(round(scaled))}px"
+        return f"font-size: {scaled:.1f}px"
+
+    return _FONT_SIZE_RE.sub(_repl, qss)
 
 
 def _toggle_images(active: tok.ThemeTokens) -> dict[str, str]:
@@ -1826,12 +1901,23 @@ def _template_values(current: tok.ThemeTokens, toggle_paths: dict[str, str]) -> 
 def shell_stylesheet(active: tok.ThemeTokens | None = None) -> str:
     """Compact cached QSS covering shell chrome (Sidebar, TopBar, Footer, Toasts)."""
     current = active or manager().tokens
+    mgr = manager()
     toggle_paths = _toggle_images(current)
-    cache_key = (toggle_paths["TOGGLE_OFF"], current.name, "shell")
+    cache_key = (
+        toggle_paths["TOGGLE_OFF"],
+        current.name,
+        "shell",
+        mgr.ui_font_family,
+        mgr.mono_font_family,
+        mgr.ui_font_size,
+    )
     cached_qss = _QSS_CACHE.get(cache_key)
     if cached_qss is not None:
         return cached_qss
-    rendered = _minify_qss(_SHELL_QSS_TMPL.substitute(_template_values(current, toggle_paths)))
+    rendered = _scale_qss_fonts(
+        _minify_qss(_SHELL_QSS_TMPL.substitute(_template_values(current, toggle_paths))),
+        mgr.font_size_delta,
+    )
     _QSS_CACHE[cache_key] = rendered
     return rendered
 
@@ -1839,26 +1925,48 @@ def shell_stylesheet(active: tok.ThemeTokens | None = None) -> str:
 def page_stylesheet(active: tok.ThemeTokens | None = None) -> str:
     """Cached QSS for main stacked pages (excludes modal-specific rules)."""
     current = active or manager().tokens
+    mgr = manager()
     toggle_paths = _toggle_images(current)
-    cache_key = (toggle_paths["TOGGLE_OFF"], current.name, "page")
+    cache_key = (
+        toggle_paths["TOGGLE_OFF"],
+        current.name,
+        "page",
+        mgr.ui_font_family,
+        mgr.mono_font_family,
+        mgr.ui_font_size,
+    )
     cached_qss = _QSS_CACHE.get(cache_key)
     if cached_qss is not None:
         return cached_qss
-    rendered = _minify_qss(_QSS_TMPL.substitute(_template_values(current, toggle_paths)))
+    rendered = _scale_qss_fonts(
+        _minify_qss(_QSS_TMPL.substitute(_template_values(current, toggle_paths))),
+        mgr.font_size_delta,
+    )
     _QSS_CACHE[cache_key] = rendered
     return rendered
 
 
 def stylesheet(active: tok.ThemeTokens | None = None) -> str:
     current = active or manager().tokens
+    mgr = manager()
     toggle_paths = _toggle_images(current)
-    cache_key = (toggle_paths["TOGGLE_OFF"], current.name, "full")
+    cache_key = (
+        toggle_paths["TOGGLE_OFF"],
+        current.name,
+        "full",
+        mgr.ui_font_family,
+        mgr.mono_font_family,
+        mgr.ui_font_size,
+    )
     cached_qss = _QSS_CACHE.get(cache_key)
     if cached_qss is not None:
         return cached_qss
     values = _template_values(current, toggle_paths)
-    rendered = _minify_qss(
-        _QSS_TMPL.substitute(values) + "\n" + _MODAL_QSS_TMPL.substitute(values)
+    rendered = _scale_qss_fonts(
+        _minify_qss(
+            _QSS_TMPL.substitute(values) + "\n" + _MODAL_QSS_TMPL.substitute(values)
+        ),
+        mgr.font_size_delta,
     )
     _QSS_CACHE[cache_key] = rendered
     return rendered
@@ -1898,8 +2006,8 @@ def _palette(active: tok.ThemeTokens) -> QPalette:
 
 def serif_font(pixel_size: int) -> QFont:
     font = QFont()
-    font.setFamilies(list(tok.SANS_FAMILIES))
-    font.setPixelSize(pixel_size)
+    font.setFamilies(list(SANS_FAMILIES))
+    font.setPixelSize(max(9, pixel_size + manager().font_size_delta))
     font.setWeight(QFont.Weight.DemiBold)
     return font
 
@@ -1965,6 +2073,9 @@ class ThemeManager(QObject):
         self._system_hooked = False
         self._style_initialized = False
         self._font_initialized = False
+        self._ui_font_family = ""
+        self._mono_font_family = ""
+        self._ui_font_size = DEFAULT_UI_FONT_SIZE
         self._applied_mode: str | None = None
         self._applied_resolved: str | None = None
         self._popup_filter: _PopupThemeFilter | None = None
@@ -1984,6 +2095,71 @@ class ThemeManager(QObject):
     @property
     def version(self) -> int:
         return self._version
+
+    @property
+    def ui_font_family(self) -> str:
+        return self._ui_font_family
+
+    @property
+    def mono_font_family(self) -> str:
+        return self._mono_font_family
+
+    @property
+    def ui_font_size(self) -> int:
+        return self._ui_font_size
+
+    @property
+    def font_size_delta(self) -> int:
+        return self._ui_font_size - DEFAULT_UI_FONT_SIZE
+
+    def _sync_typography(self) -> None:
+        global FONT_UI, FONT_SERIF, FONT_MONO, SANS_FAMILIES, SERIF_FAMILIES
+        SANS_FAMILIES = build_ui_families(self._ui_font_family)
+        SERIF_FAMILIES = list(SANS_FAMILIES)
+        FONT_UI = build_ui_font_css(self._ui_font_family)
+        FONT_SERIF = FONT_UI
+        FONT_MONO = build_mono_font_css(self._mono_font_family)
+
+    def _apply_app_font(self, app: QApplication) -> None:
+        font = QFont()
+        font.setFamilies(build_ui_families(self._ui_font_family))
+        font.setPixelSize(self._ui_font_size)
+        app.setFont(font)
+
+    def set_typography(
+        self,
+        ui_font_family: str = "",
+        mono_font_family: str = "",
+        ui_font_size: int = DEFAULT_UI_FONT_SIZE,
+        app: QApplication | None = None,
+    ) -> tuple[str, str, int]:
+        clean_ui = sanitize_font_family(ui_font_family)
+        clean_mono = sanitize_font_family(mono_font_family)
+        clean_size = _normalize_font_size(ui_font_size)
+        if (
+            clean_ui == self._ui_font_family
+            and clean_mono == self._mono_font_family
+            and clean_size == self._ui_font_size
+        ):
+            return (self._ui_font_family, self._mono_font_family, self._ui_font_size)
+        self._ui_font_family = clean_ui
+        self._mono_font_family = clean_mono
+        self._ui_font_size = clean_size
+        self._sync_typography()
+        self._version += 1
+        target_app = app or QApplication.instance()
+        if isinstance(target_app, QApplication):
+            self._apply_app_font(target_app)
+            self._font_initialized = True
+            for top in target_app.topLevelWidgets():
+                if (
+                    top.isVisible()
+                    and isinstance(top, (QDialog, QMenu))
+                    and top.objectName() != "MainWindow"
+                ):
+                    self.apply_to_widget(top, self._tokens)
+        self.theme_changed.emit(self._resolved, self._tokens)
+        return (self._ui_font_family, self._mono_font_family, self._ui_font_size)
 
     @property
     def current_stylesheet(self) -> str:
@@ -2074,10 +2250,7 @@ class ThemeManager(QObject):
                     app.setStyle(fusion)
             self._style_initialized = True
         if not self._font_initialized:
-            font = QFont()
-            font.setFamilies(list(tok.SANS_FAMILIES))
-            font.setPixelSize(13)
-            app.setFont(font)
+            self._apply_app_font(app)
             self._font_initialized = True
 
         app.setPalette(_palette(active))

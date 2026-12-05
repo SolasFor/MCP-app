@@ -48,6 +48,24 @@ ACTIVE_PROVIDERS = (
 LOG_LEVEL_NAMES = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 ACCESS_PROFILES = ("safe", "allowlist", "full")
 DEFAULT_ACCESS_PROFILE = "allowlist"
+DEFAULT_UI_FONT_FAMILY = ""
+DEFAULT_MONO_FONT_FAMILY = ""
+DEFAULT_UI_FONT_SIZE = 13
+MIN_UI_FONT_SIZE = 11
+MAX_UI_FONT_SIZE = 18
+_UNSAFE_FONT_CHARS = set("\"'\\/;{}\r\n\t")
+
+
+def sanitize_font_family(value: object) -> str:
+    """Validate an optional font family name so it cannot inject into Qt stylesheets."""
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > 80:
+        return ""
+    if any(ord(ch) < 32 or ch in _UNSAFE_FONT_CHARS for ch in cleaned):
+        return ""
+    return cleaned
 
 DEFAULT_MCP_PATH = "/mcp"
 DEFAULT_PUBLIC_URL = ""  # своего домена по умолчанию нет
@@ -151,6 +169,9 @@ class Settings:
     # Интерфейс и окно (v0.9.0)
     theme_mode: str = "dark"         # dark | light | system
     language: str = "ru"             # ru | en
+    ui_font_family: str = DEFAULT_UI_FONT_FAMILY
+    mono_font_family: str = DEFAULT_MONO_FONT_FAMILY
+    ui_font_size: int = DEFAULT_UI_FONT_SIZE
     sidebar_collapsed: bool = False
     window_width: int = 1120
     window_height: int = 760
@@ -318,6 +339,15 @@ class Settings:
             self.theme_mode = "dark"
         if self.language not in ("ru", "en"):
             self.language = "ru"
+        self.ui_font_family = sanitize_font_family(self.ui_font_family)
+        self.mono_font_family = sanitize_font_family(self.mono_font_family)
+        if (
+            not isinstance(self.ui_font_size, int)
+            or isinstance(self.ui_font_size, bool)
+            or self.ui_font_size < MIN_UI_FONT_SIZE
+            or self.ui_font_size > MAX_UI_FONT_SIZE
+        ):
+            self.ui_font_size = DEFAULT_UI_FONT_SIZE
         if not isinstance(self.sidebar_collapsed, bool):
             self.sidebar_collapsed = False
         if not isinstance(self.window_maximized, bool):

@@ -24,7 +24,7 @@ from app.core.admin_client import LocalAdminClient
 from app.core.logging_manager import get_logging_manager
 from app.core.redaction import SecretRedactor
 from app.paths import user_data_dir
-from app.ui import tokens
+from app.ui import theme
 from app.ui.components.cards import EmptyState, SectionHeader
 from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, make_toolbar_menu_button
 from app.ui.components.management_layout import (
@@ -747,6 +747,7 @@ class TasksPage(PageScaffold):
 
     def apply_theme(self) -> None:
         self.empty_state.apply_theme()
-        mono = tokens.FONT_MONO
+        mono = theme.FONT_MONO
+        mono_px = max(9, theme.manager().ui_font_size - 2)
         for view in (self.logs_view, self.artifact_view):
-            view.setStyleSheet(f"font-family: {mono}; font-size: 11px;")
+            view.setStyleSheet(f"font-family: {mono}; font-size: {mono_px}px;")

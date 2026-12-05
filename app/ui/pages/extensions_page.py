@@ -38,6 +38,7 @@ from app.ui.components.management_layout import (
 )
 from app.ui.components.context_menu import MenuActionSpec
 from app.ui.components.modal_shell import ModalFooter, PasswordLineEdit, ZipDropZone, make_field_label
+from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
 from app.ui.components.table import DataTable
 from app.ui.i18n import tr
@@ -1014,6 +1015,91 @@ class ExtensionSecretsDialog(SilentDialog):
         return tuple(key for key, chk in self._clears.items() if chk.isChecked())
 
 
+def _localize_owner_choice(choice: str) -> str:
+    if choice == "isolated":
+        return tr("extensions.owner_setting.choice.isolated")
+    if choice == "existing":
+        return tr("extensions.owner_setting.choice.existing")
+    return choice
+
+
+class ExtensionOwnerSettingsDialog(SilentDialog):
+    """Owner-local dialog for selecting declared choice settings (e.g. OpenCode profile_mode)."""
+
+    def __init__(
+        self,
+        info: dict[str, Any],
+        *,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._info = dict(info)
+        self._settings = [dict(s) for s in (info.get("owner_settings") or []) if isinstance(s, dict)]
+        self.setWindowTitle(f"{tr('extensions.dlg.owner_settings_title')} — {info['name']}")
+        self.setMinimumWidth(540)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(10)
+
+        desc = QLabel(tr("extensions.dlg.owner_settings_desc"), self)
+        desc.setObjectName("ModalMutedNote")
+        desc.setWordWrap(True)
+        root.addWidget(desc)
+
+        self._combos: dict[str, SafeComboBox] = {}
+        for spec in self._settings:
+            key = str(spec.get("key") or "").strip()
+            if not key:
+                continue
+            card = QFrame(self)
+            card.setObjectName("ModalInfoCard")
+            lay = QVBoxLayout(card)
+            lay.setContentsMargins(12, 10, 12, 10)
+            lay.setSpacing(6)
+
+            title = str(spec.get("title") or key).strip()
+            lay.addWidget(make_field_label(title, card))
+
+            spec_desc = str(spec.get("description") or "").strip()
+            if spec_desc:
+                note = QLabel(spec_desc, card)
+                note.setObjectName("ModalMutedNote")
+                note.setWordWrap(True)
+                lay.addWidget(note)
+
+            combo = SafeComboBox(card)
+            combo.setObjectName("ModalCombo")
+            choices = [str(c) for c in (spec.get("choices") or []) if str(c).strip()]
+            for ch in choices:
+                combo.addItem(_localize_owner_choice(ch), ch)
+            current = str(spec.get("current_value") or spec.get("default") or "")
+            idx = combo.findData(current)
+            combo.setCurrentIndex(max(idx, 0))
+            lay.addWidget(combo)
+            self._combos[key] = combo
+            root.addWidget(card)
+
+        self.footer = ModalFooter(
+            cancel_text=tr("extensions.dlg.cancel"),
+            primary_text=tr("extensions.dlg.save"),
+            parent=self,
+        )
+        self.cancel_btn = self.footer.cancel_btn
+        self.save_btn = self.footer.primary_btn
+        self.cancel_btn.clicked.connect(self.reject)
+        self.save_btn.clicked.connect(self.accept)
+        root.addWidget(self.footer)
+        theme.apply_to_widget(self)
+
+    def selected_settings(self) -> dict[str, str]:
+        return {
+            key: str(combo.currentData() or "")
+            for key, combo in self._combos.items()
+            if str(combo.currentData() or "")
+        }
+
+
 class ExtensionsPage(PageScaffold):
     """Local Extensions catalog, verified package installation, permissions, UI, rollback & logs."""
 
@@ -1270,6 +1356,15 @@ class ExtensionsPage(PageScaffold):
                     icon_name="key",
                 )
             )
+        if item.get("owner_settings"):
+            actions.append(
+                MenuActionSpec(
+                    key="owner_settings",
+                    label=tr("extensions.btn.owner_settings"),
+                    callback=lambda i=item: self._edit_owner_settings_extension(i),
+                    icon_name="settings",
+                )
+            )
         actions.extend([
             MenuActionSpec(
                 key="update",
@@ -1480,6 +1575,28 @@ class ExtensionsPage(PageScaffold):
         item = self._selected_installed()
         if item:
             self._edit_secrets_extension(item)
+
+    def _edit_owner_settings_extension(self, item: dict[str, Any]) -> None:
+        if not item.get("owner_settings"):
+            return
+        dlg = ExtensionOwnerSettingsDialog(item, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        selected = dlg.selected_settings()
+        if not selected:
+            return
+        try:
+            for key, value in selected.items():
+                self.manager.set_owner_setting(item["id"], key, value)
+            self.toast_requested.emit(tr("extensions.toast.owner_settings_saved", name=item["name"]))
+            self.refresh_all()
+        except Exception as exc:  # noqa: BLE001
+            SilentMessageBox.warning(self, tr("extensions.title"), str(exc))
+
+    def edit_owner_settings_selected(self) -> None:
+        item = self._selected_installed()
+        if item:
+            self._edit_owner_settings_extension(item)
 
     def _update_zip_extension(self, item: dict[str, Any]) -> None:
         dlg = InstallZipDialog(

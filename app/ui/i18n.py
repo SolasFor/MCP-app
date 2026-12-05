@@ -1,11 +1,44 @@
-"""Lightweight RU/EN UI translation registry with live language switching."""
+"""Lightweight RU/EN/System UI translation registry with live language switching."""
 from __future__ import annotations
 
-from PyQt6.QtCore import QObject, pyqtSignal
+import json
+import locale
+from pathlib import Path
+from typing import Any
+
+from PyQt6.QtCore import QLocale, QObject, pyqtSignal
+
+import app.paths
 
 LANG_RU = "ru"
 LANG_EN = "en"
+LANG_SYSTEM = "system"
 SUPPORTED_LANGUAGES = (LANG_RU, LANG_EN)
+LANGUAGE_MODES = (LANG_SYSTEM, LANG_RU, LANG_EN)
+
+
+def detect_os_language() -> str:
+    """Resolve active UI language from the OS locale (Russian if ru*, otherwise English)."""
+    try:
+        sys_loc: Any = QLocale.system()
+        for tag in sys_loc.uiLanguages():
+            clean = str(tag or "").strip().lower()
+            if clean == "ru" or clean.startswith(("ru-", "ru_")):
+                return LANG_RU
+            if clean:
+                return LANG_EN
+        loc_name = str(sys_loc.name() or "").strip().lower()
+        if loc_name == "ru" or loc_name.startswith(("ru-", "ru_")):
+            return LANG_RU
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        py_loc = str((locale.getlocale()[0] or "")).strip().lower()
+        if py_loc.startswith("ru"):
+            return LANG_RU
+    except Exception:  # noqa: BLE001
+        pass
+    return LANG_EN
 
 _STRINGS: dict[str, dict[str, str]] = {
     LANG_RU: {
@@ -158,7 +191,11 @@ _STRINGS: dict[str, dict[str, str]] = {
         "logs.reference.export_error": "Не удалось экспортировать журнал. Выберите путь вне хранилища приложения.",
         "gateway.reference.tools": "Инструменты сервера",
         "gateway.reference.search": "Поиск инструментов...",
-        "gateway.reference.readonly": "Глобальный фильтр сервера (только просмотр). Для изменения используйте настройки сервера. Права клиента не расширяются.",
+        "gateway.reference.policy_note": "Переключатели задают глобальное разрешение инструмента на этом сервере. Они не гарантируют доступ каждому AI-клиенту и не обходят профили, OAuth scopes и индивидуальные ограничения.",
+        "gateway.reference.policy_note_inactive": "Сервер выключен или ожидает одобрения владельца: изменения фильтра инструментов сохраняются, но сервер не включается автоматически и инструменты недоступны клиентам.",
+        "gateway.reference.toggle_tip": "Глобальное разрешение инструмента «{tool}» для этого сервера (не расширяет права клиентов).",
+        "gateway.reference.toggle_tip_inactive": "Глобальный фильтр инструмента «{tool}» (сервер выключен или не одобрен; переключение не включает сервер).",
+        "gateway.reference.save_error": "Не удалось сохранить разрешение инструмента «{tool}»: {reason}",
         "gateway.reference.schema": "JSON Schema",
         "gateway.reference.narrow_search": "Найдено {count}. Уточните поиск, чтобы увидеть остальные инструменты.",
         "management.reference.count": "Объектов: {count}",
@@ -204,15 +241,63 @@ _STRINGS: dict[str, dict[str, str]] = {
         "management.reference.registered": "Регистрация",
         "management.reference.connect_client": "+ Подключить клиента",
         "home.reference.system": "Состояние системы",
-        "home.reference.activity": "Активность · N08",
-        "home.reference.activity_empty": "Нет данных мониторинга",
+        "home.reference.activity": "Активность MCP",
+        "home.reference.activity_empty": "Сервер остановлен",
         "home.reference.recent": "Последние события",
         "home.reference.cpu": "CPU",
         "home.reference.ram": "RAM",
         "home.reference.uptime": "Uptime",
         "home.reference.requests": "Запросы",
-        "home.reference.unavailable": "Нет измерений (N08)",
-        "home.reference.uptime_hint": "Время работы соединения",
+        "home.reference.unavailable": "Сервер остановлен",
+        "home.reference.uptime_hint": "Время работы сервера",
+        "home.telemetry.updated_tag": "Обновлено {ts}",
+        "home.telemetry.disk_tag": "Диск {free} ГБ своб. · {ts}",
+        "home.telemetry.disk_na": "Диск: н/д · {ts}",
+        "home.telemetry.starting_tag": "Ожидание телеметрии…",
+        "home.telemetry.stale_tag": "Данные устарели · {ts}",
+        "home.telemetry.stale_short": "Нет связи",
+        "home.telemetry.stopped_tag": "Сервер остановлен",
+        "home.telemetry.source_unavailable": "Источник недоступен",
+        "home.telemetry.cpu_hint": "MCP App: {proc}%",
+        "home.telemetry.cpu_host_only": "Общая загрузка системы",
+        "home.telemetry.ram_hint": "{pct}% из {total} ГБ · MCP App: {proc} МБ",
+        "home.telemetry.ram_host_only": "{pct}% из {total} ГБ ОЗУ",
+        "home.telemetry.uptime_pid_disk": "PID {pid} · Диск {free} ГБ своб.",
+        "home.telemetry.uptime_pid_only": "PID {pid} · Диск н/д",
+        "home.telemetry.requests_hint": "{rpm} req/m · {err} ош.",
+        "home.telemetry.waiting_server": "Подключение к серверу…",
+        "home.telemetry.kpi_live": "Частота {rpm} req/m · Средняя {avg} мс · P95 {p95} мс · Ошибки {err} ({pct}%)",
+        "home.telemetry.kpi_stale": "Данные не обновляются ({ts}) · Средняя {avg} мс · P95 {p95} мс · Ошибки {err}",
+        "home.telemetry.chart_stopped": "Сервер остановлен — телеметрия недоступна",
+        "home.telemetry.chart_starting": "Ожидание первых метрик backend…",
+        "home.telemetry.chart_stale": "Нет связи с локальным Admin API ({ts})",
+        "home.telemetry.chart_idle": "Запросов за последние 3 минуты ещё не было",
+        "home.telemetry.srv.gateway": "MCP Gateway",
+        "home.telemetry.srv.clients": "AI-клиенты",
+        "home.telemetry.srv.tasks": "Задачи",
+        "home.telemetry.gw_none": "Не настроено",
+        "home.telemetry.gw_stopped_sub": "Вкл. {enabled} из {configured}",
+        "home.telemetry.gw_connected": "{connected}/{enabled} подкл.",
+        "home.telemetry.gw_ready": "{enabled} вкл.",
+        "home.telemetry.gw_error": "{error} ошибка",
+        "home.telemetry.gw_degraded": "Частично",
+        "home.telemetry.gw_tools_sub": "{tools} инстр. · {configured} серв.",
+        "home.telemetry.clients_active": "{active} актив.",
+        "home.telemetry.clients_idle": "Нет активных",
+        "home.telemetry.clients_stopped": "Остановлен",
+        "home.telemetry.clients_sub_live": "{approved} одобр. · {registered} рег. · {ts}",
+        "home.telemetry.clients_sub_idle": "{approved} одобр. · {registered} рег.",
+        "home.telemetry.tasks_active": "{running} актив. · {queued} очер.",
+        "home.telemetry.tasks_running_only": "{running} актив.",
+        "home.telemetry.tasks_queued_only": "{queued} в очереди",
+        "home.telemetry.tasks_idle": "Нет активных",
+        "home.telemetry.tasks_stopped": "Остановлен",
+        "home.telemetry.tasks_sub_counts": "Завершено: {done} · Ошибок: {failed}",
+        "home.telemetry.tasks_sub_empty": "Очередь и история пусты",
+        "home.telemetry.dur_sec": "{s}с",
+        "home.telemetry.dur_min": "{m}м {s:02d}с",
+        "home.telemetry.dur_hr": "{h}ч {m:02d}м",
+        "home.telemetry.dur_day": "{d}д {h}ч",
         "conn.reference.active": "Активное соединение",
         "conn.reference.endpoint": "Публичный MCP endpoint",
         "conn.reference.local": "Локальный сервер",
@@ -437,8 +522,23 @@ _STRINGS: dict[str, dict[str, str]] = {
         "settings.theme.dark": "Тёмная",
         "settings.theme.light": "Светлая",
         "settings.lang.label": "Язык интерфейса",
+        "settings.lang.system": "Системный",
         "settings.lang.ru": "Русский",
         "settings.lang.en": "English",
+        "settings.font.ui_label": "Шрифт интерфейса",
+        "settings.font.ui_hint": "Основной шрифт окон, меню и карточек",
+        "settings.font.mono_label": "Моноширинный шрифт",
+        "settings.font.mono_hint": "Для журналов, схем JSON и фрагментов кода",
+        "settings.font.size_label": "Размер шрифта",
+        "settings.font.size_hint": "Базовый размер текста (11–18 px)",
+        "settings.font.default_system": "Системный (по умолчанию)",
+        "settings.font.default_mono": "Встроенный (по умолчанию)",
+        "settings.font.reset": "Сбросить шрифты",
+        "settings.font.preview_label": "Предпросмотр",
+        "settings.font.preview_ui": "MCP App · Проверка читаемости текста и кириллицы 0123",
+        "settings.font.preview_mono": "{\"method\": \"tools/call\", \"status\": \"ok\", \"latency_ms\": 14}",
+        "toast.font_changed": "Настройки шрифта применены",
+        "toast.font_reset": "Шрифты сброшены к значениям по умолчанию",
         "settings.sidebar_compact": "Компактная боковая панель (только иконки)",
         "settings.startup.title": "Запуск и поведение",
         "settings.autostart": "Запускать вместе с Windows",
@@ -860,7 +960,9 @@ _STRINGS: dict[str, dict[str, str]] = {
         "extensions.btn.install_zip": "Установить ZIP…",
         "extensions.btn.install_official": "Установить из каталога",
         "extensions.btn.toggle": "Вкл / Выкл",
-        "extensions.btn.perms": "Права…",
+        "extensions.btn.perms": "Доступ клиентов…",
+        "extensions.btn.secrets": "Секреты…",
+        "extensions.btn.owner_settings": "Профиль / настройки…",
         "extensions.btn.update": "Обновить ZIP…",
         "extensions.btn.rollback": "Откатить",
         "extensions.btn.uninstall": "Удалить",
@@ -886,7 +988,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "extensions.dlg.zip_path": "Путь к .zip",
         "extensions.dlg.zip_sha": "Ожидаемый SHA-256 (обязателен без подписи Ed25519)",
         "extensions.dlg.zip_confirm": "Я подтверждаю установку от имени владельца и понимаю, что отдельный процесс не является OS-песочницей",
-        "extensions.dlg.perms_title": "Права расширения",
+        "extensions.dlg.perms_title": "Доступ клиентов",
         "extensions.dlg.perms_clients": "Разрешённые client_id (через запятую, пусто = по профилю)",
         "extensions.dlg.perms_tools": "Одобренные mutating-инструменты (allowlist)",
         "extensions.dlg.access_mode": "Режим доступа",
@@ -912,11 +1014,23 @@ _STRINGS: dict[str, dict[str, str]] = {
         "extensions.dlg.capabilities": "Возможности расширения (manifest)",
         "extensions.dlg.save": "Сохранить",
         "extensions.dlg.cancel": "Отмена",
+        "extensions.dlg.secrets_title": "Секреты расширения",
+        "extensions.dlg.secrets_desc": "Секреты сохраняются локально в защищённом SecretStore (DPAPI) и передаются только процессу расширения. Текущие значения не отображаются и недоступны через MCP.",
+        "extensions.dlg.secret_set": "Установлен",
+        "extensions.dlg.secret_unset": "Не задан",
+        "extensions.dlg.secret_placeholder": "Введите новое значение (оставьте пустым, чтобы не менять)",
+        "extensions.dlg.secret_clear": "Очистить сохранённое значение",
         "extensions.toast.installed": "Расширение «{name}» установлено",
         "extensions.toast.updated": "Расширение «{name}» обновлено",
         "extensions.toast.rolled_back": "Выполнен откат расширения «{name}»",
         "extensions.toast.removed": "Расширение «{name}» удалено (данные сохранены)",
-        "extensions.toast.saved": "Права расширения сохранены",
+        "extensions.toast.saved": "Доступ клиентов обновлён",
+        "extensions.toast.secrets_saved": "Секреты расширения «{name}» обновлены",
+        "extensions.dlg.owner_settings_title": "Локальные настройки расширения",
+        "extensions.dlg.owner_settings_desc": "Настройки профиля владельца сохраняются только локально в файле конфигурации расширения и недоступны для изменения удалёнными MCP-клиентами. При смене профиля активные сессии завершаются, а checkpoints не переносятся.",
+        "extensions.owner_setting.choice.isolated": "Изолированный профиль (SecretStore / отдельный профиль OpenCode)",
+        "extensions.owner_setting.choice.existing": "Существующий профиль OpenCode (штатная авторизация, без копирования ключей)",
+        "extensions.toast.owner_settings_saved": "Настройки «{name}» сохранены (активные сессии остановлены)",
         "devices.title": "Устройства",
         "devices.lead": "Локальные и удалённые компьютеры",
         "devices.security_notice": "Проверка ключей хостов строго через known_hosts (RejectPolicy, без AutoAddPolicy). Ограниченные клиенты не могут передавать shell-инъекции или запускать sudo автоматически.",
@@ -1169,6 +1283,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "sidebar.phase.blocked": "Ошибка",
         "status.tunnel.connected": "Подключён",
         "common.copy": "Копировать",
+        "common.close": "Закрыть",
         "common.actions": "Действия",
         "common.copy_id": "Копировать ID",
         "common.copied_id": "ID скопирован: {item_id}",
@@ -1481,6 +1596,161 @@ _STRINGS: dict[str, dict[str, str]] = {
         "gateway.modal.probe_url_changed_secret_blocked": "URL изменён — сохранённые учётные данные не отправляются на новый адрес. Введите новый токен/заголовки или выполните OAuth заново.",
         "gateway.modal.save_url_changed_secret_blocked": "URL изменён — для безопасности введите учётные данные заново или переключите режим авторизации.",
         "gateway.modal.import_storage_error": "Ошибка сохранения конфигурации или секретов — изменения отменены:\n{reason}",
+        "security.clients.tools.col.desc": "Назначение",
+        "settings.font.ui_style_label": "Начертание интерфейса",
+        "settings.font.ui_style_hint": "Доступные варианты толщины и курсива выбранного шрифта",
+        "settings.font.mono_style_label": "Начертание моноширинного",
+        "settings.font.mono_style_hint": "Доступные варианты выбранного моноширинного шрифта",
+        "settings.font.style_default": "По умолчанию ({style})",
+        "toast.action.details": "Подробнее",
+        "toast.title.success": "Готово",
+        "toast.title.info": "Уведомление",
+        "toast.title.warning": "Предупреждение",
+        "toast.title.error": "Ошибка",
+        "toast.title.progress": "Выполняется",
+        "automation.updater.toast_progress": "Загрузка обновления: {percent}% ({done}/{total})",
+        "automation.updater.toast_ready": "Обновление {version} проверено и готово к установке",
+        "automation.updater.toast_failed": "Не удалось подготовить обновление: {detail}",
+        "tools.btn.enable_all": "Включить все",
+        "tools.btn.disable_all": "Выключить все",
+        "tools.counter.enabled": "Включено: {enabled}/{total}",
+        "tools.counter.filtered_enabled": "Показано {shown} · включено {enabled}/{total}",
+        "gateway.reference.bulk_enabled": "Все инструменты сервера «{name}» включены ({count})",
+        "gateway.reference.bulk_disabled": "Все инструменты сервера «{name}» выключены ({count})",
+        "gateway.reference.bulk_error": "Не удалось обновить список инструментов сервера: {reason}",
+        "extensions.tools.list_title": "Инструменты расширения",
+        "extensions.tools.search": "Поиск инструментов расширения...",
+        "extensions.tools.empty": "Расширение не объявляет инструментов.",
+        "extensions.tools.no_match": "Нет инструментов, совпадающих с фильтром «{query}».",
+        "extensions.tools.policy_note": "Тумблеры определяют глобальную доступность инструментов расширения. Отключённый инструмент запрещён для локальных и клиентских вызовов без расширения OAuth-прав.",
+        "extensions.tools.policy_note_inactive": "Расширение выключено: изменения глобального фильтра сохраняются, но расширение не запускается автоматически.",
+        "extensions.tools.toggle_tip": "Глобальная доступность инструмента «{tool}» (не выдаёт права клиентам автоматически).",
+        "extensions.tools.toggle_tip_inactive": "Глобальный фильтр инструмента «{tool}» (расширение выключено; переключение не включает его).",
+        "extensions.tools.save_error": "Не удалось сохранить состояние инструмента «{tool}»: {reason}",
+        "extensions.tools.bulk_enabled": "Все инструменты «{name}» включены ({count})",
+        "extensions.tools.bulk_disabled": "Все инструменты «{name}» выключены ({count})",
+        "extensions.tools.bulk_error": "Не удалось обновить инструменты «{name}»: {reason}",
+        "extensions.cap.title": "Системные разрешения (capabilities)",
+        "extensions.cap.counter": "Выдано: {granted}/{total}",
+        "extensions.cap.info": "Разрешения манифеста ограничивают системные возможности процесса расширения. Инструмент без выданного разрешения не запустится.",
+        "extensions.cap.none": "Расширение не запрашивает дополнительных системных разрешений.",
+        "extensions.cap.save_error": "Не удалось сохранить разрешение «{perm}»: {reason}",
+        "extensions.cap.read_metrics": "Чтение метрик CPU, памяти, диска и телеметрии системы.",
+        "extensions.cap.git_read": "Безопасное чтение статуса и истории Git-репозиториев без запуска хуков.",
+        "extensions.cap.git_write": "Операции записи в Git-репозиториях в разрешённой области.",
+        "extensions.cap.docker_read": "Просмотр состояния локального демона Docker, контейнеров и образов.",
+        "extensions.cap.docker_control": "Управление контейнерами и операциями локального Docker.",
+        "extensions.cap.browser_control": "Проверка URL и запуск изолированного браузерного профиля расширения.",
+        "extensions.cap.process_info": "Чтение списка и параметров запущенных процессов ОС.",
+        "extensions.cap.secrets_read": "Доступ только к объявленным секретам расширения из локального DPAPI SecretStore.",
+        "extensions.cap.workspace_read": "Чтение файлов внутри разрешённых рабочих пространств.",
+        "extensions.cap.network_local": "Локальные сетевые подключения к разрешённым службам на устройстве.",
+        "ext.desc.browser_automation": "Строгая проверка http/https URL, изолированные профили браузера и явный локальный запуск браузера.",
+        "ext.desc.docker_manager": "Состояние локального демона Docker, список контейнеров и образов при установленном Docker.",
+        "ext.desc.git_manager": "Безопасный read-only осмотр Git-репозиториев с подавлением выполнения хуков.",
+        "ext.desc.starter_template": "Минимальный шаблон SDK v1.0 для создания изолированных расширений MCP App.",
+        "ext.desc.system_monitor": "Телеметрия CPU, RAM, дисков и топ-процессов системы через psutil.",
+        "ext.desc.acp_connector": "Изолированный по OAuth-клиенту ACP-коннектор (SDK 1.3) для сессий OpenCode/Agent Router и Antigravity Plan.",
+        "ext_tool.desc.browser_automation.browser_profiles": "Определение установленных браузеров и список изолированных каталогов профилей расширения.",
+        "ext_tool.desc.browser_automation.browser_open_url": "Проверка http(s) URL и открытие страницы в изолированном профиле браузера расширения.",
+        "ext_tool.desc.docker_manager.docker_status": "Фактическая проверка доступности Docker CLI и локального демона Docker.",
+        "ext_tool.desc.docker_manager.docker_containers": "Список локальных контейнеров Docker при доступном демоне.",
+        "ext_tool.desc.git_manager.git_repo_status": "Чтение статуса Git (porcelain) в указанном локальном каталоге репозитория.",
+        "ext_tool.desc.git_manager.git_repo_log": "Чтение последних коммитов локального репозитория без запуска Git-хуков.",
+        "ext_tool.desc.starter_template.ping": "Простой echo/health инструмент для проверки работы Extension SDK.",
+        "ext_tool.desc.system_monitor.system_metrics": "Чтение текущих показателей CPU, RAM, диска и времени работы системы.",
+        "ext_tool.desc.system_monitor.top_processes": "Список самых ресурсоёмких запущенных процессов с сортировкой по памяти.",
+        "ext_tool.desc.acp_connector.acp_diagnostics": "Проверка локальной готовности живых шлюзов и доступности установленных ACP CLI.",
+        "ext_tool.desc.acp_connector.acp_list_agents": "Список поддерживаемых ACP-агентов/провайдеров и одобренных проектов.",
+        "ext_tool.desc.acp_connector.acp_create_session": "Асинхронное создание новой ACP-сессии с приватным идентификатором владельца клиента.",
+        "ext_tool.desc.acp_connector.acp_session_info": "Чтение текущего состояния ACP-сессии по приватному session_id клиента.",
+        "ext_tool.desc.acp_connector.acp_list_models": "Получение согласованных моделей и доступных опций конфигурации ACP-сессии.",
+        "ext_tool.desc.acp_connector.acp_configure_session": "Изменение объявленной опции сессии (model, effort, mode) в режиме живого планирования.",
+        "ext_tool.desc.acp_connector.acp_submit_task": "Асинхронная отправка промта/задачи на выполнение в активную ACP-сессию.",
+        "ext_tool.desc.acp_connector.acp_task_list": "Список последних задач в рамках выбранной ACP-сессии клиента.",
+        "ext_tool.desc.acp_connector.acp_task_status": "Получение текущего статуса задачи и последних диагностических событий.",
+        "ext_tool.desc.acp_connector.acp_task_events": "Ограниченное чтение потока событий выполняемой или завершённой задачи.",
+        "ext_tool.desc.acp_connector.acp_task_result": "Получение итогового результата и финального состояния выполненной ACP-задачи.",
+        "ext_tool.desc.acp_connector.acp_task_cancel": "Запрос отмены выполняемой ACP-задачи с ожиданием подтверждения остановки.",
+        "ext_tool.desc.acp_connector.acp_pending_permissions": "Просмотр отклонённых запросов разрешений ACP без автоматического удалённого одобрения.",
+        "ext_tool.desc.acp_connector.acp_close_session": "Закрытие ACP-сессии и немедленное завершение принадлежащего ей дочернего процесса.",
+        "ext_tool.desc.acp_connector.acp_task_history": "Чтение локальной истории метаданных задач сессии (без промтов и ответов модели).",
+        "ext_tool.desc.acp_connector.acp_suspend_session": "Перевод завершённой сессии в состояние приостановки с сохранением контрольной точки.",
+        "ext_tool.desc.acp_connector.acp_resume_session": "Повторное открытие приостановленной сессии коннектора по исходному session_id.",
+        "ext_tool.desc.acp_connector.acp_forget_session": "Удаление локальной контрольной точки восстановления без удаления истории у провайдера.",
+        "tool.desc.server_info": "Безопасная проверка подключения и возврат активного профиля клиента без секретов.",
+        "tool.desc.oauth_windows_command": "Синхронный запуск команды Windows по профилю Allowlist или Full Access.",
+        "tool.desc.oauth_ssh_command": "Синхронная команда по SSH с проверкой хоста и политик Allowlist/Full Access.",
+        "tool.desc.oauth_managed_server": "Упрощённый просмотр, запуск и остановка локальных серверов разработки (только Full).",
+        "tool.desc.task_start": "Постановка асинхронной фоновой задачи Windows или SSH с сохранением состояния.",
+        "tool.desc.task_status": "Проверка статуса, времени работы и известного прогресса фоновой задачи.",
+        "tool.desc.task_list": "Список фоновых задач, принадлежащих текущему OAuth-клиенту.",
+        "tool.desc.task_output": "Постраничное чтение отредактированного stdout/stderr фоновой задачи.",
+        "tool.desc.task_result": "Получение итогового статуса, кода завершения и краткого результата задачи.",
+        "tool.desc.task_cancel": "Отмена ожидающей или выполняющейся задачи с завершением дерева процессов.",
+        "tool.desc.task_restart": "Повторный запуск завершённой, отменённой или прерванной задачи клиента.",
+        "tool.desc.task_artifacts": "Список и постраничное чтение артефактов вывода фоновой задачи.",
+        "tool.desc.server_list": "Список настроенных локальных серверов, доступных профилю клиента.",
+        "tool.desc.server_start": "Запуск управляемого сервера с учётом зависимостей и проверки готовности.",
+        "tool.desc.server_stop": "Остановка контролируемого локального сервера, запущенного в пределах области.",
+        "tool.desc.server_restart": "Перезапуск контролируемого сервера с ожиданием готовности.",
+        "tool.desc.server_status": "Состояние процесса, время работы, перезапуски и связанная задача сервера.",
+        "tool.desc.server_logs": "Постраничное чтение журналов stdout/stderr управляемого сервера с маскированием секретов.",
+        "tool.desc.server_metrics": "Сбор метрик CPU, памяти и потоков процесса управляемого сервера.",
+        "tool.desc.server_health": "Проверка или запуск health-пробы готовности управляемого сервера.",
+        "tool.desc.workspace_list": "Список рабочих пространств, доступных текущему OAuth-клиенту.",
+        "tool.desc.workspace_info": "Метаданные проекта, окружения, команд и эффективных прав workspace.",
+        "tool.desc.workspace_tree": "Ограниченное дерево файлов workspace с учётом .gitignore и исключений.",
+        "tool.desc.workspace_read_file": "Построчное чтение файла workspace с маскированием секретов и SHA-256.",
+        "tool.desc.workspace_write_file": "Атомарная запись или создание файла в workspace с проверкой SHA-256 и снимком.",
+        "tool.desc.workspace_search": "Поиск текста или regex по неисключённым файлам workspace.",
+        "tool.desc.workspace_apply_patch": "Точечное применение набора правок или unified diff с проверкой SHA-256.",
+        "tool.desc.workspace_move_file": "Перемещение или переименование файла внутри разрешённого workspace.",
+        "tool.desc.workspace_delete_file": "Удаление файла в workspace с проверкой SHA-256 и снимком для отката.",
+        "tool.desc.workspace_diff": "Показ Git diff или сравнения с локальным снимком изменений.",
+        "tool.desc.workspace_history": "Просмотр снимков изменений файла или откат к выбранному снимку.",
+        "tool.desc.workspace_run_task": "Запуск именованной команды проекта из конфигурации workspace.",
+        "tool.desc.git_status": "Проверка ветки и состояния рабочего дерева Git в workspace.",
+        "tool.desc.git_diff": "Ограниченный и отредактированный Git diff в разрешённом workspace.",
+        "tool.desc.git_log": "История последних коммитов Git в разрешённом workspace.",
+        "tool.desc.git_branches": "Список локальных веток Git в разрешённом workspace.",
+        "tool.desc.git_checkout": "Переключение или создание локальной ветки Git в workspace.",
+        "tool.desc.git_commit": "Индексация указанных файлов и создание коммита Git без небезопасных hooks.",
+        "tool.desc.desktop_screenshot": "Снимок экрана, монитора или окна в формате PNG (только с согласия Computer Use).",
+        "tool.desc.desktop_list_windows": "Список видимых окон верхнего уровня с маскированием защищённых заголовков.",
+        "tool.desc.desktop_list_monitors": "Список мониторов, границ виртуального экрана и масштаба DPI.",
+        "tool.desc.desktop_open_app": "Запуск одобренной владельцем программы Windows без shell-интерпретации.",
+        "tool.desc.desktop_close_window": "Запрос закрытия допустимого окна через WM_CLOSE.",
+        "tool.desc.desktop_focus_window": "Фокусировка, разворачивание, перемещение или изменение размера окна.",
+        "tool.desc.desktop_get_ui_tree": "Чтение дерева элементов UI Automation с маскированием полей паролей.",
+        "tool.desc.desktop_click": "Нажатие по элементу UI Automation или экранным координатам.",
+        "tool.desc.desktop_type": "Ввод текста в выбранный элемент или окно (с блокировкой полей паролей).",
+        "tool.desc.desktop_keypress": "Отправка клавиши или сочетания клавиш (с запретом SAS/Win+L).",
+        "tool.desc.desktop_scroll": "Вертикальная или горизонтальная прокрутка колесом мыши.",
+        "tool.desc.desktop_drag": "Плавное перетаскивание указателя между координатами экрана.",
+        "tool.desc.desktop_wait_for_element": "Ограниченное ожидание появления элемента UI Automation.",
+        "tool.desc.extension_list": "Список установленных расширений и локального каталога.",
+        "tool.desc.extension_info": "Метаданные, права, доступные инструменты и статус процесса расширения.",
+        "tool.desc.extension_call_tool": "Вызов инструмента включённого расширения с проверкой клиента и прав.",
+        "tool.desc.extension_enable": "Включение установленного расширения и запуск его worker-процесса (Full).",
+        "tool.desc.extension_disable": "Выключение расширения и остановка его worker-процесса (Full).",
+        "tool.desc.extension_logs": "Чтение журналов worker-процесса расширения с маскированием секретов.",
+        "tool.desc.device_list": "Список удалённых SSH/SFTP устройств, доступных текущему клиенту.",
+        "tool.desc.device_info": "Параметры профиля удалённого устройства и последние журналы.",
+        "tool.desc.device_health": "Проверка доступности устройства по SSH со строгой проверкой known_hosts.",
+        "tool.desc.ssh_execute": "Выполнение SSH-команды на профиле удалённого устройства.",
+        "tool.desc.ssh_task_start": "Запуск асинхронной удалённой SSH-задачи на профиле устройства.",
+        "tool.desc.sftp_list": "Список файлов в разрешённых SFTP-каталогах удалённого устройства.",
+        "tool.desc.sftp_download": "Скачивание файла из разрешённого SFTP-каталога (без симлинков).",
+        "tool.desc.sftp_upload": "Загрузка файла в разрешённый SFTP-каталог удалённого устройства.",
+        "tool.desc.remote_service_list": "Список служб ОС на удалённом устройстве без автоповышения sudo.",
+        "tool.desc.remote_service_start": "Запуск разрешённой службы на удалённом устройстве.",
+        "tool.desc.remote_service_stop": "Остановка разрешённой службы на удалённом устройстве.",
+        "tool.desc.remote_metrics": "Чтение метрик CPU, RAM, диска и uptime на удалённом устройстве по SSH.",
+        "tool.desc.run_local_command": "Устаревший (без OAuth) запуск разрешённого исполняемого файла.",
+        "tool.desc.run_ssh_command": "Устаревший (без OAuth) запуск SSH-команды по белому списку хостов.",
+        "tool.desc.read_workspace_file": "Устаревшее (без OAuth) чтение файла из базового WORKSPACE_DIR.",
+        "tool.desc.write_workspace_file": "Устаревшая (без OAuth) перезапись файла в базовом WORKSPACE_DIR.",
     },
     LANG_EN: {
         'conn.recovery.title': 'Automatic recovery',
@@ -1580,7 +1850,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "logs.reference.table_mode": "Table",
         "reference.tab.installed": "Installed",
         "reference.tab.catalog": "Catalog",
-        "reference.tab.ui": "UI & status",
+        "reference.tab.ui": "UI && status",
         "reference.tab.logs": "Logs",
         "reference.tab.health": "Diagnostics",
         "footer.configuration": "Current language and selected theme",
@@ -1632,7 +1902,11 @@ _STRINGS: dict[str, dict[str, str]] = {
         "logs.reference.export_error": "Unable to export the log. Choose a path outside application storage.",
         "gateway.reference.tools": "Server tools",
         "gateway.reference.search": "Search tools...",
-        "gateway.reference.readonly": "Global server filter (read-only). Use server settings to edit. Client permissions are not expanded.",
+        "gateway.reference.policy_note": "Switches control the global server permission for each tool. They do not guarantee access for every AI client and never bypass profiles, OAuth scopes, or per-client restrictions.",
+        "gateway.reference.policy_note_inactive": "This server is disabled or pending owner approval: tool filter changes are saved, but the server is not auto-enabled and tools stay unavailable to clients.",
+        "gateway.reference.toggle_tip": "Global permission for tool '{tool}' on this server (does not expand client permissions).",
+        "gateway.reference.toggle_tip_inactive": "Global tool filter for '{tool}' (server is disabled or unapproved; toggling does not enable the server).",
+        "gateway.reference.save_error": "Failed to save permission for tool '{tool}': {reason}",
         "gateway.reference.schema": "JSON Schema",
         "gateway.reference.narrow_search": "{count} matches. Narrow the search to see other tools.",
         "management.reference.count": "{count} objects",
@@ -1678,15 +1952,63 @@ _STRINGS: dict[str, dict[str, str]] = {
         "management.reference.registered": "Registered",
         "management.reference.connect_client": "+ Connect client",
         "home.reference.system": "System status",
-        "home.reference.activity": "Activity · N08",
-        "home.reference.activity_empty": "No monitoring data",
+        "home.reference.activity": "MCP Activity",
+        "home.reference.activity_empty": "Server stopped",
         "home.reference.recent": "Recent events",
         "home.reference.cpu": "CPU",
         "home.reference.ram": "RAM",
         "home.reference.uptime": "Uptime",
         "home.reference.requests": "Requests",
-        "home.reference.unavailable": "Not measured (N08)",
-        "home.reference.uptime_hint": "Connection uptime",
+        "home.reference.unavailable": "Server stopped",
+        "home.reference.uptime_hint": "Server uptime",
+        "home.telemetry.updated_tag": "Updated {ts}",
+        "home.telemetry.disk_tag": "Disk {free} GB free · {ts}",
+        "home.telemetry.disk_na": "Disk: n/a · {ts}",
+        "home.telemetry.starting_tag": "Waiting for telemetry…",
+        "home.telemetry.stale_tag": "Stale telemetry · {ts}",
+        "home.telemetry.stale_short": "Stale",
+        "home.telemetry.stopped_tag": "Server stopped",
+        "home.telemetry.source_unavailable": "Source unavailable",
+        "home.telemetry.cpu_hint": "MCP App: {proc}%",
+        "home.telemetry.cpu_host_only": "System CPU load",
+        "home.telemetry.ram_hint": "{pct}% of {total} GB · MCP App: {proc} MB",
+        "home.telemetry.ram_host_only": "{pct}% of {total} GB RAM",
+        "home.telemetry.uptime_pid_disk": "PID {pid} · Disk {free} GB free",
+        "home.telemetry.uptime_pid_only": "PID {pid} · Disk n/a",
+        "home.telemetry.requests_hint": "{rpm} req/m · {err} err",
+        "home.telemetry.waiting_server": "Connecting to backend…",
+        "home.telemetry.kpi_live": "Rate {rpm} req/m · Avg {avg} ms · P95 {p95} ms · Errors {err} ({pct}%)",
+        "home.telemetry.kpi_stale": "Stale telemetry ({ts}) · Avg {avg} ms · P95 {p95} ms · Errors {err}",
+        "home.telemetry.chart_stopped": "Server stopped — telemetry unavailable",
+        "home.telemetry.chart_starting": "Waiting for initial backend metrics…",
+        "home.telemetry.chart_stale": "Cannot reach local Admin API ({ts})",
+        "home.telemetry.chart_idle": "No MCP requests recorded in the last 3 minutes",
+        "home.telemetry.srv.gateway": "MCP Gateway",
+        "home.telemetry.srv.clients": "AI Clients",
+        "home.telemetry.srv.tasks": "Tasks",
+        "home.telemetry.gw_none": "Not configured",
+        "home.telemetry.gw_stopped_sub": "{enabled} of {configured} enabled",
+        "home.telemetry.gw_connected": "{connected}/{enabled} connected",
+        "home.telemetry.gw_ready": "{enabled} enabled",
+        "home.telemetry.gw_error": "{error} error",
+        "home.telemetry.gw_degraded": "Degraded",
+        "home.telemetry.gw_tools_sub": "{tools} tools · {configured} servers",
+        "home.telemetry.clients_active": "{active} active",
+        "home.telemetry.clients_idle": "None active",
+        "home.telemetry.clients_stopped": "Stopped",
+        "home.telemetry.clients_sub_live": "{approved} approved · {registered} reg. · {ts}",
+        "home.telemetry.clients_sub_idle": "{approved} approved · {registered} reg.",
+        "home.telemetry.tasks_active": "{running} active · {queued} queued",
+        "home.telemetry.tasks_running_only": "{running} active",
+        "home.telemetry.tasks_queued_only": "{queued} queued",
+        "home.telemetry.tasks_idle": "None active",
+        "home.telemetry.tasks_stopped": "Stopped",
+        "home.telemetry.tasks_sub_counts": "Done: {done} · Failed: {failed}",
+        "home.telemetry.tasks_sub_empty": "Queue & history empty",
+        "home.telemetry.dur_sec": "{s}s",
+        "home.telemetry.dur_min": "{m}m {s:02d}s",
+        "home.telemetry.dur_hr": "{h}h {m:02d}m",
+        "home.telemetry.dur_day": "{d}d {h}h",
         "conn.reference.active": "Active connection",
         "conn.reference.endpoint": "Public MCP endpoint",
         "conn.reference.local": "Local server",
@@ -1911,8 +2233,23 @@ _STRINGS: dict[str, dict[str, str]] = {
         "settings.theme.dark": "Dark",
         "settings.theme.light": "Light",
         "settings.lang.label": "Interface Language",
+        "settings.lang.system": "System",
         "settings.lang.ru": "Русский",
         "settings.lang.en": "English",
+        "settings.font.ui_label": "Interface Font",
+        "settings.font.ui_hint": "Primary typeface for panels, controls, and text",
+        "settings.font.mono_label": "Monospace Font",
+        "settings.font.mono_hint": "Used for logs, JSON schemas, and code snippets",
+        "settings.font.size_label": "Font Size",
+        "settings.font.size_hint": "Base text size (11–18 px)",
+        "settings.font.default_system": "System default",
+        "settings.font.default_mono": "Default monospace",
+        "settings.font.reset": "Reset fonts",
+        "settings.font.preview_label": "Preview",
+        "settings.font.preview_ui": "MCP App · Quick brown fox & readability check 0123",
+        "settings.font.preview_mono": "{\"method\": \"tools/call\", \"status\": \"ok\", \"latency_ms\": 14}",
+        "toast.font_changed": "Font settings applied",
+        "toast.font_reset": "Fonts reset to defaults",
         "settings.sidebar_compact": "Compact sidebar (icons only)",
         "settings.startup.title": "Startup & Behavior",
         "settings.autostart": "Launch with Windows",
@@ -2334,7 +2671,9 @@ _STRINGS: dict[str, dict[str, str]] = {
         "extensions.btn.install_zip": "Install ZIP…",
         "extensions.btn.install_official": "Install from Catalog",
         "extensions.btn.toggle": "Enable / Disable",
-        "extensions.btn.perms": "Permissions…",
+        "extensions.btn.perms": "Client Access…",
+        "extensions.btn.secrets": "Secrets…",
+        "extensions.btn.owner_settings": "Profile / settings…",
         "extensions.btn.update": "Update ZIP…",
         "extensions.btn.rollback": "Rollback",
         "extensions.btn.uninstall": "Uninstall",
@@ -2360,7 +2699,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "extensions.dlg.zip_path": "ZIP archive path",
         "extensions.dlg.zip_sha": "Expected SHA-256 (required unless signed with trusted Ed25519)",
         "extensions.dlg.zip_confirm": "Owner confirmation: I understand out-of-process isolation is NOT an OS sandbox",
-        "extensions.dlg.perms_title": "Extension Permissions",
+        "extensions.dlg.perms_title": "Client Access",
         "extensions.dlg.perms_clients": "Allowed client_ids (comma-separated, blank = profile default)",
         "extensions.dlg.perms_tools": "Approved mutating tools (for allowlist clients)",
         "extensions.dlg.access_mode": "Access mode",
@@ -2386,11 +2725,23 @@ _STRINGS: dict[str, dict[str, str]] = {
         "extensions.dlg.capabilities": "Extension capabilities (manifest)",
         "extensions.dlg.save": "Save",
         "extensions.dlg.cancel": "Cancel",
+        "extensions.dlg.secrets_title": "Extension Secrets",
+        "extensions.dlg.secrets_desc": "Secrets are stored locally in the encrypted SecretStore (DPAPI) and passed only to the extension worker process. Existing values are never displayed or exposed over MCP.",
+        "extensions.dlg.secret_set": "Configured",
+        "extensions.dlg.secret_unset": "Not set",
+        "extensions.dlg.secret_placeholder": "Enter a new value (leave blank to keep unchanged)",
+        "extensions.dlg.secret_clear": "Clear saved value",
         "extensions.toast.installed": "Extension '{name}' installed",
         "extensions.toast.updated": "Extension '{name}' updated",
         "extensions.toast.rolled_back": "Rolled back '{name}'",
         "extensions.toast.removed": "Extension '{name}' removed (data kept)",
-        "extensions.toast.saved": "Extension permissions saved",
+        "extensions.toast.saved": "Client access updated",
+        "extensions.toast.secrets_saved": "Secrets updated for '{name}'",
+        "extensions.dlg.owner_settings_title": "Extension Local Settings",
+        "extensions.dlg.owner_settings_desc": "Owner-local profile settings are stored in the extension configuration and cannot be changed by remote MCP clients. Switching profiles terminates active sessions and does not transfer checkpoints.",
+        "extensions.owner_setting.choice.isolated": "Isolated Profile (SecretStore / separate OpenCode profile)",
+        "extensions.owner_setting.choice.existing": "Existing Profile (native OpenCode configuration and auth, no key copy)",
+        "extensions.toast.owner_settings_saved": "Local settings saved for '{name}' (active sessions stopped)",
         "devices.title": "Devices",
         "devices.lead": "Local and remote computers",
         "devices.security_notice": "Strict known_hosts verification (RejectPolicy; never AutoAddPolicy). Restricted OAuth profiles reject shell metacharacters and never invoke sudo automatically.",
@@ -2643,6 +2994,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "sidebar.phase.blocked": "Error",
         "status.tunnel.connected": "Connected",
         "common.copy": "Copy",
+        "common.close": "Close",
         "common.actions": "Actions",
         "common.copy_id": "Copy ID",
         "common.copied_id": "Copied ID: {item_id}",
@@ -2955,6 +3307,161 @@ _STRINGS: dict[str, dict[str, str]] = {
         "gateway.modal.probe_url_changed_secret_blocked": "URL changed — saved credentials are not sent to a different endpoint. Re-enter credentials or re-run OAuth.",
         "gateway.modal.save_url_changed_secret_blocked": "URL changed — re-enter credentials or switch authorization mode before saving.",
         "gateway.modal.import_storage_error": "Failed to save configuration or secrets — changes rolled back:\n{reason}",
+        "security.clients.tools.col.desc": "Purpose",
+        "settings.font.ui_style_label": "Interface Font Style",
+        "settings.font.ui_style_hint": "Supported weight and italic styles for the selected UI font",
+        "settings.font.mono_style_label": "Monospace Font Style",
+        "settings.font.mono_style_hint": "Supported styles for the selected monospace font",
+        "settings.font.style_default": "Default ({style})",
+        "toast.action.details": "Details",
+        "toast.title.success": "Done",
+        "toast.title.info": "Notice",
+        "toast.title.warning": "Warning",
+        "toast.title.error": "Error",
+        "toast.title.progress": "In Progress",
+        "automation.updater.toast_progress": "Downloading update: {percent}% ({done}/{total})",
+        "automation.updater.toast_ready": "Update {version} verified and ready to install",
+        "automation.updater.toast_failed": "Update failed: {detail}",
+        "tools.btn.enable_all": "Enable all",
+        "tools.btn.disable_all": "Disable all",
+        "tools.counter.enabled": "Enabled: {enabled}/{total}",
+        "tools.counter.filtered_enabled": "Showing {shown} · enabled {enabled}/{total}",
+        "gateway.reference.bulk_enabled": "Enabled all tools on '{name}' ({count})",
+        "gateway.reference.bulk_disabled": "Disabled all tools on '{name}' ({count})",
+        "gateway.reference.bulk_error": "Failed to update server tools: {reason}",
+        "extensions.tools.list_title": "Extension Tools",
+        "extensions.tools.search": "Search extension tools...",
+        "extensions.tools.empty": "This extension declares no tools.",
+        "extensions.tools.no_match": "No tools match filter '{query}'.",
+        "extensions.tools.policy_note": "Switches control global availability of extension tools. A disabled tool is blocked for local and client calls without widening OAuth permissions.",
+        "extensions.tools.policy_note_inactive": "Extension is disabled: tool filter changes are saved without auto-enabling the extension.",
+        "extensions.tools.toggle_tip": "Global availability for tool '{tool}' (never grants client access).",
+        "extensions.tools.toggle_tip_inactive": "Global filter for tool '{tool}' (extension disabled; toggling keeps it stopped).",
+        "extensions.tools.save_error": "Failed to save state for tool '{tool}': {reason}",
+        "extensions.tools.bulk_enabled": "Enabled all tools of '{name}' ({count})",
+        "extensions.tools.bulk_disabled": "Disabled all tools of '{name}' ({count})",
+        "extensions.tools.bulk_error": "Failed to update tools of '{name}': {reason}",
+        "extensions.cap.title": "System Capabilities",
+        "extensions.cap.counter": "Granted: {granted}/{total}",
+        "extensions.cap.info": "Manifest capabilities limit system access available to the extension process. Tools requiring an ungranted capability cannot execute.",
+        "extensions.cap.none": "This extension does not request extra system capabilities.",
+        "extensions.cap.save_error": "Failed to save capability '{perm}': {reason}",
+        "extensions.cap.read_metrics": "Read host CPU, memory, disk, and system telemetry metrics.",
+        "extensions.cap.git_read": "Read Git repository status and commit history safely with hooks suppressed.",
+        "extensions.cap.git_write": "Perform authorized write operations inside allowed Git repositories.",
+        "extensions.cap.docker_read": "Inspect local Docker daemon status, containers, and images.",
+        "extensions.cap.docker_control": "Control local Docker containers and runtime actions.",
+        "extensions.cap.browser_control": "Validate URLs and open pages inside an isolated extension browser profile.",
+        "extensions.cap.process_info": "Inspect running OS process names and resource metrics.",
+        "extensions.cap.secrets_read": "Access only extension-declared secrets stored in local DPAPI SecretStore.",
+        "extensions.cap.workspace_read": "Read files inside authorized workspace roots.",
+        "extensions.cap.network_local": "Open local network connections to allowed services on this device.",
+        "ext.desc.browser_automation": "Strict http/https URL validation, isolated browser profiles, and explicit local browser launch.",
+        "ext.desc.docker_manager": "Local Docker daemon status, containers, and image listing when Docker is installed.",
+        "ext.desc.git_manager": "Safe read-only Git repository inspection with hook suppression.",
+        "ext.desc.starter_template": "Minimal SDK v1.0 starter template for authoring out-of-process MCP-app extensions.",
+        "ext.desc.system_monitor": "CPU, RAM, disk usage, and top processes telemetry via psutil.",
+        "ext.desc.acp_connector": "Caller-scoped ACP connector (SDK 1.3) for OpenCode/Agent Router & Antigravity Plan sessions.",
+        "ext_tool.desc.browser_automation.browser_profiles": "Detect installed browsers and list isolated extension profile directories.",
+        "ext_tool.desc.browser_automation.browser_open_url": "Validate an http(s) URL and open it inside an isolated extension browser profile.",
+        "ext_tool.desc.docker_manager.docker_status": "Check Docker CLI and daemon availability honestly.",
+        "ext_tool.desc.docker_manager.docker_containers": "List local Docker containers when daemon is reachable.",
+        "ext_tool.desc.git_manager.git_repo_status": "Inspect porcelain git status of a local repository path.",
+        "ext_tool.desc.git_manager.git_repo_log": "Read recent commits from a local repository without executing hooks.",
+        "ext_tool.desc.starter_template.ping": "Simple health/echo tool demonstrating SDK usage.",
+        "ext_tool.desc.system_monitor.system_metrics": "Read current CPU, RAM, disk, and uptime telemetry.",
+        "ext_tool.desc.system_monitor.top_processes": "List top running processes sorted by memory usage.",
+        "ext_tool.desc.acp_connector.acp_diagnostics": "Report owner-local live gate readiness and installed ACP CLI availability.",
+        "ext_tool.desc.acp_connector.acp_list_agents": "List supported ACP agents/providers and owner-approved project IDs.",
+        "ext_tool.desc.acp_connector.acp_create_session": "Create an ACP session asynchronously and return a client-private session handle.",
+        "ext_tool.desc.acp_connector.acp_session_info": "Inspect ACP session state using a private client session handle.",
+        "ext_tool.desc.acp_connector.acp_list_models": "Retrieve negotiated model choices and available configuration options.",
+        "ext_tool.desc.acp_connector.acp_configure_session": "Update an advertised session option (model, effort, mode) in live plan mode.",
+        "ext_tool.desc.acp_connector.acp_submit_task": "Submit a prompt asynchronously into an active ACP session.",
+        "ext_tool.desc.acp_connector.acp_task_list": "List recent tasks belonging to the selected client ACP session.",
+        "ext_tool.desc.acp_connector.acp_task_status": "Get current task status and recent diagnostic progress events.",
+        "ext_tool.desc.acp_connector.acp_task_events": "Read a bounded stream of events for a running or finished task.",
+        "ext_tool.desc.acp_connector.acp_task_result": "Fetch final task outcome and completion state.",
+        "ext_tool.desc.acp_connector.acp_task_cancel": "Request cancellation of an active ACP task and wait for acknowledgement.",
+        "ext_tool.desc.acp_connector.acp_pending_permissions": "Report denied ACP permission requests without automatic remote approval.",
+        "ext_tool.desc.acp_connector.acp_close_session": "Close an ACP session and terminate its owned child process.",
+        "ext_tool.desc.acp_connector.acp_task_history": "Read durable local task metadata for a session (no prompts or model output).",
+        "ext_tool.desc.acp_connector.acp_suspend_session": "Suspend a completed session and save a local restoration checkpoint.",
+        "ext_tool.desc.acp_connector.acp_resume_session": "Reopen a suspended connector session using its original private handle.",
+        "ext_tool.desc.acp_connector.acp_forget_session": "Delete a local restoration checkpoint without deleting upstream provider history.",
+        "tool.desc.server_info": "Safe read-only connectivity check returning caller profile without secrets.",
+        "tool.desc.oauth_windows_command": "Run a Windows command synchronously under Allowlist or Full Access.",
+        "tool.desc.oauth_ssh_command": "Run an immediate SSH command under host and scenario rules.",
+        "tool.desc.oauth_managed_server": "Legacy Full-only shortcut to list, start, or stop local dev servers.",
+        "tool.desc.task_start": "Queue a durable asynchronous background command or SSH task.",
+        "tool.desc.task_status": "Inspect status, elapsed time, and progress of an owned task.",
+        "tool.desc.task_list": "List durable background tasks owned by the calling OAuth client.",
+        "tool.desc.task_output": "Read paginated, secret-redacted stdout/stderr from a task spool.",
+        "tool.desc.task_result": "Return final outcome, exit code, and summary artifact of a task.",
+        "tool.desc.task_cancel": "Cancel a queued or running owned task and stop its process tree.",
+        "tool.desc.task_restart": "Re-enqueue a completed, failed, cancelled, or interrupted owned task.",
+        "tool.desc.task_artifacts": "List or read paginated output artifacts for an owned task.",
+        "tool.desc.server_list": "List owner-configured managed servers visible to the caller.",
+        "tool.desc.server_start": "Start an authorized managed server with dependencies and readiness checks.",
+        "tool.desc.server_stop": "Stop a controlled managed server started within scope.",
+        "tool.desc.server_restart": "Restart a controlled server and wait for readiness.",
+        "tool.desc.server_status": "Inspect runtime state, uptime, restarts, and linked task for a server.",
+        "tool.desc.server_logs": "Read bounded, redacted stdout/stderr logs for a managed server.",
+        "tool.desc.server_metrics": "Collect CPU, RAM, and thread metrics for a managed server.",
+        "tool.desc.server_health": "Inspect or run the readiness health probe for a managed server.",
+        "tool.desc.workspace_list": "List owner-registered workspaces accessible to the caller.",
+        "tool.desc.workspace_info": "Inspect workspace language, Git/venv metadata, commands, and ACL.",
+        "tool.desc.workspace_tree": "List bounded workspace directory tree respecting exclusions.",
+        "tool.desc.workspace_read_file": "Read bounded, redacted file lines with OS handle check and SHA-256.",
+        "tool.desc.workspace_write_file": "Atomically write or create a workspace file with SHA-256 check and snapshot.",
+        "tool.desc.workspace_search": "Search text or regex across non-ignored workspace files.",
+        "tool.desc.workspace_apply_patch": "Apply exact edits or unified diff atomically under SHA-256 precondition.",
+        "tool.desc.workspace_move_file": "Move or rename a guarded file inside an authorized workspace.",
+        "tool.desc.workspace_delete_file": "Delete a workspace file under SHA-256 precondition and save rollback snapshot.",
+        "tool.desc.workspace_diff": "Show Git diff or comparison with a local edit history snapshot.",
+        "tool.desc.workspace_history": "List file edit snapshots or roll back a file to an earlier snapshot.",
+        "tool.desc.workspace_run_task": "Run an owner-defined named command inside the workspace toolchain.",
+        "tool.desc.git_status": "Inspect Git branch and working tree status in an authorized workspace.",
+        "tool.desc.git_diff": "Show bounded, secret-redacted Git diff inside a workspace.",
+        "tool.desc.git_log": "Show recent Git commit history inside an authorized workspace.",
+        "tool.desc.git_branches": "List local Git branches inside an authorized workspace.",
+        "tool.desc.git_checkout": "Switch or create a local Git branch inside a workspace.",
+        "tool.desc.git_commit": "Stage specified workspace files and commit with unsafe hooks suppressed.",
+        "tool.desc.desktop_screenshot": "Capture a bounded PNG screenshot when Computer Use view is enabled.",
+        "tool.desc.desktop_list_windows": "List visible top-level windows with protected titles masked.",
+        "tool.desc.desktop_list_monitors": "List displays, virtual desktop bounds, and per-monitor DPI scaling.",
+        "tool.desc.desktop_open_app": "Launch an owner-approved Windows executable without shell interpolation.",
+        "tool.desc.desktop_close_window": "Request closure of an allowed non-elevated window via WM_CLOSE.",
+        "tool.desc.desktop_focus_window": "Focus, restore, move, or resize an authorized window.",
+        "tool.desc.desktop_get_ui_tree": "Inspect bounded Windows UI Automation tree with password controls masked.",
+        "tool.desc.desktop_click": "Click a UI Automation control or virtual screen coordinates.",
+        "tool.desc.desktop_type": "Type Unicode text into a non-sensitive UI input control.",
+        "tool.desc.desktop_keypress": "Send a key or shortcut (blocking SAS and Win+L combinations).",
+        "tool.desc.desktop_scroll": "Scroll vertically or horizontally using mouse wheel input.",
+        "tool.desc.desktop_drag": "Drag the mouse pointer smoothly between virtual screen coordinates.",
+        "tool.desc.desktop_wait_for_element": "Poll boundedly until a matching UI Automation element appears.",
+        "tool.desc.extension_list": "List installed extensions and local official catalog.",
+        "tool.desc.extension_info": "Inspect extension metadata, permissions, visible tools, and status.",
+        "tool.desc.extension_call_tool": "Invoke an allowed tool provided by an enabled extension worker.",
+        "tool.desc.extension_enable": "Enable an installed extension and start its isolated worker (Full).",
+        "tool.desc.extension_disable": "Disable an installed extension and stop its worker process (Full).",
+        "tool.desc.extension_logs": "Read secret-redacted logs from an extension worker process.",
+        "tool.desc.device_list": "List remote SSH/SFTP device profiles accessible to the caller.",
+        "tool.desc.device_info": "Inspect a remote device profile and its recent redacted logs.",
+        "tool.desc.device_health": "Probe remote SSH connectivity with strict known_hosts validation.",
+        "tool.desc.ssh_execute": "Execute an SSH command on a configured remote device profile.",
+        "tool.desc.ssh_task_start": "Start an asynchronous remote SSH job on a device profile.",
+        "tool.desc.sftp_list": "List directory entries inside allowed SFTP roots on a device.",
+        "tool.desc.sftp_download": "Download a bounded file from an allowed SFTP root (symlinks blocked).",
+        "tool.desc.sftp_upload": "Upload bounded content into an allowed remote SFTP directory.",
+        "tool.desc.remote_service_list": "List remote OS services without automatic sudo elevation.",
+        "tool.desc.remote_service_start": "Start an allowed OS service on a configured remote device.",
+        "tool.desc.remote_service_stop": "Stop an allowed OS service on a configured remote device.",
+        "tool.desc.remote_metrics": "Collect remote host CPU, RAM, disk, and uptime metrics over SSH.",
+        "tool.desc.run_local_command": "Legacy (non-OAuth) execution of one allowlisted executable.",
+        "tool.desc.run_ssh_command": "Legacy (non-OAuth) SSH command execution for allowed hosts.",
+        "tool.desc.read_workspace_file": "Legacy (non-OAuth) file read inside root WORKSPACE_DIR.",
+        "tool.desc.write_workspace_file": "Legacy (non-OAuth) file write inside root WORKSPACE_DIR.",
     },
 }
 
@@ -2964,19 +3471,26 @@ class Translator(QObject):
 
     def __init__(self, initial: str = LANG_RU) -> None:
         super().__init__()
-        self._language = initial if initial in SUPPORTED_LANGUAGES else LANG_RU
+        self._mode: str = initial if initial in LANGUAGE_MODES else LANG_RU
+        self._language: str = detect_os_language() if self._mode == LANG_SYSTEM else self._mode
+
+    @property
+    def mode(self) -> str:
+        return self._mode
 
     @property
     def language(self) -> str:
         return self._language
 
     def set_language(self, language: str) -> str:
-        normalized = language if language in SUPPORTED_LANGUAGES else LANG_RU
-        if normalized == self._language:
-            return normalized
-        self._language = normalized
-        self.language_changed.emit(normalized)
-        return normalized
+        mode = language if language in LANGUAGE_MODES else LANG_RU
+        resolved = detect_os_language() if mode == LANG_SYSTEM else mode
+        self._mode = mode
+        if resolved == self._language:
+            return resolved
+        self._language = resolved
+        self.language_changed.emit(resolved)
+        return resolved
 
     def t(self, key: str, **kwargs: object) -> str:
         table = _STRINGS.get(self._language, _STRINGS[LANG_RU])
@@ -2987,6 +3501,61 @@ class Translator(QObject):
 
 
 i18n = Translator(LANG_RU)
+_TOOL_OVERRIDES_CACHE: tuple[Path | None, int | None, dict[str, Any]] = (None, None, {})
+
+
+def _local_tool_description_overrides() -> dict[str, Any]:
+    """Read optional local-only override JSON without network calls."""
+    global _TOOL_OVERRIDES_CACHE
+    try:
+        path = app.paths.user_data_dir() / "localization" / "tool_descriptions.json"
+    except Exception:  # noqa: BLE001
+        return {}
+    try:
+        st = path.stat()
+        mtime = st.st_mtime_ns
+    except OSError:
+        _TOOL_OVERRIDES_CACHE = (path, None, {})
+        return {}
+    if _TOOL_OVERRIDES_CACHE[0] == path and _TOOL_OVERRIDES_CACHE[1] == mtime:
+        return _TOOL_OVERRIDES_CACHE[2]
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        data = raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        data = {}
+    _TOOL_OVERRIDES_CACHE = (path, mtime, data)
+    return data
+
+
+def _lookup_local_override(section: str, scope_id: str, item_key: str, lang: str) -> str:
+    overrides = _local_tool_description_overrides()
+    sec = overrides.get(section)
+    if not isinstance(sec, dict):
+        return ""
+    scoped = sec.get(scope_id)
+    if not isinstance(scoped, dict):
+        return ""
+    entry = scoped.get(item_key)
+    if isinstance(entry, str):
+        return entry.strip()
+    if isinstance(entry, dict):
+        val = entry.get(lang)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _pick_localized_mapping(raw_map: Any, lang: str) -> str:
+    if not isinstance(raw_map, dict):
+        return ""
+    direct = raw_map.get(lang)
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    for k, v in raw_map.items():
+        if str(k or "").strip().lower().startswith(lang) and isinstance(v, str) and v.strip():
+            return v.strip()
+    return ""
 
 
 def tr(key: str, **kwargs: object) -> str:
@@ -2997,3 +3566,55 @@ def tr(key: str, **kwargs: object) -> str:
 def keys_for(language: str) -> set[str]:
     """Return all registered translation keys for parity checks."""
     return set(_STRINGS.get(language, {}))
+
+
+def tool_description(tool_name: str, fallback: str = "") -> str:
+    """Return localized RU/EN description for a built-in MCP tool, or `fallback` for third-party tools."""
+    key = f"tool.desc.{tool_name}"
+    if key in _STRINGS[LANG_RU]:
+        return tr(key)
+    return fallback
+
+
+def extension_manifest_description(ext_id: str, item: dict[str, Any]) -> str:
+    """Return localized description for an official or third-party extension with safe fallback."""
+    lang = i18n.language
+    override = _lookup_local_override("extensions", ext_id, "_extension", lang)
+    if override:
+        return override
+    meta = _pick_localized_mapping(item.get("descriptions"), lang)
+    if meta:
+        return meta
+    key = f"ext.desc.{ext_id}"
+    if key in _STRINGS[LANG_RU]:
+        return tr(key)
+    return str(item.get("description") or "").strip()
+
+
+def extension_tool_description(ext_id: str, tool: dict[str, Any]) -> str:
+    """Return localized description for an extension tool, falling back safely without guessing."""
+    tname = str(tool.get("name") or "").strip()
+    lang = i18n.language
+    override = _lookup_local_override("extensions", ext_id, tname, lang)
+    if override:
+        return override
+    meta = _pick_localized_mapping(tool.get("descriptions"), lang)
+    if meta:
+        return meta
+    key = f"ext_tool.desc.{ext_id}.{tname}"
+    if key in _STRINGS[LANG_RU]:
+        return tr(key)
+    return str(tool.get("description") or "").strip()
+
+
+def gateway_tool_description(server_id: str, entry: Any) -> str:
+    """Return localized description for a Gateway upstream tool without fabricating unknown text."""
+    raw_name = str(getattr(entry, "raw_name", "") or "").strip()
+    lang = i18n.language
+    override = _lookup_local_override("gateway", server_id, raw_name, lang)
+    if override:
+        return override
+    meta = _pick_localized_mapping(getattr(entry, "descriptions", None), lang)
+    if meta:
+        return meta
+    return str(getattr(entry, "description", "") or "").strip()

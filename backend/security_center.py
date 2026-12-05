@@ -636,6 +636,7 @@ class SecurityCenterService:
                 status = "conditional" if reasons else "allowed"
             tools_out.append({
                 "name": tname,
+                "description": spec.description,
                 "category": spec.category,
                 "min_profile": spec.min_profile,
                 "status": status,
@@ -659,6 +660,7 @@ class SecurityCenterService:
             reasons = ["gateway_policy_denied"]
         return {
             "name": gw_entry.namespaced_name,
+            "description": str(getattr(gw_entry, "description", "") or ""),
             "category": "gateway",
             "min_profile": prof.min_profile,
             "status": status,
@@ -676,6 +678,7 @@ class SecurityCenterService:
     ) -> list[dict[str, Any]]:
         if not online or self.gateway_router is None:
             return []
+        self.gateway_router.store.reload_if_changed()
         out: list[dict[str, Any]] = []
         eval_principal = _EvalPrincipal(cid, tok_scopes if has_active_tok else ("mcp:read",))
         for gw_entry in self.gateway_router.catalog_entries():

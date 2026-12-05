@@ -8,12 +8,23 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import traceback
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from backend.extensions.models import SDK_API_VERSION
+from backend.extensions.models import SDK_API_VERSION, supports_caller_context
+
+
+@dataclass(frozen=True)
+class CallerContext:
+    """Core-supplied identity for this invocation, not user arguments."""
+    client_id: str
+    profile: str
+    scope: str
 
 
 class ExtensionApp:
@@ -23,6 +34,7 @@ class ExtensionApp:
         self.extension_id = extension_id
         self.version = version
         self.api_version = api_version
+        self._caller_context: ContextVar[CallerContext | None] = ContextVar("extension_caller_context", default=None)
         self._tools: dict[str, tuple[Callable[..., Any], str, dict[str, Any]]] = {}
         self._ui_handler: Callable[[], dict[str, Any]] | None = None
         self._secrets: dict[str, str] = {}
@@ -57,6 +69,11 @@ class ExtensionApp:
         """Read a declared secret supplied via `initialize` IPC (never read core secrets)."""
         return self._secrets.get(key, default)
 
+    @property
+    def caller_context(self) -> CallerContext | None:
+        """Available only during an API 1.3 tool invocation; capture explicitly for async work."""
+        return self._caller_context.get()
+
     def _handle_request(self, method: str, params: dict[str, Any]) -> Any:
         if method == "initialize":
             data_dir = params.get("data_dir")
@@ -90,7 +107,21 @@ class ExtensionApp:
             if entry is None:
                 raise KeyError(f"Unknown extension tool: {tool_name}")
             func = entry[0]
-            return func(**arguments)
+            if not supports_caller_context(self.api_version):
+                return func(**arguments)
+            context = params.get("caller_context")
+            if not isinstance(context, dict) or set(context) != {"client_id", "profile", "scope"}:
+                raise PermissionError("Missing trusted caller context")
+            cid, profile, scope = context["client_id"], context["profile"], context["scope"]
+            if not isinstance(cid, str) or not cid or len(cid) > 512 or profile not in ("allowlist", "full"):
+                raise PermissionError("Invalid trusted caller context")
+            if not isinstance(scope, str) or re.fullmatch(r"[0-9a-f]{64}", scope) is None:
+                raise PermissionError("Invalid trusted caller scope")
+            token = self._caller_context.set(CallerContext(cid, profile, scope))
+            try:
+                return func(**arguments)
+            finally:
+                self._caller_context.reset(token)
         if method == "ui.describe":
             if self._ui_handler is not None:
                 return self._ui_handler()

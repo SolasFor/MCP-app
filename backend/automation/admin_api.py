@@ -124,6 +124,7 @@ class _AdminEndpoints:
         security_revoke_temp_grant_fn: Callable[[str, str], Any] | None = None,
         security_emergency_stop_fn: Callable[[dict[str, Any]], Any] | None = None,
         security_desktop_policy_fn: Callable[[dict[str, Any]], Any] | None = None,
+        telemetry_snapshot_fn: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self._tokens = admin_tokens
         self._snapshot = snapshot_provider
@@ -154,6 +155,7 @@ class _AdminEndpoints:
         self._sec_revoke_grant = security_revoke_temp_grant_fn
         self._sec_emergency_stop = security_emergency_stop_fn
         self._sec_desktop_policy = security_desktop_policy_fn
+        self._telemetry_snapshot = telemetry_snapshot_fn
 
     def _deny(self, request: Request, scope: str) -> Response | None:
         return _authorize_request(request, self._tokens, scope)
@@ -515,6 +517,18 @@ class _AdminEndpoints:
     async def security_desktop_policy(self, request: Request) -> Response:
         return await self._run_security_post(request, self._sec_desktop_policy, pass_client=False)
 
+    async def telemetry_snapshot(self, request: Request) -> Response:
+        denied = self._deny(request, "admin:read")
+        if denied is not None:
+            return denied
+        if self._telemetry_snapshot is None:
+            return JSONResponse({"error": "Telemetry snapshot not configured"}, status_code=501)
+        try:
+            snap = await asyncio.to_thread(self._telemetry_snapshot)
+            return JSONResponse(snap)
+        except Exception as exc:  # noqa: BLE001
+            return self._error_response(exc)
+
 
 def build_admin_app(
     *,
@@ -548,6 +562,7 @@ def build_admin_app(
     security_revoke_temp_grant_fn: Callable[[str, str], Any] | None = None,
     security_emergency_stop_fn: Callable[[dict[str, Any]], Any] | None = None,
     security_desktop_policy_fn: Callable[[dict[str, Any]], Any] | None = None,
+    telemetry_snapshot_fn: Callable[[], dict[str, Any]] | None = None,
 ) -> Starlette:
     """Create Starlette app enforcing loopback Host, no tunnel headers, and scoped bearer auth."""
     ep = _AdminEndpoints(
@@ -580,6 +595,7 @@ def build_admin_app(
         security_revoke_temp_grant_fn=security_revoke_temp_grant_fn,
         security_emergency_stop_fn=security_emergency_stop_fn,
         security_desktop_policy_fn=security_desktop_policy_fn,
+        telemetry_snapshot_fn=telemetry_snapshot_fn,
     )
     read_retired = ep.retired_automation_read
     write_retired = ep.retired_automation_write
@@ -612,5 +628,6 @@ def build_admin_app(
         Route("/api/v1/security/temp-grants/{grant_id}", ep.security_revoke_temp_grant, methods=["DELETE"]),
         Route("/api/v1/security/emergency-stop", ep.security_emergency_stop, methods=["POST"]),
         Route("/api/v1/security/desktop-policy", ep.security_desktop_policy, methods=["POST"]),
+        Route("/api/v1/telemetry/snapshot", ep.telemetry_snapshot, methods=["GET"]),
     ]
     return Starlette(routes=routes)

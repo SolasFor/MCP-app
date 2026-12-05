@@ -191,6 +191,78 @@ ALL_REGISTERED_OAUTH_TOOLS = FULL_TOOLS | DESKTOP_TOOLS
 
 _PROFILE_RANK = {"safe": 0, "allowlist": 1, "full": 2}
 
+BUILTIN_TOOL_DESCRIPTIONS: dict[str, str] = {
+    "server_info": "Safe read-only connectivity check and caller profile summary.",
+    EXEC_WINDOWS: "Run a local Windows command synchronously under profile policy.",
+    EXEC_SSH: "Run a remote SSH command synchronously via host/command allowlist or full access.",
+    EXEC_MANAGED: "Legacy Full-only shortcut to list, start, or stop local servers.",
+    TASK_START: "Queue a durable asynchronous background command or SSH task.",
+    TASK_STATUS: "Inspect status, elapsed time, and progress of an owned task.",
+    TASK_LIST: "List durable background tasks owned by the calling OAuth client.",
+    TASK_OUTPUT: "Read paginated, secret-redacted stdout/stderr from a task spool.",
+    TASK_RESULT: "Return final exit code, outcome, and summary artifact of a task.",
+    TASK_CANCEL: "Cancel a queued or running owned task and terminate its process tree.",
+    TASK_RESTART: "Re-enqueue a completed, failed, cancelled, or interrupted owned task.",
+    TASK_ARTIFACTS: "List or read paginated output artifacts produced by an owned task.",
+    SERVER_LIST: "List configured managed local servers visible to the caller.",
+    SERVER_START: "Start a managed server with optional dependency chain and readiness check.",
+    SERVER_STOP: "Stop a controlled managed server started within scope.",
+    SERVER_RESTART: "Restart a controlled managed server and wait for readiness.",
+    SERVER_STATUS: "Inspect runtime status, uptime, and linked task of a managed server.",
+    SERVER_LOGS: "Read paginated, secret-redacted logs of an authorized managed server.",
+    SERVER_METRICS: "Collect CPU, RAM, and thread metrics of an authorized server.",
+    SERVER_HEALTH: "Inspect or run the readiness health probe for a managed server.",
+    WS_LIST: "List registered workspaces accessible to the caller profile.",
+    WS_INFO: "Inspect workspace language, Git/venv metadata, commands, and ACL.",
+    WS_TREE: "List bounded workspace directory tree respecting exclusions.",
+    WS_READ: "Read bounded file lines from a workspace with secret redaction.",
+    WS_WRITE: "Write or create a workspace file atomically with SHA-256 check and snapshot.",
+    WS_SEARCH: "Search text or regex across non-ignored files in a workspace.",
+    WS_PATCH: "Apply exact edits or unified diff atomically with SHA-256 precondition.",
+    WS_MOVE: "Move or rename a file inside a workspace with write+delete checks.",
+    WS_DELETE: "Delete a workspace file under SHA-256 check and save rollback snapshot.",
+    WS_DIFF: "Show Git diff or diff against a local file edit snapshot.",
+    WS_HISTORY: "List file edit snapshots or roll back a file to an earlier snapshot.",
+    WS_RUN_TASK: "Run an owner-defined named workspace command in its toolchain.",
+    GIT_STATUS: "Inspect Git branch and working tree status inside a workspace.",
+    GIT_DIFF: "Show bounded, secret-redacted Git diff inside a workspace.",
+    GIT_LOG: "Show recent Git commit history inside an authorized workspace.",
+    GIT_BRANCHES: "List local Git branches inside an authorized workspace.",
+    GIT_CHECKOUT: "Switch or create a local Git branch inside a workspace.",
+    GIT_COMMIT: "Stage specified workspace paths and create a Git commit.",
+    DT_SCREENSHOT: "Capture a bounded PNG screenshot of the desktop or window.",
+    DT_LIST_WINDOWS: "List visible top-level windows with protected titles masked.",
+    DT_LIST_MONITORS: "List monitors, virtual desktop bounds, and DPI scales.",
+    DT_OPEN_APP: "Launch an owner-approved Windows executable without shell.",
+    DT_CLOSE_WINDOW: "Request window closure via WM_CLOSE on allowed non-elevated windows.",
+    DT_FOCUS_WINDOW: "Focus, restore, move, or resize an allowed window.",
+    DT_GET_UI_TREE: "Inspect bounded Windows UI Automation tree with passwords redacted.",
+    DT_CLICK: "Click a UI Automation control or screen coordinate.",
+    DT_TYPE: "Type Unicode text into a non-sensitive UI input control.",
+    DT_KEYPRESS: "Send a keyboard key or shortcut (blocking SAS/Win+L).",
+    DT_SCROLL: "Scroll vertically or horizontally via mouse wheel input.",
+    DT_DRAG: "Drag the pointer smoothly between screen coordinates.",
+    DT_WAIT_FOR_ELEMENT: "Wait boundedly for a matching UI Automation element to appear.",
+    EXT_LIST: "List installed extensions and official catalog visible to caller.",
+    EXT_INFO: "Inspect extension metadata, permissions, visible tools, and status.",
+    EXT_CALL_TOOL: "Invoke an allowed tool provided by an enabled extension worker.",
+    EXT_ENABLE: "Enable an installed extension and start its worker (Full only).",
+    EXT_DISABLE: "Disable an installed extension and stop its worker (Full only).",
+    EXT_LOGS: "Read secret-redacted logs from an extension worker process.",
+    RM_DEVICE_LIST: "List configured remote SSH/SFTP device profiles accessible to caller.",
+    RM_DEVICE_INFO: "Inspect a remote device profile and its recent redacted logs.",
+    RM_DEVICE_HEALTH: "Check remote SSH connectivity with strict known_hosts validation.",
+    RM_SSH_EXECUTE: "Execute an SSH command on a named device profile.",
+    RM_SSH_TASK_START: "Start an asynchronous remote SSH job on a named device profile.",
+    RM_SFTP_LIST: "List directory entries inside allowed SFTP roots on a device.",
+    RM_SFTP_DOWNLOAD: "Download a bounded file from an allowed SFTP root on a device.",
+    RM_SFTP_UPLOAD: "Upload bounded content into an allowed SFTP directory.",
+    RM_SVC_LIST: "List allowed remote OS services without automatic sudo.",
+    RM_SVC_START: "Start an allowed OS service on a configured remote device.",
+    RM_SVC_STOP: "Stop an allowed OS service on a configured remote device.",
+    RM_METRICS: "Collect CPU, RAM, disk, and uptime metrics from a remote device.",
+}
+
 
 @dataclass(frozen=True)
 class ToolSpec:
@@ -208,47 +280,121 @@ class ToolRegistry:
 
     def __init__(self) -> None:
         self._specs: dict[str, ToolSpec] = {}
-        self.register(ToolSpec("server_info", "core", min_profile="safe", requires_execution=False))
         self.register(
-            ToolSpec(EXEC_WINDOWS, "execution", min_profile="allowlist", requires_execution=True)
+            ToolSpec(
+                "server_info",
+                "core",
+                min_profile="safe",
+                requires_execution=False,
+                description=BUILTIN_TOOL_DESCRIPTIONS["server_info"],
+            )
         )
         self.register(
-            ToolSpec(EXEC_SSH, "execution", min_profile="allowlist", requires_execution=True)
+            ToolSpec(
+                EXEC_WINDOWS,
+                "execution",
+                min_profile="allowlist",
+                requires_execution=True,
+                description=BUILTIN_TOOL_DESCRIPTIONS[EXEC_WINDOWS],
+            )
         )
         self.register(
-            ToolSpec(EXEC_MANAGED, "execution", min_profile="full", requires_execution=True)
+            ToolSpec(
+                EXEC_SSH,
+                "execution",
+                min_profile="allowlist",
+                requires_execution=True,
+                description=BUILTIN_TOOL_DESCRIPTIONS[EXEC_SSH],
+            )
+        )
+        self.register(
+            ToolSpec(
+                EXEC_MANAGED,
+                "execution",
+                min_profile="full",
+                requires_execution=True,
+                description=BUILTIN_TOOL_DESCRIPTIONS[EXEC_MANAGED],
+            )
         )
         for task_tool in sorted(TASK_TOOLS):
             self.register(
-                ToolSpec(task_tool, "tasks", min_profile="allowlist", requires_execution=True)
+                ToolSpec(
+                    task_tool,
+                    "tasks",
+                    min_profile="allowlist",
+                    requires_execution=True,
+                    description=BUILTIN_TOOL_DESCRIPTIONS[task_tool],
+                )
             )
         for server_tool in sorted(SERVER_TOOLS):
             self.register(
-                ToolSpec(server_tool, "servers", min_profile="allowlist", requires_execution=True)
+                ToolSpec(
+                    server_tool,
+                    "servers",
+                    min_profile="allowlist",
+                    requires_execution=True,
+                    description=BUILTIN_TOOL_DESCRIPTIONS[server_tool],
+                )
             )
         for ws_tool in sorted(WORKSPACE_TOOLS):
             self.register(
-                ToolSpec(ws_tool, "workspaces", min_profile="allowlist", requires_execution=True)
+                ToolSpec(
+                    ws_tool,
+                    "workspaces",
+                    min_profile="allowlist",
+                    requires_execution=True,
+                    description=BUILTIN_TOOL_DESCRIPTIONS[ws_tool],
+                )
             )
         for git_tool in sorted(GIT_TOOLS):
             self.register(
-                ToolSpec(git_tool, "git", min_profile="allowlist", requires_execution=True)
+                ToolSpec(
+                    git_tool,
+                    "git",
+                    min_profile="allowlist",
+                    requires_execution=True,
+                    description=BUILTIN_TOOL_DESCRIPTIONS[git_tool],
+                )
             )
         for dt_tool in sorted(DESKTOP_TOOLS):
             self.register(
-                ToolSpec(dt_tool, "desktop", min_profile="allowlist", requires_execution=True)
+                ToolSpec(
+                    dt_tool,
+                    "desktop",
+                    min_profile="allowlist",
+                    requires_execution=True,
+                    description=BUILTIN_TOOL_DESCRIPTIONS[dt_tool],
+                )
             )
         for ext_tool in sorted(EXTENSION_ALLOWLIST_TOOLS):
             self.register(
-                ToolSpec(ext_tool, "extensions", min_profile="allowlist", requires_execution=True)
+                ToolSpec(
+                    ext_tool,
+                    "extensions",
+                    min_profile="allowlist",
+                    requires_execution=True,
+                    description=BUILTIN_TOOL_DESCRIPTIONS[ext_tool],
+                )
             )
         for ext_full_tool in sorted(EXTENSION_FULL_TOOLS):
             self.register(
-                ToolSpec(ext_full_tool, "extensions", min_profile="full", requires_execution=True)
+                ToolSpec(
+                    ext_full_tool,
+                    "extensions",
+                    min_profile="full",
+                    requires_execution=True,
+                    description=BUILTIN_TOOL_DESCRIPTIONS[ext_full_tool],
+                )
             )
         for remote_tool in sorted(REMOTE_TOOLS):
             self.register(
-                ToolSpec(remote_tool, "remote", min_profile="allowlist", requires_execution=True)
+                ToolSpec(
+                    remote_tool,
+                    "remote",
+                    min_profile="allowlist",
+                    requires_execution=True,
+                    description=BUILTIN_TOOL_DESCRIPTIONS[remote_tool],
+                )
             )
 
     def register(self, spec: ToolSpec) -> None:

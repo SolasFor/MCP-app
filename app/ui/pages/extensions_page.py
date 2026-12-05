@@ -8,21 +8,18 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import (
     QApplication,
-    QButtonGroup,
     QCheckBox,
     QDialog,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
-    QRadioButton,
     QScrollArea,
-    QSizePolicy,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -37,18 +34,20 @@ from app.ui.components.management_layout import (
     compact_management_button, ManagementPanel, ManagementTabs, SelectionSummary, management_guide_button, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
 )
 from app.ui.components.context_menu import MenuActionSpec
-from app.ui.components.modal_shell import ModalFooter, ZipDropZone, make_field_label
+from app.ui.components.modal_shell import ModalFooter, PasswordLineEdit, ZipDropZone, make_field_label
+from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
 from app.ui.components.table import DataTable
-from app.ui.i18n import tr
+from app.ui.components.toggle_switch import ToggleSwitch
+from app.ui.i18n import (
+    extension_manifest_description,
+    extension_tool_description,
+    i18n,
+    tr,
+)
 from app.ui.pages.base import PageScaffold
 from app.ui.widgets import repolish
 from backend.extensions.manager import ExtensionManager
-from backend.extensions.models import (
-    EXTENSION_POLICY_EXPLICIT,
-    EXTENSION_POLICY_LEGACY,
-    normalize_extension_access_mode,
-)
 from backend.extensions.packaging import PackagePreviewResult, file_sha256, inspect_extension_zip
 from backend.extensions.store import ExtensionStore
 from backend.oauth_store import OAuthStore, canonical_oauth_urls, default_store_path
@@ -520,7 +519,7 @@ def load_oauth_clients_for_extension_dialog(
 
 
 class ExtensionPermissionsDialog(SilentDialog):
-    """Edit access mode, allowed OAuth clients, approved tools, and capabilities for an extension."""
+    """Compact owner dialog for choosing which approved OAuth clients can access an extension."""
 
     def __init__(
         self,
@@ -535,98 +534,21 @@ class ExtensionPermissionsDialog(SilentDialog):
         self._clients_error = (clients_error or "").strip()
         self.setWindowTitle(f"{tr('extensions.dlg.perms_title')} — {info['name']}")
         fm = self.fontMetrics()
-        min_w = max(
-            640,
-            fm.horizontalAdvance(tr("extensions.dlg.mode_full"))
-            + fm.horizontalAdvance(tr("extensions.dlg.mode_full_desc"))
-            + 96,
-        )
-        self.setMinimumWidth(min_w)
+        self.setMinimumWidth(460)
 
-        policy_version = int(info.get("policy_version") or EXTENSION_POLICY_LEGACY)
-        self._access_mode = normalize_extension_access_mode(info.get("access_mode"))
         saved_clients = [str(c).strip() for c in (info.get("allowed_clients") or []) if str(c).strip()]
         self._selected_clients: set[str] = set(saved_clients)
 
-        tools = list(info.get("tools") or [])
-        granted = set(info.get("granted_permissions") or [])
-        if policy_version >= EXTENSION_POLICY_EXPLICIT:
-            self._selected_tools: set[str] = {
-                str(t).strip() for t in (info.get("approved_tools") or []) if str(t).strip()
-            }
-        else:
-            self._selected_tools = {
-                str(t).strip() for t in (info.get("approved_tools") or []) if str(t).strip()
-            } | {
-                str(t.get("name") or "")
-                for t in tools
-                if t.get("name")
-                and t.get("read_only", True)
-                and (not t.get("permission") or t.get("permission") in granted)
-            }
-
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 16)
-        root.setSpacing(12)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
 
         if self._clients_error:
             err_banner = QLabel(tr("extensions.dlg.clients_load_error", reason=self._clients_error))
             err_banner.setObjectName("ExtErrorBanner")
             err_banner.setWordWrap(True)
             root.addWidget(err_banner)
-        elif policy_version <= EXTENSION_POLICY_LEGACY and not saved_clients:
-            legacy_banner = QLabel(tr("extensions.dlg.legacy_notice"))
-            legacy_banner.setObjectName("ExtInfoBanner")
-            legacy_banner.setWordWrap(True)
-            root.addWidget(legacy_banner)
 
-        # ---- Section 1: Access mode ----
-        mode_hdr = QLabel(tr("extensions.dlg.access_mode"))
-        mode_hdr.setObjectName("ExtSectionTitle")
-        root.addWidget(mode_hdr)
-
-        self._mode_group = QButtonGroup(self)
-        self.radio_allowlist = QRadioButton(tr("extensions.dlg.mode_allowlist"))
-        self.radio_allowlist.setObjectName("ExtModeRadio")
-        self.radio_full = QRadioButton(tr("extensions.dlg.mode_full"))
-        self.radio_full.setObjectName("ExtModeRadio")
-        self._mode_group.addButton(self.radio_allowlist)
-        self._mode_group.addButton(self.radio_full)
-
-        radio_col_w = max(
-            self.radio_allowlist.sizeHint().width(),
-            self.radio_full.sizeHint().width(),
-        )
-        self.radio_allowlist.setMinimumWidth(radio_col_w)
-        self.radio_full.setMinimumWidth(radio_col_w)
-
-        allow_desc = QLabel(tr("extensions.dlg.mode_allowlist_desc"))
-        allow_desc.setObjectName("ExtModeDesc")
-        allow_desc.setWordWrap(True)
-        allow_desc.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-        full_desc = QLabel(tr("extensions.dlg.mode_full_desc"))
-        full_desc.setObjectName("ExtModeDesc")
-        full_desc.setWordWrap(True)
-        full_desc.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-
-        for radio_btn, desc_lbl in ((self.radio_allowlist, allow_desc), (self.radio_full, full_desc)):
-            mode_row = QHBoxLayout()
-            mode_row.setContentsMargins(0, 0, 0, 0)
-            mode_row.setSpacing(12)
-            mode_row.addWidget(radio_btn, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-            mode_row.addWidget(desc_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
-            root.addLayout(mode_row)
-
-        self.full_warn_label = QLabel(tr("extensions.dlg.mode_full_warn"))
-        self.full_warn_label.setObjectName("ExtWarnBanner")
-        self.full_warn_label.setWordWrap(True)
-        root.addWidget(self.full_warn_label)
-
-        div1 = QFrame()
-        div1.setObjectName("ExtDivider")
-        root.addWidget(div1)
-
-        # ---- Section 2: Allowed clients ----
         clients_hdr_row = QHBoxLayout()
         clients_hdr_row.setContentsMargins(0, 0, 0, 0)
         clients_hdr = QLabel(tr("extensions.dlg.allowed_clients"))
@@ -666,7 +588,7 @@ class ExtensionPermissionsDialog(SilentDialog):
         self.clients_scroll.setObjectName("ExtListBox")
         self.clients_scroll.setWidgetResizable(True)
         self.clients_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        list_max_h = max(132, fm.height() * 6 + 24)
+        list_max_h = max(160, fm.height() * 8 + 24)
         self.clients_scroll.setMaximumHeight(list_max_h)
 
         clients_viewport = QWidget()
@@ -708,138 +630,31 @@ class ExtensionPermissionsDialog(SilentDialog):
         clients_list_lay.addStretch(1)
         self.clients_scroll.setWidget(clients_viewport)
         client_row_h = max(26, fm.height() + 10)
-        if 1 <= len(self._client_rows) <= 4:
+        if 1 <= len(self._client_rows) <= 6:
             self.clients_scroll.setMinimumHeight(min(list_max_h, len(self._client_rows) * client_row_h + 18))
         else:
-            self.clients_scroll.setMinimumHeight(max(78, fm.height() * 3 + 20))
-        root.addWidget(self.clients_scroll)
+            self.clients_scroll.setMinimumHeight(max(84, fm.height() * 3 + 20))
+        root.addWidget(self.clients_scroll, 1)
 
-        # ---- Section 3: Allowed tools (visible in allowlist mode) ----
-        self.tools_section = QWidget()
-        tools_sec_lay = QVBoxLayout(self.tools_section)
-        tools_sec_lay.setContentsMargins(0, 2, 0, 0)
-        tools_sec_lay.setSpacing(8)
-        tools_hdr = QLabel(tr("extensions.dlg.allowed_tools"))
-        tools_hdr.setObjectName("ExtSectionTitle")
-        tools_sec_lay.addWidget(tools_hdr)
-
-        self._tool_checks: dict[str, QCheckBox] = {}
-        self.tools_scroll = QScrollArea()
-        self.tools_scroll.setObjectName("ExtListBox")
-        self.tools_scroll.setWidgetResizable(True)
-        self.tools_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        tools_max_h = max(168, fm.height() * 8 + 28)
-        self.tools_scroll.setMaximumHeight(tools_max_h)
-        tools_vp = QWidget()
-        tools_vp.setObjectName("ExtListViewport")
-        tools_lay = QVBoxLayout(tools_vp)
-        tools_lay.setContentsMargins(10, 8, 10, 8)
-        tools_lay.setSpacing(6)
-
-        if tools:
-            for spec in tools:
-                tname = str(spec.get("name") or "").strip()
-                if not tname:
-                    continue
-                is_ro = bool(spec.get("read_only", True))
-                desc = str(spec.get("description") or "").strip()
-                row_w = QWidget()
-                row_v = QVBoxLayout(row_w)
-                row_v.setContentsMargins(0, 0, 0, 0)
-                row_v.setSpacing(2)
-                top_r = QHBoxLayout()
-                top_r.setContentsMargins(0, 0, 0, 0)
-                top_r.setSpacing(8)
-                chk = QCheckBox(tname)
-                chk.setObjectName("ExtCheckItem")
-                chk.setChecked(tname in self._selected_tools)
-                chk.toggled.connect(lambda checked, tool_name=tname: self._on_tool_toggled(tool_name, checked))
-                tag = QLabel(tr("extensions.dlg.tool_readonly" if is_ro else "extensions.dlg.tool_mutating"))
-                tag.setObjectName("ExtToolTag" if is_ro else "ExtToolTagMutating")
-                top_r.addWidget(chk, 1)
-                top_r.addWidget(tag, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                row_v.addLayout(top_r)
-                if desc:
-                    dlbl = QLabel(desc)
-                    dlbl.setObjectName("ExtToolDesc")
-                    dlbl.setWordWrap(True)
-                    dlbl.setContentsMargins(28, 0, 4, 0)
-                    row_v.addWidget(dlbl)
-                tools_lay.addWidget(row_w)
-                self._tool_checks[tname] = chk
-        else:
-            no_tools_lbl = QLabel(tr("extensions.dlg.tools_empty"))
-            no_tools_lbl.setObjectName("ExtModeDesc")
-            tools_lay.addWidget(no_tools_lbl)
-
-        tools_lay.addStretch(1)
-        self.tools_scroll.setWidget(tools_vp)
-        tools_sec_lay.addWidget(self.tools_scroll)
-        root.addWidget(self.tools_section)
-
-        # ---- Section 4: Extension manifest capabilities (kept separate from tool allowlist) ----
-        self._perm_checks: dict[str, QCheckBox] = {}
-        requested_perms = [str(p) for p in (info.get("requested_permissions") or []) if str(p).strip()]
-        if requested_perms:
-            div_cap = QFrame()
-            div_cap.setObjectName("ExtDivider")
-            root.addWidget(div_cap)
-            cap_hdr = QLabel(tr("extensions.dlg.capabilities"))
-            cap_hdr.setObjectName("ExtSectionTitle")
-            root.addWidget(cap_hdr)
-            cap_grid = QGridLayout()
-            cap_grid.setContentsMargins(0, 0, 0, 0)
-            cap_grid.setHorizontalSpacing(14)
-            cap_grid.setVerticalSpacing(4)
-            for idx, perm in enumerate(requested_perms):
-                chk = QCheckBox(perm)
-                chk.setObjectName("ExtCheckItem")
-                chk.setChecked(perm in granted)
-                self._perm_checks[perm] = chk
-                cap_grid.addWidget(chk, idx // 2, idx % 2)
-            root.addLayout(cap_grid)
-
-        div_end = QFrame()
-        div_end.setObjectName("ExtDivider")
-        root.addWidget(div_end)
-
-        # ---- Footer ----
-        footer = QHBoxLayout()
-        footer.setContentsMargins(0, 2, 0, 0)
-        footer.setSpacing(8)
-        footer.addStretch(1)
-        self.cancel_btn = QPushButton(tr("extensions.dlg.cancel"))
-        self.cancel_btn.setObjectName("Ghost")
-        self.cancel_btn.setAutoDefault(False)
+        footer = ModalFooter(
+            cancel_text=tr("extensions.dlg.cancel"),
+            primary_text=tr("extensions.dlg.save"),
+            parent=self,
+        )
+        self.cancel_btn = footer.cancel_btn
+        self.save_btn = footer.primary_btn
         self.cancel_btn.clicked.connect(self.reject)
-        self.save_btn = QPushButton(tr("extensions.dlg.save"))
-        self.save_btn.setObjectName("Accent")
-        self.save_btn.setDefault(True)
         self.save_btn.clicked.connect(self.accept)
         self.save_btn.setEnabled(not bool(self._clients_error))
-        footer.addWidget(self.cancel_btn)
-        footer.addWidget(self.save_btn)
-        root.addLayout(footer)
+        root.addWidget(footer)
 
         if self._clients_error:
             self.select_all_btn.setEnabled(False)
             self.clear_selection_btn.setEnabled(False)
 
-        self.radio_full.setChecked(self._access_mode == "full")
-        self.radio_allowlist.setChecked(self._access_mode != "full")
-        self.radio_allowlist.toggled.connect(self._sync_mode_ui)
-        self.radio_full.toggled.connect(self._sync_mode_ui)
-        self._sync_mode_ui()
         self._filter_clients(self.client_search.text())
         self._update_client_counter()
         theme.apply_to_widget(self)
-
-    def _sync_mode_ui(self) -> None:
-        is_full = self.radio_full.isChecked()
-        self._access_mode = "full" if is_full else "allowlist"
-        self.full_warn_label.setVisible(is_full)
-        self.tools_section.setVisible(not is_full)
-        self.adjustSize()
 
     def _on_client_toggled(self, client_id: str, checked: bool) -> None:
         if checked:
@@ -847,12 +662,6 @@ class ExtensionPermissionsDialog(SilentDialog):
         else:
             self._selected_clients.discard(client_id)
         self._update_client_counter()
-
-    def _on_tool_toggled(self, tool_name: str, checked: bool) -> None:
-        if checked:
-            self._selected_tools.add(tool_name)
-        else:
-            self._selected_tools.discard(tool_name)
 
     def _filter_clients(self, query: str) -> None:
         q = (query or "").strip().lower()
@@ -893,12 +702,6 @@ class ExtensionPermissionsDialog(SilentDialog):
     def _update_client_counter(self) -> None:
         self.clients_counter.setText(tr("extensions.dlg.selected_count", count=len(self._selected_clients)))
 
-    def access_mode(self) -> str:
-        return "full" if self.radio_full.isChecked() else "allowlist"
-
-    def selected_permissions(self) -> tuple[str, ...]:
-        return tuple(p for p, chk in self._perm_checks.items() if chk.isChecked())
-
     def allowed_clients(self) -> tuple[str, ...]:
         ordered: list[str] = []
         seen: set[str] = set()
@@ -910,22 +713,193 @@ class ExtensionPermissionsDialog(SilentDialog):
             ordered.append(cid)
         return tuple(ordered)
 
-    def approved_tools(self) -> tuple[str, ...]:
-        ordered: list[str] = []
-        seen: set[str] = set()
-        for tname in self._tool_checks:
-            if tname in self._selected_tools and tname not in seen:
-                ordered.append(tname)
-                seen.add(tname)
-        for tname in sorted(self._selected_tools - seen):
-            ordered.append(tname)
-        return tuple(ordered)
+
+ExtensionClientAccessDialog = ExtensionPermissionsDialog
+
+
+class ExtensionSecretsDialog(SilentDialog):
+    """Owner-local dialog for writing or clearing declared extension secrets in SecretStore."""
+
+    def __init__(
+        self,
+        info: dict[str, Any],
+        *,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._info = dict(info)
+        self._secret_keys = [str(k).strip() for k in (info.get("secret_keys") or []) if str(k).strip()]
+        self._configured = {
+            str(k).strip() for k in (info.get("configured_secret_keys") or []) if str(k).strip()
+        }
+        self.setWindowTitle(f"{tr('extensions.dlg.secrets_title')} — {info['name']}")
+        self.setMinimumWidth(520)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(10)
+
+        desc = QLabel(tr("extensions.dlg.secrets_desc"), self)
+        desc.setObjectName("ModalMutedNote")
+        desc.setWordWrap(True)
+        root.addWidget(desc)
+
+        self._inputs: dict[str, PasswordLineEdit] = {}
+        self._clears: dict[str, QCheckBox] = {}
+        for key in self._secret_keys:
+            card = QFrame(self)
+            card.setObjectName("ModalInfoCard")
+            lay = QVBoxLayout(card)
+            lay.setContentsMargins(12, 10, 12, 10)
+            lay.setSpacing(6)
+
+            hdr = QHBoxLayout()
+            hdr.setContentsMargins(0, 0, 0, 0)
+            hdr.setSpacing(8)
+            key_lbl = make_field_label(key, card)
+            is_set = key in self._configured
+            status_badge = Badge(
+                tr("extensions.dlg.secret_set" if is_set else "extensions.dlg.secret_unset"),
+                variant="ok" if is_set else "neutral",
+                parent=card,
+            )
+            hdr.addWidget(key_lbl, 1)
+            hdr.addWidget(status_badge, 0)
+            lay.addLayout(hdr)
+
+            pwd = PasswordLineEdit(tr("extensions.dlg.secret_placeholder"), parent=card)
+            lay.addWidget(pwd)
+            self._inputs[key] = pwd
+
+            if is_set:
+                clr = QCheckBox(tr("extensions.dlg.secret_clear"), card)
+                clr.setObjectName("ModalCheck")
+                clr.toggled.connect(lambda checked, edit=pwd: edit.setEnabled(not checked))
+                lay.addWidget(clr)
+                self._clears[key] = clr
+
+            root.addWidget(card)
+
+        self.footer = ModalFooter(
+            cancel_text=tr("extensions.dlg.cancel"),
+            primary_text=tr("extensions.dlg.save"),
+            parent=self,
+        )
+        self.cancel_btn = self.footer.cancel_btn
+        self.save_btn = self.footer.primary_btn
+        self.cancel_btn.clicked.connect(self.reject)
+        self.save_btn.clicked.connect(self.accept)
+        root.addWidget(self.footer)
+        theme.apply_to_widget(self)
+
+    def secret_updates(self) -> dict[str, str]:
+        """Return only keys where the owner entered a new non-empty value."""
+        updates: dict[str, str] = {}
+        for key, edit in self._inputs.items():
+            clear_chk = self._clears.get(key)
+            if clear_chk is not None and clear_chk.isChecked():
+                continue
+            val = edit.text()
+            if val:
+                updates[key] = val
+        return updates
+
+    def secret_clears(self) -> tuple[str, ...]:
+        """Return declared keys explicitly marked for removal."""
+        return tuple(key for key, chk in self._clears.items() if chk.isChecked())
+
+
+def _localize_owner_choice(choice: str) -> str:
+    if choice == "isolated":
+        return tr("extensions.owner_setting.choice.isolated")
+    if choice == "existing":
+        return tr("extensions.owner_setting.choice.existing")
+    return choice
+
+
+class ExtensionOwnerSettingsDialog(SilentDialog):
+    """Owner-local dialog for selecting declared choice settings (e.g. OpenCode profile_mode)."""
+
+    def __init__(
+        self,
+        info: dict[str, Any],
+        *,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._info = dict(info)
+        self._settings = [dict(s) for s in (info.get("owner_settings") or []) if isinstance(s, dict)]
+        self.setWindowTitle(f"{tr('extensions.dlg.owner_settings_title')} — {info['name']}")
+        self.setMinimumWidth(540)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(10)
+
+        desc = QLabel(tr("extensions.dlg.owner_settings_desc"), self)
+        desc.setObjectName("ModalMutedNote")
+        desc.setWordWrap(True)
+        root.addWidget(desc)
+
+        self._combos: dict[str, SafeComboBox] = {}
+        for spec in self._settings:
+            key = str(spec.get("key") or "").strip()
+            if not key:
+                continue
+            card = QFrame(self)
+            card.setObjectName("ModalInfoCard")
+            lay = QVBoxLayout(card)
+            lay.setContentsMargins(12, 10, 12, 10)
+            lay.setSpacing(6)
+
+            title = str(spec.get("title") or key).strip()
+            lay.addWidget(make_field_label(title, card))
+
+            spec_desc = str(spec.get("description") or "").strip()
+            if spec_desc:
+                note = QLabel(spec_desc, card)
+                note.setObjectName("ModalMutedNote")
+                note.setWordWrap(True)
+                lay.addWidget(note)
+
+            combo = SafeComboBox(card)
+            combo.setObjectName("ModalCombo")
+            choices = [str(c) for c in (spec.get("choices") or []) if str(c).strip()]
+            for ch in choices:
+                combo.addItem(_localize_owner_choice(ch), ch)
+            current = str(spec.get("current_value") or spec.get("default") or "")
+            idx = combo.findData(current)
+            combo.setCurrentIndex(max(idx, 0))
+            lay.addWidget(combo)
+            self._combos[key] = combo
+            root.addWidget(card)
+
+        self.footer = ModalFooter(
+            cancel_text=tr("extensions.dlg.cancel"),
+            primary_text=tr("extensions.dlg.save"),
+            parent=self,
+        )
+        self.cancel_btn = self.footer.cancel_btn
+        self.save_btn = self.footer.primary_btn
+        self.cancel_btn.clicked.connect(self.reject)
+        self.save_btn.clicked.connect(self.accept)
+        root.addWidget(self.footer)
+        theme.apply_to_widget(self)
+
+    def selected_settings(self) -> dict[str, str]:
+        return {
+            key: str(combo.currentData() or "")
+            for key, combo in self._combos.items()
+            if str(combo.currentData() or "")
+        }
 
 
 class ExtensionsPage(PageScaffold):
     """Local Extensions catalog, verified package installation, permissions, UI, rollback & logs."""
 
     toast_requested = pyqtSignal(str)
+    status_message = pyqtSignal(str, str)
+    secrets_changed = pyqtSignal()
 
     def __init__(
         self,
@@ -953,6 +927,8 @@ class ExtensionsPage(PageScaffold):
         self._installed_cache: list[dict[str, Any]] = []
         self._catalog_cache: list[dict[str, Any]] = []
         self._selected_id: str | None = None
+        self._tool_switches: dict[str, ToggleSwitch] = {}
+        self._capability_switches: dict[str, ToggleSwitch] = {}
 
         self.set_header(tr("extensions.title"), tr("extensions.lead"))
 
@@ -1042,12 +1018,98 @@ class ExtensionsPage(PageScaffold):
         self.logs_view.setMinimumHeight(64)
         logs_col.addWidget(self.logs_view, 1)
 
-        self.reference_tools = QPlainTextEdit()
-        self.reference_tools.setObjectName("ConsoleLog")
-        self.reference_tools.setReadOnly(True)
-        self.reference_permissions = QPlainTextEdit()
-        self.reference_permissions.setObjectName("ConsoleLog")
-        self.reference_permissions.setReadOnly(True)
+        self.reference_tools = QWidget()
+        ext_tools_lay = QVBoxLayout(self.reference_tools)
+        ext_tools_lay.setContentsMargins(0, 0, 0, 0)
+        ext_tools_lay.setSpacing(10)
+
+        ext_tool_heading = QHBoxLayout()
+        ext_tool_heading.setSpacing(6)
+        self.ext_tool_list_title = QLabel(tr("extensions.tools.list_title"))
+        self.ext_tool_list_title.setObjectName("SectionTitle")
+        self.ext_tool_policy_info = QLabel()
+        self.ext_tool_policy_info.setFixedSize(16, 16)
+        self.ext_tool_policy_info.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.ext_tool_policy_info.setCursor(Qt.CursorShape.WhatsThisCursor)
+        self.ext_tool_policy_info.setPixmap(icons.vector_icon("info", theme.TEXT_MUTED, 14).pixmap(14, 14))
+        self.ext_tool_count = QLabel()
+        self.ext_tool_count.setObjectName("Hint")
+        ext_tool_heading.addWidget(self.ext_tool_list_title)
+        ext_tool_heading.addWidget(self.ext_tool_policy_info)
+        ext_tool_heading.addStretch(1)
+        ext_tool_heading.addWidget(self.ext_tool_count)
+        ext_tools_lay.addLayout(ext_tool_heading)
+
+        ext_controls_row = QHBoxLayout()
+        ext_controls_row.setContentsMargins(0, 0, 0, 0)
+        ext_controls_row.setSpacing(6)
+        self.ext_tool_search = QLineEdit()
+        self.ext_tool_search.setObjectName("UiInput")
+        self.ext_tool_search.setFixedHeight(34)
+        self.ext_tool_search.setClearButtonEnabled(True)
+        self.ext_tool_search.setPlaceholderText(tr("extensions.tools.search"))
+        self.ext_tool_search_icon = self.ext_tool_search.addAction(
+            icons.vector_icon("search", theme.TEXT_MUTED, 15),
+            QLineEdit.ActionPosition.LeadingPosition,
+        )
+        self.ext_tool_search.textChanged.connect(lambda _txt: self._render_extension_tools())
+        self.ext_enable_all_tools_btn = QPushButton(tr("tools.btn.enable_all"))
+        self.ext_enable_all_tools_btn.setObjectName("ExtPillBtn")
+        self.ext_enable_all_tools_btn.clicked.connect(lambda: self._set_all_extension_tools_enabled(True))
+        self.ext_disable_all_tools_btn = QPushButton(tr("tools.btn.disable_all"))
+        self.ext_disable_all_tools_btn.setObjectName("ExtPillBtn")
+        self.ext_disable_all_tools_btn.clicked.connect(lambda: self._set_all_extension_tools_enabled(False))
+        ext_controls_row.addWidget(self.ext_tool_search, 1)
+        ext_controls_row.addWidget(self.ext_enable_all_tools_btn)
+        ext_controls_row.addWidget(self.ext_disable_all_tools_btn)
+        ext_tools_lay.addLayout(ext_controls_row)
+
+        self.ext_tool_scroll = QScrollArea()
+        self.ext_tool_scroll.setWidgetResizable(True)
+        self.ext_tool_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.ext_tool_scroll.setObjectName("ReferenceOverview")
+        self.ext_tool_host = QWidget()
+        self.ext_tool_rows = QVBoxLayout(self.ext_tool_host)
+        self.ext_tool_rows.setContentsMargins(0, 0, 0, 0)
+        self.ext_tool_rows.setSpacing(0)
+        self.ext_tool_scroll.setWidget(self.ext_tool_host)
+        ext_tools_lay.addWidget(self.ext_tool_scroll, 1)
+
+        self.reference_permissions = QWidget()
+        self.reference_permissions.setObjectName("ReferenceOverview")
+        cap_lay = QVBoxLayout(self.reference_permissions)
+        cap_lay.setContentsMargins(0, 4, 0, 0)
+        cap_lay.setSpacing(10)
+
+        cap_heading = QHBoxLayout()
+        cap_heading.setSpacing(6)
+        self.ext_cap_title = QLabel(tr("extensions.cap.title"))
+        self.ext_cap_title.setObjectName("SectionTitle")
+        self.ext_cap_info = QLabel()
+        self.ext_cap_info.setFixedSize(16, 16)
+        self.ext_cap_info.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.ext_cap_info.setCursor(Qt.CursorShape.WhatsThisCursor)
+        self.ext_cap_info.setPixmap(icons.vector_icon("info", theme.TEXT_MUTED, 14).pixmap(14, 14))
+        self.ext_cap_info.setToolTip(tr("extensions.cap.info"))
+        self.ext_cap_count = QLabel()
+        self.ext_cap_count.setObjectName("Hint")
+        cap_heading.addWidget(self.ext_cap_title)
+        cap_heading.addWidget(self.ext_cap_info)
+        cap_heading.addStretch(1)
+        cap_heading.addWidget(self.ext_cap_count)
+        cap_lay.addLayout(cap_heading)
+
+        self.ext_cap_scroll = QScrollArea()
+        self.ext_cap_scroll.setWidgetResizable(True)
+        self.ext_cap_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.ext_cap_scroll.setObjectName("ReferenceOverview")
+        self.ext_cap_host = QWidget()
+        self.ext_cap_rows = QVBoxLayout(self.ext_cap_host)
+        self.ext_cap_rows.setContentsMargins(0, 0, 0, 0)
+        self.ext_cap_rows.setSpacing(0)
+        self.ext_cap_scroll.setWidget(self.ext_cap_host)
+        cap_lay.addWidget(self.ext_cap_scroll, 1)
+
         self.detail_tabs.add_section(self.reference_tools, "reference.tab.tools")
         self.detail_tabs.add_section(self.reference_permissions, "management.reference.permissions")
         self.detail_tabs.add_section(ui_panel, "extensions.details.ui", self._ui_hdr)
@@ -1064,9 +1126,28 @@ class ExtensionsPage(PageScaffold):
         self.collection_tabs.currentChanged.connect(self._sync_collection_inspector)
         self.content.addWidget(management_split(collection_with_toolbar(self.collection_toolbar, self.collection_tabs), host), 1)
         self.refresh_all()
+        i18n.language_changed.connect(self._on_global_language_changed)
+
+    def _on_global_language_changed(self, *_args: object) -> None:
+        if self.window() is self:
+            self.retranslate()
+
+    def closeEvent(self, event: QCloseEvent | None) -> None:  # noqa: N802
+        self.shutdown()
+        super().closeEvent(event)
 
     def apply_theme(self) -> None:
         self.empty_state.apply_theme()
+        self.ext_tool_search_icon.setIcon(icons.vector_icon("search", theme.TEXT_MUTED, 15))
+        self.ext_tool_policy_info.setPixmap(icons.vector_icon("info", theme.TEXT_MUTED, 14).pixmap(14, 14))
+        self.ext_cap_info.setPixmap(icons.vector_icon("info", theme.TEXT_MUTED, 14).pixmap(14, 14))
+        for sw in self.ext_tool_host.findChildren(ToggleSwitch):
+            sw.apply_theme()
+        for sw in self.ext_cap_host.findChildren(ToggleSwitch):
+            sw.apply_theme()
+        rule = theme.mono_font_css_rule(-2)
+        for view in (self.ui_preview, self.logs_view):
+            view.setStyleSheet(rule)
 
     def refresh_all(self) -> None:
         query = self.search_input.text().strip()
@@ -1106,7 +1187,7 @@ class ExtensionsPage(PageScaffold):
                 cat["name"] + tag,
                 cat["version"],
                 ", ".join(cat["permissions"]) or "—",
-                cat["description"],
+                extension_manifest_description(str(cat.get("id") or ""), cat),
             ]
             for col, text in enumerate(cells):
                 self.catalog_table.setItem(row, col, QTableWidgetItem(text))
@@ -1154,7 +1235,7 @@ class ExtensionsPage(PageScaffold):
             return []
         ext_id = str(item["id"])
         enabled = bool(item.get("enabled"))
-        return [
+        actions = [
             MenuActionSpec(
                 key="toggle",
                 label=tr("extensions.btn.disable") if enabled else tr("extensions.btn.enable"),
@@ -1167,6 +1248,26 @@ class ExtensionsPage(PageScaffold):
                 callback=lambda i=item: self._edit_permissions_extension(i),
                 icon_name="shield",
             ),
+        ]
+        if item.get("secret_keys"):
+            actions.append(
+                MenuActionSpec(
+                    key="secrets",
+                    label=tr("extensions.btn.secrets"),
+                    callback=lambda i=item: self._edit_secrets_extension(i),
+                    icon_name="key",
+                )
+            )
+        if item.get("owner_settings"):
+            actions.append(
+                MenuActionSpec(
+                    key="owner_settings",
+                    label=tr("extensions.btn.owner_settings"),
+                    callback=lambda i=item: self._edit_owner_settings_extension(i),
+                    icon_name="settings",
+                )
+            )
+        actions.extend([
             MenuActionSpec(
                 key="update",
                 label=tr("extensions.btn.update"),
@@ -1194,7 +1295,8 @@ class ExtensionsPage(PageScaffold):
                 danger=True,
                 separator_before=True,
             ),
-        ]
+        ])
+        return actions
 
     def _build_catalog_row_menu(self, row: int) -> list[MenuActionSpec]:
         cat = self._catalog_at(row)
@@ -1227,43 +1329,344 @@ class ExtensionsPage(PageScaffold):
         self._selected_id = item["id"] if item else None
         self._refresh_details()
 
+    def _update_ext_tool_policy_info(self, item: dict[str, Any] | None) -> None:
+        inactive = item is not None and not bool(item.get("enabled"))
+        tip = tr("extensions.tools.policy_note_inactive" if inactive else "extensions.tools.policy_note")
+        self.ext_tool_policy_info.setToolTip(tip)
+        self.ext_tool_policy_info.setAccessibleDescription(tip)
+        self.ext_tool_list_title.setToolTip(tip)
+
+    def _update_ext_tool_counters(
+        self,
+        item: dict[str, Any] | None,
+        matched_count: int | None = None,
+    ) -> None:
+        tools = list(item.get("tools") or ()) if item is not None else []
+        disabled = set(item.get("disabled_tools") or ()) if item is not None else set()
+        total = len(tools)
+        enabled_count = sum(1 for t in tools if str(t.get("name") or "") not in disabled)
+        has_filter = bool(self.ext_tool_search.text().strip())
+        shown = matched_count if matched_count is not None else total
+        if has_filter:
+            self.ext_tool_count.setText(
+                tr("tools.counter.filtered_enabled", shown=shown, enabled=enabled_count, total=total)
+            )
+        else:
+            self.ext_tool_count.setText(tr("tools.counter.enabled", enabled=enabled_count, total=total))
+        has_tools = item is not None and total > 0
+        self.ext_enable_all_tools_btn.setEnabled(has_tools and enabled_count < total)
+        self.ext_disable_all_tools_btn.setEnabled(has_tools and enabled_count > 0)
+
+    def _render_extension_tools(self, item: dict[str, Any] | None = None) -> None:
+        if item is None:
+            item = self._selected_installed()
+        self._tool_switches.clear()
+        while self.ext_tool_rows.count():
+            it = self.ext_tool_rows.takeAt(0)
+            widget = it.widget() if it is not None else None
+            if widget is not None:
+                widget.hide()
+                widget.setParent(None)
+                widget.deleteLater()
+
+        self._update_ext_tool_policy_info(item)
+        tools = list(item.get("tools") or ()) if item is not None else []
+        disabled = set(item.get("disabled_tools") or ()) if item is not None else set()
+        ext_id = str(item.get("id") or "") if item is not None else ""
+        resolved_descs = {
+            str(t.get("name") or "").strip(): extension_tool_description(ext_id, t)
+            for t in tools
+        }
+        query = self.ext_tool_search.text().strip().casefold()
+        matched = [
+            t
+            for t in tools
+            if query in str(t.get("name") or "").casefold()
+            or (query and query in resolved_descs.get(str(t.get("name") or "").strip(), "").casefold())
+        ]
+        self._update_ext_tool_counters(item, len(matched))
+        if item is None or not tools:
+            msg = QLabel(tr("extensions.tools.empty"))
+            msg.setObjectName("Hint")
+            msg.setWordWrap(True)
+            self.ext_tool_rows.addWidget(msg)
+            self.ext_tool_rows.addStretch(1)
+            return
+        if not matched:
+            msg = QLabel(tr("extensions.tools.no_match", query=self.ext_tool_search.text().strip()))
+            msg.setObjectName("Hint")
+            msg.setWordWrap(True)
+            self.ext_tool_rows.addWidget(msg)
+            self.ext_tool_rows.addStretch(1)
+            return
+
+        inactive = not bool(item.get("enabled"))
+        for tool in matched:
+            tname = str(tool.get("name") or "").strip()
+            if not tname:
+                continue
+            row = QWidget()
+            row.setObjectName("ReferenceKV")
+            row.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            row.setMinimumHeight(40)
+            layout = QHBoxLayout(row)
+            layout.setContentsMargins(0, 5, 0, 5)
+            layout.setSpacing(10)
+
+            text_col = QVBoxLayout()
+            text_col.setContentsMargins(0, 0, 0, 0)
+            text_col.setSpacing(2)
+            name_lbl = QLabel(tname)
+            name_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            name_lbl.setObjectName("ReferenceToolName")
+            name_lbl.setWordWrap(True)
+            text_col.addWidget(name_lbl)
+            clean_desc = resolved_descs.get(tname, "")
+            if clean_desc:
+                desc_lbl = QLabel(clean_desc)
+                desc_lbl.setTextFormat(Qt.TextFormat.PlainText)
+                desc_lbl.setObjectName("ExtToolDesc")
+                desc_lbl.setWordWrap(True)
+                text_col.addWidget(desc_lbl)
+
+            globally_enabled = tname not in disabled
+            switch = ToggleSwitch()
+            switch.blockSignals(True)
+            switch.setChecked(globally_enabled)
+            switch.blockSignals(False)
+            switch.setProperty("extensionId", ext_id)
+            switch.setProperty("extensionToolName", tname)
+            tip = tr(
+                "extensions.tools.toggle_tip_inactive" if inactive else "extensions.tools.toggle_tip",
+                tool=tname,
+            )
+            switch.setToolTip(tip)
+            switch.setAccessibleName(tip)
+            switch.toggled.connect(
+                lambda checked, eid=ext_id, tn=tname, w=switch: self._on_extension_tool_toggled(
+                    eid, tn, checked, w
+                )
+            )
+            self._tool_switches[tname] = switch
+            layout.addLayout(text_col, 1)
+            layout.addWidget(switch, 0, Qt.AlignmentFlag.AlignVCenter)
+            self.ext_tool_rows.addWidget(row)
+        self.ext_tool_rows.addStretch(1)
+
+    def _sync_cached_extension_record(self, updated: dict[str, Any]) -> None:
+        ext_id = updated.get("id")
+        for idx, entry in enumerate(self._installed_cache):
+            if entry.get("id") == ext_id:
+                self._installed_cache[idx] = updated
+                break
+
+    def _on_extension_tool_toggled(
+        self,
+        ext_id: str,
+        tool_name: str,
+        enabled: bool,
+        switch: ToggleSwitch,
+    ) -> None:
+        try:
+            updated = self.manager.set_tool_enabled(ext_id, tool_name, enabled)
+        except Exception as exc:  # noqa: BLE001
+            actual_item: dict[str, Any] | None = None
+            try:
+                actual_item = self.manager.info(ext_id)
+                self._sync_cached_extension_record(actual_item)
+            except Exception:  # noqa: BLE001
+                actual_item = self._selected_installed()
+            actual_disabled = set((actual_item or {}).get("disabled_tools") or ())
+            switch.blockSignals(True)
+            switch.setChecked(tool_name not in actual_disabled)
+            switch.blockSignals(False)
+            self._update_ext_tool_counters(actual_item, len(self._tool_switches))
+            detail = self._redactor.redact_text(str(exc)) or type(exc).__name__
+            self.status_message.emit(
+                tr("extensions.tools.save_error", tool=tool_name, reason=detail),
+                "error",
+            )
+            return
+
+        self._sync_cached_extension_record(updated)
+        actual_disabled = set(updated.get("disabled_tools") or ())
+        actual_state = tool_name not in actual_disabled
+        if switch.isChecked() != actual_state:
+            switch.blockSignals(True)
+            switch.setChecked(actual_state)
+            switch.blockSignals(False)
+        self._update_ext_tool_counters(updated, len(self._tool_switches))
+        self._render_extension_permissions(updated)
+
+    def _set_all_extension_tools_enabled(self, enabled: bool) -> None:
+        item = self._selected_installed()
+        if not item:
+            return
+        ext_id = str(item.get("id") or "")
+        ext_name = str(item.get("name") or ext_id)
+        try:
+            updated = self.manager.set_all_tools_enabled(ext_id, enabled)
+        except Exception as exc:  # noqa: BLE001
+            actual_item: dict[str, Any] | None = None
+            try:
+                actual_item = self.manager.info(ext_id)
+                self._sync_cached_extension_record(actual_item)
+            except Exception:  # noqa: BLE001
+                actual_item = item
+            actual_disabled = set((actual_item or {}).get("disabled_tools") or ())
+            for tname, sw in self._tool_switches.items():
+                sw.blockSignals(True)
+                sw.setChecked(tname not in actual_disabled)
+                sw.blockSignals(False)
+            self._update_ext_tool_counters(actual_item, len(self._tool_switches))
+            detail = self._redactor.redact_text(str(exc)) or type(exc).__name__
+            self.status_message.emit(
+                tr("extensions.tools.bulk_error", name=ext_name, reason=detail),
+                "error",
+            )
+            return
+
+        self._sync_cached_extension_record(updated)
+        actual_disabled = set(updated.get("disabled_tools") or ())
+        for tname, sw in self._tool_switches.items():
+            actual_state = tname not in actual_disabled
+            if sw.isChecked() != actual_state:
+                sw.blockSignals(True)
+                sw.setChecked(actual_state)
+                sw.blockSignals(False)
+        self._update_ext_tool_counters(updated, len(self._tool_switches))
+        self._render_extension_permissions(updated)
+
+    def _on_extension_capability_toggled(
+        self,
+        ext_id: str,
+        perm: str,
+        enabled: bool,
+        switch: ToggleSwitch,
+    ) -> None:
+        item = self._selected_installed()
+        current_perms = list((item or {}).get("granted_permissions") or ())
+        requested = [str(p) for p in ((item or {}).get("requested_permissions") or ()) if str(p).strip()]
+        perm_set = set(current_perms)
+        if enabled:
+            perm_set.add(perm)
+        else:
+            perm_set.discard(perm)
+        ordered = [p for p in requested if p in perm_set]
+        try:
+            updated = self.manager.set_capabilities(ext_id, ordered)
+        except Exception as exc:  # noqa: BLE001
+            actual_item: dict[str, Any] | None = None
+            try:
+                actual_item = self.manager.info(ext_id)
+                self._sync_cached_extension_record(actual_item)
+            except Exception:  # noqa: BLE001
+                actual_item = item
+            actual_granted = set((actual_item or {}).get("granted_permissions") or ())
+            switch.blockSignals(True)
+            switch.setChecked(perm in actual_granted)
+            switch.blockSignals(False)
+            self._update_ext_cap_counter(actual_item)
+            detail = self._redactor.redact_text(str(exc)) or type(exc).__name__
+            self.status_message.emit(tr("extensions.cap.save_error", perm=perm, reason=detail), "error")
+            return
+
+        self._sync_cached_extension_record(updated)
+        actual_granted = set(updated.get("granted_permissions") or ())
+        actual_state = perm in actual_granted
+        if switch.isChecked() != actual_state:
+            switch.blockSignals(True)
+            switch.setChecked(actual_state)
+            switch.blockSignals(False)
+        self._update_ext_cap_counter(updated)
+        for row in range(self.installed_table.rowCount()):
+            row_item = self._installed_at(row)
+            if row_item and row_item.get("id") == ext_id:
+                cell = self.installed_table.item(row, 5)
+                if cell is not None:
+                    cell.setText(", ".join(updated.get("granted_permissions") or ()) or "—")
+                break
+
+    def _update_ext_cap_counter(self, item: dict[str, Any] | None) -> None:
+        requested = [str(p) for p in (item.get("requested_permissions") or ()) if str(p).strip()] if item else []
+        granted = set(item.get("granted_permissions") or ()) if item else set()
+        if not requested:
+            self.ext_cap_count.setText("")
+            return
+        count = sum(1 for p in requested if p in granted)
+        self.ext_cap_count.setText(tr("extensions.cap.counter", granted=count, total=len(requested)))
+
+    def _render_extension_permissions(self, item: dict[str, Any] | None) -> None:
+        self._capability_switches.clear()
+        while self.ext_cap_rows.count():
+            it = self.ext_cap_rows.takeAt(0)
+            widget = it.widget() if it is not None else None
+            if widget is not None:
+                widget.hide()
+                widget.setParent(None)
+                widget.deleteLater()
+
+        self._update_ext_cap_counter(item)
+        requested = [str(p) for p in (item.get("requested_permissions") or ()) if str(p).strip()] if item else []
+        granted = set(item.get("granted_permissions") or ()) if item else set()
+        if item is None or not requested:
+            msg = QLabel(tr("extensions.cap.none"))
+            msg.setObjectName("Hint")
+            msg.setWordWrap(True)
+            self.ext_cap_rows.addWidget(msg)
+            self.ext_cap_rows.addStretch(1)
+            return
+
+        ext_id = str(item.get("id") or "")
+        for perm in requested:
+            row = QWidget()
+            row.setObjectName("ReferenceKV")
+            row.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            row.setMinimumHeight(40)
+            layout = QHBoxLayout(row)
+            layout.setContentsMargins(0, 5, 0, 5)
+            layout.setSpacing(10)
+
+            text_col = QVBoxLayout()
+            text_col.setContentsMargins(0, 0, 0, 0)
+            text_col.setSpacing(2)
+            name_lbl = QLabel(perm)
+            name_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            name_lbl.setObjectName("ReferenceToolName")
+            text_col.addWidget(name_lbl)
+            desc = tr(f"extensions.cap.{perm}")
+            if desc and not desc.startswith("extensions.cap."):
+                desc_lbl = QLabel(desc)
+                desc_lbl.setTextFormat(Qt.TextFormat.PlainText)
+                desc_lbl.setObjectName("ExtToolDesc")
+                desc_lbl.setWordWrap(True)
+                text_col.addWidget(desc_lbl)
+
+            sw = ToggleSwitch()
+            sw.blockSignals(True)
+            sw.setChecked(perm in granted)
+            sw.blockSignals(False)
+            sw.setAccessibleName(perm)
+            sw.toggled.connect(
+                lambda checked, eid=ext_id, p=perm, w=sw: self._on_extension_capability_toggled(
+                    eid, p, checked, w
+                )
+            )
+            self._capability_switches[perm] = sw
+            layout.addLayout(text_col, 1)
+            layout.addWidget(sw, 0, Qt.AlignmentFlag.AlignVCenter)
+            self.ext_cap_rows.addWidget(row)
+        self.ext_cap_rows.addStretch(1)
+
     def _refresh_details(self) -> None:
         item = self._selected_installed()
-        self.reference_tools.clear()
-        self.reference_permissions.clear()
+        self._render_extension_tools(item)
+        self._render_extension_permissions(item)
         if not item:
             self.ui_preview.setPlainText("—")
             self.logs_view.setPlainText("")
             return
         ext_id = item["id"]
-        approved = set(item.get("approved_tools") or [])
-        granted = set(item.get("granted_permissions") or [])
-        requested = set(item.get("requested_permissions") or [])
-        pver = int(item.get("policy_version") or EXTENSION_POLICY_LEGACY)
-        mode = normalize_extension_access_mode(item.get("access_mode"))
-        tools = []
-        for tool in item.get("tools") or []:
-            name = str(tool.get("name") or "")
-            if name:
-                if pver >= EXTENSION_POLICY_EXPLICIT:
-                    is_ok = mode == "full" or name in approved
-                else:
-                    is_ok = bool(tool.get("read_only", True)) or name in approved
-                tools.append(f"{name}  ·  {tr('reference.extension.approved' if is_ok else 'reference.extension.not_approved')}")
-        self.reference_tools.setPlainText(chr(10).join(tools) or tr("reference.extension.no_tools"))
-        mode_line = tr("reference.extension.mode_full" if mode == "full" else "reference.extension.mode_allowlist")
-        if pver <= EXTENSION_POLICY_LEGACY:
-            mode_line = f"{mode_line} ({tr('reference.extension.mode_legacy')})"
-        permissions = [mode_line, ""]
-        permissions.extend(
-            f"{name}  ·  {tr('reference.extension.granted' if name in granted else 'reference.extension.not_granted')}"
-            for name in sorted(requested | granted)
-        )
-        permissions.append("")
-        permissions.append(tr("management.reference.extension_desc"))
-        permissions.append(tr("management.reference.extension_note"))
-        permissions.append(tr("reference.extension.policy_note"))
-        self.reference_permissions.setPlainText(chr(10).join(permissions))
         try:
             ui = self.manager.get_ui(ext_id)
             self.ui_preview.setPlainText(json.dumps(ui, indent=2, ensure_ascii=False))
@@ -1334,13 +1737,9 @@ class ExtensionsPage(PageScaffold):
                 tr("extensions.dlg.clients_load_error", reason=clients_err),
             )
             return
-        self.manager.set_permissions(
+        self.manager.set_client_access(
             item["id"],
-            dlg.selected_permissions(),
-            allowed_clients=dlg.allowed_clients(),
-            approved_tools=dlg.approved_tools(),
-            access_mode=dlg.access_mode(),
-            policy_version=EXTENSION_POLICY_EXPLICIT,
+            dlg.allowed_clients(),
         )
         self.toast_requested.emit(tr("extensions.toast.saved"))
         self.refresh_all()
@@ -1349,6 +1748,54 @@ class ExtensionsPage(PageScaffold):
         item = self._selected_installed()
         if item:
             self._edit_permissions_extension(item)
+
+    def _edit_secrets_extension(self, item: dict[str, Any]) -> None:
+        if not item.get("secret_keys"):
+            return
+        dlg = ExtensionSecretsDialog(item, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        updates = dlg.secret_updates()
+        clears = dlg.secret_clears()
+        if not updates and not clears:
+            return
+        try:
+            for key in clears:
+                self.manager.delete_secret(item["id"], key)
+            for key, value in updates.items():
+                self.manager.set_secret(item["id"], key, value)
+            self.secrets_changed.emit()
+            self.toast_requested.emit(tr("extensions.toast.secrets_saved", name=item["name"]))
+            self.refresh_all()
+        except Exception as exc:  # noqa: BLE001
+            SilentMessageBox.warning(self, tr("extensions.title"), str(exc))
+
+    def edit_secrets_selected(self) -> None:
+        item = self._selected_installed()
+        if item:
+            self._edit_secrets_extension(item)
+
+    def _edit_owner_settings_extension(self, item: dict[str, Any]) -> None:
+        if not item.get("owner_settings"):
+            return
+        dlg = ExtensionOwnerSettingsDialog(item, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        selected = dlg.selected_settings()
+        if not selected:
+            return
+        try:
+            for key, value in selected.items():
+                self.manager.set_owner_setting(item["id"], key, value)
+            self.toast_requested.emit(tr("extensions.toast.owner_settings_saved", name=item["name"]))
+            self.refresh_all()
+        except Exception as exc:  # noqa: BLE001
+            SilentMessageBox.warning(self, tr("extensions.title"), str(exc))
+
+    def edit_owner_settings_selected(self) -> None:
+        item = self._selected_installed()
+        if item:
+            self._edit_owner_settings_extension(item)
 
     def _update_zip_extension(self, item: dict[str, Any]) -> None:
         dlg = InstallZipDialog(
@@ -1402,6 +1849,10 @@ class ExtensionsPage(PageScaffold):
             self._uninstall_extension(item)
 
     def shutdown(self) -> None:
+        try:
+            i18n.language_changed.disconnect(self._on_global_language_changed)
+        except (TypeError, RuntimeError):
+            pass
         self.manager.shutdown_all()
 
     def retranslate(self) -> None:
@@ -1410,6 +1861,12 @@ class ExtensionsPage(PageScaffold):
         self.search_input.setPlaceholderText(tr("extensions.search"))
         self.install_zip_btn.setText(tr("extensions.btn.install_zip"))
         self.refresh_btn.setText(tr("extensions.btn.refresh"))
+        self.ext_tool_list_title.setText(tr("extensions.tools.list_title"))
+        self.ext_tool_search.setPlaceholderText(tr("extensions.tools.search"))
+        self.ext_enable_all_tools_btn.setText(tr("tools.btn.enable_all"))
+        self.ext_disable_all_tools_btn.setText(tr("tools.btn.disable_all"))
+        self.ext_cap_title.setText(tr("extensions.cap.title"))
+        self.ext_cap_info.setToolTip(tr("extensions.cap.info"))
         self._installed_hdr.set_texts(tr("extensions.installed.title"))
         self._catalog_hdr.set_texts(tr("extensions.catalog.title"))
         self._ui_hdr.set_texts(tr("extensions.details.ui"))

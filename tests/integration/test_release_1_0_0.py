@@ -203,10 +203,10 @@ class Release100E2ETests(unittest.TestCase):
                 runner.close()
 
     def test_version_consistency_and_tracked_secret_scan(self) -> None:
-        self.assertEqual(__version__, "1.2.3")
+        self.assertEqual(__version__, "1.2.4")
         repo_root = Path(__file__).resolve().parents[2]
         pyproj = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertRegex(pyproj, r'version\s*=\s*"1\.2\.3"')
+        self.assertRegex(pyproj, r'version\s*=\s*"1\.2\.4"')
 
         # Tracked files must never contain real leaked API keys or private key headers
         ls = subprocess.run(

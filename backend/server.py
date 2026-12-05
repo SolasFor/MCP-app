@@ -102,6 +102,7 @@ if __package__:
         MetricsRegistry,
         ScheduleSpec,
         SecurityRevisionConflictError,
+        SystemMetricsSampler,
         build_admin_app,
         collect_system_snapshot,
         export_redacted_diagnostics,
@@ -181,7 +182,7 @@ if __package__:
     )
     from app.core.secret_store import SecretStore
     from .tool_permissions import (
-        EXEC_WINDOWS, EXEC_SSH, EXEC_MANAGED, allowed_tools, make_tool_middleware,
+        EXEC_WINDOWS, EXEC_SSH, EXEC_MANAGED, allowed_tools, make_metrics_middleware, make_tool_middleware,
         require_execution_permission,
     )
     from .security_policy import (
@@ -260,6 +261,7 @@ else:
         MetricsRegistry,
         ScheduleSpec,
         SecurityRevisionConflictError,
+        SystemMetricsSampler,
         build_admin_app,
         collect_system_snapshot,
         export_redacted_diagnostics,
@@ -339,7 +341,7 @@ else:
     )
     from app.core.secret_store import SecretStore
     from tool_permissions import (
-        EXEC_WINDOWS, EXEC_SSH, EXEC_MANAGED, allowed_tools, make_tool_middleware,
+        EXEC_WINDOWS, EXEC_SSH, EXEC_MANAGED, allowed_tools, make_metrics_middleware, make_tool_middleware,
         require_execution_permission,
     )
     from security_policy import (
@@ -595,6 +597,7 @@ GATEWAY_ROUTER = GatewayRouter(
     redactor=REDACTOR,
 )
 METRICS_REGISTRY = MetricsRegistry()
+_SYSTEM_SAMPLER = SystemMetricsSampler(min_interval_s=1.0)
 ADMIN_HOST = "127.0.0.1"
 ADMIN_PORT = int(os.environ.get("MCP_ADMIN_PORT", "0") or "0")
 ADMIN_TOKEN = (os.environ.get("MCP_ADMIN_TOKEN") or "").strip() or secrets.token_urlsafe(24)
@@ -900,6 +903,20 @@ class _ActiveSessionToolTracker:
         if session is not None:
             self._sessions[session] = (principal, frozenset(allowed_names))
 
+    def touch(self, session: Any, principal: Any) -> None:
+        if session is not None:
+            existing = self._sessions.get(session)
+            names = existing[1] if existing is not None else frozenset()
+            self._sessions[session] = (principal, names)
+
+    def active_client_ids(self) -> set[str]:
+        out: set[str] = set()
+        for _session, (principal, _names) in list(self._sessions.items()):
+            cid = getattr(principal, "client_id", None)
+            if isinstance(cid, str) and cid and cid != "mcp-app-user":
+                out.add(cid)
+        return out
+
     def has_recent_session(self, client_id: str) -> bool:
         if not client_id:
             return False
@@ -1153,12 +1170,13 @@ def _scheduler_check_owner_gateway(tool_name: str, owner_profile: str) -> str | 
     entry = catalog.get(tool_name)
     if entry is None:
         return f"Unknown gateway tool: {tool_name}"
+    GATEWAY_ROUTER.store.reload_if_changed()
     prof = GATEWAY_ROUTER.store.get(entry.server_id)
     if prof is None or not prof.enabled or not prof.approved_by_owner:
         return "Upstream gateway server is disabled or unapproved"
     if _SCHED_PROFILE_RANK.get(owner_profile, 0) < _SCHED_PROFILE_RANK.get(prof.min_profile, 99):
         return f"Owner profile '{owner_profile}' cannot invoke gateway tool {tool_name}"
-    if entry.raw_name in prof.denied_tools or (prof.allowed_tools and entry.raw_name not in prof.allowed_tools):
+    if not prof.is_tool_allowed(entry.raw_name):
         return f"Gateway tool {tool_name} is disallowed by server policy"
     return None
 
@@ -1254,7 +1272,19 @@ mcp = (
         ],
     )
     if oauth_provider is not None
-    else MCPServer(SERVER_NAME, auth=auth_settings, token_verifier=SimpleTokenVerifier())
+    else MCPServer(
+        SERVER_NAME,
+        auth=auth_settings,
+        token_verifier=SimpleTokenVerifier(),
+        middleware=[
+            make_metrics_middleware(
+                METRICS_REGISTRY,
+                registry=DEFAULT_REGISTRY,
+                gateway_router=GATEWAY_ROUTER,
+                known_tools_provider=lambda: getattr(getattr(mcp, "_tool_manager", None), "_tools", {}).keys(),
+            )
+        ],
+    )
 )
 _orig_get_capabilities = mcp._lowlevel_server.get_capabilities
 
@@ -2940,6 +2970,18 @@ async def extension_call_tool(
     )
     assert oauth_execution is not None
     profile_mode = oauth_execution.profile_for(client_id)
+    caller_store = oauth_provider.store if oauth_provider else None
+    caller_namespace = (caller_store.issuer, caller_store.resource_url) if caller_store else None
+
+    def revalidate_caller() -> tuple[str, str]:
+        assert oauth_execution is not None
+        current_store = oauth_provider.store if oauth_provider else None
+        current_namespace = (current_store.issuer, current_store.resource_url) if current_store else None
+        if current_namespace != caller_namespace:
+            raise PermissionError("OAuth issuer/resource changed")
+        cid = require_execution_permission(EXT_CALL_TOOL, current_store, oauth_execution)
+        return cid, oauth_execution.profile_for(cid)
+
     try:
         return await asyncio.to_thread(
             EXTENSION_MANAGER.call_tool,
@@ -2948,6 +2990,8 @@ async def extension_call_tool(
             arguments or {},
             client_id=client_id,
             client_profile=profile_mode,
+            caller_namespace=caller_namespace,
+            validate_caller=revalidate_caller,
         )
     except (OSError, ValueError, KeyError, PermissionError, RuntimeError, TimeoutError) as exc:
         return _ext_call_error(exc)
@@ -4158,6 +4202,7 @@ def _sync_ssh_exec(
 
 @_conditional_tool(EXECUTION_TOOLS and bool(ALLOWED_HOSTS))
 async def run_ssh_command(host: str, command: str, user: str = "", port: int = 22, timeout: int = 30) -> str:
+    """Legacy non-OAuth SSH command execution for configured hosts and trusted host keys."""
     try:
         target = resolve_effective_ssh_target(host, user, port)
     except ValueError:
@@ -4200,6 +4245,7 @@ async def run_ssh_command(host: str, command: str, user: str = "", port: int = 2
 
 @_conditional_tool(ADVANCED_TOOLS)
 def read_workspace_file(relative_path: str) -> str:
+    """Legacy non-OAuth read of a single file inside WORKSPACE_DIR."""
     try:
         target = workspace_path(WORKSPACE_DIR, relative_path)
         if not target.is_file():
@@ -4213,6 +4259,7 @@ def read_workspace_file(relative_path: str) -> str:
 
 @_conditional_tool(ADVANCED_TOOLS)
 def write_workspace_file(relative_path: str, content: str) -> str:
+    """Legacy non-OAuth overwrite of a single file inside WORKSPACE_DIR."""
     if len(content.encode("utf-8")) > MAX_WRITE_BYTES:
         return "❌ Файл превышает допустимый размер."
     try:
@@ -4301,8 +4348,15 @@ async def _invoke_owner_scheduled_tool_async(spec: ScheduleSpec, args: dict[str,
             raise PermissionError(gw_err)
         entry = GATEWAY_ROUTER._catalog[spec.tool_name]
         prof = GATEWAY_ROUTER.store.get(entry.server_id)
-        assert prof is not None
+        if prof is None:
+            raise PermissionError("Upstream gateway server is unavailable")
         handle = await GATEWAY_ROUTER._get_or_connect(prof, "owner")
+        gw_err = _scheduler_check_owner_gateway(spec.tool_name, owner_profile)
+        if gw_err:
+            raise PermissionError(gw_err)
+        prof = GATEWAY_ROUTER.store.get(entry.server_id)
+        if prof is None:
+            raise PermissionError("Upstream gateway server is unavailable")
         raw_res = await handle.call_tool(entry.raw_name, args)
         return GATEWAY_ROUTER._sanitize_result(raw_res, prof.max_response_bytes)
 
@@ -4359,21 +4413,50 @@ async def _invoke_scheduled_tool_async(spec: ScheduleSpec) -> Any:
         auth_context_var.reset(token_ctx)
 
 
+def _is_trusted_tool_name(tool_name: object) -> bool:
+    """Verify tool names against registered MCP/Gateway tool catalogs before metrics tracking."""
+    if not isinstance(tool_name, str) or not tool_name:
+        return False
+    if tool_name in DEFAULT_REGISTRY.registered_names():
+        return True
+    if GATEWAY_ROUTER.is_gateway_tool(tool_name):
+        return True
+    tm = getattr(mcp, "_tool_manager", None)
+    tools_map = getattr(tm, "_tools", None)
+    return isinstance(tools_map, dict) and tool_name in tools_map
+
+
 async def _execute_scheduled_tool_async(spec: ScheduleSpec, idem_key: str) -> dict[str, Any]:
     """Authorize and execute one due scheduled MCP/Gateway tool on the active server event loop."""
     t0 = time.monotonic()
+    trusted = _is_trusted_tool_name(spec.tool_name)
     allowed, reason = _scheduler_permission_check(spec)
     if not allowed:
-        METRICS_REGISTRY.record_call(spec.tool_name, (time.monotonic() - t0) * 1000.0, error=True)
+        METRICS_REGISTRY.record_call(
+            spec.tool_name,
+            (time.monotonic() - t0) * 1000.0,
+            error=True,
+            known_tool=trusted,
+        )
         raise PermissionError(reason or f"Unauthorized scheduled execution for {spec.tool_name}")
     try:
         res = await _invoke_scheduled_tool_async(spec)
         out = _extract_scheduled_tool_output(res)
-        METRICS_REGISTRY.record_call(spec.tool_name, (time.monotonic() - t0) * 1000.0, error=False)
+        METRICS_REGISTRY.record_call(
+            spec.tool_name,
+            (time.monotonic() - t0) * 1000.0,
+            error=False,
+            known_tool=trusted,
+        )
         out["idempotency_key"] = idem_key
         return out
     except Exception:
-        METRICS_REGISTRY.record_call(spec.tool_name, (time.monotonic() - t0) * 1000.0, error=True)
+        METRICS_REGISTRY.record_call(
+            spec.tool_name,
+            (time.monotonic() - t0) * 1000.0,
+            error=True,
+            known_tool=trusted,
+        )
         raise
 
 
@@ -4398,12 +4481,7 @@ def _policy_fingerprint() -> tuple[Any, ...]:
         desktop_stat = (st.st_mtime_ns, st.st_size)
     except OSError:
         desktop_stat = None
-    gw_stat = None
-    try:
-        st = GATEWAY_STORE.path.stat()
-        gw_stat = (st.st_mtime_ns, st.st_size)
-    except OSError:
-        gw_stat = None
+    gw_stat = GATEWAY_STORE.disk_stamp()
     ext_stat = None
     try:
         st = EXTENSION_MANAGER.store.registry_path.stat()
@@ -4411,6 +4489,29 @@ def _policy_fingerprint() -> tuple[Any, ...]:
     except OSError:
         ext_stat = None
     return (oauth_stat, desktop_stat, gw_stat, ext_stat)
+
+
+def _contextual_extension_client_valid(
+    client_id: str, previous_profile: str, namespace: tuple[str, str]
+) -> bool:
+    """Revocation-only check for already authorized work, never a grant of access."""
+    store = oauth_provider.store if oauth_provider else None
+    execution = oauth_execution
+    if store is None or execution is None or namespace != (store.issuer, store.resource_url):
+        return False
+    if execution.emergency_stopped() or not execution.client_approved(client_id):
+        return False
+    profile = execution.profile_for(client_id)
+    if profile != previous_profile or profile not in ("allowlist", "full"):
+        return False
+    policy = execution.client_tool_policy(client_id)
+    denied = set(policy.get("denied_tools", ()))
+    only = set(policy.get("allowed_tools_only", ()))
+    return "*" not in denied and EXT_CALL_TOOL not in denied and (not only or EXT_CALL_TOOL in only)
+
+
+def _contextual_extension_emergency() -> bool:
+    return oauth_execution is not None and oauth_execution.emergency_stopped()
 
 
 def build_app():
@@ -4439,6 +4540,16 @@ def build_app():
                     ticks += 1
                     if ticks % 12 == 0:
                         _emit_aggregated_auth_events(_AUTH_LOG_AGGREGATOR.flush_due())
+                    try:
+                        await asyncio.to_thread(
+                            EXTENSION_MANAGER.reconcile_contextual_workers,
+                            _contextual_extension_client_valid,
+                            _contextual_extension_emergency,
+                        )
+                    except (OSError, RuntimeError, TimeoutError):
+                        # Keep watching and retry; do not log untrusted provider data.
+                        if ticks % 12 == 0:
+                            logger.warning("Contextual extension revocation check failed; retrying")
                     cur_fp = _policy_fingerprint()
                     if cur_fp != last_fp:
                         last_fp = cur_fp
@@ -4572,6 +4683,8 @@ class _SecurityAdminController:
             except (KeyError, PermissionError, RuntimeError):
                 pass
         await GATEWAY_ROUTER.disconnect_client(cid)
+        await asyncio.to_thread(EXTENSION_MANAGER.stop_contextual_workers, cid)
+        METRICS_REGISTRY.evict_client(cid)
         await SESSION_TRACKER.check_and_notify()
         SECURITY_AUDIT.record_event(
             category="revoke",
@@ -4601,6 +4714,8 @@ class _SecurityAdminController:
             DESKTOP_POLICY_STORE.set_client_override(cid, "inherit")
         except ValueError:
             pass
+        await asyncio.to_thread(EXTENSION_MANAGER.stop_contextual_workers, cid)
+        METRICS_REGISTRY.evict_client(cid)
         await SESSION_TRACKER.check_and_notify()
         SECURITY_AUDIT.record_event(
             category="policy",
@@ -4641,6 +4756,7 @@ class _SecurityAdminController:
                 denied_tools=list(tp.get("denied_tools") or ()),
                 allowed_tools_only=list(tp.get("allowed_tools_only") or ()),
             )
+        await asyncio.to_thread(EXTENSION_MANAGER.stop_contextual_workers, cid)
         await SESSION_TRACKER.check_and_notify()
         eff = approvals.profile_for(cid)
         SECURITY_AUDIT.record_event(
@@ -4693,6 +4809,7 @@ class _SecurityAdminController:
         removed = approvals.revoke_temporary_grant(clean_gid)
         if not removed:
             raise KeyError(f"Unknown temporary grant: {clean_gid!r}")
+        await asyncio.to_thread(EXTENSION_MANAGER.stop_contextual_workers)
         await SESSION_TRACKER.check_and_notify()
         SECURITY_AUDIT.record_event(
             category="access",
@@ -4722,6 +4839,9 @@ class _SecurityAdminController:
                 cid = str(cli.get("client_id") or "")
                 if cid:
                     await GATEWAY_ROUTER.disconnect_client(cid)
+        if active:
+            await asyncio.to_thread(EXTENSION_MANAGER.stop_contextual_workers)
+            METRICS_REGISTRY.clear_clients()
         await SESSION_TRACKER.check_and_notify()
         SECURITY_AUDIT.record_event(
             category="emergency",
@@ -4784,10 +4904,76 @@ def build_local_admin_app(*, read_only_token: str = ""):
                 lines = []
         return export_redacted_diagnostics(_snapshot(), audit_lines=lines, redactor=REDACTOR)
 
+    def _telemetry_snapshot() -> dict[str, Any]:
+        data_root = (
+            Path(os.environ.get("MCP_OAUTH_STORE_PATH") or default_store_path()).parent.parent
+        )
+        sys_sample = _SYSTEM_SAMPLER.sample(disk_path=data_root)
+        mcp_snap = METRICS_REGISTRY.snapshot(series_buckets=36, include_tools=False)
+        emergency = bool(oauth_execution is not None and oauth_execution.emergency_stopped())
+        registered = 0
+        approved = 0
+        authorized_tokens = 0
+        valid_token_ids: set[str] = set()
+        if oauth_provider is not None:
+            try:
+                all_clients = oauth_provider.store.list_clients()
+                token_summaries = oauth_provider.store.client_token_summaries()
+                registered = len(all_clients)
+                for c in all_clients:
+                    cid = str(c.get("client_id") or "")
+                    is_app = bool(c.get("approved_at"))
+                    if is_app:
+                        approved += 1
+                    tsum = token_summaries.get(cid, {})
+                    has_tok = (
+                        is_app
+                        and not emergency
+                        and int(tsum.get("active_access_count", 0) or 0) > 0
+                        and not bool(tsum.get("resource_mismatch", False))
+                    )
+                    if has_tok:
+                        authorized_tokens += 1
+                        if cid:
+                            valid_token_ids.add(cid)
+            except Exception:  # noqa: BLE001
+                pass
+        active_req_ids, last_activity_at = METRICS_REGISTRY.active_clients_info(
+            valid_client_ids=valid_token_ids if oauth_provider is not None else None
+        )
+        session_ids = SESSION_TRACKER.active_client_ids()
+        if oauth_provider is not None:
+            active_ids = set() if emergency else ((session_ids & valid_token_ids) | active_req_ids)
+        else:
+            active_ids = set() if emergency else active_req_ids
+        payload = {
+            "schema_version": 1,
+            "collected_at": sys_sample["timestamp"],
+            "backend_running": True,
+            "system": sys_sample,
+            "mcp": mcp_snap,
+            "clients": {
+                "registered": registered,
+                "approved": approved,
+                "authorized_tokens": authorized_tokens,
+                "active": len(active_ids),
+                "last_activity_at": last_activity_at,
+            },
+            "tasks": TASK_STORE.status_counts(),
+            "gateway": GATEWAY_ROUTER.status_summary(),
+            "services": {
+                "emergency_stop": emergency,
+                "json_response": bool(JSON_RESPONSE),
+                "transport_provider": os.environ.get("MCP_TRANSPORT_PROVIDER", ""),
+            },
+        }
+        return REDACTOR.redact_mapping(payload)
+
     return build_admin_app(
         admin_tokens=tokens,
         automation_retired=True,
         snapshot_provider=_snapshot,
+        telemetry_snapshot_fn=_telemetry_snapshot,
         scheduler_list_provider=AUTOMATION_SCHEDULER.list_schedules,
         scheduler_trigger_fn=lambda sid: AUTOMATION_SCHEDULER.trigger_now_async(sid, trigger="admin_api"),
         diagnostics_export_fn=_export_diag,
@@ -4841,7 +5027,12 @@ async def invoke_playground_tool(
     t0 = time.monotonic()
     ranks = {"safe": 0, "allowlist": 1, "full": 2}
     if profile not in ranks:
-        METRICS_REGISTRY.record_call(tool_name, (time.monotonic() - t0) * 1000.0, error=True)
+        METRICS_REGISTRY.record_call(
+            tool_name,
+            (time.monotonic() - t0) * 1000.0,
+            error=True,
+            known_tool=(tool_name in DEFAULT_REGISTRY._specs),
+        )
         return {
             "allowed": False,
             "live_execution": True,
@@ -4851,7 +5042,9 @@ async def invoke_playground_tool(
         }
     spec = DEFAULT_REGISTRY._specs.get(tool_name)
     if spec is None:
-        METRICS_REGISTRY.record_call(tool_name, (time.monotonic() - t0) * 1000.0, error=True)
+        METRICS_REGISTRY.record_call(
+            tool_name, (time.monotonic() - t0) * 1000.0, error=True, known_tool=False
+        )
         return {
             "allowed": False,
             "live_execution": True,
@@ -4860,7 +5053,9 @@ async def invoke_playground_tool(
             "error": f"Unknown tool: {tool_name}",
         }
     if tool_name != "server_info" and oauth_execution is not None and oauth_execution.emergency_stopped():
-        METRICS_REGISTRY.record_call(tool_name, (time.monotonic() - t0) * 1000.0, error=True)
+        METRICS_REGISTRY.record_call(
+            tool_name, (time.monotonic() - t0) * 1000.0, error=True, known_tool=True
+        )
         return {
             "allowed": False,
             "live_execution": True,
@@ -4869,7 +5064,9 @@ async def invoke_playground_tool(
             "error": "Denied: Emergency stop is active",
         }
     if ranks[profile] < ranks.get(spec.min_profile, 99):
-        METRICS_REGISTRY.record_call(tool_name, (time.monotonic() - t0) * 1000.0, error=True)
+        METRICS_REGISTRY.record_call(
+            tool_name, (time.monotonic() - t0) * 1000.0, error=True, known_tool=True
+        )
         return {
             "allowed": False,
             "live_execution": True,
@@ -4883,7 +5080,9 @@ async def invoke_playground_tool(
     if tool_name in DESKTOP_TOOLS:
         dt_policy = DESKTOP_POLICY_STORE.load()
         if dt_policy.emergency_stop or not dt_policy.enabled:
-            METRICS_REGISTRY.record_call(tool_name, (time.monotonic() - t0) * 1000.0, error=True)
+            METRICS_REGISTRY.record_call(
+                tool_name, (time.monotonic() - t0) * 1000.0, error=True, known_tool=True
+            )
             return {
                 "allowed": False,
                 "live_execution": True,
@@ -4892,7 +5091,9 @@ async def invoke_playground_tool(
                 "error": "Denied: Computer Use is disabled by owner",
             }
         if tool_name in DESKTOP_VIEW_TOOLS and not dt_policy.allow_screen_capture:
-            METRICS_REGISTRY.record_call(tool_name, (time.monotonic() - t0) * 1000.0, error=True)
+            METRICS_REGISTRY.record_call(
+                tool_name, (time.monotonic() - t0) * 1000.0, error=True, known_tool=True
+            )
             return {
                 "allowed": False,
                 "live_execution": True,
@@ -4901,7 +5102,9 @@ async def invoke_playground_tool(
                 "error": "Denied: Screen capture is disabled by owner",
             }
         if tool_name in DESKTOP_CONTROL_TOOLS and not dt_policy.allow_input_control:
-            METRICS_REGISTRY.record_call(tool_name, (time.monotonic() - t0) * 1000.0, error=True)
+            METRICS_REGISTRY.record_call(
+                tool_name, (time.monotonic() - t0) * 1000.0, error=True, known_tool=True
+            )
             return {
                 "allowed": False,
                 "live_execution": True,
@@ -4937,7 +5140,7 @@ async def invoke_playground_tool(
         res = await mcp.call_tool(tool_name, dict(arguments or {}))
         elapsed = (time.monotonic() - t0) * 1000.0
         is_err = bool(getattr(res, "isError", False) or getattr(res, "is_error", False))
-        METRICS_REGISTRY.record_call(tool_name, elapsed, error=is_err)
+        METRICS_REGISTRY.record_call(tool_name, elapsed, error=is_err, known_tool=True)
         raw_items = getattr(res, "content", None)
         if raw_items is None and isinstance(res, list):
             raw_items = res
@@ -4967,7 +5170,9 @@ async def invoke_playground_tool(
             "structured": structured,
         }
     except Exception as exc:  # noqa: BLE001
-        METRICS_REGISTRY.record_call(tool_name, (time.monotonic() - t0) * 1000.0, error=True)
+        METRICS_REGISTRY.record_call(
+            tool_name, (time.monotonic() - t0) * 1000.0, error=True, known_tool=True
+        )
         return {
             "allowed": True,
             "live_execution": True,

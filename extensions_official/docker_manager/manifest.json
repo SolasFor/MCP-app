@@ -5,6 +5,10 @@
   "api_version": "1.0",
   "entrypoint": "main.py",
   "description": "Local Docker daemon status, containers, and image listing when Docker is installed.",
+  "descriptions": {
+    "en": "Local Docker daemon status, containers, and image listing when Docker is installed.",
+    "ru": "Состояние локального демона Docker, список контейнеров и образов при установленном Docker."
+  },
   "author": "MCP-app",
   "official": true,
   "permissions": ["docker_read"],
@@ -13,6 +17,10 @@
     {
       "name": "docker_status",
       "description": "Check Docker CLI and daemon availability honestly.",
+      "descriptions": {
+        "en": "Check Docker CLI and daemon availability honestly.",
+        "ru": "Фактическая проверка доступности Docker CLI и локального демона Docker."
+      },
       "permission": "docker_read",
       "read_only": true,
       "input_schema": {"type": "object", "properties": {}}
@@ -20,6 +28,10 @@
     {
       "name": "docker_containers",
       "description": "List local Docker containers when daemon is reachable.",
+      "descriptions": {
+        "en": "List local Docker containers when daemon is reachable.",
+        "ru": "Список локальных контейнеров Docker при доступном демоне."
+      },
       "permission": "docker_read",
       "read_only": true,
       "input_schema": {"type": "object", "properties": {"all_containers": {"type": "boolean", "default": true}}}

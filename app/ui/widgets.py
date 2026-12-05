@@ -8,7 +8,7 @@ from typing import Callable
 
 from PyQt6.QtCore import QPointF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QTextOption
-from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QSizePolicy, QWidget
+from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from app.core.logging_manager import parse_log_line
 from app.core.session_log_filter import SessionAuthNoiseFilter, split_legacy_prefix
@@ -55,7 +55,7 @@ class StatusDot(QWidget):
 
 
 class StatusRow(QWidget):
-    """Compact component status row: title on left, dot + status label on right."""
+    """Compact component status row: title (+ optional subtitle) on left, dot + status label on right."""
 
     def __init__(self, name: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -64,10 +64,19 @@ class StatusRow(QWidget):
         row.setContentsMargins(0, 6, 0, 6)
         row.setSpacing(10)
 
+        left = QVBoxLayout()
+        left.setContentsMargins(0, 0, 0, 0)
+        left.setSpacing(1)
         self._title = QLabel(name)
         self._title.setObjectName("ServiceName")
         self._title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        row.addWidget(self._title, 1)
+        left.addWidget(self._title)
+        self._subtitle = QLabel("")
+        self._subtitle.setObjectName("Caption")
+        self._subtitle.setWordWrap(True)
+        self._subtitle.hide()
+        left.addWidget(self._subtitle)
+        row.addLayout(left, 1)
 
         self._detail = QLabel("")
         self._detail.setObjectName("ServiceDetail")
@@ -87,6 +96,14 @@ class StatusRow(QWidget):
 
     def set_title(self, text: str) -> None:
         self._title.setText(text)
+
+    def set_subtitle(self, text: str) -> None:
+        clean = str(text or "").strip()
+        self._subtitle.setText(clean)
+        self._subtitle.setVisible(bool(clean))
+
+    def subtitle_text(self) -> str:
+        return self._subtitle.text()
 
     def set_state(self, text: str, color: str, pending: bool = False) -> None:
         self._dot.set_state(color, pending)

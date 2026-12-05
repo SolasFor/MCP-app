@@ -7,6 +7,7 @@ from backend.extensions.models import (
     EXTENSION_ACCESS_MODES,
     EXTENSION_POLICY_EXPLICIT,
     EXTENSION_POLICY_LEGACY,
+    EXTENSION_POLICY_UNIFIED,
     SDK_API_VERSION,
     SUPPORTED_API_MAJOR,
     SUPPORTED_API_MINOR,
@@ -16,6 +17,8 @@ from backend.extensions.models import (
     ExtensionToolSpec,
     InstalledExtension,
     check_api_compatibility,
+    migrate_extension_policy,
+    normalize_disabled_tools,
     normalize_extension_access_mode,
 )
 from backend.extensions.packaging import (
@@ -33,6 +36,7 @@ __all__ = [
     "EXTENSION_ACCESS_MODES",
     "EXTENSION_POLICY_EXPLICIT",
     "EXTENSION_POLICY_LEGACY",
+    "EXTENSION_POLICY_UNIFIED",
     "DeclarativeUIComponent",
     "ExtensionApp",
     "ExtensionManager",
@@ -48,6 +52,8 @@ __all__ = [
     "check_api_compatibility",
     "create_extension_zip",
     "generate_signing_keypair",
+    "migrate_extension_policy",
+    "normalize_disabled_tools",
     "normalize_extension_access_mode",
     "official_extensions_dir",
     "sign_extension_directory",

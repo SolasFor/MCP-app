@@ -80,6 +80,7 @@ class AcceptanceGuiFixesTests(unittest.TestCase):
         for p in (self.p_data, self.p_mgr_data, self.p_store, self.p_settings):
             p.stop()
         i18n.set_language(LANG_RU)
+        theme.manager().set_typography()
         theme.apply(self.app, theme.THEME_DARK)
         self.tmp.cleanup()
 
@@ -353,6 +354,43 @@ class AcceptanceGuiFixesTests(unittest.TestCase):
         # Language switch still translates clean pages
         self.window.set_language(LANG_EN)
         self.assertEqual(self.window.home_page.toggle_btn.text(), "Start")
+
+    def test_settings_appearance_font_customization_and_reset(self) -> None:
+        self.window.show_page("settings")
+        sp = self.window.settings_page
+        sp.show_category("appearance")
+        self.app.processEvents()
+
+        self.assertGreater(sp.ui_font_combo.count(), 1)
+        self.assertGreater(sp.mono_font_combo.count(), 1)
+
+        ui_family = str(sp.ui_font_combo.itemData(1))
+        mono_family = str(sp.mono_font_combo.itemData(1))
+        sp.ui_font_combo.setCurrentIndex(1)
+        sp.mono_font_combo.setCurrentIndex(1)
+        sp.ui_font_size_spin.setValue(16)
+        self.app.processEvents()
+
+        self.assertEqual(self.settings.ui_font_family, ui_family)
+        self.assertEqual(self.settings.mono_font_family, mono_family)
+        self.assertEqual(self.settings.ui_font_size, 16)
+        persisted = Settings.load()
+        self.assertEqual(persisted.ui_font_family, ui_family)
+        self.assertEqual(persisted.mono_font_family, mono_family)
+        self.assertEqual(persisted.ui_font_size, 16)
+        self.assertIn(f'"{ui_family}"', sp._font_preview_ui.styleSheet())
+        self.assertIn("font-size: 16px;", sp._font_preview_ui.styleSheet())
+        self.assertIn(f'"{mono_family}"', sp._font_preview_mono.styleSheet())
+
+        sp.font_reset_btn.click()
+        self.app.processEvents()
+        self.assertEqual(self.settings.ui_font_family, "")
+        self.assertEqual(self.settings.mono_font_family, "")
+        self.assertEqual(self.settings.ui_font_size, 13)
+        reset_persisted = Settings.load()
+        self.assertEqual(reset_persisted.ui_font_family, "")
+        self.assertEqual(reset_persisted.mono_font_family, "")
+        self.assertEqual(reset_persisted.ui_font_size, 13)
 
 
 if __name__ == "__main__":

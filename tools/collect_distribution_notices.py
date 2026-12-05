@@ -5,6 +5,7 @@ compliance. Nested native/static components require a separate review.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import re
@@ -38,8 +39,9 @@ def pinned_packages() -> list[tuple[str, str]]:
     return result
 
 
-def collect() -> dict:
-    output = ROOT / "dist" / "MCPApp" / "licenses-and-source"
+def collect(dist_dir: Path | None = None) -> dict:
+    target_dist = (dist_dir or (ROOT / "dist" / "MCPApp")).resolve()
+    output = target_dist / "licenses-and-source"
     if output.resolve() != output:
         raise ValueError("Distribution notice directory must not traverse links")
     if output.exists() and any(output.iterdir()):
@@ -139,7 +141,10 @@ def collect() -> dict:
 
 
 def main() -> None:
-    report = collect()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dist", type=Path, default=None, help="Distribution root (default: dist/MCPApp)")
+    args = parser.parse_args()
+    report = collect(args.dist)
     print(f"Collected notices for {len(report['distributions'])} pinned Python distributions, CPython and cloudflared")
 
 

@@ -6,7 +6,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from PyQt6.QtCore import QEvent, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QCloseEvent, QGuiApplication, QKeySequence, QResizeEvent, QShortcut
+from PyQt6.QtGui import QCloseEvent, QGuiApplication, QHideEvent, QKeySequence, QResizeEvent, QShortcut, QShowEvent
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
@@ -43,10 +43,11 @@ from app.ui.components.command_palette import CommandPaletteDialog, PaletteActio
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.sidebar import NavItemSpec, Sidebar
 from app.ui.components.silent_dialog import SilentMessageBox
-from app.ui.components.toast import ToastManager
+from app.ui.components.toast import TOAST_ERROR, ToastManager, normalize_toast_variant
 from app.ui.connection_diagnostics_dialog import ConnectionDiagnosticsDialog
 from app.ui.domain_guide import DomainGuideDialog
 from app.ui.domain_wizard import DomainWizard
+from app.ui.home_telemetry import HomeTelemetryController, read_offline_counts
 from app.ui.i18n import LANG_EN, LANG_RU, i18n, tr
 from app.ui.oauth_execution_dialogs import ExecutionPolicyDialog
 from app.ui.provider_wizards import ProviderConfigDialog
@@ -304,7 +305,7 @@ class MainWindow(QMainWindow):
         shell.addWidget(right_col, 1)
         self.setCentralWidget(root)
 
-        self.toasts = ToastManager(self)
+        self.toasts = ToastManager(self, redactor=self.manager._redactor)
 
         # Backwards-compatible aliases expected by existing tests and callers
         self._toggle = self.home_page.toggle_btn
@@ -323,12 +324,20 @@ class MainWindow(QMainWindow):
         self._desktop_poll.setInterval(1000)
         self._desktop_poll.timeout.connect(self._refresh_desktop_indicator)
 
+        self.home_telemetry = HomeTelemetryController(
+            admin_client_provider=manager.admin_client,
+            offline_counts_provider=self._read_home_offline_counts,
+            parent=self,
+        )
+        self.home_telemetry.telemetry_updated.connect(self.home_page.apply_telemetry_state)
+
         self.sidebar.set_collapsed(settings.sidebar_collapsed, emit=False)
         self._sync_topbar_alignment(self.sidebar.is_collapsed)
         self._refresh_mode()
         self._refresh_desktop_indicator()
         self._load_token_into_field()
         self._on_overall(manager.overall)
+        self._sync_home_telemetry(trigger_now=True)
         # Prepare both styles and their DPI-aware toggle images at startup, rather
         # than generating PNGs and QSS during the first user-triggered theme change.
         theme.shell_stylesheet(tokens.LIGHT_TOKENS)
@@ -417,20 +426,21 @@ class MainWindow(QMainWindow):
         c.stop_requested.connect(self.manager.stop_all)
 
         cl = self.clients_page
-        cl.status_message.connect(self.toasts.show_toast)
+        cl.status_message.connect(self._show_page_toast)
 
         gw = self.gateway_page
         gw.config_changed.connect(self.manager.refresh_gateway_secrets)
-        gw.status_message.connect(self.toasts.show_toast)
+        gw.config_changed.connect(self._on_home_dependency_changed)
+        gw.status_message.connect(self._show_page_toast)
 
         tsk = self.tasks_page
-        tsk.status_message.connect(self.toasts.show_toast)
+        tsk.status_message.connect(self._show_page_toast)
         tsk.task_finished.connect(self.task_notification.emit)
 
         ws = self.workspaces_page
         ws.config_changed.connect(self.manager.refresh_workspace_secrets)
         ws.config_changed.connect(self.manager.refresh_server_secrets)
-        ws.status_message.connect(self.toasts.show_toast)
+        ws.status_message.connect(self._show_page_toast)
 
         s = self.security_page
         s.access_profile_changed.connect(self._on_access_profile_changed)
@@ -439,27 +449,36 @@ class MainWindow(QMainWindow):
         s.desktop_policy_changed.connect(self._on_desktop_policy_changed)
         s.emergency_action_requested.connect(self._on_security_emergency_action)
         s.security_mutated.connect(self._on_security_center_mutated)
+        s.security_mutated.connect(self._on_home_dependency_changed)
         self.clients_page.clients_mutated.connect(lambda: self.security_page.refresh_snapshot_async())
+        self.clients_page.clients_mutated.connect(self._on_home_dependency_changed)
+        self.extensions_page.secrets_changed.connect(self.manager.refresh_extension_secrets)
+        self.extensions_page.toast_requested.connect(lambda msg: self._show_page_toast(msg, "success"))
+        if hasattr(self.extensions_page, "status_message"):
+            self.extensions_page.status_message.connect(self._show_page_toast)
+        self.devices_page.toast_requested.connect(lambda msg: self._show_page_toast(msg, "success"))
 
         self.logs_page.viewer.copy_requested.connect(self._copy)
-        self.logs_page.status_message.connect(self.toasts.show_toast)
+        self.logs_page.status_message.connect(self._show_page_toast)
 
         st = self.settings_page
         st.theme_mode_selected.connect(self.set_theme_mode)
         st.language_selected.connect(self.set_language)
+        st.font_settings_changed.connect(self._on_font_settings_changed)
         st.autostart_toggled.connect(self._on_autostart)
         st.start_on_launch_toggled.connect(self._on_start_on_launch)
         st.minimize_toggled.connect(self._on_minimize_toggled)
         st.auto_restart_toggled.connect(self._on_auto_restart)
         st.logging_settings_changed.connect(self._on_logging_settings_changed)
-        st.status_message.connect(self.toasts.show_toast)
+        st.status_message.connect(self._show_page_toast)
+        st.rich_toast_requested.connect(self._on_rich_toast_requested)
         st.backup_restored.connect(self._on_backup_restored)
         st.restart_for_update_requested.connect(self.request_restart_for_update)
 
     def _connect_manager_signals(self) -> None:
         m = self.manager
         m.overall_state_changed.connect(self._on_overall)
-        m.service_state_changed.connect(lambda *_: self._refresh_services())
+        m.service_state_changed.connect(self._on_manager_service_changed)
         m.log_line.connect(self._log_view.append_line)
         m.public_url_changed.connect(self._on_public_url)
         m.token_changed.connect(self._on_token_changed)
@@ -503,6 +522,7 @@ class MainWindow(QMainWindow):
         self._on_page_entered(page_id)
 
     def _on_page_entered(self, page_id: str) -> None:
+        self._sync_home_telemetry(trigger_now=(page_id == "home"))
         if page_id == "logs":
             self._unseen_errors = 0
             self.sidebar.set_badge("logs", 0)
@@ -549,7 +569,7 @@ class MainWindow(QMainWindow):
             "gateway": "gateway tools инструменты",
             "tasks": "tasks queue jobs задачи",
             "logs": "logs audit аудит журналы",
-            "settings": "settings backup restore updates updater резервные копии бэкап обновления",
+            "settings": "settings backup restore updates updater font typography шрифт размер резервные копии бэкап обновления",
         }
         for spec in NAV_SPECS:
             keywords = keywords_map.get(spec.page_id, spec.page_id)
@@ -658,19 +678,75 @@ class MainWindow(QMainWindow):
         self._theme_combo.setToolTip(tr("topbar.theme.tooltip"))
         self._theme_combo.blockSignals(False)
         language = i18n.language.upper()
+        if i18n.mode == "system":
+            language = f"{tr('settings.lang.system')} ({i18n.language.upper()})"
         selected = tr(f"settings.theme.{mode}")
         if mode == theme.THEME_SYSTEM:
             selected += " (" + tr(f"settings.theme.{theme.manager().resolved}") + ")"
         self._footer_configuration.setText(f"{language} · {selected}")
         self._footer_configuration.setToolTip(tr("footer.configuration"))
 
+    def _show_page_toast(self, message: str, variant: str = "info", *, toast_id: str = "") -> None:
+        norm = normalize_toast_variant(variant)
+        action_label = tr("toast.action.details") if norm == TOAST_ERROR else ""
+        on_action = (lambda: self.show_page("logs")) if norm == TOAST_ERROR else None
+        self.toasts.show_toast(
+            message,
+            norm,
+            toast_id=toast_id,
+            action_label=action_label,
+            on_action=on_action,
+        )
+
+    def _on_rich_toast_requested(self, payload: dict[str, Any]) -> None:
+        if payload.get("dismiss"):
+            tid = str(payload.get("toast_id") or "")
+            if tid:
+                self.toasts.dismiss_toast(tid)
+            return
+        self.toasts.show_toast(
+            str(payload.get("message") or ""),
+            str(payload.get("variant") or "info"),
+            title=str(payload.get("title") or ""),
+            description=str(payload.get("description") or ""),
+            toast_id=str(payload.get("toast_id") or ""),
+            timeout_ms=payload.get("timeout_ms"),
+            progress=payload.get("progress"),
+            action_label=str(payload.get("action_label") or ""),
+            on_action=payload.get("on_action"),
+        )
+
     def set_language(self, lang: str) -> None:
-        chosen = i18n.set_language(lang)
+        i18n.set_language(lang)
         theme.manager().refresh_translations()
-        self.settings.language = chosen
+        self.settings.language = i18n.mode
         self._save_settings()
         self._sync_theme_controls()
-        self.toasts.show_toast(tr("toast.lang_changed"), "info")
+        self.toasts.show_toast(tr("toast.lang_changed"), "info", toast_id="lang_settings")
+
+    def _on_font_settings_changed(self, cfg_dict: dict[str, Any]) -> None:
+        s = self.settings
+        s.ui_font_family = str(cfg_dict.get("ui_font_family") or "")
+        s.ui_font_style = str(cfg_dict.get("ui_font_style") or "")
+        s.mono_font_family = str(cfg_dict.get("mono_font_family") or "")
+        s.mono_font_style = str(cfg_dict.get("mono_font_style") or "")
+        raw_size = cfg_dict.get("ui_font_size", s.ui_font_size)
+        if isinstance(raw_size, int) and not isinstance(raw_size, bool):
+            s.ui_font_size = raw_size
+        s.sanitize()
+        app_inst = QApplication.instance()
+        theme.manager().set_typography(
+            s.ui_font_family,
+            s.mono_font_family,
+            s.ui_font_size,
+            app_inst if isinstance(app_inst, QApplication) else None,
+            ui_font_style=s.ui_font_style,
+            mono_font_style=s.mono_font_style,
+        )
+        self._save_settings()
+        self.settings_page.sync_font_settings(s)
+        toast_key = "toast.font_reset" if cfg_dict.get("reset") else "toast.font_changed"
+        self.toasts.show_toast(tr(toast_key), "info", toast_id="font_settings")
 
     def _on_theme_changed(self, *_args: object) -> None:
         self._apply_theme()
@@ -685,7 +761,7 @@ class MainWindow(QMainWindow):
         tm.apply_to_widget(self._topbar)
         tm.apply_to_widget(self._reference_footer)
         if self.toasts._container.isVisible():
-            tm.apply_to_widget(self.toasts._container)
+            self.toasts.apply_theme()
         self.sidebar.apply_theme()
         self._ensure_page_themed(self._current_page_id)
         self._palette_top_btn.setIcon(icons.vector_icon("search", theme.TEXT_MUTED, 13))
@@ -713,6 +789,7 @@ class MainWindow(QMainWindow):
         self._refresh_mode()
         self._refresh_desktop_indicator()
         self._on_overall(self.manager.overall)
+        self.toasts.reposition()
 
     def _sync_topbar_alignment(self, collapsed: bool) -> None:
         if hasattr(self, "_topbar_layout"):
@@ -771,6 +848,33 @@ class MainWindow(QMainWindow):
         repolish(self._toggle)
         self._toggle.setEnabled(active or state != Overall.STOPPING)
         self._emergency_btn.setVisible(active)
+        self._sync_home_telemetry()
+
+    def _on_manager_service_changed(self, *_args: object) -> None:
+        self._refresh_services()
+        self._sync_home_telemetry()
+
+    def _on_home_dependency_changed(self, *_args: object) -> None:
+        self._sync_home_telemetry(trigger_now=True)
+
+    def _read_home_offline_counts(self) -> dict[str, Any]:
+        return read_offline_counts(
+            oauth_store_path=self._oauth_store_path(),
+            oauth_url=self._effective_oauth_url(),
+            tasks_db_path=self.manager.tasks_db_path(),
+            gateway_config_path=self.manager.gateway_config_path(),
+        )
+
+    def _sync_home_telemetry(self, *, trigger_now: bool = False) -> None:
+        if not hasattr(self, "home_telemetry"):
+            return
+        win_visible = self.isVisible() and not self.isMinimized()
+        self.home_telemetry.set_context(
+            window_visible=win_visible,
+            page_active=(self._current_page_id == "home"),
+            backend_running=self.manager.is_backend_running(),
+            trigger_now=trigger_now,
+        )
 
     def _refresh_services(self, *, refresh_connections: bool = True) -> None:
         m, s = self.manager, self.settings
@@ -1043,7 +1147,8 @@ class MainWindow(QMainWindow):
         )
         self.toasts.show_toast(
             tr("conn.openai_removed.purge_done" if removed else "conn.openai_removed.purge_missing"),
-            "ok" if removed else "info",
+            "success" if removed else "info",
+            toast_id="legacy_openai_purge",
         )
 
     def _open_connection_diagnostics(self) -> None:
@@ -1453,7 +1558,7 @@ class MainWindow(QMainWindow):
         QGuiApplication.clipboard().setText(text)
         if not button.property("iconOnly"):
             self._flash(button, tr("home.url.copied"))
-        self.toasts.show_toast(tr("toast.copied"), "ok")
+        self.toasts.show_toast(tr("toast.copied"), "success", toast_id="clipboard_copy")
 
     @staticmethod
     def _flash(button: QPushButton, text: str) -> None:
@@ -1567,6 +1672,8 @@ class MainWindow(QMainWindow):
             return
         self._subsystems_shut_down = True
         self._desktop_poll.stop()
+        self.toasts.shutdown()
+        self.home_telemetry.shutdown()
         self.update_controller.shutdown()
         self.settings_page.shutdown()
         self.tasks_page.shutdown()
@@ -1607,7 +1714,17 @@ class MainWindow(QMainWindow):
         else:
             self.quit_requested.emit()
 
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._sync_home_telemetry(trigger_now=(self._current_page_id == "home"))
+
+    def hideEvent(self, event: QHideEvent) -> None:  # noqa: N802
+        super().hideEvent(event)
+        self._sync_home_telemetry()
+
     def changeEvent(self, event: QEvent) -> None:  # noqa: N802
         super().changeEvent(event)
-        if event.type() == QEvent.Type.WindowStateChange and self.isVisible():
-            self.toasts.reposition()
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._sync_home_telemetry(trigger_now=(self._current_page_id == "home" and self.isVisible() and not self.isMinimized()))
+            if self.isVisible():
+                self.toasts.reposition()

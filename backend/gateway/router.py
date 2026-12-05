@@ -24,6 +24,54 @@ from backend.oauth_execution import ExecutionApprovals
 _PROFILE_RANK = {"safe": 0, "allowlist": 1, "full": 2}
 
 
+def _extract_upstream_tool_descriptions(tool: Any) -> dict[str, str]:
+    """Extract optional sanitized RU/EN metadata from an upstream MCP Tool without altering schemas."""
+    out: dict[str, str] = {}
+    containers: list[Any] = [
+        getattr(tool, "descriptions", None),
+        getattr(tool, "meta", None),
+        getattr(tool, "_meta", None),
+        getattr(tool, "annotations", None),
+    ]
+    model_extra = getattr(tool, "model_extra", None)
+    if isinstance(model_extra, dict):
+        containers.append(model_extra)
+
+    def _collect_map(raw_map: Any) -> None:
+        if not isinstance(raw_map, dict):
+            return
+        for raw_lang, raw_val in raw_map.items():
+            lang = str(raw_lang or "").strip().lower()
+            if lang and len(lang) <= 12 and isinstance(raw_val, str) and raw_val.strip():
+                cleaned = sanitize_tool_description(raw_val)
+                if cleaned and lang not in out:
+                    out[lang] = cleaned
+
+    for container in containers:
+        if container is None:
+            continue
+        if isinstance(container, dict):
+            if "descriptions" in container:
+                _collect_map(container.get("descriptions"))
+            elif all(str(k).strip().lower() in ("ru", "en") for k in container if str(k).strip()):
+                _collect_map(container)
+            for lang in ("ru", "en"):
+                val = container.get(f"description_{lang}")
+                if isinstance(val, str) and val.strip() and lang not in out:
+                    cleaned = sanitize_tool_description(val)
+                    if cleaned:
+                        out[lang] = cleaned
+        else:
+            _collect_map(getattr(container, "descriptions", None))
+            for lang in ("ru", "en"):
+                val = getattr(container, f"description_{lang}", None)
+                if isinstance(val, str) and val.strip() and lang not in out:
+                    cleaned = sanitize_tool_description(val)
+                    if cleaned:
+                        out[lang] = cleaned
+    return out
+
+
 class GatewayRouter:
     """Aggregates approved upstream MCP servers with fail-closed client isolation."""
 
@@ -130,6 +178,7 @@ class GatewayRouter:
 
     async def refresh_server(self, server_id: str, client_id: str | None = "__discovery__") -> GatewayServerStatus:
         """Connect/query one server with full fault isolation so one outage never affects others."""
+        self.store.reload_if_changed()
         profile = self.store.get(server_id)
         if profile is None:
             raise KeyError(f"Unknown gateway server: {server_id!r}")
@@ -166,6 +215,7 @@ class GatewayRouter:
                         raw_name=tool.name,
                         description=sanitize_tool_description(tool.description),
                         input_schema=dict(tool.input_schema or {"type": "object", "properties": {}}),
+                        descriptions=_extract_upstream_tool_descriptions(tool),
                     )
                 )
             self._server_tools[server_id] = entries
@@ -268,9 +318,9 @@ class GatewayRouter:
             return False
         if profile.allowed_clients and client_id not in profile.allowed_clients:
             return False
-        if raw_tool_name in profile.denied_tools:
+        if raw_tool_name and not profile.is_tool_allowed(raw_tool_name):
             return False
-        if profile.allowed_tools and raw_tool_name not in profile.allowed_tools:
+        if not raw_tool_name:
             return False
         tool_pol = execution.client_tool_policy(client_id)
         denied = set(tool_pol.get("denied_tools", ()))
@@ -286,6 +336,7 @@ class GatewayRouter:
         principal: Any,
         execution: ExecutionApprovals | None,
     ) -> list[MCPTool]:
+        self.store.reload_if_changed()
         visible: list[MCPTool] = []
         for entry in self._catalog.values():
             prof = self.store.get(entry.server_id)
@@ -309,6 +360,7 @@ class GatewayRouter:
         principal: Any,
         execution: ExecutionApprovals | None,
     ) -> UpstreamToolEntry:
+        self.store.reload_if_changed()
         entry = self._catalog.get(namespaced_name)
         if entry is None:
             raise PermissionError(f"Unknown gateway tool: {namespaced_name!r}")
@@ -328,9 +380,15 @@ class GatewayRouter:
     ) -> CallToolResult:
         entry = self.authorize_tool_call(namespaced_name, principal, execution)
         prof = self.store.get(entry.server_id)
-        assert prof is not None
+        if prof is None:
+            raise PermissionError("OAuth client is not authorized for this upstream gateway tool.")
         client_id = str(getattr(principal, "client_id", ""))
         handle = await self._get_or_connect(prof, client_id)
+        # Re-verify authorization immediately before upstream dispatch (catches mid-connect toggle/revocation).
+        entry = self.authorize_tool_call(namespaced_name, principal, execution)
+        prof = self.store.get(entry.server_id)
+        if prof is None:
+            raise PermissionError("OAuth client is not authorized for this upstream gateway tool.")
         raw_res = await handle.call_tool(entry.raw_name, arguments)
         return self._sanitize_result(raw_res, prof.max_response_bytes)
 
@@ -380,6 +438,7 @@ class GatewayRouter:
         return value
 
     def status_snapshot(self) -> list[GatewayServerStatus]:
+        self.store.reload_if_changed()
         return [
             self._statuses.get(
                 p.server_id,
@@ -393,6 +452,34 @@ class GatewayRouter:
             )
             for p in self.store.list_profiles()
         ]
+
+    def status_summary(self) -> dict[str, int]:
+        """Return read-only counts of configured, enabled, connected, and errored gateway servers."""
+        self.store.reload_if_changed()
+        profiles = self.store.list_profiles()
+        enabled = 0
+        connected = 0
+        error = 0
+        for p in profiles:
+            if not p.enabled or not p.approved_by_owner:
+                continue
+            enabled += 1
+            st = self._statuses.get(p.server_id)
+            has_handle = any(
+                sid == p.server_id and h.session is not None
+                for (sid, _skey), h in self._handles.items()
+            )
+            if has_handle or (st is not None and st.health == "healthy"):
+                connected += 1
+            elif st is not None and st.health == "error":
+                error += 1
+        return {
+            "configured": len(profiles),
+            "enabled": enabled,
+            "connected": connected,
+            "error": error,
+            "tools": len(self._catalog),
+        }
 
     async def disconnect_client(self, client_id: str) -> int:
         """Close all cached per-client upstream sessions for ``client_id`` without touching others."""

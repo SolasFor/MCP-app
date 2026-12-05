@@ -891,6 +891,64 @@ class N03ReviewSecurityAndTxTests(unittest.TestCase):
             wm.close()
             runner.close()
 
+    def test_n03_06b_workspace_task_cancel_during_spawn_race_never_drops(self) -> None:
+        self.ws_store.upsert_workspace(
+            WorkspaceProfile(
+                workspace_id="ws_race",
+                name="WS Race",
+                root_path=str(self.ws_dir),
+                commands={
+                    "sleeper": f'"{sys.executable}" -c "import time; time.sleep(10)"',
+                },
+                permissions=WorkspacePermissions(read=True, execute=True),
+                allowed_clients=("c1",),
+            )
+        )
+        task_store = TaskStore(self.root / "tasks_race.sqlite3")
+        runner = ProcessRunner(spool_dir=self.root / "race_spool")
+        history = WorkspaceHistory(self.root / "ws_race_history")
+        wm = WorkspaceManager(
+            self.ws_store,
+            history,
+            runner=runner,
+            task_store=task_store,
+            artifacts_dir=self.root / "race_artifacts",
+        )
+        real_spawn = asyncio.create_subprocess_exec
+
+        async def _scenario() -> None:
+            spawn_entered = asyncio.Event()
+            release_spawn = asyncio.Event()
+
+            async def _delayed_spawn(*args, **kwargs):  # noqa: ANN002, ANN003
+                spawn_entered.set()
+                await release_spawn.wait()
+                return await real_spawn(*args, **kwargs)
+
+            with patch("asyncio.create_subprocess_exec", side_effect=_delayed_spawn):
+                task_coro = asyncio.create_task(
+                    wm.run_workspace_task("ws_race", "sleeper", timeout=30, client_id="c1", client_profile="full")
+                )
+                await asyncio.wait_for(spawn_entered.wait(), timeout=2.0)
+                rows = task_store.list_tasks(owner_client_id="c1", status=STATUS_RUNNING, limit=10)
+                self.assertEqual(len(rows), 1)
+                tid = rows[0].task_id
+                task_store.request_cancel(tid, owner_client_id="c1")
+                # Let _watch_cancel_requests poll at least once while spawn is still blocked.
+                await asyncio.sleep(0.15)
+                release_spawn.set()
+                res = await asyncio.wait_for(task_coro, timeout=5.0)
+                self.assertEqual(res["exit_code"], None)
+                rec = task_store.get_task(tid)
+                assert rec is not None
+                self.assertEqual(rec.status, STATUS_CANCELLED)
+
+        try:
+            asyncio.run(_scenario())
+        finally:
+            wm.close()
+            runner.close()
+
     # ------------------------------------------------------------- N03-FINAL-02
     def test_n03_final_02_tx_journal_allowlist_schema_types_symlinks_and_secrets_fail_closed(self) -> None:
         auto_dir = self.root / "automation"

@@ -1,7 +1,9 @@
 """Persistent gateway server config store with DPAPI SecretStore isolation and safe import/export."""
 from __future__ import annotations
 
+import hashlib
 import json
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -53,16 +55,35 @@ class GatewayConfigStore:
         try_init_private_dir(self.path.parent)
         self.secrets = secret_store or SecretStore(self.path.parent.parent / "secrets")
         self._profiles: dict[str, UpstreamServerProfile] = {}
+        self._disk_stamp: tuple[int, int, str] | None = None
         self.load()
+
+    def disk_stamp(self) -> tuple[int, int, str] | None:
+        try:
+            st = self.path.stat()
+            digest = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size, digest)
 
     def load(self) -> None:
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            st = self.path.stat()
+            raw_bytes = self.path.read_bytes()
+        except OSError:
             self._profiles = {}
+            self._disk_stamp = None
             return
+        try:
+            raw = json.loads(raw_bytes.decode("utf-8"))
+        except ValueError:
+            self._profiles = {}
+            self._disk_stamp = None
+            return
+        stamp = (st.st_mtime_ns, st.st_size, hashlib.sha256(raw_bytes).hexdigest())
         if not isinstance(raw, dict):
             self._profiles = {}
+            self._disk_stamp = None
             return
         items = raw.get("servers")
         loaded: dict[str, UpstreamServerProfile] = {}
@@ -74,6 +95,15 @@ class GatewayConfigStore:
                     if not prof.validate():
                         loaded[prof.server_id] = prof
         self._profiles = loaded
+        self._disk_stamp = stamp
+
+    def reload_if_changed(self) -> bool:
+        """Reload profiles from disk when servers.json changed (including same-length edits)."""
+        cur = self.disk_stamp()
+        if cur == self._disk_stamp:
+            return False
+        self.load()
+        return True
 
     def save(self) -> None:
         from app.core.atomic_io import atomic_write_json
@@ -83,6 +113,7 @@ class GatewayConfigStore:
             "servers": {sid: prof.to_dict() for sid, prof in sorted(self._profiles.items())},
         }
         atomic_write_json(self.path, payload, indent=2, restrict_acl=True)
+        self._disk_stamp = self.disk_stamp()
 
     def list_profiles(self) -> list[UpstreamServerProfile]:
         return [self._profiles[k] for k in sorted(self._profiles)]
@@ -205,6 +236,7 @@ class GatewayConfigStore:
             return list(dict.fromkeys(errors))
 
         prev_profiles = dict(self._profiles)
+        prev_stamp = self._disk_stamp
         prepared_profiles: list[UpstreamServerProfile] = []
         pending_writes: list[tuple[str, str, str]] = []
         for profile, secret_env, bearer_token, secret_headers in entries:
@@ -228,6 +260,7 @@ class GatewayConfigStore:
             self.save()
         except Exception:
             self._profiles = prev_profiles
+            self._disk_stamp = prev_stamp
             for ns, sec_key, prev_val in reversed(written_prev):
                 try:
                     if prev_val is None:
@@ -238,6 +271,56 @@ class GatewayConfigStore:
                     pass
             raise
         return []
+
+    def _save_updated_profile(self, server_id: str, updated: UpstreamServerProfile) -> UpstreamServerProfile:
+        errors = self.validate_profile(updated)
+        if errors:
+            raise ValueError("; ".join(errors))
+        prev_profiles = dict(self._profiles)
+        prev_stamp = self._disk_stamp
+        try:
+            self._profiles[server_id] = updated
+            self.save()
+        except Exception:
+            self._profiles = prev_profiles
+            self._disk_stamp = prev_stamp
+            raise
+        return updated
+
+    def set_tool_enabled(
+        self,
+        server_id: str,
+        raw_tool_name: str,
+        enabled: bool,
+        *,
+        known_tools: Iterable[str] = (),
+    ) -> UpstreamServerProfile:
+        """Persist a single tool's global permission atomically, rolling back memory on write error."""
+        self.reload_if_changed()
+        prof = self._profiles.get(server_id)
+        if prof is None:
+            raise KeyError(f"Unknown gateway server: {server_id!r}")
+        return self._save_updated_profile(
+            server_id,
+            prof.with_tool_permission(raw_tool_name, enabled, known_tools=known_tools),
+        )
+
+    def set_all_tools_enabled(
+        self,
+        server_id: str,
+        enabled: bool,
+        *,
+        known_tools: Iterable[str] = (),
+    ) -> UpstreamServerProfile:
+        """Persist bulk allow/deny across all tools of a server in a single atomic save."""
+        self.reload_if_changed()
+        prof = self._profiles.get(server_id)
+        if prof is None:
+            raise KeyError(f"Unknown gateway server: {server_id!r}")
+        return self._save_updated_profile(
+            server_id,
+            prof.with_all_tools_permission(enabled, known_tools=known_tools),
+        )
 
     def delete(self, server_id: str) -> bool:
         if server_id not in self._profiles:

@@ -9,6 +9,7 @@ import asyncio
 import json
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -21,7 +22,7 @@ from app.core.redaction import SecretRedactor
 from app.core.secret_store import SecretStore
 from app.ui import theme
 from app.ui.i18n import LANG_EN, LANG_RU, i18n
-from app.ui.pages.extensions_page import ExtensionsPage
+from app.ui.pages.extensions_page import ExtensionOwnerSettingsDialog, ExtensionSecretsDialog, ExtensionsPage
 from backend.extensions.manager import ExtensionManager
 from backend.extensions.packaging import create_extension_zip, generate_signing_keypair
 from backend.extensions.store import ExtensionStore
@@ -172,10 +173,10 @@ class ExtensionsIntegrationTests(unittest.TestCase):
         self.assertTrue({"system_monitor", "git_manager", "docker_manager", "browser_automation"} <= cat)
 
         official_info = self.mgr.install_official("system_monitor", enable_after_install=True)
-        self.assertEqual(official_info["policy_version"], 2)
-        self.assertEqual(official_info["access_mode"], "allowlist")
+        self.assertEqual(official_info["policy_version"], 3)
         self.assertEqual(official_info["allowed_clients"], [])
-        self.assertEqual(official_info["approved_tools"], [])
+        self.assertEqual(official_info["disabled_tools"], [])
+        self.assertEqual(official_info["approved_tools"], ["system_metrics", "top_processes"])
         metrics = self.mgr.call_tool("system_monitor", "system_metrics")["result"]
         self.assertGreater(metrics["ram_total_mb"], 0)
 
@@ -266,6 +267,94 @@ class ExtensionsIntegrationTests(unittest.TestCase):
         self.assertFalse(outer_local.exists())
         self.assertFalse(outer_home.exists())
 
+    def test_contextual_sdk_oauth_revocation_and_grant_expiry(self) -> None:
+        from backend.oauth_execution import ExecutionApprovals
+        from backend.oauth_store import OAuthStore
+
+        cid = "context-fixture-client"
+        src = self.root / "context-src"
+        src.mkdir()
+        manifest = {
+            "id": "context_fixture",
+            "name": "Context fixture",
+            "version": "1.0.0",
+            "api_version": "1.3",
+            "entrypoint": "main.py",
+            "tools": [{"name": "identify", "read_only": True}],
+        }
+        (src / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (src / "main.py").write_text(
+            "import uuid\n"
+            "from backend.extensions.sdk import ExtensionApp\n"
+            "app = ExtensionApp('context_fixture', '1.0.0', api_version='1.3')\n"
+            "epoch = uuid.uuid4().hex\n"
+            "@app.tool('identify')\n"
+            "def identify(client_id='forged'):\n"
+            "    ctx = app.caller_context\n"
+            "    return {'epoch': epoch, 'client': ctx.client_id, 'scope': ctx.scope, 'profile': ctx.profile}\n"
+            "if __name__ == '__main__':\n"
+            "    raise SystemExit(app.run_stdio())\n",
+            encoding="utf-8",
+        )
+        priv, pub = generate_signing_keypair()
+        self.store.add_trusted_key("context-ci", pub)
+        pkg = self.root / "context.zip"
+        create_extension_zip(src, pkg, private_key_b64=priv, key_id="context-ci")
+        self.mgr.install_zip(pkg, enable_after_install=True, allowed_clients=(cid,))
+        self.mgr.set_permissions("context_fixture", (), allowed_clients=(cid,),
+                                 approved_tools=("identify",), access_mode="allowlist")
+        with isolated_server(self.root / "context-server") as server:
+            assert_server_isolated(server, self.root / "context-server")
+            store = OAuthStore(self.root / "context-oauth.sqlite3", server.BASE_URL, server.RESOURCE_URL)
+            execution = ExecutionApprovals(store, default_profile="safe")
+            store.save_client(OAuthClientInformationFull(
+                client_id=cid, client_name="Context fixture",
+                redirect_uris=["http://127.0.0.1:19995/cb"], token_endpoint_auth_method="none",
+            ))
+            store.mark_approved(cid)
+            execution.set_client_profile(cid, "allowlist")
+            principal = AccessToken(token="fixture", client_id=cid, scopes=["mcp:read"], resource=server.RESOURCE_URL)
+            fake_provider = type("_P", (), {"store": store})()
+            with patch("backend.tool_permissions.get_access_token", return_value=principal), patch.object(
+                server, "EXTENSION_MANAGER", self.mgr
+            ), patch.object(server, "oauth_provider", fake_provider), patch.object(
+                server, "oauth_execution", execution
+            ):
+                def call():
+                    return asyncio.run(server.extension_call_tool("context_fixture", "identify", {"client_id": "forged"}))["result"]
+
+                def reconcile():
+                    return self.mgr.reconcile_contextual_workers(
+                        server._contextual_extension_client_valid, server._contextual_extension_emergency
+                    )
+
+                first = call()
+                self.assertEqual(first["client"], cid)
+                self.assertEqual(first["profile"], "allowlist")
+                self.assertEqual(reconcile(), 0)
+                execution.set_client_tool_policy(cid, denied_tools=("extension_call_tool",))
+                self.assertEqual(reconcile(), 1)
+                execution.clear_client_tool_policy(cid)
+                second = call()
+                self.assertEqual(first["scope"], second["scope"])
+                self.assertNotEqual(first["epoch"], second["epoch"])
+                execution.grant_temporary_access(cid, profile="full", ttl_seconds=60)
+                self.assertEqual(reconcile(), 1)
+                elevated = call()
+                self.assertEqual(elevated["profile"], "full")
+                with patch("backend.oauth_execution.time.time", return_value=time.time() + 120):
+                    self.assertEqual(reconcile(), 1)
+                # Test an external persistent emergency-stop change.
+                call()
+                store.set_emergency_stop(True)
+                self.assertEqual(reconcile(), 1)
+                store.set_emergency_stop(False)
+                call()
+                store.revoke_client(cid)
+                self.assertEqual(reconcile(), 1)
+                with self.assertRaises(PermissionError):
+                    asyncio.run(server.extension_call_tool("context_fixture", "identify", {}))
+
     def test_headless_extensions_gui_catalog_toggle_and_i18n(self) -> None:
         page = ExtensionsPage(
             extensions_dir=self.root / "gui_ext",
@@ -290,6 +379,190 @@ class ExtensionsIntegrationTests(unittest.TestCase):
             page.retranslate()
             self.assertEqual(page.install_zip_btn.text(), "Install ZIP…")
             self.assertIn("Running", page.installed_table.item(0, 3).text())
+        finally:
+            page.shutdown()
+
+    def test_headless_extensions_secrets_dialog_set_and_clear(self) -> None:
+        src = self.root / "sec_ext_src"
+        src.mkdir()
+        (src / "manifest.json").write_text(
+            json.dumps({
+                "id": "secret_ext",
+                "name": "Secret Extension",
+                "version": "1.0.0",
+                "api_version": "1.3",
+                "entrypoint": "main.py",
+                "secret_keys": ["agentrouter_api_key"],
+                "tools": [{"name": "status", "read_only": True}],
+            }),
+            encoding="utf-8",
+        )
+        (src / "main.py").write_text(
+            "from backend.extensions.sdk import ExtensionApp\n"
+            "app = ExtensionApp('secret_ext', '1.0.0', api_version='1.3')\n"
+            "@app.tool('status')\n"
+            "def status():\n"
+            "    return {'configured': bool(app.secret('agentrouter_api_key'))}\n"
+            "if __name__ == '__main__':\n"
+            "    raise SystemExit(app.run_stdio())\n",
+            encoding="utf-8",
+        )
+        priv, pub = generate_signing_keypair()
+        pkg = self.root / "secret_ext.zip"
+        create_extension_zip(src, pkg, private_key_b64=priv, key_id="sec-ui")
+
+        page = ExtensionsPage(
+            extensions_dir=self.root / "gui_sec_ext",
+            secret_store=SecretStore(self.root / "gui_sec_secrets"),
+            redactor=self.redactor,
+        )
+        try:
+            page._store.add_trusted_key("sec-ui", pub)
+            page.manager.install_zip(pkg, enable_after_install=True, allowed_clients=("owner",))
+            page.refresh_all()
+            actions = page._build_installed_row_menu(0)
+            self.assertTrue(any(a.key == "secrets" for a in actions))
+
+            # Set a secret via ExtensionSecretsDialog without reading/exposing it back in UI.
+            info = page.manager.info("secret_ext")
+            dlg = ExtensionSecretsDialog(info, parent=page)
+            dlg._inputs["agentrouter_api_key"].setText("sk-ui-secret-987654321")
+            with patch.object(ExtensionSecretsDialog, "exec", return_value=ExtensionSecretsDialog.DialogCode.Accepted):
+                with patch("app.ui.pages.extensions_page.ExtensionSecretsDialog", return_value=dlg):
+                    page._edit_secrets_extension(info)
+            self.assertEqual(page.manager.configured_secret_keys("secret_ext"), ("agentrouter_api_key",))
+            self.assertTrue(page.manager.call_tool("secret_ext", "status")["result"]["configured"])
+
+            # Existing secret is never pre-populated into the dialog input; clearing removes it.
+            info2 = page.manager.info("secret_ext")
+            dlg2 = ExtensionSecretsDialog(info2, parent=page)
+            self.assertEqual(dlg2._inputs["agentrouter_api_key"].text(), "")
+            dlg2._clears["agentrouter_api_key"].setChecked(True)
+            with patch.object(ExtensionSecretsDialog, "exec", return_value=ExtensionSecretsDialog.DialogCode.Accepted):
+                with patch("app.ui.pages.extensions_page.ExtensionSecretsDialog", return_value=dlg2):
+                    page._edit_secrets_extension(info2)
+            self.assertEqual(page.manager.configured_secret_keys("secret_ext"), ())
+            self.assertFalse(page.manager.call_tool("secret_ext", "status")["result"]["configured"])
+        finally:
+            page.shutdown()
+
+    def test_headless_extensions_owner_settings_dialog_switches_profile_mode(self) -> None:
+        src = self.root / "oset_ui_src"
+        src.mkdir()
+        (src / "manifest.json").write_text(
+            json.dumps({
+                "id": "oset_ui_ext",
+                "name": "Owner Settings UI",
+                "version": "1.0.0",
+                "api_version": "1.3",
+                "entrypoint": "main.py",
+                "owner_settings": [
+                    {
+                        "key": "opencode_profile_mode",
+                        "config_file": "owner-config.json",
+                        "json_path": "opencode.profile_mode",
+                        "type": "choice",
+                        "choices": ["isolated", "existing"],
+                        "default": "isolated",
+                        "title": "OpenCode Profile Mode",
+                    }
+                ],
+                "tools": [{"name": "ping", "read_only": True}],
+            }),
+            encoding="utf-8",
+        )
+        (src / "main.py").write_text(
+            "from backend.extensions.sdk import ExtensionApp\n"
+            "app = ExtensionApp('oset_ui_ext', '1.0.0', api_version='1.3')\n"
+            "@app.tool('ping')\n"
+            "def ping(): return {'ok': True}\n"
+            "if __name__ == '__main__': raise SystemExit(app.run_stdio())\n",
+            encoding="utf-8",
+        )
+        priv, pub = generate_signing_keypair()
+        pkg = self.root / "oset_ui_ext.zip"
+        create_extension_zip(src, pkg, private_key_b64=priv, key_id="oset-ui")
+
+        page = ExtensionsPage(
+            extensions_dir=self.root / "gui_oset_ext",
+            secret_store=SecretStore(self.root / "gui_oset_secrets"),
+            redactor=self.redactor,
+        )
+        try:
+            page._store.add_trusted_key("oset-ui", pub)
+            page.manager.install_zip(pkg, enable_after_install=True, allowed_clients=("owner",))
+            page.refresh_all()
+            actions = page._build_installed_row_menu(0)
+            self.assertTrue(any(a.key == "owner_settings" for a in actions))
+
+            for lang in (LANG_RU, LANG_EN):
+                i18n.set_language(lang)
+                for mode in (theme.THEME_DARK, theme.THEME_LIGHT):
+                    theme.apply(self.app, mode)
+                    info = page.manager.info("oset_ui_ext")
+                    dlg = ExtensionOwnerSettingsDialog(info, parent=page)
+                    combo = dlg._combos["opencode_profile_mode"]
+                    combo.setCurrentIndex(combo.findData("existing"))
+                    with patch.object(
+                        ExtensionOwnerSettingsDialog,
+                        "exec",
+                        return_value=ExtensionOwnerSettingsDialog.DialogCode.Accepted,
+                    ), patch("app.ui.pages.extensions_page.ExtensionOwnerSettingsDialog", return_value=dlg):
+                        page._edit_owner_settings_extension(info)
+                    dlg.close()
+
+            self.assertEqual(
+                page.manager.get_owner_settings("oset_ui_ext")[0]["current_value"],
+                "existing",
+            )
+            cfg_path = page._store.data_dir("oset_ui_ext") / "owner-config.json"
+            self.assertEqual(
+                json.loads(cfg_path.read_text(encoding="utf-8"))["opencode"]["profile_mode"],
+                "existing",
+            )
+
+            # Seed independent isolated and existing settings; UI toggle preserves both profiles across switches
+            distinct_profiles = {
+                "isolated": {
+                    "provider": "agentrouter",
+                    "allowed_providers": ["agentrouter"],
+                    "allowed_models": ["agentrouter/gpt-6.2-astra"],
+                    "default_model": "agentrouter/gpt-6.2-astra",
+                    "auth_mode": "profile_db",
+                },
+                "existing": {
+                    "provider": "numes",
+                    "allowed_providers": ["numes", "opencode"],
+                    "allowed_models": [
+                        "numes/deepseek/deepseek-v4.1-flash:free",
+                        "opencode/big-pickle",
+                    ],
+                    "default_model": "opencode/big-pickle",
+                    "auth_mode": "existing_profile",
+                },
+            }
+            cfg_path.write_text(
+                json.dumps({
+                    "live_enabled": True,
+                    "opencode": {"enabled": True, "profile_mode": "existing", "profiles": distinct_profiles},
+                }),
+                encoding="utf-8",
+            )
+            for next_mode in ("isolated", "existing"):
+                info = page.manager.info("oset_ui_ext")
+                dlg = ExtensionOwnerSettingsDialog(info, parent=page)
+                combo = dlg._combos["opencode_profile_mode"]
+                combo.setCurrentIndex(combo.findData(next_mode))
+                with patch.object(
+                    ExtensionOwnerSettingsDialog,
+                    "exec",
+                    return_value=ExtensionOwnerSettingsDialog.DialogCode.Accepted,
+                ), patch("app.ui.pages.extensions_page.ExtensionOwnerSettingsDialog", return_value=dlg):
+                    page._edit_owner_settings_extension(info)
+                dlg.close()
+                saved_oc = json.loads(cfg_path.read_text(encoding="utf-8"))["opencode"]
+                self.assertEqual(saved_oc["profile_mode"], next_mode)
+                self.assertEqual(saved_oc["profiles"], distinct_profiles)
         finally:
             page.shutdown()
 

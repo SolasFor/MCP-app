@@ -1,6 +1,7 @@
 """Persistent extension registry, trusted Ed25519 keys, per-extension data & logs, and SecretStore adapter."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -51,6 +52,7 @@ class ExtensionStore:
         self.trusted_keys_path = self.base_dir / "trusted_keys.json"
         self._secrets = secret_store
         self._lock = threading.RLock()
+        self._secret_fp_cache: dict[tuple[str, tuple[str, ...]], tuple[Any, str]] = {}
 
     def _atomic_write_json(self, path: Path, payload: dict[str, Any]) -> None:
         from app.core.atomic_io import atomic_write_json
@@ -71,14 +73,23 @@ class ExtensionStore:
             raw = self._load_json(self.registry_path, {"version": 1, "extensions": {}})
             items = raw.get("extensions") or {}
             out: dict[str, InstalledExtension] = {}
+            migrated = False
             if isinstance(items, dict):
                 for _ext_id, rec in items.items():
                     if isinstance(rec, dict):
                         try:
                             ext = InstalledExtension.from_dict(rec)
+                            if ext.migrated_from_legacy:
+                                migrated = True
+                                ext.migrated_from_legacy = False
                             out[ext.manifest.id] = ext
                         except (ValueError, TypeError):
                             continue
+            if migrated and out and self.registry_path.is_file():
+                try:
+                    self.save_all(out)
+                except OSError:
+                    pass
             return out
 
     def save_all(self, extensions: dict[str, InstalledExtension]) -> None:
@@ -168,7 +179,7 @@ class ExtensionStore:
     def _secret_store(self) -> SecretStore:
         if self._secrets is None:
             secrets_env = os.environ.get("MCP_SECRETS_DIR")
-            self._secrets = SecretStore(Path(secrets_env)) if secrets_env else SecretStore(self.base_dir / "secrets")
+            self._secrets = SecretStore(Path(secrets_env)) if secrets_env else SecretStore(self.base_dir.parent / "secrets")
         return self._secrets
 
     @staticmethod
@@ -177,11 +188,64 @@ class ExtensionStore:
 
     def set_secret(self, ext_id: str, key: str, value: str) -> str:
         clean_key = self._secret_key(ext_id, key)
-        self._secret_store().set_secret("extensions", clean_key, value)
+        with self._lock:
+            self._secret_store().set_secret("extensions", clean_key, value)
+            self._secret_fp_cache.clear()
         return SecretStore.secret_ref("extensions", clean_key)
 
-    def delete_secret(self, ext_id: str, key: str) -> None:
-        self._secret_store().delete_secret("extensions", self._secret_key(ext_id, key))
+    def delete_secret(self, ext_id: str, key: str) -> bool:
+        clean_key = self._secret_key(ext_id, key)
+        with self._lock:
+            removed = self._secret_store().delete_secret("extensions", clean_key)
+            self._secret_fp_cache.clear()
+        return removed
+
+    def configured_secret_keys(self, ext_id: str, keys: tuple[str, ...]) -> tuple[str, ...]:
+        """Return only declared key names that currently have a non-empty stored secret."""
+        if not keys:
+            return ()
+        with self._lock:
+            store = self._secret_store()
+            out: list[str] = []
+            for k in keys:
+                if store.get_secret("extensions", self._secret_key(ext_id, k)):
+                    out.append(k)
+            return tuple(out)
+
+    def declared_secrets_fingerprint(self, ext_id: str, keys: tuple[str, ...]) -> str:
+        """Return a non-secret SHA-256 fingerprint of declared secrets for worker lifecycle checks."""
+        if not keys:
+            return ""
+        with self._lock:
+            store = self._secret_store()
+            cache_key = (validate_extension_id(ext_id), tuple(keys))
+            use_credman = bool(getattr(store, "_use_credman", False))
+            vault_stamp: Any = None
+            if not use_credman:
+                key_path = getattr(store, "_key_path", None)
+                vault_path = getattr(store, "_vault_path", None)
+                if isinstance(vault_path, Path) and isinstance(key_path, Path):
+                    try:
+                        vault_stamp = (
+                            hashlib.sha256(vault_path.read_bytes()).digest()
+                            if vault_path.exists()
+                            else None,
+                            hashlib.sha256(key_path.read_bytes()).digest()
+                            if key_path.exists()
+                            else None,
+                        )
+                        cached = self._secret_fp_cache.get(cache_key)
+                        if cached is not None and cached[0] == vault_stamp:
+                            return cached[1]
+                    except OSError:
+                        vault_stamp = None
+            secrets = self.get_declared_secrets(ext_id, keys)
+            digest = hashlib.sha256(
+                json.dumps(sorted(secrets.items()), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            if not use_credman and vault_stamp is not None:
+                self._secret_fp_cache[cache_key] = (vault_stamp, digest)
+            return digest
 
     def get_declared_secrets(self, ext_id: str, keys: tuple[str, ...]) -> dict[str, str]:
         if not keys:

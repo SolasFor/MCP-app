@@ -308,6 +308,14 @@ def run_gui(argv: list[str]) -> int:
         )
     )
     i18n.set_language(settings.language)
+    theme.manager().set_typography(
+        settings.ui_font_family,
+        settings.mono_font_family,
+        settings.ui_font_size,
+        app,
+        ui_font_style=settings.ui_font_style,
+        mono_font_style=settings.mono_font_style,
+    )
     theme.apply(app, settings.theme_mode)
     app.setWindowIcon(icons.app_icon())
     try:

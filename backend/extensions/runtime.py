@@ -65,7 +65,8 @@ class ExtensionProcessHost:
         self.declared_secrets = dict(declared_secrets)
         self._on_log = on_log
         self._redactor = redactor
-        self._lock = threading.Lock()
+        self._rpc_lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._proc_identity: ProcessIdentity | None = None
         self._job: ProcessJobHandle | None = None
@@ -169,6 +170,37 @@ class ExtensionProcessHost:
             except Exception:  # noqa: BLE001
                 pass
 
+    def _detach_runtime_locked(
+        self,
+        expected_proc: subprocess.Popen[str] | None = None,
+        *,
+        wake_waiters: bool = True,
+    ) -> tuple[
+        subprocess.Popen[str] | None,
+        ProcessJobHandle | None,
+        ProcessIdentity | None,
+        list[threading.Thread],
+        queue.Queue[dict[str, Any] | None],
+    ]:
+        proc = self._proc
+        if expected_proc is not None and proc is not None and proc is not expected_proc:
+            return expected_proc, None, None, [], queue.Queue()
+        job = self._job
+        self._job = None
+        identity = self._proc_identity
+        self._proc_identity = None
+        threads = list(self._pump_threads)
+        self._pump_threads = []
+        replies = self._replies
+        self._proc = None
+        self._replies = queue.Queue()
+        if wake_waiters:
+            try:
+                replies.put_nowait(None)
+            except Exception:  # noqa: BLE001
+                pass
+        return proc, job, identity, threads, replies
+
     def _cleanup_proc_locked(
         self,
         proc: subprocess.Popen[str] | None,
@@ -177,28 +209,28 @@ class ExtensionProcessHost:
     ) -> None:
         """Terminate worker/tree if running and release all handles, pipes, threads, and OS job."""
         adapter = get_platform()
-        job = self._job
-        self._job = None
-        identity = self._proc_identity
-        self._proc_identity = None
-        threads = list(self._pump_threads)
-        self._pump_threads = []
-        if self._proc is proc:
-            self._proc = None
+        with self._state_lock:
+            detached_proc, job, identity, threads, _replies = self._detach_runtime_locked(
+                proc, wake_waiters=True
+            )
+            target_proc = detached_proc if detached_proc is not None else proc
 
         if terminate_active:
-            self._terminate_worker_processes(proc, job, identity, adapter)
-        self._close_worker_io_and_job(proc, threads, job, adapter)
+            self._terminate_worker_processes(target_proc, job, identity, adapter)
+        self._close_worker_io_and_job(target_proc, threads, job, adapter)
 
     def start(self, *, timeout_seconds: float = 10.0) -> dict[str, Any]:
-        with self._lock:
+        with self._rpc_lock:
             if self.is_alive():
                 return {"already_running": True, "pid": self.pid}
-            if self._proc is not None or self._job is not None:
-                self._cleanup_proc_locked(self._proc, terminate_active=True)
+            with self._state_lock:
+                stale = self._proc is not None or self._job is not None
+                stale_proc = self._proc
+            if stale:
+                self._cleanup_proc_locked(stale_proc, terminate_active=True)
                 self.restarts += 1
             self.data_dir.mkdir(parents=True, exist_ok=True)
-            self._replies = queue.Queue()
+            replies: queue.Queue[dict[str, Any] | None] = queue.Queue()
             cmd = runtime_entrypoint_prefix(self.entrypoint)
             kwargs: dict[str, Any] = {
                 "stdin": subprocess.PIPE,
@@ -218,14 +250,20 @@ class ExtensionProcessHost:
             proc: subprocess.Popen[str] | None = None
             try:
                 proc = subprocess.Popen(cmd, **kwargs)
-                self._proc = proc
+                with self._state_lock:
+                    self._proc = proc
+                    self._replies = replies
                 adapter = get_platform()
                 try:
-                    self._proc_identity = adapter.capture_process_identity(proc.pid)
+                    identity = adapter.capture_process_identity(proc.pid)
                 except Exception:  # noqa: BLE001
-                    self._proc_identity = None
-                job = adapter.create_job(name=f"ext-{self.extension_id}", kill_on_close=True)
-                self._job = job
+                    identity = None
+                with self._state_lock:
+                    self._proc_identity = identity
+                # Anonymous Job Object avoids name collisions across isolated managers/tests.
+                job = adapter.create_job(name="", kill_on_close=True)
+                with self._state_lock:
+                    self._job = job
                 if job is not None:
                     assigned = adapter.assign_process_to_job(job, proc.pid)
                     if assigned is False:
@@ -233,9 +271,10 @@ class ExtensionProcessHost:
                             f"Failed to assign extension {self.extension_id!r} worker pid={proc.pid} to OS job"
                         )
                 self._on_log(f"[runtime] started worker pid={proc.pid}")
-                t_out = threading.Thread(target=self._pump_stdout, args=(proc,), daemon=True)
+                t_out = threading.Thread(target=self._pump_stdout, args=(proc, replies), daemon=True)
                 t_err = threading.Thread(target=self._pump_stderr, args=(proc,), daemon=True)
-                self._pump_threads = [t_out, t_err]
+                with self._state_lock:
+                    self._pump_threads = [t_out, t_err]
                 t_out.start()
                 t_err.start()
                 init_res = self._rpc_locked(
@@ -249,8 +288,13 @@ class ExtensionProcessHost:
             self.last_error = ""
             return dict(init_res) if isinstance(init_res, dict) else {"result": init_res}
 
-    def _pump_stdout(self, proc: subprocess.Popen[str]) -> None:
+    def _pump_stdout(
+        self,
+        proc: subprocess.Popen[str],
+        replies: queue.Queue[dict[str, Any] | None] | None = None,
+    ) -> None:
         assert proc.stdout is not None
+        target_replies = replies if replies is not None else self._replies
         try:
             for line in proc.stdout:
                 text = line.strip()
@@ -259,7 +303,7 @@ class ExtensionProcessHost:
                 try:
                     obj = json.loads(text)
                     if isinstance(obj, dict) and obj.get("jsonrpc") == "2.0":
-                        self._replies.put(obj)
+                        target_replies.put(obj)
                         continue
                 except json.JSONDecodeError:
                     pass
@@ -267,7 +311,7 @@ class ExtensionProcessHost:
         except (OSError, ValueError):
             pass
         finally:
-            self._replies.put(None)
+            target_replies.put(None)
 
     def _pump_stderr(self, proc: subprocess.Popen[str]) -> None:
         assert proc.stderr is not None
@@ -282,36 +326,38 @@ class ExtensionProcessHost:
             pass
 
     def _rpc_locked(self, method: str, params: dict[str, Any], *, timeout_seconds: float) -> Any:
-        proc = self._proc
+        with self._state_lock:
+            proc = self._proc
+            replies = self._replies
+            self._req_id += 1
+            rid = self._req_id
         if proc is None or proc.poll() is not None or proc.stdin is None:
             rc = proc.returncode if proc is not None else None
             self.last_error = f"Extension worker stopped (exit={rc})"
             raise RuntimeError(self.last_error)
 
-        self._req_id += 1
-        rid = self._req_id
         payload = json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}, ensure_ascii=False)
         try:
             proc.stdin.write(payload + "\n")
             proc.stdin.flush()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             try:
                 proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
+            except (OSError, subprocess.TimeoutExpired):
                 pass
             self.last_error = f"Extension IPC write failed: {exc}"
             raise RuntimeError(self.last_error) from exc
 
         while True:
             try:
-                msg = self._replies.get(timeout=timeout_seconds)
+                msg = replies.get(timeout=timeout_seconds)
             except queue.Empty as exc:
                 self.last_error = f"Extension RPC timeout after {timeout_seconds:.1f}s ({method})"
                 raise TimeoutError(self.last_error) from exc
             if msg is None:
                 try:
                     rc = proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
+                except (OSError, subprocess.TimeoutExpired):
                     rc = proc.poll()
                 self.last_error = f"Extension worker exited unexpectedly (exit={rc})"
                 raise RuntimeError(self.last_error)
@@ -325,23 +371,33 @@ class ExtensionProcessHost:
             return msg.get("result")
 
     def request(self, method: str, params: dict[str, Any] | None = None, *, timeout_seconds: float = 15.0) -> Any:
-        with self._lock:
+        with self._rpc_lock:
             return self._rpc_locked(method, params or {}, timeout_seconds=timeout_seconds)
 
     def stop(self) -> None:
-        with self._lock:
-            proc = self._proc
-            if proc is None and self._job is None:
+        # Non-blocking acquisition avoids waiting up to timeout_seconds on a hung RPC during revocation/emergency stop.
+        acquired = self._rpc_lock.acquire(blocking=False)
+        try:
+            if acquired:
+                with self._state_lock:
+                    proc = self._proc
+                if proc is not None and proc.poll() is None:
+                    try:
+                        self._rpc_locked("shutdown", {}, timeout_seconds=2.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        proc.wait(timeout=2.0)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+            with self._state_lock:
+                proc, job, identity, threads, _replies = self._detach_runtime_locked(wake_waiters=True)
+            if proc is None and job is None and not threads:
                 return
-            if proc is not None and proc.poll() is None:
-                try:
-                    self._rpc_locked("shutdown", {}, timeout_seconds=2.0)
-                except Exception:  # noqa: BLE001
-                    pass
-                try:
-                    proc.wait(timeout=2.0)
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
             self._on_log("[runtime] stopped worker")
-            self._cleanup_proc_locked(proc, terminate_active=True)
-            self._replies = queue.Queue()
+            adapter = get_platform()
+            self._terminate_worker_processes(proc, job, identity, adapter)
+            self._close_worker_io_and_job(proc, threads, job, adapter)
+        finally:
+            if acquired:
+                self._rpc_lock.release()

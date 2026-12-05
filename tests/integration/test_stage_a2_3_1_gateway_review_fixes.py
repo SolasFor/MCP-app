@@ -86,9 +86,14 @@ class StageA231GatewayReviewFixTests(unittest.TestCase):
                         tools=("t1",),
                     )
 
+                def _probe_finished(expected_count: int) -> bool:
+                    return len(calls) == expected_count and (
+                        mf._probe_worker is None or not mf._probe_worker.isRunning()
+                    )
+
                 with patch("app.ui.gateway_add_wizard.probe_remote_mcp_url", side_effect=fake_remote_probe):
                     mf.test_connection()
-                    self.assertTrue(_pump_until(self.app, lambda: len(calls) == 1))
+                    self.assertTrue(_pump_until(self.app, lambda: _probe_finished(1)))
                 self.assertEqual(calls[-1].get("bearer_token", ""), "")
                 self.assertFalse(calls[-1].get("headers"))
                 self.assertEqual(calls[-1].get("preferred_transport"), TRANSPORT_STREAMABLE_HTTP)
@@ -99,7 +104,7 @@ class StageA231GatewayReviewFixTests(unittest.TestCase):
 
                 with patch("app.ui.gateway_add_wizard.probe_remote_mcp_url", side_effect=fake_remote_probe):
                     mf.test_connection()
-                    self.assertTrue(_pump_until(self.app, lambda: len(calls) == 2))
+                    self.assertTrue(_pump_until(self.app, lambda: _probe_finished(2)))
                 self.assertEqual(calls[-1].get("bearer_token"), "dummy-bearer-123")
                 self.assertFalse(calls[-1].get("headers"))
 
@@ -108,7 +113,7 @@ class StageA231GatewayReviewFixTests(unittest.TestCase):
                 mf.headers_editor.add_row(key="X-Api-Key", value="dummy-hdr-456", is_secret=True)
                 with patch("app.ui.gateway_add_wizard.probe_remote_mcp_url", side_effect=fake_remote_probe):
                     mf.test_connection()
-                    self.assertTrue(_pump_until(self.app, lambda: len(calls) == 3))
+                    self.assertTrue(_pump_until(self.app, lambda: _probe_finished(3)))
                 self.assertEqual(calls[-1].get("bearer_token", ""), "")
                 self.assertEqual(calls[-1].get("headers"), {"X-Api-Key": "dummy-hdr-456"})
 
@@ -117,7 +122,7 @@ class StageA231GatewayReviewFixTests(unittest.TestCase):
                 mf.auth_combo.setCurrentIndex(mf.auth_combo.findData(AUTH_BEARER))
                 with patch("app.ui.gateway_add_wizard.probe_remote_mcp_url", side_effect=fake_remote_probe):
                     mf.test_connection()
-                    self.assertTrue(_pump_until(self.app, lambda: len(calls) == 4))
+                    self.assertTrue(_pump_until(self.app, lambda: _probe_finished(4)))
                 self.assertEqual(calls[-1].get("preferred_transport"), TRANSPORT_SSE)
                 self.assertEqual(calls[-1].get("bearer_token"), "dummy-bearer-123")
                 self.assertFalse(calls[-1].get("headers"))

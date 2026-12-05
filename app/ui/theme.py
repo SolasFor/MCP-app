@@ -8,9 +8,16 @@ from pathlib import Path
 from string import Template
 
 from PyQt6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QGuiApplication, QImage, QPainter, QPalette, QPen
+from PyQt6.QtGui import QColor, QFont, QFontDatabase, QGuiApplication, QImage, QPainter, QPalette, QPen
 from PyQt6.QtWidgets import QApplication, QDialog, QMenu, QStyleFactory, QWidget
 
+from app.config import (
+    DEFAULT_UI_FONT_SIZE,
+    MAX_UI_FONT_SIZE,
+    MIN_UI_FONT_SIZE,
+    sanitize_font_family,
+    sanitize_font_style,
+)
 from app.ui import tokens as tok
 from app.ui.i18n import tr
 
@@ -246,7 +253,7 @@ def resolve_tokens(mode: str) -> tuple[str, tok.ThemeTokens]:
 def _build_qss() -> Template:
     return Template("""
 * { outline: none; }
-QWidget { color: $TEXT; font-family: $FONT_UI; font-size: 13px; }
+QWidget { color: $TEXT; font-family: $FONT_UI; font-weight: $FONT_UI_WEIGHT; font-style: $FONT_UI_STYLE; font-size: 13px; }
 QMainWindow, QDialog, QWidget#Canvas { background: $BG; }
 QScrollArea#Page, QScrollArea#Page > QWidget, QScrollArea#Page > QWidget > QWidget {
     background: $BG;
@@ -301,7 +308,7 @@ QPushButton#Nav:focus {
 QPushButton#Nav:checked {
     background: $ACTIVE;
     color: $TEXT_STRONG;
-    font-weight: 600;
+    font-weight: $FONT_SECTION_WEIGHT;
 }
 QPushButton#Nav[collapsed="true"] {
     padding: 0;
@@ -320,7 +327,7 @@ QPushButton#SettingsCategory {
     border-radius: 6px;
     color: $TEXT_MUTED;
 }
-QPushButton#SettingsCategory:checked { background: $ACTIVE; color: $TEXT_STRONG; font-weight: 600; }
+QPushButton#SettingsCategory:checked { background: $ACTIVE; color: $TEXT_STRONG; font-weight: $FONT_SECTION_WEIGHT; }
 QPushButton#SettingsCategory:hover { background: $CONTROL_HOVER; }
 QPushButton#SettingsCategory:focus { border-color: $BORDER_STRONG; }
 QLabel#NavGroup { color: $TEXT_MUTED; font-size: 10px; font-weight: 400; }
@@ -343,17 +350,17 @@ QPushButton#ReferenceQuickLink {
 QPushButton#ReferenceQuickLink:hover { background: $CONTROL; }
 QPushButton#ReferenceQuickLink:focus { border: 1px solid $BORDER_STRONG; }
 QLabel#ReferenceHeroIcon { background: $ACTIVE; border-radius: 17px; }
-QLabel#ReferenceMetricValue { font-size: 25px; font-weight: 600; color: $TEXT_STRONG; }
+QLabel#ReferenceMetricValue { font-size: 25px; font-weight: $FONT_TITLE_WEIGHT; color: $TEXT_STRONG; }
 QLabel#ReferenceEmptyChart { color: $TEXT_MUTED; border-top: 1px solid $HAIRLINE; border-bottom: 1px solid $HAIRLINE; }
 QPushButton#ReferenceFilterButton { background: $CONTROL; border: 1px solid $BORDER; border-radius: 6px; padding: 0 10px; color: $TEXT_MUTED; font-size: 11px; }
 QWidget#ReferenceFilterStrip { border-bottom: 1px solid $HAIRLINE; }
 QPushButton#ReferenceFilterTab { background: transparent; border: none; border-bottom: 2px solid transparent; border-radius: 0; padding: 8px 0; color: $TEXT_MUTED; font-size: 12px; }
-QPushButton#ReferenceFilterTab:checked { border-bottom-color: $TEXT_STRONG; color: $TEXT_STRONG; font-weight: 600; }
+QPushButton#ReferenceFilterTab:checked { border-bottom-color: $TEXT_STRONG; color: $TEXT_STRONG; font-weight: $FONT_SECTION_WEIGHT; }
 QPushButton#ReferenceFilterTab:focus { border: 1px solid $BORDER_STRONG; }
 QLabel#ReferenceAvatar { background: $ACTIVE; border-radius: 7px; }
 QPushButton#ReferenceInspectorMenu { border: none; background: transparent; padding: 0; }
 QPushButton#ReferenceInspectorMenu:focus { border: 1px solid $BORDER_STRONG; }
-QLabel#ReferenceInspectorTitle { font-size: 16px; font-weight: 600; color: $TEXT_STRONG; }
+QLabel#ReferenceInspectorTitle { font-size: 16px; font-weight: $FONT_SECTION_WEIGHT; color: $TEXT_STRONG; }
 QLabel#ReferenceValue { font-size: 12.5px; color: $TEXT; }
 QWidget#ReferenceKV { border-bottom: 1px solid $HAIRLINE; }
 QFrame#ReferenceInspector QTabWidget::pane { padding-top: 8px; }
@@ -361,40 +368,41 @@ QDialog#ReferenceConfirmation, QDialog#ReferenceModal { background: $SURFACE; }
 QDialog#ReferenceModal QPushButton { border-radius: 5px; }
 QDialog#ReferenceModal QGroupBox { margin-top: 12px; padding: 10px 8px 8px; }
 QLabel#ReferenceDialogIcon { background: $ACTIVE; border-radius: 8px; }
-QLabel#ReferenceDialogHeadline { font-size: 16px; font-weight: 600; color: $TEXT_STRONG; }
+QLabel#ReferenceDialogHeadline { font-size: 16px; font-weight: $FONT_SECTION_WEIGHT; color: $TEXT_STRONG; }
 QLabel#ReferenceDialogMessage { font-size: 13px; color: $TEXT; }
-QLabel#ReferenceCompactHeading { font-size: 12px; font-weight: 600; color: $TEXT_STRONG; border-top: 1px solid $HAIRLINE; padding-top: 4px; }
+QLabel#ReferenceCompactHeading { font-size: 12px; font-weight: $FONT_SECTION_WEIGHT; color: $TEXT_STRONG; border-top: 1px solid $HAIRLINE; padding-top: 4px; }
 QLabel#ReferenceCompactCallout { font-size: 11px; color: $TEXT_MUTED; border: 1px solid $BORDER; border-left: 3px solid $WARN; border-radius: 5px; padding: 5px 8px; }
-QLabel#ReferenceDetailHeading { font-size: 13px; font-weight: 600; color: $TEXT_STRONG; border-top: 1px solid $HAIRLINE; padding-top: 15px; }
-QLabel#ReferenceToolName { font-family: Consolas; font-size: 12px; color: $TEXT_MUTED; }
+QLabel#ReferenceDetailHeading { font-size: 13px; font-weight: $FONT_SECTION_WEIGHT; color: $TEXT_STRONG; border-top: 1px solid $HAIRLINE; padding-top: 15px; }
+QLabel#ReferenceToolName { font-family: $FONT_MONO; font-weight: $FONT_MONO_WEIGHT; font-style: $FONT_MONO_STYLE; font-size: 12px; color: $TEXT_STRONG; }
+QLabel#ExtToolDesc { font-size: 11px; color: $TEXT_MUTED; }
 QLabel#ReferenceDetailText { font-size: 11.5px; color: $TEXT_MUTED; }
-QLabel#ReferenceWorkspaceCode { background: $INPUT; border: 1px solid $HAIRLINE; border-radius: 6px; padding: 12px; font-family: Consolas; font-size: 11.5px; color: $TEXT_MUTED; min-height: 38px; }
-QLabel#ReferenceDetailCode { background: $INPUT; border: 1px solid $HAIRLINE; border-radius: 6px; padding: 12px; font-family: Consolas; font-size: 11.5px; color: $TEXT_MUTED; min-height: 70px; }
+QLabel#ReferenceWorkspaceCode { background: $INPUT; border: 1px solid $HAIRLINE; border-radius: 6px; padding: 12px; font-family: $FONT_MONO; font-weight: $FONT_MONO_WEIGHT; font-style: $FONT_MONO_STYLE; font-size: 11.5px; color: $TEXT_MUTED; min-height: 38px; }
+QLabel#ReferenceDetailCode { background: $INPUT; border: 1px solid $HAIRLINE; border-radius: 6px; padding: 12px; font-family: $FONT_MONO; font-weight: $FONT_MONO_WEIGHT; font-style: $FONT_MONO_STYLE; font-size: 11.5px; color: $TEXT_MUTED; min-height: 70px; }
 QLabel#ReferenceCallout { font-size: 11px; color: $TEXT_MUTED; border: 1px solid $BORDER; border-left: 3px solid $WARN; border-radius: 5px; padding: 10px 12px; }
 QLabel#ReferenceRecordCount { font-size: 11px; color: $TEXT_MUTED; padding: 0 2px; }
-QFrame#ReferenceInspector QTabBar::tab { padding: 8px 4px; margin-right: 8px; font-size: 12px; font-weight: 400; min-width: 0; }
-QFrame#ReferenceInspector QTabBar::tab:selected { font-weight: 600; }
+QFrame#ReferenceInspector QTabBar::tab { padding: 8px 4px; margin-right: 8px; font-size: 12px; font-weight: $FONT_UI_WEIGHT; min-width: 0; }
+QFrame#ReferenceInspector QTabBar::tab:selected { font-weight: $FONT_SECTION_WEIGHT; }
 QScrollArea#ReferenceOverview, QScrollArea#ReferenceOverview > QWidget, QScrollArea#ReferenceOverview > QWidget > QWidget { background: $SURFACE; border: none; }
-QTableWidget[referenceCompact="true"] QHeaderView::section { background: $INPUT; font-weight: 400; }
+QTableWidget[referenceCompact="true"] QHeaderView::section { background: $INPUT; font-weight: $FONT_UI_WEIGHT; }
 QPushButton#SettingsCategory { min-height: 22px; }
 /* ---------- typography ---------- */
 QLabel#PageTitle {
     color: $TEXT_STRONG;
     font-size: 23px;
-    font-weight: 600;
+    font-weight: $FONT_TITLE_WEIGHT;
 }
 QLabel#PageLead { color: $TEXT_MUTED; font-size: 12px; }
-QLabel#SectionTitle { color: $TEXT_STRONG; font-size: 14px; font-weight: 600; }
-QLabel#HeroStatusTitle { color: $TEXT_STRONG; font-size: 19px; font-weight: 600; }
-QLabel#FieldLabel { color: $TEXT; font-size: 12px; font-weight: 600; }
-QLabel#SettingTitle { color: $TEXT; font-size: 13px; font-weight: 600; }
+QLabel#SectionTitle { color: $TEXT_STRONG; font-size: 14px; font-weight: $FONT_SECTION_WEIGHT; }
+QLabel#HeroStatusTitle { color: $TEXT_STRONG; font-size: 19px; font-weight: $FONT_TITLE_WEIGHT; }
+QLabel#FieldLabel { color: $TEXT; font-size: 12px; font-weight: $FONT_SECTION_WEIGHT; }
+QLabel#SettingTitle { color: $TEXT; font-size: 13px; font-weight: $FONT_SECTION_WEIGHT; }
 QLabel#Hint { color: $TEXT_MUTED; font-size: 12px; }
 QLabel#Caption { color: $TEXT_FAINT; font-size: 11px; }
-QLabel#Error { color: $ERR; font-size: 12px; font-weight: 500; }
-QLabel#Mono { font-family: $FONT_MONO; font-size: 12px; color: $TEXT_STRONG; }
-QLabel#ServiceName { color: $TEXT; font-weight: 500; font-size: 13px; }
-QLabel#ServiceDetail { color: $TEXT_MUTED; font-size: 12px; font-family: $FONT_MONO; }
-QLabel#ServiceState { color: $TEXT; font-size: 12px; font-weight: 500; }
+QLabel#Error { color: $ERR; font-size: 12px; font-weight: $FONT_EMPHASIS_WEIGHT; }
+QLabel#Mono { font-family: $FONT_MONO; font-weight: $FONT_MONO_WEIGHT; font-style: $FONT_MONO_STYLE; font-size: 12px; color: $TEXT_STRONG; }
+QLabel#ServiceName { color: $TEXT; font-weight: $FONT_EMPHASIS_WEIGHT; font-size: 13px; }
+QLabel#ServiceDetail { color: $TEXT_MUTED; font-size: 12px; font-family: $FONT_MONO; font-weight: $FONT_MONO_WEIGHT; font-style: $FONT_MONO_STYLE; }
+QLabel#ServiceState { color: $TEXT; font-size: 12px; font-weight: $FONT_EMPHASIS_WEIGHT; }
 
 /* ---------- badges & pills ---------- */
 QLabel#Badge {
@@ -528,6 +536,8 @@ QLineEdit#CopyFieldInput {
     border: none;
     color: $TEXT_STRONG;
     font-family: $FONT_MONO;
+    font-weight: $FONT_MONO_WEIGHT;
+    font-style: $FONT_MONO_STYLE;
     font-size: 13px;
     padding: 0 4px;
     selection-background-color: $ACCENT_STRONG;
@@ -573,9 +583,44 @@ QFrame#Toast {
     border: 1px solid $BORDER_STRONG;
     border-radius: 8px;
 }
-QFrame#Toast[variant="ok"] { border-color: $OK_SOFT_BORDER; }
-QFrame#Toast[variant="warn"] { border-color: $WARN_SOFT_BORDER; }
-QFrame#Toast[variant="err"] { border-color: $ERR_SOFT_BORDER; }
+QLabel#ToastTitle {
+    color: $TEXT_STRONG;
+    font-size: 12.5px;
+    font-weight: $FONT_SECTION_WEIGHT;
+}
+QLabel#ToastDesc {
+    color: $TEXT_MUTED;
+    font-size: 11.5px;
+}
+QPushButton#ToastActionBtn {
+    background: $CONTROL;
+    border: 1px solid $BORDER;
+    border-radius: 5px;
+    color: $LINK;
+    font-size: 11px;
+    font-weight: $FONT_EMPHASIS_WEIGHT;
+    padding: 2px 8px;
+    min-height: 20px;
+}
+QPushButton#ToastActionBtn:hover {
+    background: $CONTROL_HOVER;
+    border-color: $BORDER_STRONG;
+    color: $TEXT_STRONG;
+}
+QPushButton#ToastCloseBtn {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 0;
+    min-width: 20px;
+    max-width: 20px;
+    min-height: 20px;
+    max-height: 20px;
+}
+QPushButton#ToastCloseBtn:hover {
+    background: $CONTROL;
+    border-color: $HAIRLINE;
+}
 QFrame#PaletteCard {
     background: $ELEVATED;
     border: 1px solid $BORDER_STRONG;
@@ -839,9 +884,11 @@ QTextEdit[readOnly="true"]:focus, QPlainTextEdit[readOnly="true"]:focus {
 QPlainTextEdit#Log:hover, QTextEdit#Log:hover {
     border-color: $HAIRLINE;
 }
-QPlainTextEdit#GatewayImportPreview { font-family: $FONT_MONO; font-size: 12px; color: $TEXT_MUTED; min-height: 96px; }
+QPlainTextEdit#GatewayImportPreview { font-family: $FONT_MONO; font-weight: $FONT_MONO_WEIGHT; font-style: $FONT_MONO_STYLE; font-size: 12px; color: $TEXT_MUTED; min-height: 96px; }
 QPlainTextEdit#ConsoleLog {
     font-family: $FONT_MONO;
+    font-weight: $FONT_MONO_WEIGHT;
+    font-style: $FONT_MONO_STYLE;
     font-size: 12px;
     color: $TEXT;
 }
@@ -1186,6 +1233,8 @@ QPlainTextEdit#Log {
     border-radius: 8px;
     padding: 10px;
     font-family: $FONT_MONO;
+    font-weight: $FONT_MONO_WEIGHT;
+    font-style: $FONT_MONO_STYLE;
     font-size: 12px;
     selection-background-color: $ACCENT_STRONG;
     selection-color: $ACCENT_TEXT;
@@ -1242,7 +1291,7 @@ QMessageBox QLabel { color: $TEXT; }
 def _build_shell_qss() -> Template:
     return Template("""
 * { outline: none; }
-QWidget { color: $TEXT; font-family: $FONT_UI; font-size: 13px; }
+QWidget { color: $TEXT; font-family: $FONT_UI; font-weight: $FONT_UI_WEIGHT; font-style: $FONT_UI_STYLE; font-size: 13px; }
 QMainWindow, QWidget#ShellRoot { background: $BG; }
 QFrame#Sidebar {
     background: $SIDEBAR;
@@ -1276,7 +1325,7 @@ QPushButton#Nav {
 QPushButton#Nav:hover { background: $CONTROL; color: $TEXT_STRONG; }
 QPushButton#Nav:pressed { background: $CONTROL_PRESSED; }
 QPushButton#Nav:focus { border: 1px solid $BORDER_STRONG; }
-QPushButton#Nav:checked { background: $ACTIVE; color: $TEXT_STRONG; font-weight: 600; }
+QPushButton#Nav:checked { background: $ACTIVE; color: $TEXT_STRONG; font-weight: $FONT_SECTION_WEIGHT; }
 QPushButton#Nav[collapsed="true"] { padding: 0; min-height: 34px; text-align: center; }
 QFrame#SidebarFooter { background: transparent; border: none; }
 QLabel#NavGroup { color: $TEXT_MUTED; font-size: 10px; font-weight: 400; }
@@ -1341,9 +1390,44 @@ QFrame#Toast {
     border: 1px solid $BORDER_STRONG;
     border-radius: 8px;
 }
-QFrame#Toast[variant="ok"] { border-color: $OK_SOFT_BORDER; }
-QFrame#Toast[variant="warn"] { border-color: $WARN_SOFT_BORDER; }
-QFrame#Toast[variant="err"] { border-color: $ERR_SOFT_BORDER; }
+QLabel#ToastTitle {
+    color: $TEXT_STRONG;
+    font-size: 12.5px;
+    font-weight: $FONT_SECTION_WEIGHT;
+}
+QLabel#ToastDesc {
+    color: $TEXT_MUTED;
+    font-size: 11.5px;
+}
+QPushButton#ToastActionBtn {
+    background: $CONTROL;
+    border: 1px solid $BORDER;
+    border-radius: 5px;
+    color: $LINK;
+    font-size: 11px;
+    font-weight: $FONT_EMPHASIS_WEIGHT;
+    padding: 2px 8px;
+    min-height: 20px;
+}
+QPushButton#ToastActionBtn:hover {
+    background: $CONTROL_HOVER;
+    border-color: $BORDER_STRONG;
+    color: $TEXT_STRONG;
+}
+QPushButton#ToastCloseBtn {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 0;
+    min-width: 20px;
+    max-width: 20px;
+    min-height: 20px;
+    max-height: 20px;
+}
+QPushButton#ToastCloseBtn:hover {
+    background: $CONTROL;
+    border-color: $HAIRLINE;
+}
 QToolTip {
     background: $ELEVATED;
     color: $TEXT_STRONG;
@@ -1368,12 +1452,12 @@ QLabel#ModalFieldLabel {
 QLabel#ModalTitle {
     color: $TEXT_STRONG;
     font-size: 16px;
-    font-weight: 600;
+    font-weight: $FONT_SECTION_WEIGHT;
 }
 QLabel#ModalItemTitle {
     color: $TEXT_STRONG;
     font-size: 13px;
-    font-weight: 600;
+    font-weight: $FONT_SECTION_WEIGHT;
 }
 QLabel#ModalMutedNote {
     color: $TEXT_MUTED;
@@ -1381,6 +1465,8 @@ QLabel#ModalMutedNote {
 }
 QLabel#ModalMonoCode {
     font-family: $FONT_MONO;
+    font-weight: $FONT_MONO_WEIGHT;
+    font-style: $FONT_MONO_STYLE;
     font-size: 12px;
     color: $TEXT_STRONG;
 }
@@ -1718,8 +1804,213 @@ def _draw_ext_check(checked: bool, scale: int, disabled: bool, active: tok.Theme
 
 
 _TOGGLE_CACHE: dict[tuple[str, str], dict[str, str]] = {}
-_QSS_CACHE: dict[tuple[str, str, str], str] = {}
+_QSS_CACHE: dict[tuple[str, str, str, str, str, str, str, int], str] = {}
 _PALETTE_CACHE: dict[str, QPalette] = {}
+_FONT_SIZE_RE = re.compile(r"font-size:\s*(\d+(?:\.\d+)?)px")
+
+_STYLE_WEIGHT_HINTS: tuple[tuple[str, int], ...] = (
+    ("extralight", 200),
+    ("ultralight", 200),
+    ("extrabold", 800),
+    ("ultrabold", 800),
+    ("semilight", 350),
+    ("semibold", 600),
+    ("demibold", 600),
+    ("thin", 100),
+    ("light", 300),
+    ("regular", 400),
+    ("normal", 400),
+    ("book", 400),
+    ("medium", 500),
+    ("bold", 700),
+    ("black", 900),
+    ("heavy", 900),
+)
+
+
+def _infer_style_weight_italic(style_name: str) -> tuple[int, bool]:
+    low = style_name.strip().lower()
+    is_italic = "italic" in low or "oblique" in low
+    compact = low.replace("italic", "").replace("oblique", "").replace("-", "").replace("_", "").replace(" ", "")
+    for token, weight in _STYLE_WEIGHT_HINTS:
+        if token in compact:
+            return weight, is_italic
+    return 400, is_italic
+
+
+def _qfontdb_families() -> list[str]:
+    if QGuiApplication.instance() is None:
+        return []
+    return list(QFontDatabase.families())
+
+
+def _qfontdb_styles(family: str) -> list[str]:
+    if QGuiApplication.instance() is None or not family:
+        return []
+    return list(QFontDatabase.styles(family))
+
+
+def resolve_effective_font_family(family: str = "", *, mono: bool = False) -> str:
+    """Resolve explicit font family or first installed fallback family from QFontDatabase."""
+    installed = set(_qfontdb_families())
+    clean = sanitize_font_family(family)
+    if clean and (not installed or clean in installed):
+        return clean
+    defaults = tok.MONO_FAMILIES if mono else tok.SANS_FAMILIES
+    for candidate in defaults:
+        if candidate in installed:
+            return candidate
+    if not mono:
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            app_fam = sanitize_font_family(app.font().family())
+            if app_fam and (not installed or app_fam in installed):
+                return app_fam
+    return defaults[0]
+
+
+def available_font_styles(family: str = "", *, mono: bool = False) -> list[tuple[str, int, bool]]:
+    """Return sorted supported styles `(style_name, css_weight, is_italic)` from QFontDatabase."""
+    eff_family = resolve_effective_font_family(family, mono=mono)
+    raw_styles = _qfontdb_styles(eff_family)
+    if not raw_styles:
+        return [("Regular", 400, False)]
+    seen: dict[str, tuple[str, int, bool]] = {}
+    for raw in raw_styles:
+        clean = sanitize_font_style(raw)
+        if not clean:
+            continue
+        raw_w = int(QFontDatabase.weight(eff_family, raw))
+        weight = raw_w if 100 <= raw_w <= 900 else _infer_style_weight_italic(clean)[0]
+        is_italic = bool(QFontDatabase.italic(eff_family, raw))
+        key = clean.casefold()
+        if key not in seen:
+            seen[key] = (clean, weight, is_italic)
+    if not seen:
+        return [("Regular", 400, False)]
+    return sorted(seen.values(), key=lambda item: (item[1], item[2], item[0].casefold()))
+
+
+def resolve_font_style(
+    family: str = "",
+    style: str = "",
+    *,
+    mono: bool = False,
+) -> tuple[str, int, bool]:
+    """Resolve `style` against the family's real styles, falling back safely if unsupported."""
+    eff_family = resolve_effective_font_family(family, mono=mono)
+    clean_req = sanitize_font_style(style)
+    raw_styles = _qfontdb_styles(eff_family)
+    styles = available_font_styles(eff_family, mono=mono)
+    if raw_styles:
+        if clean_req:
+            for s_name, w, it in styles:
+                if s_name.casefold() == clean_req.casefold():
+                    return (s_name, w, it)
+        for s_name, w, it in styles:
+            if not it and s_name.casefold() in ("regular", "normal", "book"):
+                return (s_name, w, it)
+        non_italic = [item for item in styles if not item[2]]
+        if non_italic:
+            return min(non_italic, key=lambda item: abs(item[1] - 400))
+        return styles[0]
+    if clean_req:
+        w, it = _infer_style_weight_italic(clean_req)
+        return (clean_req, w, it)
+    return ("Regular", 400, False)
+
+
+def apply_font_style_to_qfont(
+    font: QFont,
+    family: str = "",
+    style: str = "",
+    *,
+    mono: bool = False,
+) -> None:
+    """Apply supported weight, italic flag, and Qt styleName onto `font`."""
+    style_name, weight, is_italic = resolve_font_style(family, style, mono=mono)
+    clamped = max(100, min(900, int(weight)))
+    font.setWeight(QFont.Weight(clamped))
+    font.setItalic(is_italic)
+    if sanitize_font_style(style):
+        font.setStyleName(style_name)
+
+
+def mono_font_css_rule(size_delta: int = -2, *, min_px: int = 9) -> str:
+    """Return full inline CSS font rule for monospace log/code viewers."""
+    mgr = manager()
+    _name, weight, is_italic = resolve_font_style(mgr.mono_font_family, mgr.mono_font_style, mono=True)
+    px = max(min_px, mgr.ui_font_size + size_delta)
+    it = "italic" if is_italic else "normal"
+    return f"font-family: {FONT_MONO}; font-weight: {weight}; font-style: {it}; font-size: {px}px;"
+
+
+def build_ui_font_css(family: str) -> str:
+    clean = sanitize_font_family(family)
+    return f'"{clean}", {tok.FONT_UI}' if clean else tok.FONT_UI
+
+
+def build_mono_font_css(family: str) -> str:
+    clean = sanitize_font_family(family)
+    return f'"{clean}", {tok.FONT_MONO}' if clean else tok.FONT_MONO
+
+
+def build_ui_families(family: str) -> list[str]:
+    clean = sanitize_font_family(family)
+    if not clean:
+        return list(tok.SANS_FAMILIES)
+    out = [clean]
+    for fallback in tok.SANS_FAMILIES:
+        if fallback != clean:
+            out.append(fallback)
+    return out
+
+
+def available_ui_font_families() -> list[str]:
+    """Return sorted QFontDatabase UI font families merged with built-in sans fallbacks."""
+    seen: list[str] = []
+    for raw in (*QFontDatabase.families(), *tok.SANS_FAMILIES):
+        if raw.startswith("@"):
+            continue
+        clean = sanitize_font_family(raw)
+        if clean and clean == raw and clean not in seen:
+            seen.append(clean)
+    return sorted(seen, key=str.casefold)
+
+
+def available_mono_font_families() -> list[str]:
+    """Return sorted fixed-pitch QFontDatabase font families merged with mono fallbacks."""
+    seen: list[str] = []
+    for raw in QFontDatabase.families():
+        if raw.startswith("@"):
+            continue
+        clean = sanitize_font_family(raw)
+        if clean and clean == raw and QFontDatabase.isFixedPitch(clean) and clean not in seen:
+            seen.append(clean)
+    for raw in tok.MONO_FAMILIES:
+        clean = sanitize_font_family(raw)
+        if clean and clean not in seen:
+            seen.append(clean)
+    return sorted(seen, key=str.casefold)
+
+
+def _normalize_font_size(size: object) -> int:
+    if isinstance(size, bool) or not isinstance(size, int):
+        return DEFAULT_UI_FONT_SIZE
+    return max(MIN_UI_FONT_SIZE, min(MAX_UI_FONT_SIZE, size))
+
+
+def _scale_qss_fonts(qss: str, delta: int) -> str:
+    if delta == 0:
+        return qss
+
+    def _repl(match: re.Match[str]) -> str:
+        scaled = max(9.0, min(32.0, float(match.group(1)) + delta))
+        if abs(scaled - round(scaled)) < 1e-6:
+            return f"font-size: {int(round(scaled))}px"
+        return f"font-size: {scaled:.1f}px"
+
+    return _FONT_SIZE_RE.sub(_repl, qss)
 
 
 def _toggle_images(active: tok.ThemeTokens) -> dict[str, str]:
@@ -1776,6 +2067,18 @@ def _toggle_images(active: tok.ThemeTokens) -> dict[str, str]:
 
 
 def _template_values(current: tok.ThemeTokens, toggle_paths: dict[str, str]) -> dict[str, str]:
+    mgr = manager()
+    _ui_name, ui_weight, ui_italic = resolve_font_style(
+        mgr.ui_font_family, mgr.ui_font_style, mono=False
+    )
+    _mono_name, mono_weight, mono_italic = resolve_font_style(
+        mgr.mono_font_family, mgr.mono_font_style, mono=True
+    )
+    ui_w = max(100, min(900, int(ui_weight)))
+    mono_w = max(100, min(900, int(mono_weight)))
+    emphasis_w = max(500, min(900, ui_w + 100))
+    section_w = max(600, min(900, ui_w + 150))
+    title_w = max(700, min(900, ui_w + 200))
     values = {
         "BG": current.bg,
         "SIDEBAR": current.sidebar,
@@ -1818,6 +2121,13 @@ def _template_values(current: tok.ThemeTokens, toggle_paths: dict[str, str]) -> 
         "IDLE": current.idle,
         "FONT_UI": FONT_UI,
         "FONT_MONO": FONT_MONO,
+        "FONT_UI_WEIGHT": str(ui_w),
+        "FONT_UI_STYLE": "italic" if ui_italic else "normal",
+        "FONT_EMPHASIS_WEIGHT": str(emphasis_w),
+        "FONT_SECTION_WEIGHT": str(section_w),
+        "FONT_TITLE_WEIGHT": str(title_w),
+        "FONT_MONO_WEIGHT": str(mono_w),
+        "FONT_MONO_STYLE": "italic" if mono_italic else "normal",
     }
     values.update(toggle_paths)
     return values
@@ -1826,12 +2136,25 @@ def _template_values(current: tok.ThemeTokens, toggle_paths: dict[str, str]) -> 
 def shell_stylesheet(active: tok.ThemeTokens | None = None) -> str:
     """Compact cached QSS covering shell chrome (Sidebar, TopBar, Footer, Toasts)."""
     current = active or manager().tokens
+    mgr = manager()
     toggle_paths = _toggle_images(current)
-    cache_key = (toggle_paths["TOGGLE_OFF"], current.name, "shell")
+    cache_key = (
+        toggle_paths["TOGGLE_OFF"],
+        current.name,
+        "shell",
+        mgr.ui_font_family,
+        mgr.ui_font_style,
+        mgr.mono_font_family,
+        mgr.mono_font_style,
+        mgr.ui_font_size,
+    )
     cached_qss = _QSS_CACHE.get(cache_key)
     if cached_qss is not None:
         return cached_qss
-    rendered = _minify_qss(_SHELL_QSS_TMPL.substitute(_template_values(current, toggle_paths)))
+    rendered = _scale_qss_fonts(
+        _minify_qss(_SHELL_QSS_TMPL.substitute(_template_values(current, toggle_paths))),
+        mgr.font_size_delta,
+    )
     _QSS_CACHE[cache_key] = rendered
     return rendered
 
@@ -1839,26 +2162,52 @@ def shell_stylesheet(active: tok.ThemeTokens | None = None) -> str:
 def page_stylesheet(active: tok.ThemeTokens | None = None) -> str:
     """Cached QSS for main stacked pages (excludes modal-specific rules)."""
     current = active or manager().tokens
+    mgr = manager()
     toggle_paths = _toggle_images(current)
-    cache_key = (toggle_paths["TOGGLE_OFF"], current.name, "page")
+    cache_key = (
+        toggle_paths["TOGGLE_OFF"],
+        current.name,
+        "page",
+        mgr.ui_font_family,
+        mgr.ui_font_style,
+        mgr.mono_font_family,
+        mgr.mono_font_style,
+        mgr.ui_font_size,
+    )
     cached_qss = _QSS_CACHE.get(cache_key)
     if cached_qss is not None:
         return cached_qss
-    rendered = _minify_qss(_QSS_TMPL.substitute(_template_values(current, toggle_paths)))
+    rendered = _scale_qss_fonts(
+        _minify_qss(_QSS_TMPL.substitute(_template_values(current, toggle_paths))),
+        mgr.font_size_delta,
+    )
     _QSS_CACHE[cache_key] = rendered
     return rendered
 
 
 def stylesheet(active: tok.ThemeTokens | None = None) -> str:
     current = active or manager().tokens
+    mgr = manager()
     toggle_paths = _toggle_images(current)
-    cache_key = (toggle_paths["TOGGLE_OFF"], current.name, "full")
+    cache_key = (
+        toggle_paths["TOGGLE_OFF"],
+        current.name,
+        "full",
+        mgr.ui_font_family,
+        mgr.ui_font_style,
+        mgr.mono_font_family,
+        mgr.mono_font_style,
+        mgr.ui_font_size,
+    )
     cached_qss = _QSS_CACHE.get(cache_key)
     if cached_qss is not None:
         return cached_qss
     values = _template_values(current, toggle_paths)
-    rendered = _minify_qss(
-        _QSS_TMPL.substitute(values) + "\n" + _MODAL_QSS_TMPL.substitute(values)
+    rendered = _scale_qss_fonts(
+        _minify_qss(
+            _QSS_TMPL.substitute(values) + "\n" + _MODAL_QSS_TMPL.substitute(values)
+        ),
+        mgr.font_size_delta,
     )
     _QSS_CACHE[cache_key] = rendered
     return rendered
@@ -1898,8 +2247,8 @@ def _palette(active: tok.ThemeTokens) -> QPalette:
 
 def serif_font(pixel_size: int) -> QFont:
     font = QFont()
-    font.setFamilies(list(tok.SANS_FAMILIES))
-    font.setPixelSize(pixel_size)
+    font.setFamilies(list(SANS_FAMILIES))
+    font.setPixelSize(max(9, pixel_size + manager().font_size_delta))
     font.setWeight(QFont.Weight.DemiBold)
     return font
 
@@ -1965,6 +2314,11 @@ class ThemeManager(QObject):
         self._system_hooked = False
         self._style_initialized = False
         self._font_initialized = False
+        self._ui_font_family = ""
+        self._ui_font_style = ""
+        self._mono_font_family = ""
+        self._mono_font_style = ""
+        self._ui_font_size = DEFAULT_UI_FONT_SIZE
         self._applied_mode: str | None = None
         self._applied_resolved: str | None = None
         self._popup_filter: _PopupThemeFilter | None = None
@@ -1984,6 +2338,103 @@ class ThemeManager(QObject):
     @property
     def version(self) -> int:
         return self._version
+
+    @property
+    def ui_font_family(self) -> str:
+        return self._ui_font_family
+
+    @property
+    def ui_font_style(self) -> str:
+        return self._ui_font_style
+
+    @property
+    def mono_font_family(self) -> str:
+        return self._mono_font_family
+
+    @property
+    def mono_font_style(self) -> str:
+        return self._mono_font_style
+
+    @property
+    def ui_font_size(self) -> int:
+        return self._ui_font_size
+
+    @property
+    def font_size_delta(self) -> int:
+        return self._ui_font_size - DEFAULT_UI_FONT_SIZE
+
+    def typography_spec(self) -> tuple[str, str, str, str, int]:
+        """Return `(ui_family, ui_style, mono_family, mono_style, ui_size)`."""
+        return (
+            self._ui_font_family,
+            self._ui_font_style,
+            self._mono_font_family,
+            self._mono_font_style,
+            self._ui_font_size,
+        )
+
+    def _sync_typography(self) -> None:
+        global FONT_UI, FONT_SERIF, FONT_MONO, SANS_FAMILIES, SERIF_FAMILIES
+        SANS_FAMILIES = build_ui_families(self._ui_font_family)
+        SERIF_FAMILIES = list(SANS_FAMILIES)
+        FONT_UI = build_ui_font_css(self._ui_font_family)
+        FONT_SERIF = FONT_UI
+        FONT_MONO = build_mono_font_css(self._mono_font_family)
+
+    def _apply_app_font(self, app: QApplication) -> None:
+        font = QFont()
+        font.setFamilies(build_ui_families(self._ui_font_family))
+        font.setPixelSize(self._ui_font_size)
+        apply_font_style_to_qfont(font, self._ui_font_family, self._ui_font_style, mono=False)
+        app.setFont(font)
+
+    def set_typography(
+        self,
+        ui_font_family: str = "",
+        mono_font_family: str = "",
+        ui_font_size: int = DEFAULT_UI_FONT_SIZE,
+        app: QApplication | None = None,
+        *,
+        ui_font_style: str = "",
+        mono_font_style: str = "",
+    ) -> tuple[str, str, int]:
+        clean_ui = sanitize_font_family(ui_font_family)
+        clean_mono = sanitize_font_family(mono_font_family)
+        clean_size = _normalize_font_size(ui_font_size)
+        clean_ui_style = sanitize_font_style(ui_font_style)
+        clean_mono_style = sanitize_font_style(mono_font_style)
+        if clean_ui_style and _qfontdb_styles(resolve_effective_font_family(clean_ui, mono=False)):
+            clean_ui_style = resolve_font_style(clean_ui, clean_ui_style, mono=False)[0]
+        if clean_mono_style and _qfontdb_styles(resolve_effective_font_family(clean_mono, mono=True)):
+            clean_mono_style = resolve_font_style(clean_mono, clean_mono_style, mono=True)[0]
+        if (
+            clean_ui == self._ui_font_family
+            and clean_mono == self._mono_font_family
+            and clean_size == self._ui_font_size
+            and clean_ui_style == self._ui_font_style
+            and clean_mono_style == self._mono_font_style
+        ):
+            return (self._ui_font_family, self._mono_font_family, self._ui_font_size)
+        self._ui_font_family = clean_ui
+        self._ui_font_style = clean_ui_style
+        self._mono_font_family = clean_mono
+        self._mono_font_style = clean_mono_style
+        self._ui_font_size = clean_size
+        self._sync_typography()
+        self._version += 1
+        target_app = app or QApplication.instance()
+        if isinstance(target_app, QApplication):
+            self._apply_app_font(target_app)
+            self._font_initialized = True
+            for top in target_app.topLevelWidgets():
+                if (
+                    top.isVisible()
+                    and isinstance(top, (QDialog, QMenu))
+                    and top.objectName() != "MainWindow"
+                ):
+                    self.apply_to_widget(top, self._tokens)
+        self.theme_changed.emit(self._resolved, self._tokens)
+        return (self._ui_font_family, self._mono_font_family, self._ui_font_size)
 
     @property
     def current_stylesheet(self) -> str:
@@ -2074,10 +2525,7 @@ class ThemeManager(QObject):
                     app.setStyle(fusion)
             self._style_initialized = True
         if not self._font_initialized:
-            font = QFont()
-            font.setFamilies(list(tok.SANS_FAMILIES))
-            font.setPixelSize(13)
-            app.setFont(font)
+            self._apply_app_font(app)
             self._font_initialized = True
 
         app.setPalette(_palette(active))

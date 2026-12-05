@@ -5,6 +5,10 @@
   "api_version": "1.0",
   "entrypoint": "main.py",
   "description": "Minimal SDK v1.0 starter template for authoring out-of-process MCP-app extensions.",
+  "descriptions": {
+    "en": "Minimal SDK v1.0 starter template for authoring out-of-process MCP-app extensions.",
+    "ru": "Минимальный шаблон SDK v1.0 для создания изолированных расширений MCP App."
+  },
   "author": "MCP-app",
   "official": false,
   "permissions": ["read_metrics"],
@@ -13,6 +17,10 @@
     {
       "name": "ping",
       "description": "Simple health/echo tool demonstrating SDK usage.",
+      "descriptions": {
+        "en": "Simple health/echo tool demonstrating SDK usage.",
+        "ru": "Простой echo/health инструмент для проверки работы Extension SDK."
+      },
       "permission": "read_metrics",
       "read_only": true,
       "input_schema": {"type": "object", "properties": {"note": {"type": "string"}}}

@@ -646,6 +646,12 @@ class SelectionSummary(QWidget):
                 button.setText(spec.label)
                 button.setEnabled(spec.enabled)
                 button.setObjectName("Danger" if spec.danger else "ManagementAction")
+                button.ensurePolished()
+                button.updateGeometry()
+                button.adjustSize()
+        self.action_row.invalidate()
+        self.action_host.updateGeometry()
+        self.action_host.adjustSize()
 
     def _schedule_refresh(self, *_args: object) -> None:
         self._refresh_timer.start()

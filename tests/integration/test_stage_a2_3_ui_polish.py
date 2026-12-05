@@ -27,7 +27,7 @@ from app.ui.pages.gateway_page import GatewayPage, GatewayServerDialog
 from app.ui.pages.servers_page import ServerProfileDialog
 from app.ui.pages.workspaces_page import WorkspacesPage
 from backend.extensions.manager import ExtensionManager
-from backend.extensions.models import EXTENSION_POLICY_EXPLICIT
+from backend.extensions.models import EXTENSION_POLICY_UNIFIED
 from backend.extensions.packaging import create_extension_zip, file_sha256, generate_signing_keypair
 from backend.extensions.store import ExtensionStore
 from backend.gateway.models import (
@@ -204,10 +204,9 @@ class StageA23UiPolishTests(unittest.TestCase):
 
                 installed = page.manager.store.get("signed_ext")
                 assert installed is not None
-                self.assertEqual(installed.policy_version, EXTENSION_POLICY_EXPLICIT)
-                self.assertEqual(installed.access_mode, "allowlist")
+                self.assertEqual(installed.policy_version, EXTENSION_POLICY_UNIFIED)
                 self.assertEqual(installed.allowed_clients, ())
-                self.assertEqual(installed.approved_tools, ())
+                self.assertEqual(installed.disabled_tools, ())
                 self.assertFalse(installed.enabled)
                 self.assertIsNotNone(page.manager.store.get("existing_ext"))
             finally:
@@ -398,6 +397,27 @@ class StageA23UiPolishTests(unittest.TestCase):
                 self.assertEqual(gpage.server_table.rowCount(), 1)
                 row_keys = {spec.key for spec in gpage._build_row_menu(0)}
                 self.assertEqual(row_keys, {"discover", "toggle", "edit", "copy_id", "delete"})
+
+                # Inline tool toggle stays synchronized with GatewayServerDialog without auto-enabling server
+                from backend.gateway.models import UpstreamToolEntry
+
+                gpage._catalog_by_server["remote_alpha"] = [
+                    UpstreamToolEntry("remote_alpha__alpha", "remote_alpha", "alpha", "", {}),
+                    UpstreamToolEntry("remote_alpha__beta", "remote_alpha", "beta", "", {}),
+                ]
+                gpage.reload()
+                gpage.server_table.selectRow(0)
+                self.app.processEvents()
+                alpha_sw = gpage._tool_switches["alpha"]
+                self.assertTrue(alpha_sw.isEnabled())
+                self.assertTrue(alpha_sw.isChecked())
+                alpha_sw.setChecked(False)
+                self.app.processEvents()
+                updated_prof = gpage.store.get("remote_alpha")
+                assert updated_prof is not None
+                self.assertFalse(updated_prof.enabled)
+                self.assertIn("alpha", updated_prof.denied_tools)
+                saved_stdio = updated_prof
 
                 # Edit dialog preserves existing secrets when left blank and does not leak them
                 edit_dlg = GatewayServerDialog(gpage.store, existing=saved_stdio, is_new=False, parent=gpage)

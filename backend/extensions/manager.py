@@ -9,20 +9,23 @@ import shutil
 import stat
 import threading
 import time
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from app.core.atomic_io import atomic_write_json
 from app.core.redaction import SecretRedactor
 from backend.extensions.models import (
     ALLOWED_EXTENSION_PERMISSIONS,
     EXTENSION_POLICY_EXPLICIT,
-    EXTENSION_POLICY_LEGACY,
+    EXTENSION_POLICY_UNIFIED,
     ExtensionManifest,
     ExtensionRuntimeStatus,
     ExtensionToolSpec,
     InstalledExtension,
     check_api_compatibility,
+    migrate_extension_policy,
+    normalize_disabled_tools,
     normalize_extension_access_mode,
     supports_caller_context,
     validate_extension_id,
@@ -207,6 +210,7 @@ class ExtensionManager:
                 "version": manifest.version,
                 "api_version": manifest.api_version,
                 "description": manifest.description,
+                "descriptions": dict(manifest.descriptions),
                 "permissions": list(manifest.permissions),
                 "tools": [t.name for t in manifest.tools],
                 "installed": rec is not None,
@@ -232,12 +236,8 @@ class ExtensionManager:
                 return False, "Safe OAuth profile cannot invoke extension tools"
             if ext.manifest.min_profile == "full" and client_profile != "full":
                 return False, f"Extension {clean!r} requires full profile"
-            if int(ext.policy_version) >= EXTENSION_POLICY_EXPLICIT:
-                if client_id not in ext.allowed_clients:
-                    return False, f"Client {client_id!r} is not allowed for extension {clean!r}"
-            else:
-                if ext.allowed_clients and client_id not in ext.allowed_clients:
-                    return False, f"Client {client_id!r} is not allowed for extension {clean!r}"
+            if client_id not in ext.allowed_clients:
+                return False, f"Client {client_id!r} is not allowed for extension {clean!r}"
         return True, ""
 
     @staticmethod
@@ -249,30 +249,16 @@ class ExtensionManager:
     ) -> tuple[bool, str]:
         """Return whether a caller may execute a specific extension tool."""
         clean = ext.manifest.id
+        if tool_spec.name in ext.disabled_tools:
+            return (
+                False,
+                f"Tool {tool_spec.name!r} is globally disabled for extension {clean!r}",
+            )
         if tool_spec.permission and tool_spec.permission not in ext.granted_permissions:
             return (
                 False,
                 f"Extension {clean!r} lacks owner permission {tool_spec.permission!r} for tool {tool_spec.name!r}",
             )
-        if client_id == "owner":
-            return True, ""
-
-        mode = normalize_extension_access_mode(ext.access_mode)
-        if int(ext.policy_version) >= EXTENSION_POLICY_EXPLICIT:
-            if mode == "allowlist":
-                if tool_spec.name not in ext.approved_tools:
-                    return (
-                        False,
-                        f"Tool {tool_spec.name!r} is not approved in allowlist mode for extension {clean!r}",
-                    )
-            return True, ""
-
-        if client_profile != "full":
-            if not tool_spec.read_only and tool_spec.name not in ext.approved_tools:
-                return (
-                    False,
-                    f"Mutating extension tool {tool_spec.name!r} requires full profile or explicit owner tool approval",
-                )
         return True, ""
 
     def list_extensions(
@@ -304,7 +290,9 @@ class ExtensionManager:
             else:
                 visible_tools = list(ext.manifest.tools)
                 allowed_clients_out = list(ext.allowed_clients)
-                approved_tools_out = list(ext.approved_tools)
+                approved_tools_out = [
+                    t.name for t in ext.manifest.tools if t.name not in ext.disabled_tools
+                ]
 
             st = self.status(ext.manifest.id)
             record: dict[str, Any] = {
@@ -313,6 +301,7 @@ class ExtensionManager:
                 "version": ext.manifest.version,
                 "api_version": ext.manifest.api_version,
                 "description": ext.manifest.description,
+                "descriptions": dict(ext.manifest.descriptions),
                 "official": ext.manifest.official,
                 "enabled": ext.enabled,
                 "source": ext.source,
@@ -324,7 +313,6 @@ class ExtensionManager:
                 "allowed_clients": allowed_clients_out,
                 "approved_tools": approved_tools_out,
                 "policy_version": int(ext.policy_version),
-                "access_mode": normalize_extension_access_mode(ext.access_mode),
                 "tools": [t.to_dict() for t in visible_tools],
                 "ui_components": [c.to_dict() for c in ext.manifest.ui_components],
                 "secret_keys": list(ext.manifest.secret_keys),
@@ -332,6 +320,7 @@ class ExtensionManager:
                 "runtime": st.to_dict(),
             }
             if not is_non_owner:
+                record["disabled_tools"] = list(ext.disabled_tools)
                 record["configured_secret_keys"] = list(
                     self.store.configured_secret_keys(ext.manifest.id, ext.manifest.secret_keys)
                 )
@@ -376,7 +365,8 @@ class ExtensionManager:
         allowed_clients: tuple[str, ...] = (),
         approved_tools: tuple[str, ...] = (),
         access_mode: str = "allowlist",
-        policy_version: int = EXTENSION_POLICY_EXPLICIT,
+        policy_version: int = EXTENSION_POLICY_UNIFIED,
+        disabled_tools: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         """Verify, check compatibility, extract, and register a packaged extension ZIP."""
         with self._lock:
@@ -404,15 +394,29 @@ class ExtensionManager:
                 norm_clients = tuple(
                     dict.fromkeys(c.strip() for c in allowed_clients if c and c.strip())
                 )
-                norm_tools = tuple(
-                    dict.fromkeys(t for t in approved_tools if t in valid_tools)
-                )
+                norm_disabled = normalize_disabled_tools(ver.manifest, disabled_tools)
                 norm_mode = normalize_extension_access_mode(access_mode)
-                norm_ver = (
-                    EXTENSION_POLICY_LEGACY
-                    if int(policy_version) <= EXTENSION_POLICY_LEGACY
-                    else EXTENSION_POLICY_EXPLICIT
-                )
+                if (
+                    isinstance(policy_version, bool)
+                    or policy_version != EXTENSION_POLICY_UNIFIED
+                    or approved_tools
+                    or norm_mode == "full"
+                ):
+                    eff_ver = (
+                        policy_version
+                        if (isinstance(policy_version, bool) or policy_version != EXTENSION_POLICY_UNIFIED)
+                        else EXTENSION_POLICY_EXPLICIT
+                    )
+                    norm_ver, norm_clients, norm_disabled, _ = migrate_extension_policy(
+                        ver.manifest,
+                        raw_policy_version=eff_ver,
+                        raw_access_mode=access_mode,
+                        raw_allowed_clients=norm_clients,
+                        raw_approved_tools=tuple(t for t in approved_tools if t in valid_tools),
+                        raw_disabled_tools=norm_disabled,
+                    )
+                else:
+                    norm_ver = EXTENSION_POLICY_UNIFIED
                 now = time.time()
                 rec = InstalledExtension(
                     manifest=ver.manifest,
@@ -422,9 +426,10 @@ class ExtensionManager:
                     verified_by=ver.verified_by,
                     granted_permissions=granted,
                     allowed_clients=norm_clients,
-                    approved_tools=norm_tools,
+                    approved_tools=(),
+                    disabled_tools=norm_disabled,
                     policy_version=norm_ver,
-                    access_mode=norm_mode,
+                    access_mode="allowlist",
                     install_dir=str(target_dir),
                     data_dir=str(data_dir),
                     previous_version="",
@@ -525,51 +530,18 @@ class ExtensionManager:
                 old_tool_names = {t.name for t in existing.manifest.tools}
                 new_tool_names = {t.name for t in ver.manifest.tools}
                 added_tools = new_tool_names - old_tool_names
-                next_mode = normalize_extension_access_mode(existing.access_mode)
-                next_policy_ver = int(existing.policy_version)
-                kept_approved = tuple(t for t in existing.approved_tools if t in new_tool_names)
-                if (
-                    next_policy_ver <= EXTENSION_POLICY_LEGACY
-                    and not existing.allowed_clients
-                    and existing.manifest.min_profile == "full"
-                    and ver.manifest.min_profile != "full"
-                ):
-                    # Fail closed when a legacy unrestricted extension lowers min_profile on update.
-                    next_policy_ver = EXTENSION_POLICY_EXPLICIT
-                    next_mode = "allowlist"
-                    kept_approved = ()
-                    self.store.append_log(
-                        clean,
-                        "Update relaxed min_profile while legacy policy was unrestricted; switched to explicit allowlist",
-                        redactor=self._redactor,
-                    )
-                elif (
-                    next_policy_ver <= EXTENSION_POLICY_LEGACY
-                    and not existing.allowed_clients
-                    and added_tools
-                ):
-                    # Never auto-grant newly added tools on legacy unrestricted extensions.
-                    next_policy_ver = EXTENSION_POLICY_EXPLICIT
-                    next_mode = "allowlist"
-                    kept_approved = tuple(
-                        t.name for t in existing.manifest.tools if t.name in new_tool_names
-                    )
-                    self.store.append_log(
-                        clean,
-                        f"Update added tools {sorted(added_tools)} under unrestricted legacy policy; switched to explicit allowlist",
-                        redactor=self._redactor,
-                    )
-                elif next_policy_ver >= EXTENSION_POLICY_EXPLICIT and next_mode == "full" and added_tools:
-                    # Never auto-grant newly introduced tools without owner review.
-                    next_mode = "allowlist"
-                    kept_approved = tuple(
-                        t.name for t in existing.manifest.tools if t.name in new_tool_names
-                    )
-                    self.store.append_log(
-                        clean,
-                        f"Update added tools {sorted(added_tools)}; downgraded access_mode to allowlist",
-                        redactor=self._redactor,
-                    )
+                disabled_set = set(existing.disabled_tools)
+                if added_tools and existing.allowed_clients:
+                    # Never auto-expose newly introduced tools to authorized remote clients without owner review.
+                    newly_blocked = sorted(added_tools - disabled_set)
+                    disabled_set.update(added_tools)
+                    if newly_blocked:
+                        self.store.append_log(
+                            clean,
+                            f"Update added tools {newly_blocked}; kept disabled until owner review",
+                            redactor=self._redactor,
+                        )
+                next_disabled = normalize_disabled_tools(ver.manifest, disabled_set)
                 rec = InstalledExtension(
                     manifest=ver.manifest,
                     enabled=was_enabled,
@@ -578,9 +550,10 @@ class ExtensionManager:
                     verified_by=ver.verified_by,
                     granted_permissions=kept_perms,
                     allowed_clients=existing.allowed_clients,
-                    approved_tools=kept_approved,
-                    policy_version=next_policy_ver,
-                    access_mode=next_mode,
+                    approved_tools=(),
+                    disabled_tools=next_disabled,
+                    policy_version=EXTENSION_POLICY_UNIFIED,
+                    access_mode="allowlist",
                     install_dir=str(new_dir),
                     data_dir=existing.data_dir or str(self.store.data_dir(clean)),
                     previous_version=existing.manifest.version,
@@ -621,7 +594,6 @@ class ExtensionManager:
             restored_dir = self.store.version_dir(clean, restored_manifest.version)
             self.store.copy_tree_clean(backup, restored_dir)
             kept_perms = tuple(p for p in existing.granted_permissions if p in restored_manifest.permissions)
-            restored_tool_names = {t.name for t in restored_manifest.tools}
             rec = InstalledExtension(
                 manifest=restored_manifest,
                 enabled=was_enabled,
@@ -630,9 +602,10 @@ class ExtensionManager:
                 verified_by=existing.verified_by,
                 granted_permissions=kept_perms,
                 allowed_clients=existing.allowed_clients,
-                approved_tools=tuple(t for t in existing.approved_tools if t in restored_tool_names),
-                policy_version=int(existing.policy_version),
-                access_mode=normalize_extension_access_mode(existing.access_mode),
+                approved_tools=(),
+                disabled_tools=normalize_disabled_tools(restored_manifest, existing.disabled_tools),
+                policy_version=EXTENSION_POLICY_UNIFIED,
+                access_mode="allowlist",
                 install_dir=str(restored_dir),
                 data_dir=existing.data_dir or str(self.store.data_dir(clean)),
                 previous_version="",
@@ -670,6 +643,52 @@ class ExtensionManager:
                 valid.append(perm)
         return tuple(valid)
 
+    def set_client_access(self, ext_id: str, allowed_clients: Iterable[str]) -> dict[str, Any]:
+        """Atomically update which OAuth clients may invoke an extension without altering tools/capabilities."""
+        clean = validate_extension_id(ext_id)
+        with self._lock:
+            ext = self.store.get(clean)
+            if ext is None:
+                raise KeyError(f"Extension not installed: {clean}")
+            old_policy = self._worker_policy(ext)
+            ext.allowed_clients = tuple(
+                dict.fromkeys(str(c).strip() for c in allowed_clients if str(c).strip())
+            )
+            ext.policy_version = EXTENSION_POLICY_UNIFIED
+            ext.access_mode = "allowlist"
+            ext.approved_tools = ()
+            ext.updated_at = time.time()
+            self.store.upsert(ext)
+            if supports_caller_context(ext.manifest.api_version) and old_policy != self._worker_policy(ext):
+                self._stop_host_locked(clean)
+            self.store.append_log(
+                clean,
+                f"Updated client access: clients={len(ext.allowed_clients)}",
+                redactor=self._redactor,
+            )
+        return self.info(clean)
+
+    def set_capabilities(self, ext_id: str, granted_permissions: Iterable[str]) -> dict[str, Any]:
+        """Atomically update manifest capability grants for an extension."""
+        clean = validate_extension_id(ext_id)
+        with self._lock:
+            ext = self.store.get(clean)
+            if ext is None:
+                raise KeyError(f"Extension not installed: {clean}")
+            old_policy = self._worker_policy(ext)
+            ext.granted_permissions = self._normalize_granted(ext.manifest, tuple(granted_permissions))
+            ext.policy_version = EXTENSION_POLICY_UNIFIED
+            ext.updated_at = time.time()
+            self.store.upsert(ext)
+            if supports_caller_context(ext.manifest.api_version) and old_policy != self._worker_policy(ext):
+                self._stop_host_locked(clean)
+            self.store.append_log(
+                clean,
+                f"Updated capabilities: permissions={list(ext.granted_permissions)}",
+                redactor=self._redactor,
+            )
+        return self.info(clean)
+
     def set_permissions(
         self,
         ext_id: str,
@@ -685,41 +704,118 @@ class ExtensionManager:
             ext = self.store.get(clean)
             if ext is None:
                 raise KeyError(f"Extension not installed: {clean}")
-            old_policy = (ext.granted_permissions, ext.allowed_clients, ext.approved_tools,
-                          ext.access_mode, ext.policy_version)
+            old_policy = self._worker_policy(ext)
             ext.granted_permissions = self._normalize_granted(ext.manifest, granted_permissions)
-            if allowed_clients is not None:
-                ext.allowed_clients = tuple(
-                    dict.fromkeys(c.strip() for c in allowed_clients if c and c.strip())
-                )
-            if approved_tools is not None:
-                valid_names = {t.name for t in ext.manifest.tools}
-                ext.approved_tools = tuple(
-                    dict.fromkeys(t for t in approved_tools if t in valid_names)
-                )
-            if access_mode is not None:
-                ext.access_mode = normalize_extension_access_mode(access_mode)
-                if policy_version is None:
-                    ext.policy_version = EXTENSION_POLICY_EXPLICIT
-            if policy_version is not None:
-                ext.policy_version = (
-                    EXTENSION_POLICY_LEGACY
-                    if int(policy_version) <= EXTENSION_POLICY_LEGACY
+            next_clients = (
+                tuple(dict.fromkeys(c.strip() for c in allowed_clients if c and c.strip()))
+                if allowed_clients is not None
+                else ext.allowed_clients
+            )
+            if (
+                approved_tools is not None
+                or access_mode is not None
+                or isinstance(policy_version, bool)
+                or (policy_version is not None and policy_version != EXTENSION_POLICY_UNIFIED)
+            ):
+                eff_ver = (
+                    policy_version
+                    if (
+                        policy_version is not None
+                        and (isinstance(policy_version, bool) or policy_version != EXTENSION_POLICY_UNIFIED)
+                    )
                     else EXTENSION_POLICY_EXPLICIT
                 )
+                norm_ver, norm_clients, norm_disabled, _ = migrate_extension_policy(
+                    ext.manifest,
+                    raw_policy_version=eff_ver,
+                    raw_access_mode=access_mode or "allowlist",
+                    raw_allowed_clients=next_clients,
+                    raw_approved_tools=tuple(approved_tools or ()),
+                    raw_disabled_tools=ext.disabled_tools,
+                )
+                ext.policy_version = norm_ver
+                ext.allowed_clients = norm_clients
+                ext.disabled_tools = norm_disabled
+            else:
+                ext.allowed_clients = next_clients
+                ext.policy_version = EXTENSION_POLICY_UNIFIED
+            ext.approved_tools = ()
+            ext.access_mode = "allowlist"
             ext.updated_at = time.time()
             self.store.upsert(ext)
-            new_policy = (ext.granted_permissions, ext.allowed_clients, ext.approved_tools,
-                          ext.access_mode, ext.policy_version)
-            if supports_caller_context(ext.manifest.api_version) and old_policy != new_policy:
+            if supports_caller_context(ext.manifest.api_version) and old_policy != self._worker_policy(ext):
                 # Conservative restart: an opt-in worker may own long-lived work.
                 self._stop_host_locked(clean)
             self.store.append_log(
                 clean,
-                f"Updated policy v{ext.policy_version} mode={ext.access_mode} "
-                f"clients={len(ext.allowed_clients)} tools={len(ext.approved_tools)} "
-                f"permissions={list(ext.granted_permissions)}",
+                f"Updated policy v{ext.policy_version} clients={len(ext.allowed_clients)} "
+                f"disabled_tools={len(ext.disabled_tools)} permissions={list(ext.granted_permissions)}",
                 redactor=self._redactor,
+            )
+        return self.info(clean)
+
+    def _apply_disabled_tools_locked(
+        self,
+        clean: str,
+        ext: InstalledExtension,
+        next_disabled: tuple[str, ...],
+        log_action: str,
+    ) -> None:
+        old_disabled = ext.disabled_tools
+        ext.disabled_tools = next_disabled
+        ext.updated_at = time.time()
+        self.store.upsert(ext)
+        if supports_caller_context(ext.manifest.api_version) and old_disabled != next_disabled:
+            self._stop_host_locked(clean)
+        self.store.append_log(clean, log_action, redactor=self._redactor)
+
+    def set_tool_enabled(self, ext_id: str, tool_name: str, enabled: bool) -> dict[str, Any]:
+        """Atomically enable or disable a single extension tool globally without changing client grants."""
+        clean = validate_extension_id(ext_id)
+        t_clean = (tool_name or "").strip()
+        with self._lock:
+            ext = self.store.get(clean)
+            if ext is None:
+                raise KeyError(f"Extension not installed: {clean}")
+            manifest_names = [t.name for t in ext.manifest.tools]
+            if t_clean not in manifest_names:
+                raise KeyError(f"Tool {t_clean!r} is not declared by extension {clean!r}")
+            disabled_set = set(ext.disabled_tools)
+            if enabled:
+                disabled_set.discard(t_clean)
+            else:
+                disabled_set.add(t_clean)
+            # Preserve disabled state of tools temporarily absent from the current manifest.
+            next_disabled = normalize_disabled_tools(ext.manifest, disabled_set)
+            self._apply_disabled_tools_locked(
+                clean,
+                ext,
+                next_disabled,
+                f"Global tool availability updated: {t_clean}={'enabled' if enabled else 'disabled'}",
+            )
+        return self.info(clean)
+
+    def set_all_tools_enabled(self, ext_id: str, enabled: bool) -> dict[str, Any]:
+        """Atomically enable or disable all declared tools of an extension globally."""
+        clean = validate_extension_id(ext_id)
+        with self._lock:
+            ext = self.store.get(clean)
+            if ext is None:
+                raise KeyError(f"Extension not installed: {clean}")
+            declared_names = [t.name for t in ext.manifest.tools]
+            declared_set = set(declared_names)
+            # Off-manifest disabled tools survive bulk Enable All / Disable All across versions.
+            kept_off_manifest = [t for t in ext.disabled_tools if t not in declared_set]
+            next_disabled = normalize_disabled_tools(
+                ext.manifest,
+                kept_off_manifest if enabled else [*kept_off_manifest, *declared_names],
+            )
+            self._apply_disabled_tools_locked(
+                clean,
+                ext,
+                next_disabled,
+                f"Global tool availability bulk updated: all={'enabled' if enabled else 'disabled'} "
+                f"({len(ext.manifest.tools)} tools)",
             )
         return self.info(clean)
 
@@ -887,8 +983,8 @@ class ExtensionManager:
         return (
             ext.enabled, ext.manifest.version, ext.manifest.api_version,
             ext.install_dir, ext.manifest.entrypoint, ext.manifest.min_profile,
-            ext.granted_permissions, ext.allowed_clients, ext.approved_tools,
-            ext.access_mode, ext.policy_version,
+            ext.granted_permissions, ext.allowed_clients,
+            ext.disabled_tools, ext.policy_version,
             self.store.declared_secrets_fingerprint(ext.manifest.id, ext.manifest.secret_keys),
         )
 
@@ -1050,6 +1146,38 @@ class ExtensionManager:
                 if (prev_profile is not None and prev_profile != client_profile) or remote_changed:
                     self._stop_host_locked(clean)
             host = self._ensure_host_started_locked(ext)
+
+            # Re-verify caller identity and fresh persisted policy immediately before dispatch
+            # (covers live disk edits, revocation, or global tool disable happening concurrently with startup).
+            if validate_caller is not None:
+                verified_id, client_profile = validate_caller()
+                if verified_id != client_id:
+                    raise PermissionError("Caller identity changed")
+            fresh_ext = self.store.get(clean)
+            if fresh_ext is None:
+                self._stop_host_locked(clean)
+                raise KeyError(f"Extension not installed: {clean}")
+            if not fresh_ext.enabled:
+                if supports_caller_context(fresh_ext.manifest.api_version):
+                    self._stop_host_locked(clean)
+                raise PermissionError(f"Extension {clean!r} is disabled")
+            allowed_client, client_reason = self.is_client_allowed(
+                fresh_ext, client_id, client_profile, require_enabled=True
+            )
+            if not allowed_client:
+                raise PermissionError(client_reason)
+            fresh_spec = next((t for t in fresh_ext.manifest.tools if t.name == tool_name), None)
+            if fresh_spec is None:
+                raise KeyError(f"Tool {tool_name!r} is not declared by extension {clean!r}")
+            allowed_tool, tool_reason = self.is_tool_allowed(
+                fresh_ext, fresh_spec, client_id, client_profile
+            )
+            if not allowed_tool:
+                if supports_caller_context(fresh_ext.manifest.api_version):
+                    self._stop_host_locked(clean)
+                raise PermissionError(tool_reason)
+            ext = fresh_ext
+
             params = {"name": tool_name, "arguments": dict(arguments or {})}
             if supports_caller_context(ext.manifest.api_version):
                 namespace = ["oauth", *caller_namespace] if caller_namespace is not None else ["local"]

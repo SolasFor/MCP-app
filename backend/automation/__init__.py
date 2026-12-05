@@ -10,6 +10,7 @@ from backend.automation.backup_updater import (
 )
 from backend.automation.monitoring import (
     MetricsRegistry,
+    SystemMetricsSampler,
     collect_system_snapshot,
     export_redacted_diagnostics,
     filter_audit_entries,
@@ -33,6 +34,7 @@ __all__ = [
     "ScheduleSpec",
     "SecurityRevisionConflictError",
     "StagedUpdater",
+    "SystemMetricsSampler",
     "UpdateCandidate",
     "build_admin_app",
     "collect_system_snapshot",

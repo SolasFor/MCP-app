@@ -5,7 +5,6 @@ import json
 import os
 import tempfile
 import unittest
-import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -25,7 +24,7 @@ from app.ui.pages.extensions_page import (
     load_oauth_clients_for_extension_dialog,
 )
 from backend.extensions.manager import ExtensionManager
-from backend.extensions.models import EXTENSION_POLICY_EXPLICIT, EXTENSION_POLICY_LEGACY
+from backend.extensions.models import EXTENSION_POLICY_EXPLICIT, EXTENSION_POLICY_UNIFIED
 from backend.extensions.packaging import create_extension_zip, generate_signing_keypair
 from backend.extensions.store import ExtensionStore
 from backend.oauth_execution import ExecutionApprovals
@@ -183,10 +182,8 @@ class StageA2ExtensionsPermissionsTests(unittest.TestCase):
         clients, err = load_oauth_clients_for_extension_dialog(self.oauth_db, self.oauth_url)
         self.assertEqual(err, "")
         info = self.mgr.info("policy_ext")
-        info["policy_version"] = EXTENSION_POLICY_EXPLICIT
-        info["access_mode"] = "allowlist"
+        info["policy_version"] = EXTENSION_POLICY_UNIFIED
         info["allowed_clients"] = ["cid-chatgpt-11111111"]
-        info["approved_tools"] = ["read_stats"]
 
         for lang in (LANG_RU, LANG_EN):
             i18n.set_language(lang)
@@ -196,12 +193,16 @@ class StageA2ExtensionsPermissionsTests(unittest.TestCase):
                 try:
                     dlg.show()
                     self.app.processEvents()
+                    expected_title = "Доступ клиентов" if lang == LANG_RU else "Client Access"
+                    self.assertIn(expected_title, dlg.windowTitle())
+                    # Simplified client-access dialog omits mode radios, duplicate tool checklist, and capabilities grid.
+                    self.assertFalse(hasattr(dlg, "radio_allowlist"))
+                    self.assertFalse(hasattr(dlg, "radio_full"))
+                    self.assertFalse(hasattr(dlg, "tools_section"))
+                    self.assertFalse(hasattr(dlg, "approved_tools"))
                     self.assertEqual(dlg.allowed_clients(), ("cid-chatgpt-11111111",))
-                    self.assertEqual(dlg.approved_tools(), ("read_stats",))
-                    self.assertFalse(dlg.full_warn_label.isVisible())
-                    self.assertTrue(dlg.tools_section.isVisible())
 
-                    # Filtering does NOT drop previously checked clients.
+                    # Filtering does NOT drop previously checked clients, and Select All enables multi-client selection.
                     dlg.client_search.setText("Codex")
                     self.app.processEvents()
                     self.assertIn("cid-chatgpt-11111111", dlg.allowed_clients())
@@ -211,16 +212,14 @@ class StageA2ExtensionsPermissionsTests(unittest.TestCase):
                         set(dlg.allowed_clients()),
                         {"cid-chatgpt-11111111", "cid-codex-33333333"},
                     )
-
-                    # Switching to Full access hides tools without losing selection, shows warning.
-                    dlg.radio_full.setChecked(True)
+                    dlg.client_search.clear()
                     self.app.processEvents()
-                    self.assertTrue(dlg.full_warn_label.isVisible())
-                    self.assertFalse(dlg.tools_section.isVisible())
-                    dlg.radio_allowlist.setChecked(True)
+                    dlg.select_all_btn.click()
                     self.app.processEvents()
-                    self.assertTrue(dlg.tools_section.isVisible())
-                    self.assertEqual(dlg.approved_tools(), ("read_stats",))
+                    self.assertEqual(
+                        set(dlg.allowed_clients()),
+                        {"cid-chatgpt-11111111", "cid-chatgpt-22222222", "cid-codex-33333333"},
+                    )
 
                     # Clear selection clears selected clients.
                     dlg.clear_selection_btn.click()
@@ -232,86 +231,52 @@ class StageA2ExtensionsPermissionsTests(unittest.TestCase):
                     self.app.processEvents()
 
     def test_v2_policy_enforcement_legacy_compat_update_non_widening_and_live_reload(self) -> None:
-        # 1. Fresh ZIP install defaults to safe v2 allowlist with empty allowed_clients & approved_tools.
+        # 1. Fresh ZIP install defaults to unified v3: tools enabled globally, zero clients allowed by default.
         info_new = self.mgr.info("policy_ext")
-        self.assertEqual(info_new["policy_version"], EXTENSION_POLICY_EXPLICIT)
-        self.assertEqual(info_new["access_mode"], "allowlist")
+        self.assertEqual(info_new["policy_version"], EXTENSION_POLICY_UNIFIED)
         self.assertEqual(info_new["allowed_clients"], [])
-        self.assertEqual(info_new["approved_tools"], [])
+        self.assertEqual(info_new["disabled_tools"], [])
+        self.assertEqual(info_new["approved_tools"], ["read_stats", "mutate_data"])
         with self.assertRaises(PermissionError):
             self.mgr.call_tool("policy_ext", "read_stats", client_id="cid-chatgpt-11111111", client_profile="full")
         self.assertEqual(self.mgr.list_extensions(client_id="cid-chatgpt-11111111", client_profile="full"), [])
-        # Owner call with granted capability still succeeds.
         self.assertEqual(
             self.mgr.call_tool("policy_ext", "read_stats", client_id="owner", client_profile="full")["result"]["tool"],
             "read_stats",
         )
 
-        # 2. Fresh official install also uses identical safe v2 defaults.
+        # 2. Fresh official install also uses identical unified v3 defaults (no auto client access).
         official_info = self.mgr.install_official("system_monitor", enable_after_install=True)
-        self.assertEqual(official_info["policy_version"], EXTENSION_POLICY_EXPLICIT)
-        self.assertEqual(official_info["access_mode"], "allowlist")
+        self.assertEqual(official_info["policy_version"], EXTENSION_POLICY_UNIFIED)
         self.assertEqual(official_info["allowed_clients"], [])
-        self.assertEqual(official_info["approved_tools"], [])
+        self.assertEqual(official_info["disabled_tools"], [])
         self.assertGreater(self.mgr.call_tool("system_monitor", "system_metrics")["result"]["ram_total_mb"], 0)
         with self.assertRaises(PermissionError):
             self.mgr.call_tool("system_monitor", "system_metrics", client_id="cid-chatgpt-11111111", client_profile="full")
 
-        # 3. Empty approved_tools in v2 allowlist denies tool calls even when client IS allowed.
-        self.mgr.set_permissions(
-            "policy_ext",
-            ("read_metrics", "git_write"),
-            allowed_clients=("cid-chatgpt-11111111",),
-            approved_tools=(),
-            access_mode="allowlist",
-            policy_version=EXTENSION_POLICY_EXPLICIT,
-        )
-        with self.assertRaises(PermissionError):
-            self.mgr.call_tool("policy_ext", "read_stats", client_id="cid-chatgpt-11111111", client_profile="full")
-
-        # 4. Grant cid-chatgpt-11111111 only read_stats -> cid-chatgpt runs read_stats, mutate_data & cid-codex remain blocked.
-        self.mgr.set_permissions(
-            "policy_ext",
-            ("read_metrics", "git_write"),
-            allowed_clients=("cid-chatgpt-11111111",),
-            approved_tools=("read_stats",),
-            access_mode="allowlist",
-            policy_version=EXTENSION_POLICY_EXPLICIT,
-        )
+        # 3. Grant client access to cid-chatgpt-11111111 + disable mutate_data switch -> read_stats works, mutate_data blocked everywhere.
+        self.mgr.set_client_access("policy_ext", ("cid-chatgpt-11111111",))
+        self.mgr.set_tool_enabled("policy_ext", "mutate_data", False)
         self.assertEqual(
             self.mgr.call_tool("policy_ext", "read_stats", client_id="cid-chatgpt-11111111", client_profile="allowlist")["result"]["tool"],
             "read_stats",
         )
         with self.assertRaises(PermissionError):
+            self.mgr.call_tool("policy_ext", "read_stats", client_id="cid-chatgpt-11111111", client_profile="safe")
+        with self.assertRaises(PermissionError):
             self.mgr.call_tool("policy_ext", "mutate_data", client_id="cid-chatgpt-11111111", client_profile="full")
+        with self.assertRaises(PermissionError):
+            self.mgr.call_tool("policy_ext", "mutate_data", client_id="owner", client_profile="full")
         with self.assertRaises(PermissionError):
             self.mgr.call_tool("policy_ext", "read_stats", client_id="cid-codex-33333333", client_profile="full")
 
-        # Client-scoped list_extensions never leaks other client IDs or unapproved tools.
+        # Client-scoped list_extensions never leaks disabled tools or unrelated client IDs.
         scoped = self.mgr.list_extensions(client_id="cid-chatgpt-11111111", client_profile="allowlist")
         self.assertEqual(len(scoped), 1)
         self.assertEqual([t["name"] for t in scoped[0]["tools"]], ["read_stats"])
         self.assertEqual(self.mgr.list_extensions(client_id="cid-codex-33333333", client_profile="full"), [])
 
-        # 5. Extension Full Access does NOT elevate global client profile (`safe` & `min_profile=full` stay blocked).
-        self.mgr.set_permissions(
-            "policy_ext",
-            ("read_metrics", "git_write"),
-            allowed_clients=("cid-chatgpt-11111111",),
-            approved_tools=("read_stats",),
-            access_mode="full",
-            policy_version=EXTENSION_POLICY_EXPLICIT,
-        )
-        with self.assertRaises(PermissionError):
-            self.mgr.call_tool("policy_ext", "read_stats", client_id="cid-chatgpt-11111111", client_profile="safe")
-        # Non-safe selected client gets declared tools under v2 Full Access while preserving approved_tools.
-        self.assertEqual(
-            self.mgr.call_tool("policy_ext", "mutate_data", client_id="cid-chatgpt-11111111", client_profile="allowlist")["result"]["tool"],
-            "mutate_data",
-        )
-        self.assertEqual(self.mgr.info("policy_ext")["approved_tools"], ["read_stats"])
-
-        # Re-opening ExtensionManager from disk preserves persisted v2 policy across app restarts.
+        # Persists cleanly as v3 across restart without legacy access_mode / approved_tools in registry.json.
         self.mgr.shutdown_all()
         reopened_store = ExtensionStore(
             self.root / "extensions",
@@ -320,62 +285,139 @@ class StageA2ExtensionsPermissionsTests(unittest.TestCase):
         reopened_mgr = ExtensionManager(reopened_store, redactor=SecretRedactor())
         try:
             persisted = reopened_mgr.info("policy_ext")
-            self.assertEqual(persisted["policy_version"], EXTENSION_POLICY_EXPLICIT)
-            self.assertEqual(persisted["access_mode"], "full")
+            self.assertEqual(persisted["policy_version"], EXTENSION_POLICY_UNIFIED)
             self.assertEqual(persisted["allowed_clients"], ["cid-chatgpt-11111111"])
-            self.assertEqual(persisted["approved_tools"], ["read_stats"])
+            self.assertEqual(persisted["disabled_tools"], ["mutate_data"])
+            raw_saved = json.loads(reopened_store.registry_path.read_text(encoding="utf-8"))
+            self.assertEqual(raw_saved["extensions"]["policy_ext"]["policy_version"], EXTENSION_POLICY_UNIFIED)
+            self.assertNotIn("access_mode", raw_saved["extensions"]["policy_ext"])
+            self.assertNotIn("approved_tools", raw_saved["extensions"]["policy_ext"])
         finally:
             reopened_mgr.shutdown_all()
 
-        # 6. Updating extension with new tool downgrades v2 full -> allowlist, blocking unreviewed new_added_tool.
+        # 4. Updating extension while clients already have access keeps new_added_tool disabled by default.
         src_v2 = self.root / "src_v2"
         _write_two_tool_ext(src_v2, version="2.0.0", extra_tool=True)
         zip_v2 = self.root / "ext_v2.zip"
         create_extension_zip(src_v2, zip_v2, private_key_b64=self.priv, key_id="dev-key")
-        # Confirm update_zip stops existing worker and applies policy without app restart.
-        with zipfile.ZipFile(zip_v2, "r"):
-            pass
         upd = self.mgr.update_zip("policy_ext", zip_v2)
-        self.assertEqual(upd["access_mode"], "allowlist")
-        self.assertNotIn("new_added_tool", upd["approved_tools"])
+        self.assertEqual(upd["policy_version"], EXTENSION_POLICY_UNIFIED)
+        self.assertIn("new_added_tool", upd["disabled_tools"])
+        self.assertIn("mutate_data", upd["disabled_tools"])
         with self.assertRaises(PermissionError):
             self.mgr.call_tool("policy_ext", "new_added_tool", client_id="cid-chatgpt-11111111", client_profile="full")
 
-        # 7. Existing legacy v1 record (registry JSON without policy_version) retains legacy semantics on read/call.
+        # 5. Non-widening migration Case A: legacy v2 allowlist (approved_tools=["read_stats"]) -> disables mutate_data & new_added_tool.
         raw_reg = json.loads(self.ext_store.registry_path.read_text(encoding="utf-8"))
         ext_entry = dict(raw_reg["extensions"]["policy_ext"])
-        ext_entry.pop("policy_version", None)
-        ext_entry.pop("access_mode", None)
-        ext_entry["allowed_clients"] = []
-        ext_entry["approved_tools"] = []
+        ext_entry["policy_version"] = EXTENSION_POLICY_EXPLICIT
+        ext_entry["access_mode"] = "allowlist"
+        ext_entry["allowed_clients"] = ["cid-chatgpt-11111111"]
+        ext_entry["approved_tools"] = ["read_stats"]
+        ext_entry["disabled_tools"] = []
         raw_reg["extensions"]["policy_ext"] = ext_entry
         self.ext_store.registry_path.write_text(json.dumps(raw_reg, indent=2), encoding="utf-8")
 
-        legacy_mgr = ExtensionManager(
+        migrated_v2_mgr = ExtensionManager(
             ExtensionStore(self.root / "extensions", secret_store=SecretStore(self.root / "secrets")),
             redactor=SecretRedactor(),
         )
         try:
-            legacy_info = legacy_mgr.info("policy_ext")
-            self.assertEqual(legacy_info["policy_version"], EXTENSION_POLICY_LEGACY)
+            v2_info = migrated_v2_mgr.info("policy_ext")
+            self.assertEqual(v2_info["policy_version"], EXTENSION_POLICY_UNIFIED)
+            self.assertEqual(v2_info["allowed_clients"], ["cid-chatgpt-11111111"])
+            self.assertEqual(set(v2_info["disabled_tools"]), {"mutate_data", "new_added_tool"})
             self.assertEqual(
-                legacy_mgr.call_tool("policy_ext", "read_stats", client_id="cid-codex-33333333", client_profile="allowlist")["result"]["tool"],
+                migrated_v2_mgr.call_tool("policy_ext", "read_stats", client_id="cid-chatgpt-11111111", client_profile="allowlist")["result"]["tool"],
                 "read_stats",
             )
             with self.assertRaises(PermissionError):
-                legacy_mgr.call_tool("policy_ext", "mutate_data", client_id="cid-codex-33333333", client_profile="allowlist")
+                migrated_v2_mgr.call_tool("policy_ext", "mutate_data", client_id="cid-chatgpt-11111111", client_profile="full")
+            with self.assertRaises(PermissionError):
+                migrated_v2_mgr.call_tool("policy_ext", "mutate_data", client_id="owner", client_profile="full")
+            persisted_reg = json.loads(self.ext_store.registry_path.read_text(encoding="utf-8"))
+            self.assertEqual(persisted_reg["extensions"]["policy_ext"]["policy_version"], EXTENSION_POLICY_UNIFIED)
+            self.assertNotIn("access_mode", persisted_reg["extensions"]["policy_ext"])
         finally:
-            legacy_mgr.shutdown_all()
+            migrated_v2_mgr.shutdown_all()
 
-        # Restore v2 restricted policy for live SecurityCenter parity check.
-        self.mgr.set_permissions(
-            "policy_ext",
-            ("read_metrics", "git_write"),
-            allowed_clients=("cid-chatgpt-11111111",),
-            approved_tools=("read_stats",),
-            access_mode="allowlist",
-            policy_version=EXTENSION_POLICY_EXPLICIT,
+        # 6. Non-widening migration Case B: legacy v2 full preserves client grants and previously disabled tools.
+        raw_reg = json.loads(self.ext_store.registry_path.read_text(encoding="utf-8"))
+        ext_entry = dict(raw_reg["extensions"]["policy_ext"])
+        ext_entry["policy_version"] = EXTENSION_POLICY_EXPLICIT
+        ext_entry["access_mode"] = "full"
+        ext_entry["allowed_clients"] = ["cid-chatgpt-11111111", "cid-chatgpt-22222222"]
+        ext_entry["approved_tools"] = []
+        ext_entry["disabled_tools"] = ["mutate_data"]
+        raw_reg["extensions"]["policy_ext"] = ext_entry
+        self.ext_store.registry_path.write_text(json.dumps(raw_reg, indent=2), encoding="utf-8")
+
+        migrated_full_mgr = ExtensionManager(
+            ExtensionStore(self.root / "extensions", secret_store=SecretStore(self.root / "secrets")),
+            redactor=SecretRedactor(),
         )
+        try:
+            full_info = migrated_full_mgr.info("policy_ext")
+            self.assertEqual(full_info["policy_version"], EXTENSION_POLICY_UNIFIED)
+            self.assertEqual(full_info["allowed_clients"], ["cid-chatgpt-11111111", "cid-chatgpt-22222222"])
+            self.assertEqual(full_info["disabled_tools"], ["mutate_data"])
+            with self.assertRaises(PermissionError):
+                migrated_full_mgr.call_tool("policy_ext", "mutate_data", client_id="cid-chatgpt-22222222", client_profile="full")
+            self.assertEqual(
+                migrated_full_mgr.call_tool("policy_ext", "new_added_tool", client_id="cid-chatgpt-22222222", client_profile="allowlist")["result"]["tool"],
+                "new_added_tool",
+            )
+        finally:
+            migrated_full_mgr.shutdown_all()
+
+        # 7. Non-widening migration Case C: legacy v1 (missing/v1 even with access_mode="full") keeps unapproved mutating tools disabled,
+        # and unknown/future policy_version fails closed conservatively.
+        for bad_ver, bad_mode, exp_clients, exp_disabled in (
+            (None, "full", ["cid-codex-33333333"], ["mutate_data"]),
+            (1, "full", ["cid-codex-33333333"], ["mutate_data"]),
+            ("unknown", "full", ["cid-codex-33333333"], ["read_stats", "mutate_data", "new_added_tool"]),
+            (99, "full", [], ["read_stats", "mutate_data", "new_added_tool"]),
+        ):
+            raw_reg = json.loads(self.ext_store.registry_path.read_text(encoding="utf-8"))
+            ext_entry = dict(raw_reg["extensions"]["policy_ext"])
+            if bad_ver is None:
+                ext_entry.pop("policy_version", None)
+            else:
+                ext_entry["policy_version"] = bad_ver
+            ext_entry["access_mode"] = bad_mode
+            ext_entry["allowed_clients"] = ["cid-codex-33333333"]
+            ext_entry["approved_tools"] = []
+            ext_entry["disabled_tools"] = []
+            raw_reg["extensions"]["policy_ext"] = ext_entry
+            self.ext_store.registry_path.write_text(json.dumps(raw_reg, indent=2), encoding="utf-8")
+
+            legacy_mgr = ExtensionManager(
+                ExtensionStore(self.root / "extensions", secret_store=SecretStore(self.root / "secrets")),
+                redactor=SecretRedactor(),
+            )
+            try:
+                legacy_info = legacy_mgr.info("policy_ext")
+                self.assertEqual(legacy_info["policy_version"], EXTENSION_POLICY_UNIFIED)
+                self.assertEqual(legacy_info["allowed_clients"], exp_clients)
+                self.assertEqual(legacy_info["disabled_tools"], exp_disabled)
+                if "read_stats" not in exp_disabled:
+                    self.assertEqual(
+                        legacy_mgr.call_tool("policy_ext", "read_stats", client_id="cid-codex-33333333", client_profile="allowlist")["result"]["tool"],
+                        "read_stats",
+                    )
+                else:
+                    with self.assertRaises(PermissionError):
+                        legacy_mgr.call_tool("policy_ext", "read_stats", client_id="cid-codex-33333333", client_profile="allowlist")
+                with self.assertRaises(PermissionError):
+                    legacy_mgr.call_tool("policy_ext", "mutate_data", client_id="cid-codex-33333333", client_profile="allowlist")
+            finally:
+                legacy_mgr.shutdown_all()
+
+        # 8. SecurityCenter parity (incl. all-tools-disabled -> inaccessible) and min_profile="full".
+        self.mgr.set_capabilities("policy_ext", ("read_metrics", "git_write"))
+        self.mgr.set_client_access("policy_ext", ("cid-chatgpt-11111111",))
+        self.mgr.set_all_tools_enabled("policy_ext", True)
+        self.mgr.set_tool_enabled("policy_ext", "mutate_data", False)
         ev = SecurityCenterService(
             desktop_policy_path=self.root / "desktop.json",
             oauth_store_path=self.oauth_db,
@@ -387,12 +429,16 @@ class StageA2ExtensionsPermissionsTests(unittest.TestCase):
         by_id = {c["client_id"]: c for c in snap["clients"]}
         self.assertEqual(by_id["cid-chatgpt-11111111"]["resource_access"]["extensions"]["accessible_ids"], ["policy_ext"])
         self.assertEqual(by_id["cid-codex-33333333"]["resource_access"]["extensions"]["accessible"], 0)
+        self.mgr.set_all_tools_enabled("policy_ext", False)
+        snap_disabled = ev.build_snapshot(online=True)
+        by_id_disabled = {c["client_id"]: c for c in snap_disabled["clients"]}
+        self.assertEqual(by_id_disabled["cid-chatgpt-11111111"]["resource_access"]["extensions"]["accessible"], 0)
+        self.mgr.set_all_tools_enabled("policy_ext", True)
         ExecutionApprovals(self.oauth_store).set_client_profile("cid-chatgpt-11111111", "safe")
         snap_safe = ev.build_snapshot(online=True)
         by_id_safe = {c["client_id"]: c for c in snap_safe["clients"]}
         self.assertEqual(by_id_safe["cid-chatgpt-11111111"]["resource_access"]["extensions"]["accessible"], 0)
 
-        # 8. min_profile="full" on extension still blocks allowlist client even if extension access_mode="full".
         src_full = self.root / "src_minfull"
         _write_two_tool_ext(src_full, version="1.0.0")
         mjson = json.loads((src_full / "manifest.json").read_text(encoding="utf-8"))
@@ -406,7 +452,6 @@ class StageA2ExtensionsPermissionsTests(unittest.TestCase):
             grant_permissions=("read_metrics",),
             enable_after_install=True,
             allowed_clients=("cid-codex-33333333",),
-            access_mode="full",
         )
         with self.assertRaises(PermissionError):
             self.mgr.call_tool("full_only_ext", "read_stats", client_id="cid-codex-33333333", client_profile="allowlist")
@@ -430,7 +475,21 @@ class StageA2ExtensionsPermissionsTests(unittest.TestCase):
             after = page.manager.info("policy_ext")
             self.assertEqual(after["policy_version"], before["policy_version"])
             self.assertEqual(after["allowed_clients"], before["allowed_clients"])
-            self.assertEqual(after["approved_tools"], before["approved_tools"])
+            self.assertEqual(after["disabled_tools"], before["disabled_tools"])
+
+            # Accepting dialog updates only allowed_clients via set_client_access without touching disabled_tools or capabilities.
+            with (
+                patch("app.ui.pages.extensions_page.ExtensionPermissionsDialog.exec", return_value=1),
+                patch(
+                    "app.ui.pages.extensions_page.ExtensionPermissionsDialog.allowed_clients",
+                    return_value=("cid-chatgpt-11111111", "cid-codex-33333333"),
+                ),
+            ):
+                page._edit_permissions_extension(after)
+            accepted = page.manager.info("policy_ext")
+            self.assertEqual(accepted["allowed_clients"], ["cid-chatgpt-11111111", "cid-codex-33333333"])
+            self.assertEqual(accepted["granted_permissions"], before["granted_permissions"])
+            self.assertEqual(accepted["disabled_tools"], before["disabled_tools"])
         finally:
             page.shutdown()
             page.deleteLater()

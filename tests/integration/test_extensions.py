@@ -173,10 +173,10 @@ class ExtensionsIntegrationTests(unittest.TestCase):
         self.assertTrue({"system_monitor", "git_manager", "docker_manager", "browser_automation"} <= cat)
 
         official_info = self.mgr.install_official("system_monitor", enable_after_install=True)
-        self.assertEqual(official_info["policy_version"], 2)
-        self.assertEqual(official_info["access_mode"], "allowlist")
+        self.assertEqual(official_info["policy_version"], 3)
         self.assertEqual(official_info["allowed_clients"], [])
-        self.assertEqual(official_info["approved_tools"], [])
+        self.assertEqual(official_info["disabled_tools"], [])
+        self.assertEqual(official_info["approved_tools"], ["system_metrics", "top_processes"])
         metrics = self.mgr.call_tool("system_monitor", "system_metrics")["result"]
         self.assertGreater(metrics["ram_total_mb"], 0)
 

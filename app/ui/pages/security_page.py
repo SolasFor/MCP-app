@@ -42,7 +42,7 @@ from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.silent_dialog import SilentMessageBox
 from app.ui.components.table import DataTable
 from app.ui.components.toggle_switch import ToggleSwitch
-from app.ui.i18n import tr
+from app.ui.i18n import tool_description, tr
 from app.ui.oauth_execution_dialogs import ClientPermissionsDialog, TemporaryGrantDialog
 from app.ui.pages.base import PageScaffold
 from app.ui.security_center_widgets import (
@@ -455,13 +455,13 @@ class SecurityPage(PageScaffold):
             combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             filter_row.addWidget(combo, 1)
         tools_layout.addLayout(filter_row)
-        self.tools_table = DataTable(["", "", "", ""])
+        self.tools_table = DataTable(["", "", "", "", ""])
         self.tools_table.setWordWrap(True)
         header = self.tools_table.horizontalHeader()
-        for col in range(4):
+        for col in range(5):
             header.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
         self.tools_table.hideColumn(1)  # Category remains available in the filter and row tooltip.
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.tools_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         tools_layout.addWidget(self.tools_table, 1)
         self.client_detail_tabs.insert_section(1, tools_page, "reference.tab.tools")
@@ -996,19 +996,31 @@ class SecurityPage(PageScaffold):
 
         self.tools_table.setRowCount(len(tools))
         for r, tool in enumerate(tools):
+            tname = str(tool.get("name") or "")
             status = str(tool.get("status") or "denied")
             cat = str(tool.get("category") or "")
-            name_item = QTableWidgetItem(str(tool.get("name") or ""))
+            desc = (
+                str(tool.get("description") or "").strip()
+                if tool.get("is_gateway")
+                else tool_description(tname, str(tool.get("description") or "").strip())
+            )
+            name_item = QTableWidgetItem(tname)
             name_item.setData(Qt.ItemDataRole.UserRole, (cat, status))
             self.tools_table.setItem(r, 0, name_item)
             self.tools_table.setItem(r, 1, QTableWidgetItem(cat))
-            self.tools_table.setItem(r, 2, QTableWidgetItem(tr(f"security.clients.tools_status.{status}")))
-            self.tools_table.setItem(r, 3, QTableWidgetItem(format_tool_reasons(tool.get("reasons") or ())))
-        for row in range(self.tools_table.rowCount()):
+            self.tools_table.setItem(r, 2, QTableWidgetItem(desc or "—"))
+            self.tools_table.setItem(r, 3, QTableWidgetItem(tr(f"security.clients.tools_status.{status}")))
+            self.tools_table.setItem(r, 4, QTableWidgetItem(format_tool_reasons(tool.get("reasons") or ())))
+            tip_parts = [tname]
+            if desc:
+                tip_parts.append(desc)
+            if cat:
+                tip_parts.append(f"{tr('security.clients.tools.col.category')}: {cat}")
+            row_tip = "\n".join(tip_parts)
             for col in range(self.tools_table.columnCount()):
-                item = self.tools_table.item(row, col)
+                item = self.tools_table.item(r, col)
                 if item is not None:
-                    item.setToolTip(item.text() + "\n" + str(tools[row].get("category") or ""))
+                    item.setToolTip(row_tip)
         self._filter_tools_table()
 
     def _filter_tools_table(self, *_args: object) -> None:
@@ -1291,6 +1303,7 @@ class SecurityPage(PageScaffold):
         self.tools_table.setHorizontalHeaderLabels([
             tr("security.clients.tools.col.name"),
             tr("security.clients.tools.col.category"),
+            tr("security.clients.tools.col.desc"),
             tr("security.clients.tools.col.status"),
             tr("security.clients.tools.col.reason"),
         ])

@@ -1,6 +1,7 @@
 """Identify every bundled native binary by original installed distribution bytes."""
 from __future__ import annotations
 
+import argparse
 import base64
 import hashlib
 import json
@@ -70,7 +71,10 @@ def inventory(internal: Path) -> dict:
 
 
 def main() -> None:
-    dist = ROOT / "dist/MCPApp"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dist", type=Path, default=None, help="Distribution root (default: dist/MCPApp)")
+    args = parser.parse_args()
+    dist = (args.dist or (ROOT / "dist/MCPApp")).resolve()
     report = inventory(dist / "_internal")
     (dist / "licenses-and-source/NATIVE-PROVENANCE.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"Verified provenance of {len(report['records'])} native binaries/translations; external Microsoft runtime")

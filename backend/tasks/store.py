@@ -716,3 +716,39 @@ class TaskStore:
             "deleted_task_ids": [tid for tid, _ in victims],
             "cleaned_dirs": cleaned_dirs,
         }
+
+    def status_counts(self) -> dict[str, int]:
+        """Return bounded aggregate task counts grouped by status."""
+        counts = {st: 0 for st in ALL_STATUSES}
+        with self._db() as db:
+            rows = db.execute("SELECT status, count(*) AS cnt FROM tasks GROUP BY status").fetchall()
+        for row in rows:
+            st = str(row["status"])
+            if st in counts:
+                counts[st] = int(row["cnt"] or 0)
+        counts["total"] = sum(counts.values())
+        return counts
+
+    @staticmethod
+    def read_status_counts_ro(db_path: Path) -> dict[str, int] | None:
+        """Read-only aggregate task counts when backend is stopped; never creates files or keys."""
+        target = Path(db_path)
+        if not target.is_file():
+            return None
+        counts = {st: 0 for st in ALL_STATUSES}
+        try:
+            resolved = target.expanduser().resolve()
+            conn = sqlite3.connect(f"file:{resolved.as_posix()}?mode=ro", uri=True, timeout=1.0)
+            try:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute("SELECT status, count(*) AS cnt FROM tasks GROUP BY status").fetchall()
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError):
+            return None
+        for row in rows:
+            st = str(row["status"])
+            if st in counts:
+                counts[st] = int(row["cnt"] or 0)
+        counts["total"] = sum(counts.values())
+        return counts

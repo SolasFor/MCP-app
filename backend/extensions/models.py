@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any
@@ -13,6 +14,127 @@ SUPPORTED_API_MINOR = 3
 EXTENSION_ACCESS_MODES = ("allowlist", "full")
 EXTENSION_POLICY_LEGACY = 1
 EXTENSION_POLICY_EXPLICIT = 2
+EXTENSION_POLICY_UNIFIED = 3
+
+
+def parse_localized_descriptions(data: dict[str, Any]) -> dict[str, str]:
+    """Extract optional sanitized language -> description map from manifest/tool JSON."""
+    out: dict[str, str] = {}
+    raw_map = data.get("descriptions")
+    if isinstance(raw_map, dict):
+        for raw_lang, raw_val in raw_map.items():
+            lang = str(raw_lang or "").strip().lower()
+            text = str(raw_val or "").strip()
+            if lang and len(lang) <= 12 and text:
+                out[lang] = text
+    for lang in ("ru", "en"):
+        alt = data.get(f"description_{lang}")
+        if isinstance(alt, str) and alt.strip() and lang not in out:
+            out[lang] = alt.strip()
+    return out
+
+
+def normalize_disabled_tools(manifest: "ExtensionManifest", disabled_tools: Iterable[str]) -> tuple[str, ...]:
+    """Normalize disabled tool names in manifest order while preserving off-manifest entries."""
+    disabled_set = {str(x).strip() for x in disabled_tools if str(x).strip()}
+    if not disabled_set:
+        return ()
+    manifest_names = [t.name for t in manifest.tools]
+    manifest_set = set(manifest_names)
+    ordered = [
+        *(name for name in manifest_names if name in disabled_set),
+        *(name for name in sorted(disabled_set) if name not in manifest_set),
+    ]
+    return tuple(dict.fromkeys(ordered))
+
+
+def migrate_extension_policy(
+    manifest: "ExtensionManifest",
+    *,
+    raw_policy_version: object,
+    raw_access_mode: object = "allowlist",
+    raw_allowed_clients: tuple[str, ...] = (),
+    raw_approved_tools: tuple[str, ...] = (),
+    raw_disabled_tools: tuple[str, ...] = (),
+) -> tuple[int, tuple[str, ...], tuple[str, ...], bool]:
+    """Migrate legacy v1/v2 or unknown extension policies into unified v3 without widening access.
+
+    Returns ``(policy_version, allowed_clients, disabled_tools, migrated_from_legacy)``.
+    """
+    orig_ver: int | None
+    if raw_policy_version is None:
+        orig_ver = EXTENSION_POLICY_LEGACY
+    elif isinstance(raw_policy_version, bool):
+        orig_ver = None
+    elif isinstance(raw_policy_version, int):
+        orig_ver = raw_policy_version
+    elif isinstance(raw_policy_version, str):
+        try:
+            orig_ver = int(raw_policy_version.strip())
+        except ValueError:
+            orig_ver = None
+    else:
+        orig_ver = None
+
+    manifest_tools = manifest.tools
+    manifest_names = [t.name for t in manifest_tools]
+    clean_clients = tuple(dict.fromkeys(str(c).strip() for c in raw_allowed_clients if str(c).strip()))
+    disabled_set = {str(x).strip() for x in raw_disabled_tools if str(x).strip()}
+    approved_set = {str(x).strip() for x in raw_approved_tools if str(x).strip()}
+
+    if orig_ver == EXTENSION_POLICY_UNIFIED:
+        return (
+            EXTENSION_POLICY_UNIFIED,
+            clean_clients,
+            normalize_disabled_tools(manifest, disabled_set),
+            False,
+        )
+
+    if orig_ver == EXTENSION_POLICY_EXPLICIT:
+        mode = normalize_extension_access_mode(str(raw_access_mode or "allowlist"))
+        if mode == "full":
+            blocked: set[str] = set()
+        elif clean_clients or approved_set:
+            # Previously unapproved tools in v2 allowlist must remain blocked after migration.
+            blocked = {name for name in manifest_names if name not in approved_set}
+        else:
+            blocked = set()
+        return (
+            EXTENSION_POLICY_UNIFIED,
+            clean_clients,
+            normalize_disabled_tools(manifest, disabled_set | blocked),
+            True,
+        )
+
+    if orig_ver == EXTENSION_POLICY_LEGACY:
+        # In v1 (HEAD a91227a), unapproved mutating tools were forbidden to allowlist callers
+        # regardless of raw_access_mode; empty allowed_clients in v3 also narrows remote access.
+        blocked = {t.name for t in manifest_tools if (not t.read_only) and t.name not in approved_set}
+        return (
+            EXTENSION_POLICY_UNIFIED,
+            clean_clients,
+            normalize_disabled_tools(manifest, disabled_set | blocked),
+            True,
+        )
+
+    if orig_ver is not None and orig_ver > EXTENSION_POLICY_UNIFIED:
+        # Unknown future policy version: fail closed until explicit owner review.
+        return (
+            EXTENSION_POLICY_UNIFIED,
+            (),
+            normalize_disabled_tools(manifest, disabled_set | set(manifest_names)),
+            True,
+        )
+
+    # Corrupt/unknown version (< 1 or non-integer): never trust raw_access_mode="full";
+    # keep all unapproved tools blocked conservatively.
+    blocked = {name for name in manifest_names if name not in approved_set}
+    return (
+        EXTENSION_POLICY_UNIFIED,
+        clean_clients,
+        normalize_disabled_tools(manifest, disabled_set | blocked),
+        True,
+    )
 
 
 def normalize_extension_access_mode(value: str | None) -> str:
@@ -114,6 +236,7 @@ class ExtensionToolSpec:
     permission: str = ""
     read_only: bool = True
     input_schema: dict[str, Any] = field(default_factory=dict)
+    descriptions: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not _TOOL_NAME_RE.match(self.name):
@@ -122,13 +245,16 @@ class ExtensionToolSpec:
             raise ValueError(f"Unknown extension permission: {self.permission!r}")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "name": self.name,
             "description": self.description,
             "permission": self.permission,
             "read_only": self.read_only,
             "input_schema": dict(self.input_schema),
         }
+        if self.descriptions:
+            out["descriptions"] = dict(self.descriptions)
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ExtensionToolSpec:
@@ -138,6 +264,7 @@ class ExtensionToolSpec:
             permission=str(data.get("permission") or "").strip(),
             read_only=bool(data.get("read_only", True)),
             input_schema=dict(data.get("input_schema") or {}),
+            descriptions=parse_localized_descriptions(data),
         )
 
 
@@ -259,6 +386,7 @@ class ExtensionManifest:
     secret_keys: tuple[str, ...] = ()
     owner_settings: tuple[OwnerSettingSpec, ...] = ()
     min_profile: str = "allowlist"
+    descriptions: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         validate_extension_id(self.id)
@@ -306,6 +434,8 @@ class ExtensionManifest:
         }
         if self.owner_settings:
             out["owner_settings"] = [s.to_dict() for s in self.owner_settings]
+        if self.descriptions:
+            out["descriptions"] = dict(self.descriptions)
         return out
 
     @classmethod
@@ -334,6 +464,7 @@ class ExtensionManifest:
                 OwnerSettingSpec.from_dict(item) for item in raw_owner_settings if isinstance(item, dict)
             ),
             min_profile=str(data.get("min_profile") or "allowlist").strip(),
+            descriptions=parse_localized_descriptions(data),
         )
 
 
@@ -349,16 +480,23 @@ class InstalledExtension:
     granted_permissions: tuple[str, ...] = ()
     allowed_clients: tuple[str, ...] = ()
     approved_tools: tuple[str, ...] = ()
-    policy_version: int = EXTENSION_POLICY_LEGACY
+    disabled_tools: tuple[str, ...] = ()
+    policy_version: int = EXTENSION_POLICY_UNIFIED
     access_mode: str = "allowlist"
     install_dir: str = ""
     data_dir: str = ""
     previous_version: str = ""
     installed_at: float = 0.0
     updated_at: float = 0.0
+    migrated_from_legacy: bool = field(default=False, repr=False, compare=False)
+
+    def is_tool_globally_enabled(self, tool_name: str) -> bool:
+        """Return True unless the tool is globally disabled by the owner."""
+        clean = (tool_name or "").strip()
+        return bool(clean) and clean not in self.disabled_tools
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "manifest": self.manifest.to_dict(),
             "enabled": self.enabled,
             "source": self.source,
@@ -366,44 +504,48 @@ class InstalledExtension:
             "verified_by": self.verified_by,
             "granted_permissions": list(self.granted_permissions),
             "allowed_clients": list(self.allowed_clients),
-            "approved_tools": list(self.approved_tools),
+            "disabled_tools": list(self.disabled_tools),
             "policy_version": int(self.policy_version),
-            "access_mode": normalize_extension_access_mode(self.access_mode),
             "install_dir": self.install_dir,
             "data_dir": self.data_dir,
             "previous_version": self.previous_version,
             "installed_at": self.installed_at,
             "updated_at": self.updated_at,
         }
+        if int(self.policy_version) < EXTENSION_POLICY_UNIFIED:
+            payload["approved_tools"] = list(self.approved_tools)
+            payload["access_mode"] = normalize_extension_access_mode(self.access_mode)
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> InstalledExtension:
-        raw_ver = data.get("policy_version")
-        if raw_ver is None:
-            policy_version = EXTENSION_POLICY_LEGACY
-        else:
-            try:
-                policy_version = int(raw_ver)
-            except (TypeError, ValueError):
-                policy_version = EXTENSION_POLICY_EXPLICIT
-            if policy_version not in (EXTENSION_POLICY_LEGACY, EXTENSION_POLICY_EXPLICIT):
-                policy_version = EXTENSION_POLICY_EXPLICIT
+        manifest = ExtensionManifest.from_dict(dict(data.get("manifest") or {}))
+        policy_version, allowed_clients, disabled_tools, migrated = migrate_extension_policy(
+            manifest,
+            raw_policy_version=data.get("policy_version"),
+            raw_access_mode=data.get("access_mode"),
+            raw_allowed_clients=tuple(str(x) for x in (data.get("allowed_clients") or [])),
+            raw_approved_tools=tuple(str(x) for x in (data.get("approved_tools") or [])),
+            raw_disabled_tools=tuple(str(x) for x in (data.get("disabled_tools") or [])),
+        )
         return cls(
-            manifest=ExtensionManifest.from_dict(dict(data.get("manifest") or {})),
+            manifest=manifest,
             enabled=bool(data.get("enabled", False)),
             source=str(data.get("source") or "zip"),
             package_sha256=str(data.get("package_sha256") or ""),
             verified_by=str(data.get("verified_by") or ""),
             granted_permissions=tuple(str(x) for x in (data.get("granted_permissions") or [])),
-            allowed_clients=tuple(str(x) for x in (data.get("allowed_clients") or [])),
-            approved_tools=tuple(str(x) for x in (data.get("approved_tools") or [])),
+            allowed_clients=allowed_clients,
+            approved_tools=(),
+            disabled_tools=disabled_tools,
             policy_version=policy_version,
-            access_mode=normalize_extension_access_mode(str(data.get("access_mode") or "allowlist")),
+            access_mode="allowlist",
             install_dir=str(data.get("install_dir") or ""),
             data_dir=str(data.get("data_dir") or ""),
             previous_version=str(data.get("previous_version") or ""),
             installed_at=float(data.get("installed_at") or 0.0),
             updated_at=float(data.get("updated_at") or 0.0),
+            migrated_from_legacy=migrated,
         )
 
 

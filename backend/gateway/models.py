@@ -142,6 +142,34 @@ class UpstreamServerProfile:
             }
         )
 
+    def with_all_tools_permission(
+        self,
+        allowed: bool,
+        *,
+        known_tools: Iterable[str] = (),
+    ) -> "UpstreamServerProfile":
+        """Return a copy enabling or disabling all server tools atomically without changing server trust."""
+        known = tuple(dict.fromkeys(t.strip() for t in known_tools if t and t.strip()))
+        if allowed:
+            allowed_list: list[str] = []
+            denied_list: list[str] = []
+        else:
+            denied_list = list(dict.fromkeys([*self.denied_tools, *known]))
+            if known:
+                allowed_list = [known[0]]
+            else:
+                if "__none__" not in denied_list:
+                    denied_list.append("__none__")
+                allowed_list = ["__none__"]
+
+        return UpstreamServerProfile.from_dict(
+            {
+                **self.to_dict(),
+                "allowed_tools": allowed_list,
+                "denied_tools": denied_list,
+            }
+        )
+
     def to_dict(self) -> dict[str, Any]:
         raw = asdict(self)
         raw["args"] = list(self.args)
@@ -188,6 +216,7 @@ class UpstreamToolEntry:
     raw_name: str
     description: str
     input_schema: dict[str, Any]
+    descriptions: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

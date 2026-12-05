@@ -1,7 +1,9 @@
-"""Minimalist Home page matching the approved visual reference."""
+"""Minimalist Home page matching the approved visual reference with real N08 telemetry."""
 from __future__ import annotations
 
+import time
 from datetime import datetime
+from typing import Any
 
 from PyQt6.QtCore import QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QIcon, QResizeEvent
@@ -9,7 +11,8 @@ from PyQt6.QtWidgets import QBoxLayout, QGridLayout, QHBoxLayout, QLabel, QPushB
 
 from app.ui import icons, theme
 from app.ui.components.cards import Card, CopyField, Divider, ErrorBanner, Section
-from app.ui.i18n import tr
+from app.ui.home_telemetry import ActivityChartWidget, MetricLoadBar
+from app.ui.i18n import LANG_RU, i18n, tr
 from app.ui.pages.base import PageScaffold
 from app.ui.widgets import StatusDot, StatusRow
 
@@ -21,6 +24,19 @@ def _button(text: str = "", obj_name: str | None = None) -> QPushButton:
     if obj_name in ("Link", "SubtleLink"):
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
     return btn
+
+
+def _format_duration(seconds: object) -> str:
+    if not isinstance(seconds, (int, float)) or isinstance(seconds, bool) or seconds < 0:
+        return "—"
+    total = int(seconds)
+    if total < 60:
+        return tr("home.telemetry.dur_sec", s=total)
+    if total < 3600:
+        return tr("home.telemetry.dur_min", m=total // 60, s=total % 60)
+    if total < 86400:
+        return tr("home.telemetry.dur_hr", h=total // 3600, m=(total % 3600) // 60)
+    return tr("home.telemetry.dur_day", d=total // 86400, h=(total % 86400) // 3600)
 
 
 class HomePage(PageScaffold):
@@ -42,8 +58,8 @@ class HomePage(PageScaffold):
         self.header_actions.addWidget(self.open_connection_btn)
 
         # --- Hero Server Status Card (single card on Home)
-        self.hero_card = Card(margins=(18, 17, 18, 17), spacing=0)
-        self.hero_card.setMinimumHeight(83)
+        self.hero_card = Card(margins=(18, 14, 18, 14), spacing=0)
+        self.hero_card.setMinimumHeight(76)
         hero_row = QHBoxLayout()
         hero_row.setContentsMargins(0, 0, 0, 0)
         hero_row.setSpacing(16)
@@ -123,19 +139,24 @@ class HomePage(PageScaffold):
         self.metric_panels: list[Section] = []
         self.metric_values: dict[str, QLabel] = {}
         self.metric_hints: dict[str, QLabel] = {}
+        self.metric_bars: dict[str, MetricLoadBar] = {}
         for index, key in enumerate(("cpu", "ram", "uptime", "requests")):
-            panel = Section(spacing=6)
+            panel = Section(spacing=5)
             panel.setObjectName("ReferenceSection")
             panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-            panel.body.setContentsMargins(16, 15, 16, 15)
-            panel.setMinimumHeight(111)
+            panel.body.setContentsMargins(14, 12, 14, 12)
+            panel.setMinimumHeight(100)
             panel.header.title_label.setObjectName("Hint")
             value = QLabel("—")
             value.setObjectName("ReferenceMetricValue")
+            panel.body.addWidget(value)
+            if key in ("cpu", "ram"):
+                bar = MetricLoadBar()
+                panel.body.addWidget(bar)
+                self.metric_bars[key] = bar
             hint = QLabel()
             hint.setObjectName("Caption")
             hint.setWordWrap(True)
-            panel.body.addWidget(value)
             panel.body.addWidget(hint)
             self.metrics_grid.addWidget(panel, 0, index)
             self.metric_panels.append(panel)
@@ -176,17 +197,26 @@ class HomePage(PageScaffold):
 
         self.server_row = StatusRow("")
         self.tunnel_row = StatusRow("")
+        self.gateway_row = StatusRow("")
         self.oauth_row = StatusRow("")
+        self.clients_row = StatusRow("")
+        self.tasks_row = StatusRow("")
         comp_block.addWidget(self.server_row)
         comp_block.addWidget(Divider())
         comp_block.addWidget(self.tunnel_row)
         comp_block.addWidget(Divider())
+        comp_block.addWidget(self.gateway_row)
+        comp_block.addWidget(Divider())
         comp_block.addWidget(self.oauth_row)
+        comp_block.addWidget(Divider())
+        comp_block.addWidget(self.clients_row)
+        comp_block.addWidget(Divider())
+        comp_block.addWidget(self.tasks_row)
         self.component_panel = Section(spacing=6)
         self.component_panel.header.hide()
         self.component_panel.setObjectName("ReferenceSection")
         self.component_panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.component_panel.body.setContentsMargins(16, 16, 16, 16)
+        self.component_panel.body.setContentsMargins(16, 12, 16, 12)
         self.component_panel.body.addLayout(comp_block)
 
         # --- Footer actions: secondary diagnostics link + conditional emergency stop
@@ -206,21 +236,21 @@ class HomePage(PageScaffold):
         footer_row.addWidget(self.emergency_btn, 0, Qt.AlignmentFlag.AlignRight)
         self.component_panel.body.addLayout(footer_row)
         self.component_panel.body.addStretch(1)
-        self.activity_panel = Section(spacing=10)
+        self.activity_panel = Section(spacing=8)
         self.activity_panel.setObjectName("ReferenceSection")
         self.activity_panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.activity_panel.body.setContentsMargins(16, 16, 16, 16)
-        self.activity_panel.setMinimumHeight(265)
+        self.activity_panel.body.setContentsMargins(16, 12, 16, 12)
+        self.activity_panel.setMinimumHeight(230)
         self.activity_hint = QLabel()
         self.activity_hint.setObjectName("Hint")
         self.activity_hint.setWordWrap(True)
         self.activity_panel.body.addWidget(self.activity_hint)
+        self.activity_chart = ActivityChartWidget()
+        self.activity_panel.body.addWidget(self.activity_chart, 1)
         self.activity_empty = QLabel()
         self.activity_empty.setObjectName("ReferenceEmptyChart")
-        self.activity_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.activity_empty.setWordWrap(True)
-        self.activity_empty.setMinimumHeight(130)
-        self.activity_panel.body.addWidget(self.activity_empty, 1)
+        self.activity_empty.setParent(self)
+        self.activity_empty.hide()
         self.recent_panel = Section(spacing=6)
         self.recent_panel.setObjectName("ReferenceSection")
         self.recent_panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -253,27 +283,329 @@ class HomePage(PageScaffold):
         self.url_panel.hide()
         self.content.addStretch(1)
         self._recent_events: list[dict] = []
+        self._telemetry_state: dict[str, Any] = {
+            "state": "stopped",
+            "snapshot": None,
+            "offline": {},
+            "fetched_at": 0.0,
+        }
         self.retranslate()
         self.apply_theme()
 
     def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802
         super().resizeEvent(event)
+        self._update_responsive_layout()
+
+    def _update_responsive_layout(self) -> None:
         if not hasattr(self, "dashboard_columns"):
             return
-        narrow = self.width() < 650
-        self.dashboard_columns.setDirection(QBoxLayout.Direction.TopToBottom if narrow else QBoxLayout.Direction.LeftToRight)
+        threshold = 760 + max(0, theme.manager().font_size_delta) * 14
+        narrow = self.width() < threshold
+        self.dashboard_columns.setDirection(
+            QBoxLayout.Direction.TopToBottom if narrow else QBoxLayout.Direction.LeftToRight
+        )
         for i, panel in enumerate(self.metric_panels):
             self.metrics_grid.addWidget(panel, i // 2 if narrow else 0, i % 2 if narrow else i)
+
+    def apply_telemetry_state(self, payload: dict[str, Any]) -> None:
+        self._telemetry_state = dict(payload or {})
+        self._render_telemetry()
+
+    def _render_telemetry(self) -> None:
+        payload = self._telemetry_state
+        state = str(payload.get("state") or "stopped")
+        snap = payload.get("snapshot")
+        offline = payload.get("offline") or {}
+        fetched_at = payload.get("fetched_at")
+
+        if state == "stale" and isinstance(snap, dict):
+            ts_raw = float(fetched_at or snap.get("collected_at") or time.time())
+            ts_str = datetime.fromtimestamp(ts_raw).strftime("%H:%M:%S")
+            stale_tag = tr("home.telemetry.stale_tag", ts=ts_str)
+            self.metrics_tag.setText(stale_tag)
+            self.metrics_tag.setStyleSheet(f"color: {theme.WARN};")
+            for key in ("cpu", "ram", "uptime", "requests"):
+                self.metric_values[key].setText("—")
+                self.metric_hints[key].setText(stale_tag)
+            self.metric_bars["cpu"].set_value(None)
+            self.metric_bars["ram"].set_value(None)
+            c_msg = tr("home.telemetry.chart_stale", ts=ts_str)
+            self.activity_hint.setText(c_msg)
+            self.activity_empty.setText(c_msg)
+            self.activity_chart.set_data(mode="stale", buckets=[], empty_message=c_msg)
+            stale_short = tr("home.telemetry.stale_short")
+            for row in (self.gateway_row, self.clients_row, self.tasks_row):
+                row.set_state(stale_short, theme.WARN)
+                row.set_subtitle("")
+            return
+
+        if state == "live" and isinstance(snap, dict):
+            ts_raw = float(fetched_at or snap.get("collected_at") or time.time())
+            ts_str = datetime.fromtimestamp(ts_raw).strftime("%H:%M:%S")
+            sys_d = snap.get("system") or {}
+            avail = sys_d.get("available") or {}
+            mcp_d = snap.get("mcp") or {}
+            clients_d = snap.get("clients") or {}
+            tasks_d = snap.get("tasks") or {}
+            gw_d = snap.get("gateway") or {}
+
+            self.metrics_tag.setStyleSheet("")
+            if avail.get("disk") and sys_d.get("disk_free_gb") is not None:
+                self.metrics_tag.setText(
+                    tr("home.telemetry.disk_tag", free=f"{float(sys_d['disk_free_gb']):.1f}", ts=ts_str)
+                )
+            else:
+                self.metrics_tag.setText(tr("home.telemetry.disk_na", ts=ts_str))
+
+            # CPU
+            if avail.get("cpu") and sys_d.get("cpu_percent") is not None:
+                cpu = float(sys_d["cpu_percent"])
+                self.metric_values["cpu"].setText(f"{cpu:.1f}%")
+                self.metric_bars["cpu"].set_value(cpu)
+                if avail.get("process") and sys_d.get("process_cpu_percent") is not None:
+                    self.metric_hints["cpu"].setText(
+                        tr("home.telemetry.cpu_hint", proc=f"{float(sys_d['process_cpu_percent']):.1f}")
+                    )
+                else:
+                    self.metric_hints["cpu"].setText(tr("home.telemetry.cpu_host_only"))
+            else:
+                self.metric_values["cpu"].setText("—")
+                self.metric_bars["cpu"].set_value(None)
+                self.metric_hints["cpu"].setText(tr("home.telemetry.source_unavailable"))
+
+            # RAM
+            if (
+                avail.get("ram")
+                and sys_d.get("ram_used_mb") is not None
+                and sys_d.get("ram_total_mb") is not None
+            ):
+                used_gb = float(sys_d["ram_used_mb"]) / 1024.0
+                total_gb = float(sys_d["ram_total_mb"]) / 1024.0
+                pct = float(sys_d.get("ram_percent") or 0.0)
+                unit = "ГБ" if i18n.language == LANG_RU else "GB"
+                self.metric_values["ram"].setText(f"{used_gb:.1f} {unit}")
+                self.metric_bars["ram"].set_value(pct)
+                if avail.get("process") and sys_d.get("process_ram_mb") is not None:
+                    self.metric_hints["ram"].setText(
+                        tr(
+                            "home.telemetry.ram_hint",
+                            pct=f"{pct:.0f}",
+                            total=f"{total_gb:.1f}",
+                            proc=f"{float(sys_d['process_ram_mb']):.0f}",
+                        )
+                    )
+                else:
+                    self.metric_hints["ram"].setText(
+                        tr("home.telemetry.ram_host_only", pct=f"{pct:.0f}", total=f"{total_gb:.1f}")
+                    )
+            else:
+                self.metric_values["ram"].setText("—")
+                self.metric_bars["ram"].set_value(None)
+                self.metric_hints["ram"].setText(tr("home.telemetry.source_unavailable"))
+
+            # Uptime
+            self.metric_values["uptime"].setText(_format_duration(mcp_d.get("uptime_seconds")))
+            pid_val = sys_d.get("pid") or mcp_d.get("pid") or "—"
+            if avail.get("disk") and sys_d.get("disk_free_gb") is not None:
+                self.metric_hints["uptime"].setText(
+                    tr(
+                        "home.telemetry.uptime_pid_disk",
+                        pid=pid_val,
+                        free=f"{float(sys_d['disk_free_gb']):.1f}",
+                    )
+                )
+            else:
+                self.metric_hints["uptime"].setText(tr("home.telemetry.uptime_pid_only", pid=pid_val))
+
+            # Requests
+            total_req = int(mcp_d.get("total_requests", 0) or 0)
+            err_req = int(mcp_d.get("error_requests", 0) or 0)
+            rpm = float(mcp_d.get("requests_per_minute", 0.0) or 0.0)
+            avg_ms = float(mcp_d.get("avg_latency_ms", 0.0) or 0.0)
+            p95_ms = float(mcp_d.get("p95_latency_ms", 0.0) or 0.0)
+            err_pct = round((err_req * 100.0 / total_req), 1) if total_req > 0 else 0.0
+            self.metric_values["requests"].setText(str(total_req))
+            self.metric_hints["requests"].setText(
+                tr("home.telemetry.requests_hint", rpm=f"{rpm:.1f}", err=err_req)
+            )
+
+            self.activity_hint.setText(
+                tr(
+                    "home.telemetry.kpi_live",
+                    rpm=f"{rpm:.1f}",
+                    avg=f"{avg_ms:.1f}",
+                    p95=f"{p95_ms:.1f}",
+                    err=err_req,
+                    pct=f"{err_pct:.1f}",
+                )
+            )
+            c_msg = tr("home.telemetry.chart_idle")
+            self.activity_empty.setText(c_msg)
+            self.activity_chart.set_data(
+                mode="live",
+                buckets=list(mcp_d.get("series") or ()),
+                empty_message=c_msg,
+            )
+
+            # Gateway row
+            cfg_cnt = int(gw_d.get("configured", 0) or 0)
+            en_cnt = int(gw_d.get("enabled", 0) or 0)
+            conn_cnt = int(gw_d.get("connected", 0) or 0)
+            err_cnt = int(gw_d.get("error", 0) or 0)
+            tools_cnt = int(gw_d.get("tools", 0) or 0)
+            if cfg_cnt == 0:
+                self.gateway_row.set_state(tr("home.telemetry.gw_none"), theme.IDLE)
+                self.gateway_row.set_subtitle("")
+            elif err_cnt > 0:
+                self.gateway_row.set_state(tr("home.telemetry.gw_error", error=err_cnt), theme.ERR)
+                self.gateway_row.set_subtitle(
+                    tr("home.telemetry.gw_tools_sub", tools=tools_cnt, configured=cfg_cnt)
+                )
+            elif en_cnt == 0:
+                self.gateway_row.set_state(tr("status.service.stopped"), theme.IDLE)
+                self.gateway_row.set_subtitle(
+                    tr("home.telemetry.gw_stopped_sub", enabled=en_cnt, configured=cfg_cnt)
+                )
+            elif conn_cnt > 0:
+                self.gateway_row.set_state(
+                    tr("home.telemetry.gw_connected", connected=conn_cnt, enabled=en_cnt),
+                    theme.OK,
+                )
+                self.gateway_row.set_subtitle(
+                    tr("home.telemetry.gw_tools_sub", tools=tools_cnt, configured=cfg_cnt)
+                )
+            else:
+                self.gateway_row.set_state(
+                    tr("home.telemetry.gw_ready", enabled=en_cnt),
+                    theme.OK if tools_cnt > 0 else theme.IDLE,
+                )
+                self.gateway_row.set_subtitle(
+                    tr("home.telemetry.gw_tools_sub", tools=tools_cnt, configured=cfg_cnt)
+                )
+
+            # Clients row
+            reg = int(clients_d.get("registered", 0) or 0)
+            app = int(clients_d.get("approved", 0) or 0)
+            act = int(clients_d.get("active", 0) or 0)
+            last_act = clients_d.get("last_activity_at")
+            if act > 0:
+                self.clients_row.set_state(tr("home.telemetry.clients_active", active=act), theme.OK)
+            else:
+                self.clients_row.set_state(tr("home.telemetry.clients_idle"), theme.IDLE)
+            if isinstance(last_act, (int, float)):
+                act_ts = datetime.fromtimestamp(float(last_act)).strftime("%H:%M:%S")
+                self.clients_row.set_subtitle(
+                    tr("home.telemetry.clients_sub_live", approved=app, registered=reg, ts=act_ts)
+                )
+            else:
+                self.clients_row.set_subtitle(
+                    tr("home.telemetry.clients_sub_idle", approved=app, registered=reg)
+                )
+
+            # Tasks row
+            running = int(tasks_d.get("running", 0) or 0)
+            queued = int(tasks_d.get("queued", 0) or 0)
+            done = int(tasks_d.get("succeeded", 0) or 0)
+            failed = int(tasks_d.get("failed", 0) or 0) + int(tasks_d.get("interrupted", 0) or 0)
+            if running > 0 and queued > 0:
+                self.tasks_row.set_state(
+                    tr("home.telemetry.tasks_active", running=running, queued=queued), theme.OK
+                )
+            elif running > 0:
+                self.tasks_row.set_state(tr("home.telemetry.tasks_running_only", running=running), theme.OK)
+            elif queued > 0:
+                self.tasks_row.set_state(tr("home.telemetry.tasks_queued_only", queued=queued), theme.WARN)
+            else:
+                self.tasks_row.set_state(tr("home.telemetry.tasks_idle"), theme.IDLE)
+            if done > 0 or failed > 0:
+                self.tasks_row.set_subtitle(tr("home.telemetry.tasks_sub_counts", done=done, failed=failed))
+            else:
+                self.tasks_row.set_subtitle(tr("home.telemetry.tasks_sub_empty"))
+            return
+
+        # Stopped or Starting (never show stale/zero server telemetry as live)
+        is_starting = state == "starting"
+        self.metrics_tag.setStyleSheet("")
+        self.metrics_tag.setText(
+            tr("home.telemetry.starting_tag" if is_starting else "home.telemetry.stopped_tag")
+        )
+        for key in ("cpu", "ram", "uptime", "requests"):
+            self.metric_values[key].setText("—")
+        self.metric_bars["cpu"].set_value(None)
+        self.metric_bars["ram"].set_value(None)
+        hint_key = "home.telemetry.waiting_server" if is_starting else "home.reference.unavailable"
+        for key in ("cpu", "ram", "requests"):
+            self.metric_hints[key].setText(tr(hint_key))
+        self.metric_hints["uptime"].setText(
+            tr("home.telemetry.waiting_server" if is_starting else "home.reference.uptime_hint")
+        )
+        self.activity_hint.setText(tr(hint_key))
+        c_msg = tr("home.telemetry.chart_starting" if is_starting else "home.telemetry.chart_stopped")
+        self.activity_empty.setText(c_msg)
+        self.activity_chart.set_data(
+            mode="starting" if is_starting else "stopped",
+            buckets=[],
+            empty_message=c_msg,
+        )
+
+        # Offline read-only counts for Gateway / AI Clients / Tasks
+        gw_off = offline.get("gateway") if isinstance(offline, dict) else None
+        if isinstance(gw_off, dict) and int(gw_off.get("configured", 0) or 0) > 0:
+            self.gateway_row.set_state(tr("status.service.stopped"), theme.IDLE)
+            self.gateway_row.set_subtitle(
+                tr(
+                    "home.telemetry.gw_stopped_sub",
+                    enabled=int(gw_off.get("enabled", 0) or 0),
+                    configured=int(gw_off.get("configured", 0) or 0),
+                )
+            )
+        else:
+            self.gateway_row.set_state(tr("home.telemetry.gw_none"), theme.IDLE)
+            self.gateway_row.set_subtitle("")
+
+        cli_off = offline.get("clients") if isinstance(offline, dict) else None
+        self.clients_row.set_state(
+            tr("home.telemetry.clients_idle" if is_starting else "home.telemetry.clients_stopped"),
+            theme.IDLE,
+        )
+        if isinstance(cli_off, dict) and cli_off.get("registered") is not None:
+            self.clients_row.set_subtitle(
+                tr(
+                    "home.telemetry.clients_sub_idle",
+                    approved=int(cli_off.get("approved") or 0),
+                    registered=int(cli_off.get("registered") or 0),
+                )
+            )
+        else:
+            self.clients_row.set_subtitle("")
+
+        tsk_off = offline.get("tasks") if isinstance(offline, dict) else None
+        self.tasks_row.set_state(
+            tr("home.telemetry.tasks_idle" if is_starting else "home.telemetry.tasks_stopped"),
+            theme.IDLE,
+        )
+        if isinstance(tsk_off, dict):
+            done = int(tsk_off.get("succeeded", 0) or 0)
+            failed = int(tsk_off.get("failed", 0) or 0) + int(tsk_off.get("interrupted", 0) or 0)
+            if done > 0 or failed > 0:
+                self.tasks_row.set_subtitle(tr("home.telemetry.tasks_sub_counts", done=done, failed=failed))
+            else:
+                self.tasks_row.set_subtitle(tr("home.telemetry.tasks_sub_empty"))
+        else:
+            self.tasks_row.set_subtitle("")
 
     def set_recovery_snapshot(self, snapshot: dict) -> None:
         self._recent_events = list(reversed(snapshot.get("history") or []))[:3]
         self._render_recent()
-        uptime = snapshot.get("uptime")
-        if isinstance(uptime, (int, float)) and uptime >= 0:
-            minutes = int(uptime) // 60
-            self.metric_values["uptime"].setText(f"{minutes // 60}h {minutes % 60:02d}m")
-        else:
-            self.metric_values["uptime"].setText("—")
+        if str(self._telemetry_state.get("state") or "stopped") not in ("live", "stale"):
+            if not self._is_running:
+                self.metric_values["uptime"].setText("—")
+            else:
+                uptime = snapshot.get("uptime")
+                if isinstance(uptime, (int, float)) and uptime >= 0:
+                    self.metric_values["uptime"].setText(_format_duration(uptime))
+                else:
+                    self.metric_values["uptime"].setText("—")
 
     def _render_recent(self) -> None:
         for index, (glyph, message, stamp) in enumerate(self.recent_rows):
@@ -327,22 +659,21 @@ class HomePage(PageScaffold):
         self.set_header(tr("home.title"), tr("home.lead"))
         self.open_connection_btn.setText(tr("home.reference.connection"))
         self.metrics_title.setText(tr("home.reference.system"))
-        self.metrics_tag.setText(tr("home.reference.unavailable"))
         self.activity_panel.set_texts(tr("home.reference.activity"))
-        self.activity_hint.setText(tr("home.reference.unavailable"))
-        self.activity_empty.setText(tr("home.reference.activity_empty"))
         self.recent_panel.set_texts(tr("home.reference.recent"))
         self._render_recent()
         for panel, key in zip(self.metric_panels, self.metric_values, strict=True):
             panel.set_texts(tr(f"home.reference.{key}"))
-            self.metric_hints[key].setText(tr("home.reference.uptime_hint" if key == "uptime" else "home.reference.unavailable"))
         self.url_section_lbl.setText(tr("home.url.section"))
         self.copy_field.set_button_text(tr("common.copy"))
         self.copy_field.set_placeholder(tr("home.url.placeholder_quick"))
         self.components_section_lbl.setText(tr("home.components.section"))
         self.server_row.set_title(tr("home.srv.mcp"))
         self.tunnel_row.set_title(tr("home.srv.tunnel"))
+        self.gateway_row.set_title(tr("home.telemetry.srv.gateway"))
         self.oauth_row.set_title(tr("home.srv.oauth"))
+        self.clients_row.set_title(tr("home.telemetry.srv.clients"))
+        self.tasks_row.set_title(tr("home.telemetry.srv.tasks"))
         self.connection_diagnostics_btn.setText(tr("home.diag_link"))
         self.emergency_btn.setText(tr("home.btn.emergency"))
         self.emergency_btn.setToolTip(tr("home.btn.emergency_tip"))
@@ -358,4 +689,9 @@ class HomePage(PageScaffold):
         self._refresh_toggle_icon()
         self._refresh_hero_icon()
         self._render_recent()
+        self._render_telemetry()
+        self._update_responsive_layout()
+        for bar in self.metric_bars.values():
+            bar.update()
+        self.activity_chart.update()
         self.connection_diagnostics_btn.setIcon(icons.vector_icon("chevron-right", theme.TEXT_MUTED, 13))

@@ -50,6 +50,7 @@ ACCESS_PROFILES = ("safe", "allowlist", "full")
 DEFAULT_ACCESS_PROFILE = "allowlist"
 DEFAULT_UI_FONT_FAMILY = ""
 DEFAULT_MONO_FONT_FAMILY = ""
+DEFAULT_FONT_STYLE = ""
 DEFAULT_UI_FONT_SIZE = 13
 MIN_UI_FONT_SIZE = 11
 MAX_UI_FONT_SIZE = 18
@@ -64,6 +65,18 @@ def sanitize_font_family(value: object) -> str:
     if not cleaned or len(cleaned) > 80:
         return ""
     if any(ord(ch) < 32 or ch in _UNSAFE_FONT_CHARS for ch in cleaned):
+        return ""
+    return cleaned
+
+
+def sanitize_font_style(value: object) -> str:
+    """Validate an optional font style/weight label so it cannot inject into Qt stylesheets."""
+    if not isinstance(value, str):
+        return ""
+    cleaned = " ".join(value.strip().split())
+    if not cleaned or len(cleaned) > 48:
+        return ""
+    if any(ord(ch) < 32 or ch in _UNSAFE_FONT_CHARS or not (ch.isalnum() or ch in " _-") for ch in cleaned):
         return ""
     return cleaned
 
@@ -170,7 +183,9 @@ class Settings:
     theme_mode: str = "dark"         # dark | light | system
     language: str = "ru"             # ru | en
     ui_font_family: str = DEFAULT_UI_FONT_FAMILY
+    ui_font_style: str = DEFAULT_FONT_STYLE
     mono_font_family: str = DEFAULT_MONO_FONT_FAMILY
+    mono_font_style: str = DEFAULT_FONT_STYLE
     ui_font_size: int = DEFAULT_UI_FONT_SIZE
     sidebar_collapsed: bool = False
     window_width: int = 1120
@@ -337,10 +352,12 @@ class Settings:
             self.active_provider = PROVIDER_CF_QUICK
         if self.theme_mode not in ("dark", "light", "system"):
             self.theme_mode = "dark"
-        if self.language not in ("ru", "en"):
+        if self.language not in ("ru", "en", "system"):
             self.language = "ru"
         self.ui_font_family = sanitize_font_family(self.ui_font_family)
+        self.ui_font_style = sanitize_font_style(self.ui_font_style)
         self.mono_font_family = sanitize_font_family(self.mono_font_family)
+        self.mono_font_style = sanitize_font_style(self.mono_font_style)
         if (
             not isinstance(self.ui_font_size, int)
             or isinstance(self.ui_font_size, bool)

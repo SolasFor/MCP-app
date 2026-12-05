@@ -16,7 +16,15 @@ from unittest.mock import patch
 
 from app.core.secret_store import SecretStore
 from backend.extensions.manager import ExtensionManager
-from backend.extensions.models import ExtensionManifest, check_api_compatibility
+from backend.extensions.models import (
+    EXTENSION_POLICY_EXPLICIT,
+    EXTENSION_POLICY_UNIFIED,
+    ExtensionManifest,
+    ExtensionToolSpec,
+    InstalledExtension,
+    check_api_compatibility,
+    migrate_extension_policy,
+)
 from backend.extensions.packaging import (
     create_extension_zip,
     generate_signing_keypair,
@@ -182,36 +190,50 @@ class ExtensionsSecurityUnitTests(unittest.TestCase):
             pkg,
             grant_permissions=("read_metrics",),
             enable_after_install=True,
-            allowed_clients=("client-a",),
         )
-        self.assertEqual(installed["policy_version"], 2)
-        self.assertEqual(installed["access_mode"], "allowlist")
-        self.assertEqual(installed["approved_tools"], [])
+        self.assertEqual(installed["policy_version"], 3)
+        self.assertEqual(installed["allowed_clients"], [])
+        self.assertEqual(installed["disabled_tools"], [])
+        self.assertEqual(installed["approved_tools"], ["read_ping", "mutate_repo"])
 
         with self.assertRaises(ValueError):
             self.mgr.set_secret("demo_ext", "UNDECLARED_SECRET", "val")
 
-        # Safe profile, disallowed client, and unapproved tool in v2 allowlist all fail closed
+        # Client access is NOT granted automatically after install; owner with granted capability works.
+        with self.assertRaises(PermissionError):
+            self.mgr.call_tool("demo_ext", "read_ping", client_id="client-a", client_profile="full")
+        self.assertTrue(
+            self.mgr.call_tool("demo_ext", "read_ping", client_id="owner", client_profile="full")["result"]["ok"]
+        )
+
+        # Grant client-a access: safe profile & client-b fail closed; client-a allowlist can run read_ping.
+        self.mgr.set_client_access("demo_ext", ("client-a",))
         with self.assertRaises(PermissionError):
             self.mgr.call_tool("demo_ext", "read_ping", client_id="client-a", client_profile="safe")
         with self.assertRaises(PermissionError):
             self.mgr.call_tool("demo_ext", "read_ping", client_id="client-b", client_profile="allowlist")
-        with self.assertRaises(PermissionError):
-            self.mgr.call_tool("demo_ext", "read_ping", client_id="client-a", client_profile="allowlist")
-        # Ungranted permission (`git_write`) denied even for owner
-        with self.assertRaises(PermissionError):
-            self.mgr.call_tool("demo_ext", "mutate_repo", client_id="owner", client_profile="full")
-        # Approving only `read_ping` leaves `mutate_repo` denied even for allowed client
-        self.mgr.set_permissions(
-            "demo_ext",
-            ("read_metrics", "git_write"),
-            allowed_clients=("client-a",),
-            approved_tools=("read_ping",),
-        )
-        with self.assertRaises(PermissionError):
-            self.mgr.call_tool("demo_ext", "mutate_repo", client_id="client-a", client_profile="allowlist")
         res = self.mgr.call_tool("demo_ext", "read_ping", client_id="client-a", client_profile="allowlist")
         self.assertTrue(res["result"]["ok"])
+
+        # Ungranted permission (`git_write`) denied even for owner and authorized client.
+        with self.assertRaises(PermissionError):
+            self.mgr.call_tool("demo_ext", "mutate_repo", client_id="owner", client_profile="full")
+        with self.assertRaises(PermissionError):
+            self.mgr.call_tool("demo_ext", "mutate_repo", client_id="client-a", client_profile="allowlist")
+
+        # Grant capability `git_write`, then disable `mutate_repo` switch -> denied for BOTH owner and client-a.
+        self.mgr.set_capabilities("demo_ext", ("read_metrics", "git_write"))
+        self.mgr.set_tool_enabled("demo_ext", "mutate_repo", False)
+        with self.assertRaises(PermissionError):
+            self.mgr.call_tool("demo_ext", "mutate_repo", client_id="owner", client_profile="full")
+        with self.assertRaises(PermissionError):
+            self.mgr.call_tool("demo_ext", "mutate_repo", client_id="client-a", client_profile="allowlist")
+
+        # Re-enabling `mutate_repo` allows execution for authorized client and owner.
+        self.mgr.set_tool_enabled("demo_ext", "mutate_repo", True)
+        self.assertTrue(
+            self.mgr.call_tool("demo_ext", "mutate_repo", client_id="client-a", client_profile="allowlist")["result"]["mutated"]
+        )
 
 
     def test_sdk_caller_context_scope_and_legacy_compatibility(self) -> None:
@@ -281,8 +303,7 @@ if __name__ == "__main__":
         create_extension_zip(src, pkg, private_key_b64=priv, key_id="dev-key")
         self.mgr.install_zip(pkg, grant_permissions=("read_metrics",),
                              enable_after_install=True, allowed_clients=("client-a",))
-        self.mgr.set_permissions("demo_ext", ("read_metrics",),
-                                 allowed_clients=("client-a",), approved_tools=("read_ping",))
+        self.mgr.set_client_access("demo_ext", ("client-a",))
         first = self.mgr.call_tool("demo_ext", "read_ping", {"client_id": "forged"},
                                    client_id="client-a", client_profile="full")["result"]
         self.assertEqual(first["client_id"], "client-a")
@@ -305,12 +326,10 @@ if __name__ == "__main__":
                                validate_caller=lambda: ("client-b", "full"))
         self.assertEqual(self.mgr.stop_contextual_workers("unrelated"), 0)
 
-        self.mgr.set_permissions("demo_ext", ("read_metrics",),
-                                 allowed_clients=("client-a",), approved_tools=("read_ping",))
+        self.mgr.set_client_access("demo_ext", ("client-a",))
         same = self.mgr.call_tool("demo_ext", "read_ping", client_id="client-a")["result"]
         self.assertEqual(same["epoch"], first["epoch"])
-        self.mgr.set_permissions("demo_ext", ("read_metrics",),
-                                 allowed_clients=(), approved_tools=())
+        self.mgr.set_client_access("demo_ext", ())
         with self.assertRaises(PermissionError):
             self.mgr.call_tool("demo_ext", "read_ping", client_id="client-a")
         new = self.mgr.call_tool("demo_ext", "read_ping")["result"]
@@ -330,7 +349,8 @@ if __name__ == "__main__":
 
         restarted = self.mgr.call_tool("demo_ext", "read_ping")["result"]
         external = self.store.get("demo_ext")
-        external.approved_tools = ("read_ping",)
+        assert external is not None
+        external.disabled_tools = ("mutate_repo",)
         self.store.upsert(external)
         self.assertEqual(self.mgr.reconcile_contextual_workers(), 1)
         changed = self.mgr.call_tool("demo_ext", "read_ping")["result"]
@@ -555,9 +575,9 @@ if __name__ == "__main__":
         create_extension_zip(v2_dir, v2_zip, private_key_b64=priv, key_id="upd-key")
 
         updated = self.mgr.update_zip("legacy_ext", v2_zip)
-        self.assertEqual(updated["policy_version"], 2)
-        self.assertEqual(updated["access_mode"], "allowlist")
+        self.assertEqual(updated["policy_version"], 3)
         self.assertEqual(updated["allowed_clients"], [])
+        self.assertEqual(updated["disabled_tools"], [])
         with self.assertRaises(PermissionError):
             self.mgr.call_tool("legacy_ext", "ping", client_id="any-client", client_profile="allowlist")
 
@@ -652,6 +672,7 @@ if __name__ == "__main__":
         self.mgr.install_zip(
             v1_zip,
             grant_permissions=("read_metrics",),
+            allowed_clients=("any-client",),
             policy_version=1,
             access_mode="full",
             enable_after_install=True,
@@ -688,8 +709,8 @@ if __name__ == "__main__":
         v2_zip = self.root / "leg_add_v2.zip"
         create_extension_zip(v2_dir, v2_zip, private_key_b64=priv, key_id="race-key")
         updated = self.mgr.update_zip("leg_add", v2_zip)
-        self.assertEqual(updated["policy_version"], 2)
-        self.assertEqual(updated["access_mode"], "allowlist")
+        self.assertEqual(updated["policy_version"], 3)
+        self.assertIn("new_read", updated["disabled_tools"])
         self.assertNotIn("new_read", updated["approved_tools"])
         with self.assertRaises(PermissionError):
             self.mgr.call_tool("leg_add", "new_read", client_id="any-client", client_profile="allowlist")
@@ -869,6 +890,144 @@ if __name__ == "__main__":
                 choices=("a",),
                 default="a",
             )
+
+    def test_non_widening_migration_matrix_matches_legacy_v1_v2_and_unknown_versions(self) -> None:
+        manifest = ExtensionManifest.from_dict({
+            "id": "matrix_ext",
+            "name": "Matrix Ext",
+            "version": "1.0.0",
+            "api_version": "1.0",
+            "entrypoint": "main.py",
+            "permissions": ["read_metrics", "git_write"],
+            "min_profile": "allowlist",
+            "tools": [
+                {"name": "read_ping", "permission": "read_metrics", "read_only": True},
+                {"name": "mutate_repo", "permission": "git_write", "read_only": False},
+            ],
+        })
+
+        def _legacy_v12_allows(
+            *,
+            raw_ver: object,
+            raw_mode: object,
+            raw_clients: tuple[str, ...],
+            raw_approved: tuple[str, ...],
+            raw_disabled: tuple[str, ...],
+            tool: ExtensionToolSpec,
+            caller_client: str,
+            caller_profile: str,
+        ) -> bool:
+            if caller_profile == "safe":
+                return False
+            if tool.name in raw_disabled:
+                return False
+            if raw_ver in (3, "3"):
+                return caller_client in raw_clients
+            if raw_ver is None:
+                eff_ver = 1
+            elif isinstance(raw_ver, bool):
+                eff_ver = EXTENSION_POLICY_EXPLICIT
+            elif isinstance(raw_ver, int):
+                eff_ver = raw_ver
+            elif isinstance(raw_ver, str):
+                try:
+                    eff_ver = int(raw_ver.strip())
+                except ValueError:
+                    eff_ver = EXTENSION_POLICY_EXPLICIT
+            else:
+                eff_ver = EXTENSION_POLICY_EXPLICIT
+            mode = str(raw_mode or "").strip().lower()
+            if mode not in ("allowlist", "full"):
+                mode = "allowlist"
+            if eff_ver >= EXTENSION_POLICY_EXPLICIT:
+                if caller_client not in raw_clients:
+                    return False
+                if mode == "allowlist" and tool.name not in raw_approved:
+                    return False
+                return True
+            if raw_clients and caller_client not in raw_clients:
+                return False
+            if caller_profile != "full" and (not tool.read_only) and tool.name not in raw_approved:
+                return False
+            return True
+
+        # Exact matrix check: migration MUST never permit a call forbidden under HEAD a91227a.
+        for raw_ver in (None, 1, "1", 2, "2", 3, "3", 0, -1, 4, 99, "unknown", True, False):
+            for raw_mode in ("allowlist", "full", None, "", "invalid"):
+                for raw_clients in ((), ("client-a",), ("client-a", "client-b")):
+                    for raw_approved in ((), ("read_ping",), ("mutate_repo",), ("read_ping", "mutate_repo")):
+                        for raw_disabled in ((), ("read_ping",), ("absent_tool",)):
+                            new_ver, new_clients, new_disabled, migrated = migrate_extension_policy(
+                                manifest,
+                                raw_policy_version=raw_ver,
+                                raw_access_mode=raw_mode,
+                                raw_allowed_clients=raw_clients,
+                                raw_approved_tools=raw_approved,
+                                raw_disabled_tools=raw_disabled,
+                            )
+                            self.assertEqual(new_ver, EXTENSION_POLICY_UNIFIED)
+                            for d_prev in raw_disabled:
+                                self.assertIn(d_prev, new_disabled)
+                            if raw_ver in (3, "3"):
+                                self.assertFalse(migrated)
+                            else:
+                                self.assertTrue(migrated)
+                            migrated_ext = InstalledExtension(
+                                manifest=manifest,
+                                enabled=True,
+                                granted_permissions=("read_metrics", "git_write"),
+                                allowed_clients=new_clients,
+                                disabled_tools=new_disabled,
+                                policy_version=new_ver,
+                            )
+                            for tool in manifest.tools:
+                                for cid in ("client-a", "client-c"):
+                                    for prof in ("safe", "allowlist", "full"):
+                                        c_ok = ExtensionManager.is_client_allowed(migrated_ext, cid, prof)[0]
+                                        t_ok = ExtensionManager.is_tool_allowed(migrated_ext, tool, cid, prof)[0]
+                                        new_allowed = c_ok and t_ok
+                                        old_allowed = _legacy_v12_allows(
+                                            raw_ver=raw_ver,
+                                            raw_mode=raw_mode,
+                                            raw_clients=raw_clients,
+                                            raw_approved=raw_approved,
+                                            raw_disabled=raw_disabled,
+                                            tool=tool,
+                                            caller_client=cid,
+                                            caller_profile=prof,
+                                        )
+                                        if not old_allowed:
+                                            self.assertFalse(
+                                                new_allowed,
+                                                f"Widened access for ver={raw_ver!r} mode={raw_mode!r} "
+                                                f"clients={raw_clients!r} approved={raw_approved!r} "
+                                                f"disabled={raw_disabled!r} tool={tool.name} cid={cid} prof={prof}",
+                                            )
+
+        # Runtime check of the exact v1 + access_mode="full" regression against call_tool().
+        priv, pub = generate_signing_keypair()
+        self.store.add_trusted_key("v1full-key", pub)
+        src = _write_ext_dir(self.root / "v1full_src", ext_id="v1full_ext", api_version="1.0")
+        pkg = self.root / "v1full.zip"
+        create_extension_zip(src, pkg, private_key_b64=priv, key_id="v1full-key")
+        installed = self.mgr.install_zip(
+            pkg,
+            grant_permissions=("read_metrics", "git_write"),
+            allowed_clients=("client-a",),
+            approved_tools=(),
+            access_mode="full",
+            policy_version=1,
+            enable_after_install=True,
+        )
+        self.assertEqual(installed["policy_version"], EXTENSION_POLICY_UNIFIED)
+        self.assertEqual(installed["disabled_tools"], ["mutate_repo"])
+        self.assertTrue(
+            self.mgr.call_tool("v1full_ext", "read_ping", client_id="client-a", client_profile="allowlist")["result"]["ok"]
+        )
+        with self.assertRaises(PermissionError):
+            self.mgr.call_tool("v1full_ext", "mutate_repo", client_id="client-a", client_profile="allowlist")
+        with self.assertRaises(PermissionError):
+            self.mgr.call_tool("v1full_ext", "mutate_repo", client_id="client-a", client_profile="full")
 
 
 if __name__ == "__main__":

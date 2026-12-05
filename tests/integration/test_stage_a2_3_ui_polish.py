@@ -27,7 +27,7 @@ from app.ui.pages.gateway_page import GatewayPage, GatewayServerDialog
 from app.ui.pages.servers_page import ServerProfileDialog
 from app.ui.pages.workspaces_page import WorkspacesPage
 from backend.extensions.manager import ExtensionManager
-from backend.extensions.models import EXTENSION_POLICY_EXPLICIT
+from backend.extensions.models import EXTENSION_POLICY_UNIFIED
 from backend.extensions.packaging import create_extension_zip, file_sha256, generate_signing_keypair
 from backend.extensions.store import ExtensionStore
 from backend.gateway.models import (
@@ -204,10 +204,9 @@ class StageA23UiPolishTests(unittest.TestCase):
 
                 installed = page.manager.store.get("signed_ext")
                 assert installed is not None
-                self.assertEqual(installed.policy_version, EXTENSION_POLICY_EXPLICIT)
-                self.assertEqual(installed.access_mode, "allowlist")
+                self.assertEqual(installed.policy_version, EXTENSION_POLICY_UNIFIED)
                 self.assertEqual(installed.allowed_clients, ())
-                self.assertEqual(installed.approved_tools, ())
+                self.assertEqual(installed.disabled_tools, ())
                 self.assertFalse(installed.enabled)
                 self.assertIsNotNone(page.manager.store.get("existing_ext"))
             finally:

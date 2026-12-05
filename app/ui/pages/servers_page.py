@@ -1273,7 +1273,6 @@ class ServersPage(PageScaffold):
 
     def apply_theme(self) -> None:
         self.empty_state.apply_theme()
-        mono = theme.FONT_MONO
-        mono_px = max(9, theme.manager().ui_font_size - 2)
+        rule = theme.mono_font_css_rule(-2)
         for view in (self.logs_view, self.info_view):
-            view.setStyleSheet(f"font-family: {mono}; font-size: {mono_px}px;")
+            view.setStyleSheet(rule)

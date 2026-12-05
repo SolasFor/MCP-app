@@ -272,20 +272,7 @@ class GatewayConfigStore:
             raise
         return []
 
-    def set_tool_enabled(
-        self,
-        server_id: str,
-        raw_tool_name: str,
-        enabled: bool,
-        *,
-        known_tools: Iterable[str] = (),
-    ) -> UpstreamServerProfile:
-        """Persist a single tool's global permission atomically, rolling back memory on write error."""
-        self.reload_if_changed()
-        prof = self._profiles.get(server_id)
-        if prof is None:
-            raise KeyError(f"Unknown gateway server: {server_id!r}")
-        updated = prof.with_tool_permission(raw_tool_name, enabled, known_tools=known_tools)
+    def _save_updated_profile(self, server_id: str, updated: UpstreamServerProfile) -> UpstreamServerProfile:
         errors = self.validate_profile(updated)
         if errors:
             raise ValueError("; ".join(errors))
@@ -299,6 +286,41 @@ class GatewayConfigStore:
             self._disk_stamp = prev_stamp
             raise
         return updated
+
+    def set_tool_enabled(
+        self,
+        server_id: str,
+        raw_tool_name: str,
+        enabled: bool,
+        *,
+        known_tools: Iterable[str] = (),
+    ) -> UpstreamServerProfile:
+        """Persist a single tool's global permission atomically, rolling back memory on write error."""
+        self.reload_if_changed()
+        prof = self._profiles.get(server_id)
+        if prof is None:
+            raise KeyError(f"Unknown gateway server: {server_id!r}")
+        return self._save_updated_profile(
+            server_id,
+            prof.with_tool_permission(raw_tool_name, enabled, known_tools=known_tools),
+        )
+
+    def set_all_tools_enabled(
+        self,
+        server_id: str,
+        enabled: bool,
+        *,
+        known_tools: Iterable[str] = (),
+    ) -> UpstreamServerProfile:
+        """Persist bulk allow/deny across all tools of a server in a single atomic save."""
+        self.reload_if_changed()
+        prof = self._profiles.get(server_id)
+        if prof is None:
+            raise KeyError(f"Unknown gateway server: {server_id!r}")
+        return self._save_updated_profile(
+            server_id,
+            prof.with_all_tools_permission(enabled, known_tools=known_tools),
+        )
 
     def delete(self, server_id: str) -> bool:
         if server_id not in self._profiles:

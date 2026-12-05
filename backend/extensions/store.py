@@ -73,14 +73,23 @@ class ExtensionStore:
             raw = self._load_json(self.registry_path, {"version": 1, "extensions": {}})
             items = raw.get("extensions") or {}
             out: dict[str, InstalledExtension] = {}
+            migrated = False
             if isinstance(items, dict):
                 for _ext_id, rec in items.items():
                     if isinstance(rec, dict):
                         try:
                             ext = InstalledExtension.from_dict(rec)
+                            if ext.migrated_from_legacy:
+                                migrated = True
+                                ext.migrated_from_legacy = False
                             out[ext.manifest.id] = ext
                         except (ValueError, TypeError):
                             continue
+            if migrated and out and self.registry_path.is_file():
+                try:
+                    self.save_all(out)
+                except OSError:
+                    pass
             return out
 
     def save_all(self, extensions: dict[str, InstalledExtension]) -> None:

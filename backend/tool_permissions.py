@@ -5,6 +5,7 @@ Each OAuth client can have an owner-selected profile overriding the global defau
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Collection
 import time
 from typing import Any
 
@@ -65,6 +66,7 @@ __all__ = [
     "OAUTH_TOOLS",
     "ToolRegistry",
     "allowed_tools",
+    "make_metrics_middleware",
     "make_tool_middleware",
     "require_execution_permission",
 ]
@@ -102,6 +104,75 @@ def require_execution_permission(
     )
 
 
+def make_metrics_middleware(
+    metrics_registry: Any,
+    *,
+    registry: ToolRegistry = DEFAULT_REGISTRY,
+    gateway_router: Any = None,
+    known_tools_provider: Callable[[], Collection[str]] | None = None,
+):
+    """Lightweight metrics middleware when OAuth enforcement is disabled."""
+
+    def _is_known_tool(tool_name: object) -> bool:
+        if not isinstance(tool_name, str) or not tool_name:
+            return False
+        if known_tools_provider is not None:
+            try:
+                if tool_name in known_tools_provider():
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        elif tool_name in registry.registered_names():
+            return True
+        return bool(gateway_router is not None and gateway_router.is_gateway_tool(tool_name))
+
+    async def record_metrics(ctx, call_next):
+        method = str(getattr(ctx, "method", None) or "unknown")
+        t0 = time.monotonic()
+        if method == "tools/call":
+            params = getattr(ctx, "params", None)
+            name = params.get("name") if isinstance(params, dict) else getattr(params, "name", None)
+            clean_name = str(name or "unknown")
+            is_known = _is_known_tool(name)
+            try:
+                res = await call_next(ctx)
+            except Exception:
+                if metrics_registry is not None:
+                    metrics_registry.record_call(
+                        clean_name,
+                        (time.monotonic() - t0) * 1000.0,
+                        error=True,
+                        known_tool=is_known,
+                    )
+                raise
+            if metrics_registry is not None:
+                is_err = (
+                    bool(getattr(res, "isError", False))
+                    or bool(getattr(res, "is_error", False))
+                    or (isinstance(res, dict) and bool(res.get("isError")))
+                    or not is_known
+                )
+                metrics_registry.record_call(
+                    clean_name,
+                    (time.monotonic() - t0) * 1000.0,
+                    error=is_err,
+                    known_tool=is_known,
+                )
+            return res
+
+        try:
+            res = await call_next(ctx)
+        except Exception:
+            if metrics_registry is not None:
+                metrics_registry.record_request(method, (time.monotonic() - t0) * 1000.0, error=True)
+            raise
+        if metrics_registry is not None:
+            metrics_registry.record_request(method, (time.monotonic() - t0) * 1000.0, error=False)
+        return res
+
+    return record_metrics
+
+
 def make_tool_middleware(
     store: OAuthStore | None,
     execution: ExecutionApprovals | None = None,
@@ -112,11 +183,17 @@ def make_tool_middleware(
     session_tracker: Any = None,
     security_audit: Any = None,
 ):
+    def _clean_client_id(principal: Any) -> str:
+        cid = getattr(principal, "client_id", None)
+        if not isinstance(cid, str) or not cid or cid == "mcp-app-user":
+            return ""
+        return cid
+
     def _audit_auth_activity(principal: Any, tool_name: str = "") -> None:
         if security_audit is None or principal is None:
             return
-        cid = getattr(principal, "client_id", None)
-        if not isinstance(cid, str) or not cid or cid == "mcp-app-user":
+        cid = _clean_client_id(principal)
+        if not cid:
             return
         try:
             security_audit.record_authenticated_activity(cid, tool_name=tool_name)
@@ -142,9 +219,40 @@ def make_tool_middleware(
             pass
 
     async def restrict_tools(ctx, call_next):
-        if ctx.method not in ("tools/list", "tools/call"):
-            return await call_next(ctx)
         principal = get_access_token()
+        clean_cid = _clean_client_id(principal)
+        if ctx.method not in ("tools/list", "tools/call"):
+            t0 = time.monotonic()
+            if clean_cid:
+                _audit_auth_activity(principal)
+            if (
+                session_tracker is not None
+                and getattr(ctx, "session", None) is not None
+                and principal is not None
+                and hasattr(session_tracker, "touch")
+            ):
+                session_tracker.touch(ctx.session, principal)
+            try:
+                res = await call_next(ctx)
+            except Exception:
+                if metrics_registry is not None:
+                    metrics_registry.record_request(
+                        str(ctx.method or "unknown"),
+                        (time.monotonic() - t0) * 1000.0,
+                        error=True,
+                        client_id=clean_cid,
+                    )
+                raise
+            if metrics_registry is not None:
+                metrics_registry.record_request(
+                    str(ctx.method or "unknown"),
+                    (time.monotonic() - t0) * 1000.0,
+                    error=False,
+                    client_id=clean_cid,
+                )
+            return res
+
+        t_req0 = time.monotonic()
         allowed = allowed_tools(
             store, principal, execution, registry, desktop_policy_store=desktop_policy_store
         )
@@ -165,6 +273,10 @@ def make_tool_middleware(
             name = params.get("name") if isinstance(params, dict) else getattr(params, "name", None)
             _audit_auth_activity(principal, str(name or ""))
             t0 = time.monotonic()
+            is_known = isinstance(name, str) and (
+                name in registry.registered_names()
+                or (gateway_router is not None and gateway_router.is_gateway_tool(name))
+            )
             try:
                 if isinstance(name, str) and name in registry.registered_names() and name not in allowed:
                     _audit_denied(principal, name, "Tool blocked by client policy or Computer Use opt-in")
@@ -179,6 +291,7 @@ def make_tool_middleware(
                     await gateway_router.ensure_initialized()
                     await gateway_router.sync_dirty()
                     if gateway_router.is_gateway_tool(name):
+                        is_known = True
                         arguments = (
                             params.get("arguments")
                             if isinstance(params, dict)
@@ -199,13 +312,23 @@ def make_tool_middleware(
                                 or bool(getattr(res, "is_error", False))
                                 or (isinstance(res, dict) and bool(res.get("isError")))
                             )
-                            metrics_registry.record_call(name, (time.monotonic() - t0) * 1000.0, error=is_err)
+                            metrics_registry.record_call(
+                                name,
+                                (time.monotonic() - t0) * 1000.0,
+                                error=is_err,
+                                client_id=clean_cid,
+                                known_tool=is_known,
+                            )
                         return res
                 res = await call_next(ctx)
             except Exception:
                 if metrics_registry is not None:
                     metrics_registry.record_call(
-                        str(name or "unknown"), (time.monotonic() - t0) * 1000.0, error=True
+                        str(name or "unknown"),
+                        (time.monotonic() - t0) * 1000.0,
+                        error=True,
+                        client_id=clean_cid,
+                        known_tool=is_known,
                     )
                 raise
             if metrics_registry is not None:
@@ -215,39 +338,63 @@ def make_tool_middleware(
                     or (isinstance(res, dict) and bool(res.get("isError")))
                 )
                 metrics_registry.record_call(
-                    str(name or "unknown"), (time.monotonic() - t0) * 1000.0, error=is_err
+                    str(name or "unknown"),
+                    (time.monotonic() - t0) * 1000.0,
+                    error=is_err,
+                    client_id=clean_cid,
+                    known_tool=is_known,
                 )
             return res
-        result = await call_next(ctx)
-        extra_tools = []
-        if gateway_router is not None:
-            await gateway_router.ensure_initialized()
-            await gateway_router.sync_dirty()
-            extra_tools = gateway_router.list_authorized_tools(principal, execution)
-            if session_tracker is not None and getattr(ctx, "session", None) is not None:
-                session_tracker.observe(
-                    ctx.session,
-                    principal,
-                    allowed | frozenset(t.name for t in extra_tools),
+
+        try:
+            result = await call_next(ctx)
+            extra_tools = []
+            if gateway_router is not None:
+                await gateway_router.ensure_initialized()
+                await gateway_router.sync_dirty()
+                extra_tools = gateway_router.list_authorized_tools(principal, execution)
+                if session_tracker is not None and getattr(ctx, "session", None) is not None:
+                    session_tracker.observe(
+                        ctx.session,
+                        principal,
+                        allowed | frozenset(t.name for t in extra_tools),
+                    )
+            if isinstance(result, ListToolsResult):
+                filtered = [tool for tool in result.tools if tool.name in allowed]
+                out_res: Any = result.model_copy(
+                    update={
+                        "tools": [*filtered, *extra_tools],
+                    }
                 )
-        if isinstance(result, ListToolsResult):
-            filtered = [tool for tool in result.tools if tool.name in allowed]
-            return result.model_copy(
-                update={
+            elif isinstance(result, dict) and isinstance(result.get("tools"), list):
+                filtered = [
+                    tool
+                    for tool in result["tools"]
+                    if (tool.get("name") if isinstance(tool, dict) else getattr(tool, "name", None))
+                    in allowed
+                ]
+                out_res = {
+                    **result,
                     "tools": [*filtered, *extra_tools],
                 }
+            else:
+                raise MCPError(code=-32603, message="Unrecognized tools/list response type")
+        except Exception:
+            if metrics_registry is not None:
+                metrics_registry.record_request(
+                    "tools/list",
+                    (time.monotonic() - t_req0) * 1000.0,
+                    error=True,
+                    client_id=clean_cid,
+                )
+            raise
+        if metrics_registry is not None:
+            metrics_registry.record_request(
+                "tools/list",
+                (time.monotonic() - t_req0) * 1000.0,
+                error=False,
+                client_id=clean_cid,
             )
-        if isinstance(result, dict) and isinstance(result.get("tools"), list):
-            filtered = [
-                tool
-                for tool in result["tools"]
-                if (tool.get("name") if isinstance(tool, dict) else getattr(tool, "name", None))
-                in allowed
-            ]
-            return {
-                **result,
-                "tools": [*filtered, *extra_tools],
-            }
-        raise MCPError(code=-32603, message="Unrecognized tools/list response type")
+        return out_res
 
     return restrict_tools

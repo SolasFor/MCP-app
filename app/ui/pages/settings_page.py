@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
 
 from app import __version__
 from app.config import (
+    DEFAULT_FONT_STYLE,
     DEFAULT_UI_FONT_SIZE,
     LOG_LEVEL_NAMES,
     MAX_UI_FONT_SIZE,
@@ -38,7 +39,7 @@ from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.safe_spin import SafeSpinBox
 from app.ui.components.silent_dialog import SilentMessageBox
 from app.ui.components.toggle_switch import ToggleSwitch
-from app.ui.i18n import LANG_EN, LANG_RU, tr
+from app.ui.i18n import LANG_EN, LANG_RU, LANG_SYSTEM, tr
 from app.ui.pages.base import PageScaffold
 from app.ui.update_controller import UpdateUiController
 from app.updater.manager import UpdateCheckSnapshot, UpdateManager
@@ -56,6 +57,7 @@ class SettingsPage(PageScaffold):
     auto_restart_toggled = pyqtSignal(bool)
     logging_settings_changed = pyqtSignal(dict)
     status_message = pyqtSignal(str, str)
+    rich_toast_requested = pyqtSignal(dict)
     backup_restored = pyqtSignal()
     restart_for_update_requested = pyqtSignal()
 
@@ -79,6 +81,7 @@ class SettingsPage(PageScaffold):
         self._automation_dir = Path(automation_dir) if automation_dir else automation_dir_path(self._config_root)
         self._redactor = redactor or SecretRedactor()
         self._shutting_down = False
+        self._active_download_toast = False
         self._owns_update_controller = update_controller is None
         self._update_controller = update_controller or UpdateUiController(
             settings=settings,
@@ -227,7 +230,7 @@ class SettingsPage(PageScaffold):
         self._lang_group = QButtonGroup(self)
         self._lang_group.setExclusive(True)
         self.lang_buttons: dict[str, QPushButton] = {}
-        for lang in (LANG_RU, LANG_EN):
+        for lang in (LANG_SYSTEM, LANG_RU, LANG_EN):
             btn = QPushButton()
             btn.setObjectName("Segment")
             btn.setCheckable(True)
@@ -246,10 +249,19 @@ class SettingsPage(PageScaffold):
         self.ui_font_combo.addItem("", "")
         for fam in theme.available_ui_font_families():
             self.ui_font_combo.addItem(fam, fam)
-        self.ui_font_combo.currentIndexChanged.connect(lambda _idx: self._emit_font_settings())
+        self.ui_font_combo.currentIndexChanged.connect(self._on_ui_font_family_changed)
         self._ui_font_row = SettingRow("", self.ui_font_combo)
         self._ui_font_row.setMinimumHeight(60)
         app_sec.body.addWidget(self._ui_font_row)
+        app_sec.body.addWidget(Divider())
+
+        self.ui_font_style_combo = SafeComboBox()
+        self.ui_font_style_combo.setObjectName("UiFontStyleCombo")
+        self.ui_font_style_combo.setMinimumWidth(220)
+        self.ui_font_style_combo.currentIndexChanged.connect(lambda _idx: self._emit_font_settings())
+        self._ui_font_style_row = SettingRow("", self.ui_font_style_combo)
+        self._ui_font_style_row.setMinimumHeight(60)
+        app_sec.body.addWidget(self._ui_font_style_row)
         app_sec.body.addWidget(Divider())
 
         self.mono_font_combo = SafeComboBox()
@@ -258,10 +270,19 @@ class SettingsPage(PageScaffold):
         self.mono_font_combo.addItem("", "")
         for fam in theme.available_mono_font_families():
             self.mono_font_combo.addItem(fam, fam)
-        self.mono_font_combo.currentIndexChanged.connect(lambda _idx: self._emit_font_settings())
+        self.mono_font_combo.currentIndexChanged.connect(self._on_mono_font_family_changed)
         self._mono_font_row = SettingRow("", self.mono_font_combo)
         self._mono_font_row.setMinimumHeight(60)
         app_sec.body.addWidget(self._mono_font_row)
+        app_sec.body.addWidget(Divider())
+
+        self.mono_font_style_combo = SafeComboBox()
+        self.mono_font_style_combo.setObjectName("MonoFontStyleCombo")
+        self.mono_font_style_combo.setMinimumWidth(220)
+        self.mono_font_style_combo.currentIndexChanged.connect(lambda _idx: self._emit_font_settings())
+        self._mono_font_style_row = SettingRow("", self.mono_font_style_combo)
+        self._mono_font_style_row.setMinimumHeight(60)
+        app_sec.body.addWidget(self._mono_font_style_row)
         app_sec.body.addWidget(Divider())
 
         size_controls = QWidget()
@@ -546,10 +567,19 @@ class SettingsPage(PageScaffold):
             return
         self.updater_check_btn.setEnabled(False)
         self._updater_busy = True
+        self._active_download_toast = True
         self.updater_cancel_btn.show()
         self.updater_cancel_btn.setEnabled(True)
         self.updater_progress.setVisible(True)
         self.updater_progress.setValue(0)
+        self.rich_toast_requested.emit({
+            "toast_id": "app_update",
+            "variant": "progress",
+            "title": tr("toast.title.progress"),
+            "description": tr("automation.updater.downloading", done=0, total=0),
+            "progress": 0,
+            "timeout_ms": 0,
+        })
 
     def maybe_run_startup_auto_check(self) -> None:
         self._update_controller.maybe_run_startup_auto_check()
@@ -586,8 +616,18 @@ class SettingsPage(PageScaffold):
     def _on_updater_progress(self, done: int, total: int) -> None:
         if self._shutting_down or total <= 0:
             return
-        self.updater_progress.setValue(int((done * 100) / total))
+        pct = max(0, min(100, int((done * 100) / total)))
+        self.updater_progress.setValue(pct)
         self.updater_status.setText(tr("automation.updater.downloading", done=done, total=total))
+        if self._active_download_toast:
+            self.rich_toast_requested.emit({
+                "toast_id": "app_update",
+                "variant": "progress",
+                "title": tr("toast.title.progress"),
+                "description": tr("automation.updater.toast_progress", percent=pct, done=done, total=total),
+                "progress": pct,
+                "timeout_ms": 0,
+            })
 
     @staticmethod
     def _format_updater_status(snap: UpdateCheckSnapshot) -> str:
@@ -638,6 +678,32 @@ class SettingsPage(PageScaffold):
             tr("settings.updates.version_line", current=snap.current_version, available=avail)
         )
         self.updater_status.setText(self._format_updater_status(snap))
+        if self._active_download_toast:
+            self._active_download_toast = False
+            if snap.state in (UpdateState.READY_TO_INSTALL, UpdateState.STAGED):
+                self.rich_toast_requested.emit({
+                    "toast_id": "app_update",
+                    "variant": "success",
+                    "title": tr("toast.title.success"),
+                    "description": tr("automation.updater.toast_ready", version=snap.latest_version or avail),
+                    "timeout_ms": 5500,
+                })
+            elif snap.block_reason == UpdateBlockReason.CANCELLED:
+                self.rich_toast_requested.emit({
+                    "toast_id": "app_update",
+                    "dismiss": True,
+                })
+            elif snap.state in (UpdateState.FAILED, UpdateState.BLOCKED):
+                detail = tr(f"automation.updater.reason.{snap.block_reason}")
+                self.rich_toast_requested.emit({
+                    "toast_id": "app_update",
+                    "variant": "error" if snap.state == UpdateState.FAILED else "warning",
+                    "title": tr("toast.title.error" if snap.state == UpdateState.FAILED else "toast.title.warning"),
+                    "description": tr("automation.updater.toast_failed", detail=detail),
+                    "timeout_ms": 6000,
+                })
+            else:
+                self.rich_toast_requested.emit({"toast_id": "app_update", "dismiss": True})
 
         snap_priority_reasons = {
             UpdateBlockReason.KEY_REVOKED,
@@ -766,36 +832,96 @@ class SettingsPage(PageScaffold):
             for w in widgets:
                 w.blockSignals(False)
 
+    @staticmethod
+    def _populate_style_combo(
+        combo: SafeComboBox,
+        family: str,
+        *,
+        mono: bool,
+        desired_style: str = "",
+    ) -> None:
+        styles = theme.available_font_styles(family, mono=mono)
+        default_name = styles[0][0] if styles else "Regular"
+        for s_name, _w, it in styles:
+            if not it and s_name.casefold() in ("regular", "normal", "book"):
+                default_name = s_name
+                break
+        with QSignalBlocker(combo):
+            combo.clear()
+            combo.addItem(tr("settings.font.style_default", style=default_name), "")
+            for style_name, _weight, _is_italic in styles:
+                combo.addItem(style_name, style_name)
+            idx = 0
+            clean = desired_style.strip()
+            if clean:
+                for i in range(1, combo.count()):
+                    if str(combo.itemData(i) or "").casefold() == clean.casefold():
+                        idx = i
+                        break
+            combo.setCurrentIndex(idx)
+
+    def _on_ui_font_family_changed(self, _index: int) -> None:
+        ui_fam = str(self.ui_font_combo.currentData() or "")
+        cur_style = str(self.ui_font_style_combo.currentData() or "")
+        self._populate_style_combo(self.ui_font_style_combo, ui_fam, mono=False, desired_style=cur_style)
+        self._emit_font_settings()
+
+    def _on_mono_font_family_changed(self, _index: int) -> None:
+        mono_fam = str(self.mono_font_combo.currentData() or "")
+        cur_style = str(self.mono_font_style_combo.currentData() or "")
+        self._populate_style_combo(self.mono_font_style_combo, mono_fam, mono=True, desired_style=cur_style)
+        self._emit_font_settings()
+
     def _refresh_font_preview(self) -> None:
         ui_fam = str(self.ui_font_combo.currentData() or "")
+        ui_style = str(self.ui_font_style_combo.currentData() or "")
         mono_fam = str(self.mono_font_combo.currentData() or "")
+        mono_style = str(self.mono_font_style_combo.currentData() or "")
         size_px = int(self.ui_font_size_spin.value())
         mono_px = max(9, size_px - 1)
         ui_css = theme.build_ui_font_css(ui_fam)
         mono_css = theme.build_mono_font_css(mono_fam)
+        _, ui_w, ui_it = theme.resolve_font_style(ui_fam, ui_style, mono=False)
+        _, mono_w, mono_it = theme.resolve_font_style(mono_fam, mono_style, mono=True)
+        hdr_w = max(600, min(900, int(ui_w) + 150))
+        ui_it_css = "italic" if ui_it else "normal"
+        mono_it_css = "italic" if mono_it else "normal"
+        self._font_preview_hdr.setStyleSheet(
+            f"font-family: {ui_css}; font-size: {max(11, size_px - 1)}px; font-weight: {hdr_w}; color: {theme.TEXT_MUTED};"
+        )
         self._font_preview_ui.setStyleSheet(
-            f"font-family: {ui_css}; font-size: {size_px}px; color: {theme.TEXT_STRONG};"
+            f"font-family: {ui_css}; font-size: {size_px}px; font-weight: {ui_w}; font-style: {ui_it_css}; color: {theme.TEXT_STRONG};"
         )
         self._font_preview_mono.setStyleSheet(
-            f"font-family: {mono_css}; font-size: {mono_px}px; color: {theme.TEXT_MUTED};"
+            f"font-family: {mono_css}; font-size: {mono_px}px; font-weight: {mono_w}; font-style: {mono_it_css}; color: {theme.TEXT_MUTED};"
         )
 
     def _emit_font_settings(self, *, reset: bool = False) -> None:
         self._refresh_font_preview()
         self.font_settings_changed.emit({
             "ui_font_family": str(self.ui_font_combo.currentData() or ""),
+            "ui_font_style": str(self.ui_font_style_combo.currentData() or ""),
             "mono_font_family": str(self.mono_font_combo.currentData() or ""),
+            "mono_font_style": str(self.mono_font_style_combo.currentData() or ""),
             "ui_font_size": int(self.ui_font_size_spin.value()),
             "reset": reset,
         })
 
     def _reset_font_settings(self) -> None:
-        widgets = (self.ui_font_combo, self.mono_font_combo, self.ui_font_size_spin)
+        widgets = (
+            self.ui_font_combo,
+            self.ui_font_style_combo,
+            self.mono_font_combo,
+            self.mono_font_style_combo,
+            self.ui_font_size_spin,
+        )
         for w in widgets:
             w.blockSignals(True)
         try:
             self.ui_font_combo.setCurrentIndex(0)
+            self._populate_style_combo(self.ui_font_style_combo, "", mono=False, desired_style=DEFAULT_FONT_STYLE)
             self.mono_font_combo.setCurrentIndex(0)
+            self._populate_style_combo(self.mono_font_style_combo, "", mono=True, desired_style=DEFAULT_FONT_STYLE)
             self.ui_font_size_spin.setValue(DEFAULT_UI_FONT_SIZE)
         finally:
             for w in widgets:
@@ -811,16 +937,24 @@ class SettingsPage(PageScaffold):
         combo.setCurrentIndex(max(0, idx))
 
     def sync_font_settings(self, settings: Settings) -> None:
-        widgets = (self.ui_font_combo, self.mono_font_combo, self.ui_font_size_spin)
+        widgets = (
+            self.ui_font_combo,
+            self.ui_font_style_combo,
+            self.mono_font_combo,
+            self.mono_font_style_combo,
+            self.ui_font_size_spin,
+        )
         for w in widgets:
             w.blockSignals(True)
         try:
-            self._select_combo_family(
-                self.ui_font_combo, str(getattr(settings, "ui_font_family", "") or "")
-            )
-            self._select_combo_family(
-                self.mono_font_combo, str(getattr(settings, "mono_font_family", "") or "")
-            )
+            ui_fam = str(getattr(settings, "ui_font_family", "") or "")
+            ui_style = str(getattr(settings, "ui_font_style", "") or "")
+            mono_fam = str(getattr(settings, "mono_font_family", "") or "")
+            mono_style = str(getattr(settings, "mono_font_style", "") or "")
+            self._select_combo_family(self.ui_font_combo, ui_fam)
+            self._populate_style_combo(self.ui_font_style_combo, ui_fam, mono=False, desired_style=ui_style)
+            self._select_combo_family(self.mono_font_combo, mono_fam)
+            self._populate_style_combo(self.mono_font_style_combo, mono_fam, mono=True, desired_style=mono_style)
             raw_size = getattr(settings, "ui_font_size", DEFAULT_UI_FONT_SIZE)
             size_val = (
                 raw_size
@@ -873,15 +1007,32 @@ class SettingsPage(PageScaffold):
         for mode in (theme.THEME_SYSTEM, theme.THEME_DARK, theme.THEME_LIGHT):
             self.theme_buttons[mode].setText(tr(f"settings.theme.{mode}"))
         self.lang_label.setText(tr("settings.lang.label"))
+        self.lang_buttons[LANG_SYSTEM].setText(tr("settings.lang.system"))
         self.lang_buttons[LANG_RU].setText(tr("settings.lang.ru"))
         self.lang_buttons[LANG_EN].setText(tr("settings.lang.en"))
         self._ui_font_row.set_texts(tr("settings.font.ui_label"), tr("settings.font.ui_hint"))
+        self._ui_font_style_row.set_texts(tr("settings.font.ui_style_label"), tr("settings.font.ui_style_hint"))
         self._mono_font_row.set_texts(tr("settings.font.mono_label"), tr("settings.font.mono_hint"))
+        self._mono_font_style_row.set_texts(tr("settings.font.mono_style_label"), tr("settings.font.mono_style_hint"))
         self._font_size_row.set_texts(tr("settings.font.size_label"), tr("settings.font.size_hint"))
         self.ui_font_combo.setItemText(0, tr("settings.font.default_system"))
         self.mono_font_combo.setItemText(0, tr("settings.font.default_mono"))
+        self._populate_style_combo(
+            self.ui_font_style_combo,
+            str(self.ui_font_combo.currentData() or ""),
+            mono=False,
+            desired_style=str(self.ui_font_style_combo.currentData() or ""),
+        )
+        self._populate_style_combo(
+            self.mono_font_style_combo,
+            str(self.mono_font_combo.currentData() or ""),
+            mono=True,
+            desired_style=str(self.mono_font_style_combo.currentData() or ""),
+        )
         self.ui_font_combo.setAccessibleName(tr("settings.font.ui_label"))
+        self.ui_font_style_combo.setAccessibleName(tr("settings.font.ui_style_label"))
         self.mono_font_combo.setAccessibleName(tr("settings.font.mono_label"))
+        self.mono_font_style_combo.setAccessibleName(tr("settings.font.mono_style_label"))
         self.ui_font_size_spin.setAccessibleName(tr("settings.font.size_label"))
         self.font_reset_btn.setText(tr("settings.font.reset"))
         self._font_preview_hdr.setText(tr("settings.font.preview_label"))

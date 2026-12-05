@@ -5,6 +5,10 @@
   "api_version": "1.0",
   "entrypoint": "main.py",
   "description": "CPU, RAM, disk usage, and top processes telemetry via psutil.",
+  "descriptions": {
+    "en": "CPU, RAM, disk usage, and top processes telemetry via psutil.",
+    "ru": "Телеметрия CPU, RAM, дисков и топ-процессов системы через psutil."
+  },
   "author": "MCP-app",
   "official": true,
   "permissions": ["read_metrics", "process_info"],
@@ -13,6 +17,10 @@
     {
       "name": "system_metrics",
       "description": "Read current CPU, RAM, disk, and uptime telemetry.",
+      "descriptions": {
+        "en": "Read current CPU, RAM, disk, and uptime telemetry.",
+        "ru": "Чтение текущих показателей CPU, RAM, диска и времени работы системы."
+      },
       "permission": "read_metrics",
       "read_only": true,
       "input_schema": {"type": "object", "properties": {}}
@@ -20,6 +28,10 @@
     {
       "name": "top_processes",
       "description": "List top running processes sorted by memory usage.",
+      "descriptions": {
+        "en": "List top running processes sorted by memory usage.",
+        "ru": "Список самых ресурсоёмких запущенных процессов с сортировкой по памяти."
+      },
       "permission": "process_info",
       "read_only": true,
       "input_schema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 10}}}

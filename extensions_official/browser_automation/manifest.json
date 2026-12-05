@@ -5,6 +5,10 @@
   "api_version": "1.0",
   "entrypoint": "main.py",
   "description": "Strict http/https URL validation, isolated browser profiles, and explicit local browser launch.",
+  "descriptions": {
+    "en": "Strict http/https URL validation, isolated browser profiles, and explicit local browser launch.",
+    "ru": "Строгая проверка http/https URL, изолированные профили браузера и явный локальный запуск браузера."
+  },
   "author": "MCP-app",
   "official": true,
   "permissions": ["browser_control"],
@@ -13,6 +17,10 @@
     {
       "name": "browser_profiles",
       "description": "Detect installed browsers and list isolated extension profile directories.",
+      "descriptions": {
+        "en": "Detect installed browsers and list isolated extension profile directories.",
+        "ru": "Определение установленных браузеров и список изолированных каталогов профилей расширения."
+      },
       "permission": "browser_control",
       "read_only": true,
       "input_schema": {"type": "object", "properties": {}}
@@ -20,6 +28,10 @@
     {
       "name": "browser_open_url",
       "description": "Validate an http(s) URL and open it inside an isolated extension browser profile.",
+      "descriptions": {
+        "en": "Validate an http(s) URL and open it inside an isolated extension browser profile.",
+        "ru": "Проверка http(s) URL и открытие страницы в изолированном профиле браузера расширения."
+      },
       "permission": "browser_control",
       "read_only": false,
       "input_schema": {

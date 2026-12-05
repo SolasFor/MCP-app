@@ -636,6 +636,7 @@ class SecurityCenterService:
                 status = "conditional" if reasons else "allowed"
             tools_out.append({
                 "name": tname,
+                "description": spec.description,
                 "category": spec.category,
                 "min_profile": spec.min_profile,
                 "status": status,
@@ -659,6 +660,7 @@ class SecurityCenterService:
             reasons = ["gateway_policy_denied"]
         return {
             "name": gw_entry.namespaced_name,
+            "description": str(getattr(gw_entry, "description", "") or ""),
             "category": "gateway",
             "min_profile": prof.min_profile,
             "status": status,

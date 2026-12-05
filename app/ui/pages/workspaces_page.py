@@ -1822,7 +1822,6 @@ class WorkspacesPage(PageScaffold):
         self.empty_state.apply_theme()
         self.unlinked_empty_state.apply_theme()
         self.ws_servers_empty.apply_theme()
-        mono = theme.FONT_MONO
-        mono_px = max(9, theme.manager().ui_font_size - 2)
+        rule = theme.mono_font_css_rule(-2)
         for view in (self.details_view, self.logs_view, self.info_view):
-            view.setStyleSheet(f"font-family: {mono}; font-size: {mono_px}px;")
+            view.setStyleSheet(rule)

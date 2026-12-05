@@ -40,7 +40,7 @@ from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
 from app.ui.components.table import DataTable
 from app.ui.components.toggle_switch import ToggleSwitch
 from app.ui.gateway_add_wizard import AddMcpServerWizard, GatewayManualForm
-from app.ui.i18n import tr
+from app.ui.i18n import gateway_tool_description, i18n, tr
 from app.ui.pages.base import PageScaffold
 from backend.automation.monitoring import MetricsRegistry
 from backend.gateway.models import (
@@ -267,6 +267,21 @@ class GatewayPage(PageScaffold):
         self.retranslate()
         self.apply_theme()
         self.reload()
+        i18n.language_changed.connect(self._on_global_language_changed)
+
+    def _on_global_language_changed(self, *_args: object) -> None:
+        if self.window() is self:
+            self.retranslate()
+
+    def shutdown(self) -> None:
+        try:
+            i18n.language_changed.disconnect(self._on_global_language_changed)
+        except (TypeError, RuntimeError):
+            pass
+
+    def closeEvent(self, event: QCloseEvent | None) -> None:  # noqa: N802
+        self.shutdown()
+        super().closeEvent(event)
 
     def _build_detail_tabs(self) -> None:
         tools_pane = QWidget()
@@ -278,18 +293,39 @@ class GatewayPage(PageScaffold):
         self.tool_count = QLabel()
         self.tool_count.setObjectName("Hint")
         tool_heading = QHBoxLayout()
+        tool_heading.setSpacing(6)
         self.tool_list_title = QLabel()
         self.tool_list_title.setObjectName("SectionTitle")
-        tool_heading.addWidget(self.tool_list_title, 1)
+        self.tool_policy_info = QLabel()
+        self.tool_policy_info.setFixedSize(16, 16)
+        self.tool_policy_info.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.tool_policy_info.setCursor(Qt.CursorShape.WhatsThisCursor)
+        self.tool_policy_info.setPixmap(icons.vector_icon("info", theme.TEXT_MUTED, 14).pixmap(14, 14))
+        tool_heading.addWidget(self.tool_list_title)
+        tool_heading.addWidget(self.tool_policy_info)
+        tool_heading.addStretch(1)
         tool_heading.addWidget(self.tool_count)
         tools_lay.addLayout(tool_heading)
+        self._tool_controls_bar = QWidget()
+        controls_row = QHBoxLayout(self._tool_controls_bar)
+        controls_row.setContentsMargins(0, 0, 0, 0)
+        controls_row.setSpacing(6)
         self.tool_search = QLineEdit()
         self.tool_search.setObjectName("UiInput")
         self.tool_search.setFixedHeight(34)
         self.tool_search.setClearButtonEnabled(True)
         self.tool_search_icon = self.tool_search.addAction(icons.vector_icon("search", theme.TEXT_MUTED, 15), QLineEdit.ActionPosition.LeadingPosition)
         self.tool_search.textChanged.connect(lambda _text: self._render_reference_tools())
-        tools_lay.addWidget(self.tool_search)
+        self.enable_all_tools_btn = QPushButton()
+        self.enable_all_tools_btn.setObjectName("ExtPillBtn")
+        self.enable_all_tools_btn.clicked.connect(lambda: self._set_all_tools_enabled(True))
+        self.disable_all_tools_btn = QPushButton()
+        self.disable_all_tools_btn.setObjectName("ExtPillBtn")
+        self.disable_all_tools_btn.clicked.connect(lambda: self._set_all_tools_enabled(False))
+        controls_row.addWidget(self.tool_search, 1)
+        controls_row.addWidget(self.enable_all_tools_btn)
+        controls_row.addWidget(self.disable_all_tools_btn)
+        tools_lay.addWidget(self._tool_controls_bar)
         self.reference_tool_scroll = QScrollArea()
         self.reference_tool_scroll.setWidgetResizable(True)
         self.reference_tool_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -300,11 +336,6 @@ class GatewayPage(PageScaffold):
         self.reference_tool_rows.setSpacing(0)
         self.reference_tool_scroll.setWidget(self.reference_tool_host)
         tools_lay.addWidget(self.reference_tool_scroll, 1)
-        self.tool_policy_note = QLabel()
-        self.tool_policy_note.setObjectName("ReferenceCallout")
-        self.tool_policy_note.setWordWrap(True)
-        self.tool_policy_note.setTextFormat(Qt.TextFormat.PlainText)
-        tools_lay.addWidget(self.tool_policy_note)
         tool_actions = QHBoxLayout()
         self.configure_tools_btn = QPushButton()
         self.configure_tools_btn.clicked.connect(lambda: self._edit_server(sid) if (sid := self._selected_server_id()) else None)
@@ -464,13 +495,38 @@ class GatewayPage(PageScaffold):
     def _toggle_schema_view(self, visible: bool) -> None:
         self.schema_panel.setVisible(visible)
         self.reference_tool_scroll.setVisible(not visible)
-        self.tool_search.setVisible(not visible)
+        self._tool_controls_bar.setVisible(not visible)
 
     def _update_tool_policy_note(self, profile: UpstreamServerProfile | None) -> None:
         inactive = profile is not None and (not profile.enabled or not profile.approved_by_owner)
-        self.tool_policy_note.setText(
-            tr("gateway.reference.policy_note_inactive" if inactive else "gateway.reference.policy_note")
+        tip = tr("gateway.reference.policy_note_inactive" if inactive else "gateway.reference.policy_note")
+        self.tool_policy_info.setToolTip(tip)
+        self.tool_policy_info.setAccessibleDescription(tip)
+        self.tool_list_title.setToolTip(tip)
+
+    def _update_tool_counters(
+        self,
+        profile: UpstreamServerProfile | None,
+        entries: list[UpstreamToolEntry],
+        matched_count: int | None = None,
+    ) -> None:
+        total = len(entries)
+        enabled_count = (
+            sum(1 for entry in entries if profile.is_tool_allowed(entry.raw_name))
+            if profile is not None
+            else 0
         )
+        has_filter = bool(self.tool_search.text().strip())
+        shown = matched_count if matched_count is not None else total
+        if has_filter:
+            self.tool_count.setText(
+                tr("tools.counter.filtered_enabled", shown=shown, enabled=enabled_count, total=total)
+            )
+        else:
+            self.tool_count.setText(tr("tools.counter.enabled", enabled=enabled_count, total=total))
+        has_tools = profile is not None and total > 0
+        self.enable_all_tools_btn.setEnabled(has_tools and enabled_count < total)
+        self.disable_all_tools_btn.setEnabled(has_tools and enabled_count > 0)
 
     def _render_reference_tools(self) -> None:
         self._tool_switches.clear()
@@ -485,9 +541,18 @@ class GatewayPage(PageScaffold):
         profile = self.store.get(sid) if sid else None
         self._update_tool_policy_note(profile)
         entries = self._catalog_by_server.get(sid, []) if sid else []
+        resolved_descs = {
+            entry.raw_name: (gateway_tool_description(sid, entry) if sid else "")
+            for entry in entries
+        }
         query = self.tool_search.text().strip().casefold()
-        matched = [entry for entry in entries if query in entry.raw_name.casefold()]
-        self.tool_count.setText(tr("management.reference.count", count=len(matched)))
+        matched = [
+            entry
+            for entry in entries
+            if query in entry.raw_name.casefold()
+            or (query and query in resolved_descs.get(entry.raw_name, "").casefold())
+        ]
+        self._update_tool_counters(profile, entries, len(matched))
         self.configure_tools_btn.setEnabled(profile is not None)
         self.rediscover_tools_btn.setEnabled(profile is not None)
         inactive = profile is None or not profile.enabled or not profile.approved_by_owner
@@ -495,13 +560,25 @@ class GatewayPage(PageScaffold):
             row = QWidget()
             row.setObjectName("ReferenceKV")
             row.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-            row.setMinimumHeight(38)
+            row.setMinimumHeight(40)
             layout = QHBoxLayout(row)
-            layout.setContentsMargins(0, 4, 0, 4)
+            layout.setContentsMargins(0, 5, 0, 5)
+            layout.setSpacing(10)
+            text_col = QVBoxLayout()
+            text_col.setContentsMargins(0, 0, 0, 0)
+            text_col.setSpacing(2)
             name = QLabel(entry.raw_name)
             name.setTextFormat(Qt.TextFormat.PlainText)
             name.setObjectName("ReferenceToolName")
             name.setWordWrap(True)
+            text_col.addWidget(name)
+            clean_desc = resolved_descs.get(entry.raw_name, "")
+            if clean_desc:
+                desc = QLabel(clean_desc)
+                desc.setTextFormat(Qt.TextFormat.PlainText)
+                desc.setObjectName("ExtToolDesc")
+                desc.setWordWrap(True)
+                text_col.addWidget(desc)
             allowed = bool(profile is not None and profile.is_tool_allowed(entry.raw_name))
             switch = ToggleSwitch()
             switch.blockSignals(True)
@@ -521,8 +598,8 @@ class GatewayPage(PageScaffold):
                     lambda checked, s=sid, t=entry.raw_name, w=switch: self._on_tool_toggled(s, t, checked, w)
                 )
             self._tool_switches[entry.raw_name] = switch
-            layout.addWidget(name, 1)
-            layout.addWidget(switch)
+            layout.addLayout(text_col, 1)
+            layout.addWidget(switch, 0, Qt.AlignmentFlag.AlignVCenter)
             self.reference_tool_rows.addWidget(row)
         if len(matched) > 250:
             more = QLabel(tr("gateway.reference.narrow_search", count=len(matched)))
@@ -538,6 +615,7 @@ class GatewayPage(PageScaffold):
         switch: ToggleSwitch,
     ) -> None:
         known_tools = [entry.raw_name for entry in self._catalog_by_server.get(server_id, ())]
+        entries = self._catalog_by_server.get(server_id, [])
         try:
             updated = self.store.set_tool_enabled(
                 server_id,
@@ -556,10 +634,10 @@ class GatewayPage(PageScaffold):
             switch.setChecked(actual_state)
             switch.blockSignals(False)
             self._update_tool_policy_note(actual_profile)
+            self._update_tool_counters(actual_profile, entries, len(self._tool_switches))
             detail = self._redactor.redact_text(str(exc))
             msg = tr("gateway.reference.save_error", tool=raw_tool_name, reason=detail)
             self.status_message.emit(msg, "err")
-            SilentMessageBox.warning(self, tr("gateway.title"), msg)
             return
 
         actual_state = updated.is_tool_allowed(raw_tool_name)
@@ -568,6 +646,46 @@ class GatewayPage(PageScaffold):
             switch.setChecked(actual_state)
             switch.blockSignals(False)
         self._update_tool_policy_note(updated)
+        self._update_tool_counters(updated, entries, len(self._tool_switches))
+        self.config_changed.emit()
+
+    def _set_all_tools_enabled(self, enabled: bool) -> None:
+        sid = self._selected_server_id()
+        if not sid:
+            return
+        entries = self._catalog_by_server.get(sid, [])
+        known_tools = [entry.raw_name for entry in entries]
+        try:
+            updated = self.store.set_all_tools_enabled(
+                sid,
+                enabled,
+                known_tools=known_tools,
+            )
+        except Exception as exc:  # noqa: BLE001
+            try:
+                self.store.reload_if_changed()
+            except OSError:
+                pass
+            actual_profile = self.store.get(sid)
+            for raw_name, sw in self._tool_switches.items():
+                actual_state = bool(actual_profile is not None and actual_profile.is_tool_allowed(raw_name))
+                sw.blockSignals(True)
+                sw.setChecked(actual_state)
+                sw.blockSignals(False)
+            self._update_tool_policy_note(actual_profile)
+            self._update_tool_counters(actual_profile, entries, len(self._tool_switches))
+            detail = self._redactor.redact_text(str(exc))
+            self.status_message.emit(tr("gateway.reference.bulk_error", reason=detail), "err")
+            return
+
+        for raw_name, sw in self._tool_switches.items():
+            actual_state = updated.is_tool_allowed(raw_name)
+            if sw.isChecked() != actual_state:
+                sw.blockSignals(True)
+                sw.setChecked(actual_state)
+                sw.blockSignals(False)
+        self._update_tool_policy_note(updated)
+        self._update_tool_counters(updated, entries, len(self._tool_switches))
         self.config_changed.emit()
 
     def _on_server_selected(self) -> None:
@@ -586,7 +704,7 @@ class GatewayPage(PageScaffold):
             item.setData(Qt.ItemDataRole.UserRole, entry.input_schema)
             self.tools_table.setItem(idx, 0, item)
             self.tools_table.setItem(idx, 1, QTableWidgetItem(entry.raw_name))
-            self.tools_table.setItem(idx, 2, QTableWidgetItem(entry.description))
+            self.tools_table.setItem(idx, 2, QTableWidgetItem(gateway_tool_description(sid, entry)))
         if entries:
             self.tools_table.selectRow(0)
         else:
@@ -811,6 +929,8 @@ class GatewayPage(PageScaffold):
         )
         self.tool_list_title.setText(tr("gateway.reference.tools"))
         self.tool_search.setPlaceholderText(tr("gateway.reference.search"))
+        self.enable_all_tools_btn.setText(tr("tools.btn.enable_all"))
+        self.disable_all_tools_btn.setText(tr("tools.btn.disable_all"))
         sid = self._selected_server_id()
         self._update_tool_policy_note(self.store.get(sid) if sid else None)
         self.configure_tools_btn.setText(tr("gateway.btn.edit"))
@@ -830,10 +950,10 @@ class GatewayPage(PageScaffold):
 
     def apply_theme(self) -> None:
         self.tool_search_icon.setIcon(icons.vector_icon("search", theme.TEXT_MUTED, 15))
+        self.tool_policy_info.setPixmap(icons.vector_icon("info", theme.TEXT_MUTED, 14).pixmap(14, 14))
         self.empty_state.apply_theme()
         for sw in self.reference_tool_host.findChildren(ToggleSwitch):
             sw.apply_theme()
-        mono = theme.FONT_MONO
-        mono_px = max(9, theme.manager().ui_font_size - 2)
+        rule = theme.mono_font_css_rule(-2)
         for view in (self.schema_view, self.logs_view):
-            view.setStyleSheet(f"font-family: {mono}; font-size: {mono_px}px;")
+            view.setStyleSheet(rule)

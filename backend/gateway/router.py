@@ -24,6 +24,54 @@ from backend.oauth_execution import ExecutionApprovals
 _PROFILE_RANK = {"safe": 0, "allowlist": 1, "full": 2}
 
 
+def _extract_upstream_tool_descriptions(tool: Any) -> dict[str, str]:
+    """Extract optional sanitized RU/EN metadata from an upstream MCP Tool without altering schemas."""
+    out: dict[str, str] = {}
+    containers: list[Any] = [
+        getattr(tool, "descriptions", None),
+        getattr(tool, "meta", None),
+        getattr(tool, "_meta", None),
+        getattr(tool, "annotations", None),
+    ]
+    model_extra = getattr(tool, "model_extra", None)
+    if isinstance(model_extra, dict):
+        containers.append(model_extra)
+
+    def _collect_map(raw_map: Any) -> None:
+        if not isinstance(raw_map, dict):
+            return
+        for raw_lang, raw_val in raw_map.items():
+            lang = str(raw_lang or "").strip().lower()
+            if lang and len(lang) <= 12 and isinstance(raw_val, str) and raw_val.strip():
+                cleaned = sanitize_tool_description(raw_val)
+                if cleaned and lang not in out:
+                    out[lang] = cleaned
+
+    for container in containers:
+        if container is None:
+            continue
+        if isinstance(container, dict):
+            if "descriptions" in container:
+                _collect_map(container.get("descriptions"))
+            elif all(str(k).strip().lower() in ("ru", "en") for k in container if str(k).strip()):
+                _collect_map(container)
+            for lang in ("ru", "en"):
+                val = container.get(f"description_{lang}")
+                if isinstance(val, str) and val.strip() and lang not in out:
+                    cleaned = sanitize_tool_description(val)
+                    if cleaned:
+                        out[lang] = cleaned
+        else:
+            _collect_map(getattr(container, "descriptions", None))
+            for lang in ("ru", "en"):
+                val = getattr(container, f"description_{lang}", None)
+                if isinstance(val, str) and val.strip() and lang not in out:
+                    cleaned = sanitize_tool_description(val)
+                    if cleaned:
+                        out[lang] = cleaned
+    return out
+
+
 class GatewayRouter:
     """Aggregates approved upstream MCP servers with fail-closed client isolation."""
 
@@ -167,6 +215,7 @@ class GatewayRouter:
                         raw_name=tool.name,
                         description=sanitize_tool_description(tool.description),
                         input_schema=dict(tool.input_schema or {"type": "object", "properties": {}}),
+                        descriptions=_extract_upstream_tool_descriptions(tool),
                     )
                 )
             self._server_tools[server_id] = entries
@@ -403,6 +452,34 @@ class GatewayRouter:
             )
             for p in self.store.list_profiles()
         ]
+
+    def status_summary(self) -> dict[str, int]:
+        """Return read-only counts of configured, enabled, connected, and errored gateway servers."""
+        self.store.reload_if_changed()
+        profiles = self.store.list_profiles()
+        enabled = 0
+        connected = 0
+        error = 0
+        for p in profiles:
+            if not p.enabled or not p.approved_by_owner:
+                continue
+            enabled += 1
+            st = self._statuses.get(p.server_id)
+            has_handle = any(
+                sid == p.server_id and h.session is not None
+                for (sid, _skey), h in self._handles.items()
+            )
+            if has_handle or (st is not None and st.health == "healthy"):
+                connected += 1
+            elif st is not None and st.health == "error":
+                error += 1
+        return {
+            "configured": len(profiles),
+            "enabled": enabled,
+            "connected": connected,
+            "error": error,
+            "tools": len(self._catalog),
+        }
 
     async def disconnect_client(self, client_id: str) -> int:
         """Close all cached per-client upstream sessions for ``client_id`` without touching others."""

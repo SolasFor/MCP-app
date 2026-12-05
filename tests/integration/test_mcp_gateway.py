@@ -507,13 +507,14 @@ class GatewayIntegrationTests(unittest.TestCase):
                         self.assertTrue(sw.isEnabled())
                         self.assertFalse(bool(sw.property("referenceReadOnly")))
                         self.assertTrue(sw.isChecked())
+                    self.assertFalse(hasattr(page, "tool_policy_note"))
                     for lang in (LANG_EN, LANG_RU):
                         i18n.set_language(lang)
                         for mode in theme.THEME_MODES:
                             theme.apply(self.app, mode)
                             page.retranslate()
                             page.apply_theme()
-                            self.assertEqual(page.tool_policy_note.text(), tr("gateway.reference.policy_note"))
+                            self.assertEqual(page.tool_policy_info.toolTip(), tr("gateway.reference.policy_note"))
                             self.assertNotIn("gateway.reference.", page._tool_switches["echo_text"].toolTip())
 
                     # 1. Disable single tool on srv_a -> srv_b identical tool remains enabled.
@@ -584,7 +585,7 @@ class GatewayIntegrationTests(unittest.TestCase):
                         finally:
                             dlg.close()
 
-                        # 4. Save error reverts toggle and shows informative message.
+                        # 4. Save error reverts toggle and emits single toast message without duplicate modal dialog.
                         err_events: list[tuple[str, str]] = []
                         restarted.status_message.connect(lambda msg, lvl: err_events.append((msg, lvl)))
                         with (
@@ -593,10 +594,65 @@ class GatewayIntegrationTests(unittest.TestCase):
                         ):
                             restarted._tool_switches["echo_text"].setChecked(False)
                             self.app.processEvents()
-                        warn_mock.assert_called_once()
+                        warn_mock.assert_not_called()
                         self.assertTrue(restarted._tool_switches["echo_text"].isChecked())
                         self.assertTrue(restarted.store.get("srv_a").is_tool_allowed("echo_text"))  # type: ignore[union-attr]
                         self.assertTrue(any(lvl == "err" and "disk full" in msg for msg, lvl in err_events))
+
+                        # 4b. Bulk "Disable all" and "Enable all" act atomically across ALL server tools even when filtered,
+                        # and NEVER emit success/ok toasts (toggle + counter is sufficient visual confirmation).
+                        ok_events: list[tuple[str, str]] = []
+                        restarted.status_message.connect(lambda msg, lvl: ok_events.append((msg, lvl)))
+                        restarted.tool_search.setText("echo")
+                        self.app.processEvents()
+                        with patch.object(restarted.store, "save", wraps=restarted.store.save) as save_spy:
+                            restarted.disable_all_tools_btn.click()
+                            self.app.processEvents()
+                            self.assertEqual(save_spy.call_count, 1)
+                        prof_bulk_off = restarted.store.get("srv_a")
+                        assert prof_bulk_off is not None
+                        for entry in restarted._catalog_by_server["srv_a"]:
+                            self.assertFalse(prof_bulk_off.is_tool_allowed(entry.raw_name))
+                        self.assertFalse(restarted.disable_all_tools_btn.isEnabled())
+                        self.assertTrue(restarted.enable_all_tools_btn.isEnabled())
+                        self.assertEqual(ok_events, [])
+
+                        with patch.object(restarted.store, "save", wraps=restarted.store.save) as save_spy:
+                            restarted.enable_all_tools_btn.click()
+                            self.app.processEvents()
+                            self.assertEqual(save_spy.call_count, 1)
+                        prof_bulk_on = restarted.store.get("srv_a")
+                        assert prof_bulk_on is not None
+                        for entry in restarted._catalog_by_server["srv_a"]:
+                            self.assertTrue(prof_bulk_on.is_tool_allowed(entry.raw_name))
+                        self.assertEqual(ok_events, [])
+                        restarted.tool_search.clear()
+                        self.app.processEvents()
+                        restarted._tool_switches["echo_text"].setChecked(False)
+                        restarted._tool_switches["echo_text"].setChecked(True)
+                        self.app.processEvents()
+                        self.assertEqual(ok_events, [])
+
+                        # 4c. Live localization updates Gateway tool descriptions without translating raw tool names/schemas.
+                        restarted._catalog_by_server["srv_a"][0] = UpstreamToolEntry(
+                            "srv_a__echo_text",
+                            "srv_a",
+                            "echo_text",
+                            "Upstream echo",
+                            {"type": "object", "properties": {"text": {"type": "string"}}},
+                            descriptions={"ru": "Повтор текста в RU", "en": "Echo text in EN"},
+                        )
+                        restarted._on_server_selected()
+                        i18n.set_language(LANG_RU)
+                        self.app.processEvents()
+                        self.assertEqual(restarted.tools_table.item(0, 1).text(), "echo_text")
+                        self.assertEqual(restarted.tools_table.item(0, 2).text(), "Повтор текста в RU")
+                        i18n.set_language(LANG_EN)
+                        self.app.processEvents()
+                        self.assertEqual(restarted.tools_table.item(0, 1).text(), "echo_text")
+                        self.assertEqual(restarted.tools_table.item(0, 2).text(), "Echo text in EN")
+                        i18n.set_language(LANG_RU)
+                        self.app.processEvents()
 
                         # 5. Disabled/unapproved server preserves enabled=False / approved_by_owner=False.
                         restarted.store.upsert(
@@ -616,7 +672,7 @@ class GatewayIntegrationTests(unittest.TestCase):
                         restarted.server_table.selectRow(2)
                         self.app.processEvents()
                         self.assertEqual(
-                            restarted.tool_policy_note.text(),
+                            restarted.tool_policy_info.toolTip(),
                             tr("gateway.reference.policy_note_inactive"),
                         )
                         restarted._tool_switches["ping"].setChecked(False)

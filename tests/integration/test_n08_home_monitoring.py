@@ -632,9 +632,14 @@ class N08HomePageAndControllerGUITests(unittest.TestCase):
             self.assertLess(dispatch_ms, 100.0)
 
             deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline and not any(o.get("state") == "live" for o in observed):
+            # loaded and finished are independent queued signals. Seeing live data
+            # does not mean the single-flight worker slot is available yet.
+            while time.monotonic() < deadline and (
+                ctrl._in_flight or not any(o.get("state") == "live" for o in observed)
+            ):
                 self._app.processEvents()
                 time.sleep(0.02)
+            self.assertFalse(ctrl._in_flight, "Initial telemetry worker did not finish")
 
             self.assertEqual(hp.metric_values["cpu"].text(), "18.5%")
             self.assertEqual(hp.metric_values["requests"].text(), "42")
@@ -647,20 +652,25 @@ class N08HomePageAndControllerGUITests(unittest.TestCase):
             state["mode"] = "v2"
             ctrl.refresh_now()
             deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and hp.metric_values["requests"].text() != "3":
+            while time.monotonic() < deadline and (
+                ctrl._in_flight or hp.metric_values["requests"].text() != "3"
+            ):
                 self._app.processEvents()
                 time.sleep(0.02)
+            self.assertFalse(ctrl._in_flight, "Restart telemetry worker did not finish")
             self.assertEqual(hp.metric_values["requests"].text(), "3")
             self.assertTrue(any(o.get("instance_changed") for o in observed))
 
             # Consecutive failures -> honest stale indicator (not falsely fresh)
             state["fail"] = True
-            for _ in range(2):
+            for failure_count in range(1, 3):
                 ctrl.refresh_now()
                 wait_done = time.monotonic() + 2.0
                 while wait_done > time.monotonic() and ctrl._in_flight:
                     self._app.processEvents()
                     time.sleep(0.02)
+                self.assertFalse(ctrl._in_flight, "Failed telemetry worker did not finish")
+                self.assertEqual(ctrl._consecutive_failures, failure_count)
             self.assertEqual(hp.activity_chart.mode, "stale")
             self.assertIn("устарели", hp.metrics_tag.text().lower())
             self.assertEqual(hp.metric_values["cpu"].text(), "—")

@@ -1,8 +1,8 @@
 # MCP App — состояние и дорожная карта
 
-## Текущий baseline (2026-12-02)
+## Current baseline (2026-12-06)
 - Windows 10/11; Python/PyQt6/MCP SDK/SQLite/PyInstaller/Inno Setup; GPL-3.0-only.
-- Публичный релиз [v1.2.2](https://github.com/SolasFor/MCP-app/releases/tag/v1.2.2), 2026-12-01 22:59:52 UTC, commit ecb4840b2bfaf5be8e92b343510723a6b4f3d250. PR #51–53 merged. Build 46756156153, transport 46756156242, verify-only 46762370098 и публикация 46764564406 SUCCESS. [Комплект поставки](docs/releases/v1.2.2-compliance.md), [приёмка updater](docs/releases/v1.2.2-updater-acceptance.md).
+- Latest published: [v1.2.3](https://github.com/SolasFor/MCP-app/releases/tag/v1.2.3), 2026-12-02 23:42:21 UTC, commit `99b30c98527b190491c5dd2a3769457bc7525fbf`.
 - PR #54 merged (917c4a7): актуализация документации, архивирование исторических промтов. Post-merge Build 46774988863 SUCCESS; transport 46774988871 FAIL: один GUI timing test, 369.5 ms при пороге 200 ms. Остальные результаты не заменяют этот FAIL. Порог не изменён.
 - N08–N11 не начинать без отдельного разрешения владельца. N12 отменён. N13 — финальная регрессия.
 - Полная история до реорганизации: [PROGRESS](docs/archive/PROGRESS-through-v1.2.2.md), [предыдущая дорожная карта](docs/archive/ROADMAP-through-v1.2.2.md). Исторические указания не являются текущими заданиями.
@@ -16,7 +16,7 @@
 | N06–N07D | Права, восстановление соединений, навигация, дизайн | MERGED |
 | Stage A | Обслуживание, актуализация документации; проверка подтверждённых UX/startup дефектов | IN_PROGRESS |
 | Stage B | Production Ed25519 updater | RELEASED v1.2.2 |
-| N08 | Мониторинг ресурсов, запросов, клиентов, задач и Home | IN_PROGRESS (локально завершено в `dev` v1.2.4, ожидает CI, SonarCloud и приёмки владельца) |
+| N08 | Monitoring, requests, clients, tasks and Home | VERIFIED (owner manual acceptance, Windows CI and SonarCloud PASS; release pending signature) |
 | N09 | Gateway: мастер, дедупликация, granular rights, live revoke | TODO |
 | N10 | Устройства: OS detection, метрики, службы, ограниченный SFTP | TODO |
 | N11 | Расширения: provenance, версии, права, update/rollback | TODO |
@@ -100,3 +100,7 @@
     - В `backend/extensions/models.py` (`migrate_extension_policy()`, `normalize_disabled_tools()`) исправлена миграция `v1` (даже при `raw_access_mode="full"` неутверждённые mutating-инструменты отключаются согласно фактической семантике `HEAD a91227a`), а отсутствующие/неизвестные/будущие `policy_version` (`0`, `-1`, `"unknown"`, `bool`, `> 3`) мигрируют консервативно fail-closed без расширения доступа.
     - В `backend/extensions/manager.py` сохраняются отключения временно отсутствующих в текущем манифесте инструментов через `update_zip()`, `rollback()`, `install_zip()`, `set_tool_enabled()` и `set_all_tools_enabled()` (проверено 7-шаговой регрессией `v1` [A, B] → disable `B` → `v2` [A] → `rollback` `v1` → `v2` → `v3` [A, B, D] с синхронизацией GUI и backend).
 - Локальная проверка (финал после предприёмочных исправлений `v1.2.4` candidate): `compileall`, `ruff`, `mypy` (`94` файла), `check_licenses` (`38` компонентов), целевые тесты (`27` тестов `OK`), Unit `449` (`448 ok`, `1 skipped`), Integration `204` (`203 ok`, `1 skipped`), нативные Windows Qt-скриншоты (`docs/screenshots/v1_2_4_ui/`), полная сборка кандидата `packaging\build.ps1` → `dist\MCPApp\MCPApp.exe` (SHA-256 `A37908F5D0A1BA19B614B5A2C6333066096A5C866C78E121C6A14FF68B1985D9`), `--selftest` (`RESULT OK`), `dist\MCPApp-1.2.4-portable.zip` (SHA-256 `6EF1C5FFCB48C4F23D6B0216ED8C82AB6618ED0F65FAD99DB75B2F5999030458`), `dist\SBOM.cdx.json` (SHA-256 `62BFDA863DD0F4DC708B378F43CEEF645AB299E6DA3B18F280B6C7B756C9894A`), `dist\SHA256SUMS.txt` (SHA-256 `922C74B08B8DC755B2E1C961E98EF120A4232F4BC5DC24F8A7E2305F14198BE5`), `verify_distribution_notices.py` (`38` пакетов) и совместимость `D:\Coding\ACP Connector` (`tests/test_frozen.py tests/test_host.py tests/test_sdk.py`: `8` тестов, `6 ok`, `2 skipped` live CLI opt-in). Inno Setup 6 (`MCPApp-Setup-1.2.4.exe`), `update-manifest.json`, Windows CI, SonarCloud Quality Gate и офлайн Ed25519 подпись владельца остаются pending/NOT_RUN; N09–N11 не начаты, N12 отменён.
+
+## Release acceptance 1.2.4 (2026-12-06)
+- Runtime `37213b8`, PR #56: Build 47576376228, RC 47576379599, transport 47576382635, signed updater 47576385691 and PR checks SUCCESS, SonarCloud OK. Owner confirmed both candidates and authorized merge after checks. [Compliance](docs/releases/v1.2.4-compliance.md), [updater acceptance](docs/releases/v1.2.4-updater-acceptance.md). Official main Build, owner signature, verify-only, publication pending. This supersedes historical pending CI statements above.
+- N09-N11 not authorized. N12 cancelled. Review five bundled extensions and Extension UI SDK in N11; no removal or breaking API changes without owner approval.

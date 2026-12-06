@@ -1,22 +1,14 @@
-"""Schema-versioned redacted config backup/restore and staged Ed25519 updater with rollback."""
+"""Schema-versioned redacted configuration backup and atomic restore."""
 from __future__ import annotations
 
-import base64
 import hashlib
 import io
 import json
-import re
-import shutil
 import stat
 import time
-import urllib.request
 import zipfile
-from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
-
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from app import __version__
 from app.core.atomic_io import atomic_write_bytes
@@ -173,154 +165,3 @@ class BackupManager:
             "rollback_snapshot": str(pre_backup),
             "schema_version": BACKUP_SCHEMA_VERSION,
         }
-
-
-@dataclass(frozen=True)
-class UpdateCandidate:
-    """Release metadata inspected by StagedUpdater."""
-
-    version: str
-    changelog: str
-    asset_url: str
-    sha256: str
-    sig_b64: str = ""
-    key_id: str = ""
-    authenticode_signed: bool = False
-
-
-class StagedUpdater:
-    """Check, stage, cryptographically verify, and safely roll back updates (auto-install disabled)."""
-
-    def __init__(self, updates_dir: Path, *, trusted_pubkeys: dict[str, str] | None = None) -> None:
-        self.updates_dir = Path(updates_dir).resolve()
-        self.updates_dir.mkdir(parents=True, exist_ok=True)
-        self.trusted_pubkeys = dict(trusted_pubkeys or {})
-        self.auto_install_enabled = False  # Always disabled until real trusted signing is active
-
-    def stage_bytes(self, candidate: UpdateCandidate, payload: bytes) -> Path:
-        actual_sha = _sha256_bytes(payload)
-        if actual_sha != candidate.sha256.strip().lower():
-            raise PermissionError(f"Update SHA-256 mismatch: expected {candidate.sha256}, got {actual_sha}")
-        pub_b64 = self.trusted_pubkeys.get(candidate.key_id, "")
-        if not candidate.sig_b64 or not pub_b64:
-            raise PermissionError(
-                "Unsigned update rejected: trusted Ed25519/Authenticode signature required before staging"
-            )
-        try:
-            pub = Ed25519PublicKey.from_public_bytes(base64.b64decode(pub_b64))
-            pub.verify(base64.b64decode(candidate.sig_b64), actual_sha.encode("ascii"))
-        except (ValueError, InvalidSignature) as exc:
-            raise PermissionError("Corrupted or forged update signature") from exc
-
-        stage_dir = self.updates_dir / "staged" / candidate.version
-        out = stage_dir / f"MCPApp-update-{candidate.version}.zip"
-        atomic_write_bytes(out, payload, restrict_acl=True)
-        return out
-
-    def apply_staged(
-        self,
-        candidate: UpdateCandidate,
-        staged_file: Path,
-        *,
-        install_dir: Path,
-        owner_explicit_install: bool = False,
-    ) -> dict[str, Any]:
-        if not self.auto_install_enabled and not owner_explicit_install:
-            raise PermissionError("Auto-install is disabled pending trusted release signing")
-        if not staged_file.is_file() or _sha256_bytes(staged_file.read_bytes()) != candidate.sha256.lower():
-            raise PermissionError("Staged update missing or tampered")
-
-        target = Path(install_dir).resolve()
-        backup_dir = self.updates_dir / "rollback" / candidate.version
-        if target.exists():
-            if backup_dir.exists():
-                shutil.rmtree(backup_dir, ignore_errors=True)
-            shutil.copytree(target, backup_dir)
-        try:
-            with zipfile.ZipFile(staged_file, "r") as zf:
-                for info in zf.infolist():
-                    if info.is_dir():
-                        continue
-                    rel = _safe_rel(info.filename).as_posix()
-                    out = (target / rel).resolve()
-                    if not out.is_relative_to(target):
-                        raise ValueError("Update payload escapes install directory")
-                    out.parent.mkdir(parents=True, exist_ok=True)
-                    out.write_bytes(zf.read(info.filename))
-        except Exception:
-            if backup_dir.is_dir():
-                shutil.rmtree(target, ignore_errors=True)
-                shutil.copytree(backup_dir, target)
-            raise
-        return {"applied_version": candidate.version, "rollback_dir": str(backup_dir)}
-
-    def rollback_last(self, version: str, *, install_dir: Path) -> bool:
-        backup_dir = self.updates_dir / "rollback" / version
-        if not backup_dir.is_dir():
-            return False
-        target = Path(install_dir).resolve()
-        shutil.rmtree(target, ignore_errors=True)
-        shutil.copytree(backup_dir, target)
-        return True
-
-    @staticmethod
-    def parse_github_release(payload: dict[str, Any]) -> UpdateCandidate:
-        """Parse GitHub Release JSON payload without auto-downloading or trusting unsigned assets."""
-        tag = str(payload.get("tag_name") or "").strip()
-        if not tag:
-            raise ValueError("GitHub release payload missing tag_name")
-        version = tag[1:] if tag.startswith(("v", "V")) else tag
-        body = str(payload.get("body") or "")
-        raw_assets = payload.get("assets")
-        assets: list[Any] = raw_assets if isinstance(raw_assets, list) else []
-        asset_url = ""
-        for item in assets:
-            if not isinstance(item, dict):
-                continue
-            name = str(item.get("name") or "").lower()
-            url = str(item.get("browser_download_url") or "")
-            if url and ("portable" in name and name.endswith(".zip")):
-                asset_url = url
-                break
-        if not asset_url:
-            for item in assets:
-                if not isinstance(item, dict):
-                    continue
-                name = str(item.get("name") or "").lower()
-                url = str(item.get("browser_download_url") or "")
-                if url and name.endswith(".zip"):
-                    asset_url = url
-                    break
-        sha_val = str(payload.get("sha256") or "").strip().lower()
-        if not sha_val and body:
-            m = re.search(r"SHA256:\s*([0-9a-fA-F]{64})", body)
-            if m:
-                sha_val = m.group(1).lower()
-        return UpdateCandidate(
-            version=version,
-            changelog=body,
-            asset_url=asset_url,
-            sha256=sha_val,
-            sig_b64=str(payload.get("sig_b64") or ""),
-            key_id=str(payload.get("key_id") or ""),
-            authenticode_signed=False,
-        )
-
-    def fetch_latest_github_release(
-        self,
-        repo: str = "SolasFor/MCP-app",
-        *,
-        timeout: float = 10.0,
-    ) -> UpdateCandidate:
-        """Query GitHub Releases API for latest release metadata (never downloads/installs automatically)."""
-        clean_repo = (repo or "").strip()
-        if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", clean_repo):
-            raise ValueError(f"Invalid GitHub repository slug: {repo!r}")
-        req = urllib.request.Request(
-            f"https://api.github.com/repos/{clean_repo}/releases/latest",
-            headers={"User-Agent": "MCP-app", "Accept": "application/vnd.github+json"},
-            method="GET",
-        )
-        with urllib.request.urlopen(req, timeout=float(timeout)) as resp:  # noqa: S310 - HTTPS fixed GitHub API host
-            raw = resp.read().decode("utf-8", errors="replace")
-        return self.parse_github_release(json.loads(raw))

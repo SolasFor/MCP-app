@@ -68,7 +68,7 @@ from app.ui.pages import (
 from app.ui.update_controller import UpdateUiController
 from app.ui.widgets import StatusRow, repolish
 from app.updater.manager import UpdateManager
-from backend.automation.monitoring import MetricsRegistry
+from backend.monitoring import MetricsRegistry
 from backend.oauth_execution import ExecutionApprovals
 from backend.oauth_store import OAuthStore, canonical_oauth_urls, default_store_path
 

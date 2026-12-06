@@ -1,7 +1,6 @@
 """TDD regression tests for N02-FINAL-01 (scheduler history & live runs) and N02-FINAL-02 (boot recovery)."""
 from __future__ import annotations
 
-import asyncio
 import base64
 import json
 import os
@@ -22,7 +21,6 @@ from app.updater.models import (
     UpdateTransaction,
 )
 from app.updater.trust import TrustPolicy, canonical_manifest_bytes, sign_manifest_bytes
-from backend.automation.scheduler import AutomationScheduler, ScheduleSpec
 
 
 def _gen_keypair() -> tuple[bytes, str]:
@@ -149,42 +147,6 @@ class N02FinalRegressionsTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(check_active_operations(data_dir, check_gui_mutex=False), UpdateBlockReason.OK)
-
-            # 5. Live in-flight AutomationScheduler execution before history.json is appended
-            async def _exercise_live_run() -> tuple[str, str]:
-                entered = asyncio.Event()
-                release = asyncio.Event()
-
-                async def _exec(spec: ScheduleSpec, idem: str) -> dict[str, object]:
-                    del spec, idem
-                    entered.set()
-                    await release.wait()
-                    return {"ok": True}
-
-                sched = AutomationScheduler(base_dir=auto_dir, async_executor=_exec)
-                sched.upsert_schedule(
-                    ScheduleSpec(
-                        schedule_id="s-live",
-                        name="Live job",
-                        trigger_type="interval",
-                        interval_seconds=60,
-                        tool_name="echo",
-                    )
-                )
-                task = asyncio.create_task(sched.trigger_now_async("s-live"))
-                await asyncio.wait_for(entered.wait(), timeout=5.0)
-                mid_status = check_active_operations(data_dir, check_gui_mutex=False)
-                self.assertTrue(sched.has_active_runs())
-                release.set()
-                rec = await asyncio.wait_for(task, timeout=5.0)
-                self.assertEqual(rec["status"], "succeeded")
-                self.assertFalse(sched.has_active_runs())
-                after_status = check_active_operations(data_dir, check_gui_mutex=False)
-                return mid_status, after_status
-
-            mid, after = asyncio.run(_exercise_live_run())
-            self.assertEqual(mid, UpdateBlockReason.SCHEDULER_ACTIVE)
-            self.assertEqual(after, UpdateBlockReason.OK)
 
     def test_n02_final_02_boot_recovery_blocks_empty_trust_roots_and_untrusted_tx(self) -> None:
         priv_raw, pub_b64 = _gen_keypair()

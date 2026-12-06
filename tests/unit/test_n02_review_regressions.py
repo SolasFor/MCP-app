@@ -36,8 +36,8 @@ from app.updater.models import (
     UpdateTransaction,
 )
 from app.updater.staging import extract_verified_portable_zip, reverify_staged_bundle
+from app.core.atomic_io import cross_process_lock
 from app.updater.trust import TrustPolicy, canonical_manifest_bytes, sign_manifest_bytes
-from backend.automation.scheduler import _os_file_lock
 from backend.tasks.models import TaskSpec
 from backend.tasks.store import TaskStore
 
@@ -213,10 +213,10 @@ class N02ReviewRegressionsTests(unittest.TestCase):
             corrupt_db.write_bytes(b"not-a-sqlite-file")
             self.assertTrue(has_active_tasks(corrupt_db))
 
-            # Clear task, hold scheduler lock -> must block
+            # Clear task, hold legacy .automation.lock -> must block
             store.recover_interrupted()
             lock_path = data_dir / "automation" / ".automation.lock"
-            with _os_file_lock(lock_path):
+            with cross_process_lock(lock_path):
                 self.assertEqual(mgr.evaluate_block_reason(), UpdateBlockReason.SCHEDULER_ACTIVE)
 
     def test_n02_05_boot_recovery_respects_active_updater_lock_and_keeps_backup_before_commit(self) -> None:

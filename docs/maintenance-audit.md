@@ -36,12 +36,12 @@
 
 ## Проверки
 
-Сверить команды с .github/workflows:
-- python -m ruff check app backend tests tools
+Сверить команды с .github/workflows и единым локальным QA (`tools/verify_local.ps1 -Mode Full` / `Targeted` / `Packaging` / `Updater`):
+- python -m ruff check app backend tests tools main.py
 - python -m mypy
 - python -m unittest discover -s tests/unit -p "test_*.py" -v
 - python -m unittest discover -s tests/integration -p "test_*.py" -v
-- python -m pip_audit -r requirements.lock --no-deps --disable-pip
+- python -m pip_audit -r requirements/runtime.lock --no-deps --disable-pip
 - Windows build, EXE selftest и отдельный запуск GUI с временным профилем.
 
 Для P0 ACL дополнительно тестировать восстановление существующих папок с ошибочным DACL (только disposable VM/профиль), запуск без администратора, сохранение ключей и данных, отсутствие лишних ACE. Не обещать восстановление уже повреждённого профиля до проверки. Не исправлять ACL настоящего профиля экспериментальными командами.
@@ -51,7 +51,7 @@
 
 - Рабочая версия на момент подготовки: v1.0.1, ветка fix_cursor_and_context_menus; актуальный HEAD сверять перед работой. Не считать 189 ранее пройденных unit-тестов новой приёмкой.
 - P0: проследить все вызовы restrict_path_acl, поведение при False/PermissionError, создание временных файлов, защищённые DACL и доступ владельца. Проверить упаковку pywin32 в EXE; реальный одноимённый ПК/пользователь и повреждённый профиль требуют отдельной тестовой среды. Не менять профиль рабочего компьютера.
-- Контроль покрытия: app/platform, app/core, app/ui, backend/server.py, backend/oauth*, backend/tool_permissions.py, backend/gateway, backend/tasks, backend/servers, backend/workspaces, backend/desktop, backend/extensions, backend/remote, backend/automation, packaging, CI и документация. Отметить каждый модуль как проверенный, не требующий исправления, исправленный либо заблокированный.
+- Контроль покрытия: app/platform, app/core, app/ui, backend/server.py, backend/oauth*, backend/tool_permissions.py, backend/gateway, backend/tasks, backend/servers, backend/workspaces, backend/desktop, backend/extensions, backend/remote, backend/admin_api.py, backend/backup.py, backend/monitoring.py, packaging, CI и документация. Отметить каждый модуль как проверенный, не требующий исправления, исправленный либо заблокированный.
 - До интеграционных тестов проверить fixtures и изоляцию APPDATA/LOCALAPPDATA, сетевых портов, дочерних процессов и внешних сервисов. Не запускать реальные пользовательские команды, туннели или Computer Use в основном профиле ради теста.
 - Если лимит заканчивается: сохранить краткий checkpoint в ROADMAP.md и продолжить с первого незакрытого критерия, не повторяя весь анализ.
 - Финальный независимый review: новая независимая беседа выбранной модели или ChatGPT с зафиксированным diff. Swarm только по отдельному запросу, преимущественно read-only, максимум 2–3 независимых области плюс верификация; все изменения интегрирует один агент.

@@ -2,7 +2,12 @@
   "entries": [
     {
       "path": "~/.agents/skills",
-      "include_only": ["ui-ux-pro-max"]
+      "include_only": [
+        "graphify",
+        "ponytail",
+        "ui-ux-pro-max",
+        "break-ui"
+      ]
     }
   ]
 }

@@ -1,4 +1,8 @@
-> **Историческая документация (v0.9.9 / N01).** Описывает прежнюю страницу Automation и ранний `StagedUpdater`; это не актуальная спецификация UI или production updater. Текущие правила обновлений: [docs/auto-update.md](auto-update.md); актуальные пользовательские сценарии: [README.md](../README.md).
+> **Историческая документация (v0.9.9 / N01) и статус удаления.** Прежняя подсистема автоматизации (`backend/automation/`, `AutomationScheduler`, `ScheduleDialog`, `MCP Playground`, `StagedUpdater`, `app/ui/automation_tools.py`) **полностью удалена**. Активные компоненты вынесены в:
+> - `backend/monitoring.py` (`MetricsRegistry`, `SystemMetricsSampler`, `collect_system_snapshot`, `export_redacted_diagnostics`, `filter_audit_entries`, `prune_audit_file`)
+> - `backend/backup.py` (`BackupManager`)
+> - `backend/admin_api.py` (`SecurityRevisionConflictError`, `build_admin_app`, активные маршруты серверов/воркспейсов/Security Center/Telemetry и безусловные auth-first заглушки `HTTP 410 automation_retired` на устаревших путях)
+> Исторические файлы пользователя на диске (`automation/schedules.json`, `history.json`, `.automation.lock`) и контракты `app/updater/` не удаляются. Текущие правила обновлений: [docs/auto-update.md](auto-update.md); актуальные пользовательские сценарии: [README.md](../README.md).
 
 # Automation, Monitoring, MCP Playground, Backup & Staged Updater (`v0.9.9`)
 

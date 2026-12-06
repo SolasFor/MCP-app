@@ -5,7 +5,7 @@ import asyncio
 import json
 import threading
 from pathlib import Path
-from typing import Any, Callable
+from typing import Callable
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QCloseEvent, QGuiApplication
@@ -49,7 +49,7 @@ from app.ui.gateway_add_wizard import (
 from app.ui.i18n import gateway_tool_description, i18n, tr
 from app.ui.pages.base import PageScaffold
 from app.ui.pages.extensions_page import _short_client_id, load_oauth_clients_for_extension_dialog
-from backend.automation.monitoring import MetricsRegistry
+from backend.monitoring import MetricsRegistry
 from backend.gateway.models import (
     GatewayServerStatus,
     ImportPreviewItem,
@@ -480,7 +480,6 @@ class GatewayPage(PageScaffold):
         config_path: Path | None = None,
         config_root: Path | None = None,
         redactor: SecretRedactor | None = None,
-        playground_runner: Callable[[str, dict[str, Any], str], dict[str, Any]] | None = None,
         metrics_registry: MetricsRegistry | None = None,
         oauth_store_path_fn: Callable[[], Path] | None = None,
         oauth_url_provider: Callable[[], str] | None = None,

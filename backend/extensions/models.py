@@ -166,12 +166,52 @@ ALLOWED_UI_COMPONENT_TYPES = frozenset({
 })
 
 _ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,47}$")
-_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$")
+_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([A-Za-z0-9.-]+))?(?:\+([A-Za-z0-9.-]+))?$")
 _API_VERSION_RE = re.compile(r"^(\d+)\.(\d+)$")
 _TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
 _OWNER_SETTING_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{1,47}$")
 _OWNER_JSON_PATH_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}(?:\.[a-z][a-z0-9_]{0,31}){0,3}$")
 _OWNER_CHOICE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_CATEGORY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+EXTENSION_TRUST_SOURCES = ("bundled_official", "signed_zip", "pinned_zip")
+EXTENSION_VERIFICATION_METHODS = ("bundled_official", "ed25519", "pinned_sha256")
+
+
+def canonical_extension_source(raw_source: str, verified_by: str = "") -> str:
+    """Normalize legacy or current extension trust source labels without widening trust."""
+    clean = (raw_source or "").strip().lower()
+    if clean in ("official", "bundled_official"):
+        return "bundled_official"
+    if clean == "signed_zip" or (clean == "zip" and (verified_by or "").startswith("ed25519:")):
+        return "signed_zip"
+    return "pinned_zip"
+
+
+def validate_category(category: Any) -> str:
+    """Validate optional manifest category slug."""
+    if category is None:
+        return "general"
+    if not isinstance(category, str):
+        raise ValueError("Manifest 'category' must be a string")
+    clean = category.strip().lower()
+    if not clean:
+        return "general"
+    if not _CATEGORY_RE.match(clean):
+        raise ValueError(f"Invalid extension category: {category!r}")
+    return clean
+
+
+def validate_publisher(publisher: Any) -> str:
+    """Validate optional manifest publisher display label."""
+    if publisher is None:
+        return ""
+    if not isinstance(publisher, str):
+        raise ValueError("Manifest 'publisher' must be a string")
+    clean = publisher.strip()
+    if len(clean) > 120 or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+        raise ValueError(f"Invalid extension publisher: {publisher!r}")
+    return clean
 
 
 def validate_extension_id(ext_id: str) -> str:
@@ -181,11 +221,46 @@ def validate_extension_id(ext_id: str) -> str:
     return clean
 
 
-def validate_semver(version: str) -> str:
-    clean = (version or "").strip()
-    if not _VERSION_RE.match(clean):
+def parse_semver(version: str) -> tuple[int, int, int, tuple[tuple[int, int | str], ...]]:
+    """Parse strict SemVer X.Y.Z[-prerelease][+build] for validation and comparison."""
+    if not isinstance(version, str):
         raise ValueError(f"Invalid extension version (expected X.Y.Z): {version!r}")
-    return clean
+    clean = version.strip()
+    m = _VERSION_RE.match(clean)
+    if not m:
+        raise ValueError(f"Invalid extension version (expected X.Y.Z): {version!r}")
+    major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    pre_raw = m.group(4) or ""
+    pre_parts: list[tuple[int, int | str]] = []
+    if m.group(4) is not None:
+        segs = pre_raw.split(".")
+        if any(not s for s in segs):
+            raise ValueError(f"Invalid SemVer prerelease segment in {version!r}")
+        for seg in segs:
+            pre_parts.append((0, int(seg)) if seg.isdigit() else (1, seg))
+    return major, minor, patch, tuple(pre_parts)
+
+
+def compare_semver(left: str, right: str) -> int:
+    """Compare two SemVer strings returning -1, 0, or 1 according to SemVer 2.0.0 precedence."""
+    la, lb, lc, lpre = parse_semver(left)
+    ra, rb, rc, rpre = parse_semver(right)
+    if (la, lb, lc) != (ra, rb, rc):
+        return -1 if (la, lb, lc) < (ra, rb, rc) else 1
+    if not lpre and not rpre:
+        return 0
+    if not lpre:
+        return 1
+    if not rpre:
+        return -1
+    if lpre == rpre:
+        return 0
+    return -1 if lpre < rpre else 1
+
+
+def validate_semver(version: str) -> str:
+    parse_semver(version)
+    return version.strip()
 
 
 def check_api_compatibility(api_version: str) -> tuple[bool, str]:
@@ -379,6 +454,8 @@ class ExtensionManifest:
     entrypoint: str
     description: str = ""
     author: str = ""
+    category: str = "general"
+    publisher: str = ""
     official: bool = False
     permissions: tuple[str, ...] = ()
     tools: tuple[ExtensionToolSpec, ...] = ()
@@ -393,6 +470,8 @@ class ExtensionManifest:
         if not self.name.strip():
             raise ValueError("Extension name is required")
         validate_semver(self.version)
+        object.__setattr__(self, "category", validate_category(self.category))
+        object.__setattr__(self, "publisher", validate_publisher(self.publisher or self.author))
         ok, msg = check_api_compatibility(self.api_version)
         if not ok:
             raise ValueError(msg)
@@ -425,6 +504,8 @@ class ExtensionManifest:
             "entrypoint": self.entrypoint,
             "description": self.description,
             "author": self.author,
+            "category": self.category,
+            "publisher": self.publisher,
             "official": self.official,
             "permissions": list(self.permissions),
             "tools": [t.to_dict() for t in self.tools],
@@ -442,11 +523,48 @@ class ExtensionManifest:
     def from_dict(cls, data: dict[str, Any]) -> ExtensionManifest:
         if not isinstance(data, dict):
             raise ValueError("Manifest JSON must be an object")
-        raw_tools = data.get("tools") or []
-        raw_ui = data.get("ui_components") or []
-        raw_owner_settings = data.get("owner_settings") or []
-        if not isinstance(raw_tools, list) or not isinstance(raw_ui, list) or not isinstance(raw_owner_settings, list):
-            raise ValueError("Manifest 'tools', 'ui_components', and 'owner_settings' must be arrays")
+        for req_str in ("id", "name", "version", "api_version", "entrypoint"):
+            if not isinstance(data.get(req_str), str):
+                raise ValueError(f"Manifest {req_str!r} must be a string")
+        for opt_str in ("description", "author", "min_profile"):
+            if opt_str in data and data[opt_str] is not None and not isinstance(data[opt_str], str):
+                raise ValueError(f"Manifest {opt_str!r} must be a string")
+        if "official" in data and not isinstance(data["official"], bool):
+            raise ValueError("Manifest 'official' must be a boolean")
+        raw_tools = data.get("tools")
+        if raw_tools is None:
+            raw_tools = []
+        raw_ui = data.get("ui_components")
+        if raw_ui is None:
+            raw_ui = []
+        raw_owner_settings = data.get("owner_settings")
+        if raw_owner_settings is None:
+            raw_owner_settings = []
+        raw_perms = data.get("permissions")
+        if raw_perms is None:
+            raw_perms = []
+        raw_secrets = data.get("secret_keys")
+        if raw_secrets is None:
+            raw_secrets = []
+        if (
+            not isinstance(raw_tools, list)
+            or not isinstance(raw_ui, list)
+            or not isinstance(raw_owner_settings, list)
+            or not isinstance(raw_perms, list)
+            or not isinstance(raw_secrets, list)
+        ):
+            raise ValueError("Manifest arrays must be JSON lists")
+        if any(not isinstance(item, dict) for item in raw_tools):
+            raise ValueError("Manifest 'tools' entries must be JSON objects")
+        if any(not isinstance(item, dict) for item in raw_ui):
+            raise ValueError("Manifest 'ui_components' entries must be JSON objects")
+        if any(not isinstance(item, dict) for item in raw_owner_settings):
+            raise ValueError("Manifest 'owner_settings' entries must be JSON objects")
+        if any(not isinstance(p, str) for p in raw_perms) or any(not isinstance(k, str) for k in raw_secrets):
+            raise ValueError("Manifest 'permissions' and 'secret_keys' entries must be strings")
+        category = validate_category(data.get("category"))
+        author_clean = str(data.get("author") or "").strip()
+        publisher = validate_publisher(data.get("publisher") if "publisher" in data else author_clean)
         return cls(
             id=str(data.get("id") or "").strip(),
             name=str(data.get("name") or "").strip(),
@@ -454,18 +572,133 @@ class ExtensionManifest:
             api_version=str(data.get("api_version") or "").strip(),
             entrypoint=validate_entrypoint(str(data.get("entrypoint") or "")),
             description=str(data.get("description") or "").strip(),
-            author=str(data.get("author") or "").strip(),
+            author=author_clean,
+            category=category,
+            publisher=publisher,
             official=bool(data.get("official", False)),
-            permissions=tuple(str(p).strip() for p in (data.get("permissions") or []) if str(p).strip()),
-            tools=tuple(ExtensionToolSpec.from_dict(item) for item in raw_tools if isinstance(item, dict)),
-            ui_components=tuple(DeclarativeUIComponent.from_dict(item) for item in raw_ui if isinstance(item, dict)),
-            secret_keys=tuple(str(k).strip() for k in (data.get("secret_keys") or []) if str(k).strip()),
-            owner_settings=tuple(
-                OwnerSettingSpec.from_dict(item) for item in raw_owner_settings if isinstance(item, dict)
-            ),
+            permissions=tuple(p.strip() for p in raw_perms if p.strip()),
+            tools=tuple(ExtensionToolSpec.from_dict(item) for item in raw_tools),
+            ui_components=tuple(DeclarativeUIComponent.from_dict(item) for item in raw_ui),
+            secret_keys=tuple(k.strip() for k in raw_secrets if k.strip()),
+            owner_settings=tuple(OwnerSettingSpec.from_dict(item) for item in raw_owner_settings),
             min_profile=str(data.get("min_profile") or "allowlist").strip(),
             descriptions=parse_localized_descriptions(data),
         )
+
+
+@dataclass(frozen=True)
+class ExtensionVersionProvenance:
+    """Verified trust & origin record bound to a specific installed or backed-up extension version."""
+
+    version: str
+    source: str
+    verification_method: str
+    package_sha256: str = ""
+    verified_by: str = ""
+    signer_key_id: str = ""
+    publisher: str = ""
+    publisher_verified: bool = False
+    manifest_official_claimed: bool = False
+    installed_at: float = 0.0
+    backup_file_digests: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        validate_semver(self.version)
+        src = canonical_extension_source(self.source, self.verified_by)
+        object.__setattr__(self, "source", src)
+        method = (self.verification_method or "").strip().lower()
+        if method not in EXTENSION_VERIFICATION_METHODS:
+            if src == "bundled_official":
+                method = "bundled_official"
+            elif src == "signed_zip":
+                method = "ed25519"
+            else:
+                method = "pinned_sha256"
+        object.__setattr__(self, "verification_method", method)
+        if not isinstance(self.publisher_verified, bool):
+            raise ValueError("provenance.publisher_verified must be boolean")
+        if not isinstance(self.manifest_official_claimed, bool):
+            raise ValueError("provenance.manifest_official_claimed must be boolean")
+        clean_digests = {
+            str(k): str(v)
+            for k, v in (self.backup_file_digests or {}).items()
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+        }
+        object.__setattr__(self, "backup_file_digests", clean_digests)
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "version": self.version,
+            "source": self.source,
+            "verification_method": self.verification_method,
+            "package_sha256": self.package_sha256,
+            "verified_by": self.verified_by,
+            "signer_key_id": self.signer_key_id,
+            "publisher": self.publisher,
+            "publisher_verified": self.publisher_verified,
+            "manifest_official_claimed": self.manifest_official_claimed,
+            "installed_at": self.installed_at,
+        }
+        if self.backup_file_digests:
+            payload["backup_file_digests"] = dict(self.backup_file_digests)
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ExtensionVersionProvenance:
+        if not isinstance(data, dict):
+            raise ValueError("provenance must be an object")
+        raw_digests = data.get("backup_file_digests") or {}
+        if not isinstance(raw_digests, dict):
+            raise ValueError("provenance.backup_file_digests must be an object")
+        return cls(
+            version=str(data.get("version") or "").strip(),
+            source=str(data.get("source") or "pinned_zip"),
+            verification_method=str(data.get("verification_method") or ""),
+            package_sha256=str(data.get("package_sha256") or ""),
+            verified_by=str(data.get("verified_by") or ""),
+            signer_key_id=str(data.get("signer_key_id") or ""),
+            publisher=str(data.get("publisher") or ""),
+            publisher_verified=bool(data.get("publisher_verified", False)),
+            manifest_official_claimed=bool(data.get("manifest_official_claimed", False)),
+            installed_at=float(data.get("installed_at") or 0.0),
+            backup_file_digests={str(k): str(v) for k, v in raw_digests.items()},
+        )
+
+
+def infer_provenance_from_legacy(
+    *,
+    manifest: ExtensionManifest,
+    raw_source: str,
+    verified_by: str,
+    package_sha256: str,
+    installed_at: float,
+) -> ExtensionVersionProvenance:
+    """Construct truthful provenance for legacy registry records lacking explicit provenance."""
+    src = canonical_extension_source(raw_source, verified_by)
+    if src == "bundled_official":
+        method = "bundled_official"
+        signer = ""
+        pub_verified = bool(manifest.official)
+    elif src == "signed_zip":
+        method = "ed25519"
+        signer = verified_by[len("ed25519:"):] if verified_by.startswith("ed25519:") else ""
+        pub_verified = False
+    else:
+        method = "pinned_sha256"
+        signer = ""
+        pub_verified = False
+    return ExtensionVersionProvenance(
+        version=manifest.version,
+        source=src,
+        verification_method=method,
+        package_sha256=package_sha256,
+        verified_by=verified_by,
+        signer_key_id=signer,
+        publisher=manifest.publisher,
+        publisher_verified=pub_verified,
+        manifest_official_claimed=bool(manifest.official),
+        installed_at=installed_at,
+    )
 
 
 @dataclass
@@ -474,7 +707,7 @@ class InstalledExtension:
 
     manifest: ExtensionManifest
     enabled: bool = False
-    source: str = "zip"
+    source: str = "pinned_zip"
     package_sha256: str = ""
     verified_by: str = ""
     granted_permissions: tuple[str, ...] = ()
@@ -488,7 +721,29 @@ class InstalledExtension:
     previous_version: str = ""
     installed_at: float = 0.0
     updated_at: float = 0.0
+    provenance: ExtensionVersionProvenance | None = None
+    previous_provenance: ExtensionVersionProvenance | None = None
     migrated_from_legacy: bool = field(default=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self.source = canonical_extension_source(self.source, self.verified_by)
+        if self.provenance is None:
+            self.provenance = infer_provenance_from_legacy(
+                manifest=self.manifest,
+                raw_source=self.source,
+                verified_by=self.verified_by,
+                package_sha256=self.package_sha256,
+                installed_at=self.installed_at,
+            )
+
+    @property
+    def is_trusted_official(self) -> bool:
+        """True ONLY when verified as bundled official catalog installation (never forged manifest.official)."""
+        if self.source != "bundled_official" or not self.manifest.official:
+            return False
+        if self.provenance is not None:
+            return self.provenance.source == "bundled_official" and self.provenance.verification_method == "bundled_official"
+        return True
 
     def is_tool_globally_enabled(self, tool_name: str) -> bool:
         """Return True unless the tool is globally disabled by the owner."""
@@ -512,6 +767,10 @@ class InstalledExtension:
             "installed_at": self.installed_at,
             "updated_at": self.updated_at,
         }
+        if self.provenance is not None:
+            payload["provenance"] = self.provenance.to_dict()
+        if self.previous_provenance is not None:
+            payload["previous_provenance"] = self.previous_provenance.to_dict()
         if int(self.policy_version) < EXTENSION_POLICY_UNIFIED:
             payload["approved_tools"] = list(self.approved_tools)
             payload["access_mode"] = normalize_extension_access_mode(self.access_mode)
@@ -528,12 +787,34 @@ class InstalledExtension:
             raw_approved_tools=tuple(str(x) for x in (data.get("approved_tools") or [])),
             raw_disabled_tools=tuple(str(x) for x in (data.get("disabled_tools") or [])),
         )
+        raw_src = str(data.get("source") or "pinned_zip")
+        verified_by = str(data.get("verified_by") or "")
+        pkg_sha = str(data.get("package_sha256") or "")
+        inst_at = float(data.get("installed_at") or 0.0)
+        raw_prov = data.get("provenance")
+        prov = (
+            ExtensionVersionProvenance.from_dict(raw_prov)
+            if isinstance(raw_prov, dict)
+            else infer_provenance_from_legacy(
+                manifest=manifest,
+                raw_source=raw_src,
+                verified_by=verified_by,
+                package_sha256=pkg_sha,
+                installed_at=inst_at,
+            )
+        )
+        raw_prev_prov = data.get("previous_provenance")
+        prev_prov = (
+            ExtensionVersionProvenance.from_dict(raw_prev_prov)
+            if isinstance(raw_prev_prov, dict)
+            else None
+        )
         return cls(
             manifest=manifest,
             enabled=bool(data.get("enabled", False)),
-            source=str(data.get("source") or "zip"),
-            package_sha256=str(data.get("package_sha256") or ""),
-            verified_by=str(data.get("verified_by") or ""),
+            source=prov.source,
+            package_sha256=pkg_sha,
+            verified_by=verified_by,
             granted_permissions=tuple(str(x) for x in (data.get("granted_permissions") or [])),
             allowed_clients=allowed_clients,
             approved_tools=(),
@@ -543,8 +824,10 @@ class InstalledExtension:
             install_dir=str(data.get("install_dir") or ""),
             data_dir=str(data.get("data_dir") or ""),
             previous_version=str(data.get("previous_version") or ""),
-            installed_at=float(data.get("installed_at") or 0.0),
+            installed_at=inst_at,
             updated_at=float(data.get("updated_at") or 0.0),
+            provenance=prov,
+            previous_provenance=prev_prov,
             migrated_from_legacy=migrated,
         )
 

@@ -345,7 +345,7 @@ if not logging.getLogger().handlers:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
-        handlers=[logging.FileHandler(AUDIT_LOG, encoding="utf-8"), logging.StreamHandler()],
+        handlers=[logging.FileHandler(AUDIT_LOG, encoding="utf-8", delay=True), logging.StreamHandler()],
     )
 logger = logging.getLogger("MCPApp")
 # The dedicated audit log stays local to the server's user data directory.

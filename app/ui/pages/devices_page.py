@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -48,6 +49,25 @@ def _parse_csv(raw: str) -> tuple[str, ...]:
 
 def _parse_lines(raw: str) -> tuple[str, ...]:
     return tuple(line.strip() for line in raw.splitlines() if line.strip())
+
+
+class _DeviceActionWorker(QThread):
+    """Non-blocking background worker for SSH device health/probe/metrics/services actions."""
+
+    completed = pyqtSignal(str, str, object, str)
+
+    def __init__(self, device_id: str, action: str, fn: Callable[[], dict[str, Any]], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.device_id = device_id
+        self.action = action
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            res = self._fn()
+            self.completed.emit(self.device_id, self.action, res, "")
+        except Exception as exc:  # noqa: BLE001
+            self.completed.emit(self.device_id, self.action, None, str(exc))
 
 
 class DeviceProfileDialog(SilentDialog):
@@ -255,6 +275,9 @@ class DevicesPage(PageScaffold):
         self.store = DeviceStore(config_path or (user_data_dir() / "remote" / "devices.json"), secret_store=sec_store)
         self.manager = RemoteManager(self.store, redactor=self._redactor)
         self._devices: list[dict[str, Any]] = []
+        self._workers: list[_DeviceActionWorker] = []
+        self._last_results: dict[str, str] = {}
+        self._closing = False
 
         self.set_header(tr("devices.title"), tr("devices.lead"))
 
@@ -322,6 +345,13 @@ class DevicesPage(PageScaffold):
         self.detail_tabs.add_section(bottom_pane, "management.reference.connection", self._output_hdr)
         capability_pane = QWidget()
         capability_layout = QVBoxLayout(capability_pane)
+        cap_actions_row = QHBoxLayout()
+        self.probe_btn = QPushButton(tr("devices.btn.probe"))
+        self.probe_btn.setObjectName("Ghost")
+        self.probe_btn.clicked.connect(self.probe_selected_capabilities)
+        cap_actions_row.addWidget(self.probe_btn)
+        cap_actions_row.addStretch(1)
+        capability_layout.addLayout(cap_actions_row)
         self.capability_info = QPlainTextEdit()
         self.capability_info.setObjectName("ConsoleLog")
         self.capability_info.setReadOnly(True)
@@ -392,6 +422,22 @@ class DevicesPage(PageScaffold):
         dev_id = self._row_id(row)
         if not dev_id:
             return []
+        dev = self._devices[row] if 0 <= row < len(self._devices) else {}
+        perms = dev.get("permissions") or {}
+        det_os = str(dev.get("detected_os") or "").lower()
+        caps = set(str(c) for c in (dev.get("detected_capabilities") or []))
+        if det_os == "unknown":
+            can_metrics = False
+            can_services = False
+        elif det_os == "linux":
+            can_metrics = bool(perms.get("metrics")) and ("linux_metrics" in caps)
+            can_services = bool(perms.get("service_control")) and bool({"linux_systemctl", "linux_service"} & caps)
+        elif det_os == "windows":
+            can_metrics = bool(perms.get("metrics")) and bool({"windows_metrics", "windows_powershell"} & caps)
+            can_services = bool(perms.get("service_control")) and ("windows_sc" in caps)
+        else:
+            can_metrics = bool(perms.get("metrics"))
+            can_services = bool(perms.get("service_control"))
         return [
             MenuActionSpec(
                 key="health",
@@ -400,10 +446,24 @@ class DevicesPage(PageScaffold):
                 icon_name="shield",
             ),
             MenuActionSpec(
+                key="probe",
+                label=tr("devices.btn.probe"),
+                callback=lambda d=dev_id: self._probe_device_capabilities(d),
+                icon_name="eye",
+            ),
+            MenuActionSpec(
                 key="metrics",
                 label=tr("devices.btn.metrics"),
                 callback=lambda d=dev_id: self._fetch_device_metrics(d),
                 icon_name="eye",
+                enabled=can_metrics,
+            ),
+            MenuActionSpec(
+                key="services",
+                label=tr("devices.btn.services"),
+                callback=lambda d=dev_id: self._fetch_device_services(d),
+                icon_name="eye",
+                enabled=can_services,
             ),
             MenuActionSpec(
                 key="edit",
@@ -443,19 +503,33 @@ class DevicesPage(PageScaffold):
     def _refresh_details(self) -> None:
         dev_id = self._selected_id()
         if not dev_id:
+            self.probe_btn.setEnabled(False)
             self.output_view.setPlainText("")
             self.capability_info.clear()
             return
+        self.probe_btn.setEnabled(True)
         row = self.table.currentRow()
         device = self._devices[row] if 0 <= row < len(self._devices) else {}
+        det_os = str(device.get("detected_os") or "—")
         detected = device.get("detected_capabilities") or []
         permissions = device.get("permissions") or {}
-        lines = [tr("reference.detected_capabilities") + ": " + (", ".join(map(str, detected)) or "—"),
-                 tr("reference.configured_permissions") + ":"]
+        lines = [
+            f"{tr('reference.os')}: {det_os}",
+            tr("reference.detected_capabilities") + ": " + (", ".join(map(str, detected)) or "—"),
+        ]
+        if det_os.lower() == "unknown":
+            lines.append(tr("devices.unknown_os_note"))
+        lines.append(tr("reference.configured_permissions") + ":")
         lines.extend(f"{key}: {tr('reference.enabled' if value else 'reference.disabled')}" for key, value in permissions.items())
         self.capability_info.setPlainText(self._redactor.redact_text(chr(10).join(lines)))
         logs = self.manager.get_logs(dev_id)
-        self.output_view.setPlainText("\n".join(logs))
+        last_out = self._last_results.get(dev_id, "")
+        text_parts = []
+        if last_out:
+            text_parts.append(last_out)
+        if logs:
+            text_parts.append("\n".join(logs))
+        self.output_view.setPlainText(self._redactor.redact_text("\n\n".join(text_parts)))
 
     def add_device(self) -> None:
         wiz = SSHDeviceWizardDialog(self.store, redactor=self._redactor, parent=self)
@@ -504,32 +578,74 @@ class DevicesPage(PageScaffold):
         if dev_id:
             self._edit_device(dev_id)
 
+    def _run_device_action(self, dev_id: str, action: str, fn: Callable[[], dict[str, Any]]) -> None:
+        if self._closing:
+            return
+        self.output_view.setPlainText(tr("devices.probe.running", op=action, device=dev_id))
+        worker = _DeviceActionWorker(dev_id, action, fn, parent=self)
+        self._workers.append(worker)
+        worker.completed.connect(self._on_device_action_done)
+        worker.finished.connect(lambda w=worker: self._cleanup_worker(w))
+        worker.start()
+
+    def _cleanup_worker(self, worker: _DeviceActionWorker) -> None:
+        if worker in self._workers:
+            self._workers.remove(worker)
+        worker.deleteLater()
+
+    def _on_device_action_done(self, dev_id: str, action: str, result: object, error: str) -> None:
+        if self._closing:
+            return
+        if error:
+            text = self._redactor.redact_text(f"{action} denied/failed: {error}")
+        else:
+            text = self._redactor.redact_text(json.dumps(result, indent=2, ensure_ascii=False))
+        self._last_results[dev_id] = text
+        if action == "probe" and not error and isinstance(result, dict):
+            self.toast_requested.emit(
+                tr("devices.toast.probed", name=dev_id, os=str(result.get("detected_os") or "unknown"))
+            )
+            self.refresh_all()
+        elif self._selected_id() == dev_id:
+            self._refresh_details()
+        if self._selected_id() == dev_id:
+            self.output_view.setPlainText(text)
+
     def _check_device_health(self, dev_id: str) -> None:
-        try:
-            res = self.manager.device_health(dev_id)
-            self.output_view.setPlainText(json.dumps(res, indent=2, ensure_ascii=False))
-        except Exception as exc:  # noqa: BLE001
-            self.output_view.setPlainText(f"Health probe denied/failed: {exc}")
+        self._run_device_action(dev_id, "health", lambda d=dev_id: self.manager.device_health(d))
 
     def check_selected_health(self) -> None:
         dev_id = self._selected_id()
         if dev_id:
             self._check_device_health(dev_id)
 
+    def _probe_device_capabilities(self, dev_id: str) -> None:
+        self._run_device_action(dev_id, "probe", lambda d=dev_id: self.manager.probe_capabilities(d))
+
+    def probe_selected_capabilities(self) -> None:
+        dev_id = self._selected_id()
+        if dev_id:
+            self._probe_device_capabilities(dev_id)
+
     def _fetch_device_metrics(self, dev_id: str) -> None:
-        try:
-            res = self.manager.remote_metrics(dev_id)
-            self.output_view.setPlainText(json.dumps(res, indent=2, ensure_ascii=False))
-        except Exception as exc:  # noqa: BLE001
-            self.output_view.setPlainText(f"Metrics denied/failed: {exc}")
+        self._run_device_action(dev_id, "metrics", lambda d=dev_id: self.manager.remote_metrics(d))
 
     def fetch_selected_metrics(self) -> None:
         dev_id = self._selected_id()
         if dev_id:
             self._fetch_device_metrics(dev_id)
 
+    def _fetch_device_services(self, dev_id: str) -> None:
+        self._run_device_action(dev_id, "services", lambda d=dev_id: self.manager.remote_service_list(d))
+
+    def fetch_selected_services(self) -> None:
+        dev_id = self._selected_id()
+        if dev_id:
+            self._fetch_device_services(dev_id)
+
     def _delete_device(self, dev_id: str) -> None:
         self.store.remove(dev_id)
+        self._last_results.pop(dev_id, None)
         self.toast_requested.emit(tr("devices.toast.deleted", name=dev_id))
         self.refresh_all()
 
@@ -538,7 +654,25 @@ class DevicesPage(PageScaffold):
         if dev_id:
             self._delete_device(dev_id)
 
+    def wait_for_pending_actions(self, timeout_ms: int = 5000) -> bool:
+        """Pump events cleanly until all background SSH workers finish."""
+        import time
+
+        deadline = time.monotonic() + (max(50, timeout_ms) / 1000.0)
+        while self._workers and time.monotonic() < deadline:
+            QApplication.processEvents()
+            for worker in list(self._workers):
+                if worker.isRunning():
+                    worker.wait(25)
+                QApplication.processEvents()
+        return not self._workers
+
     def shutdown(self) -> None:
+        self._closing = True
+        for worker in list(self._workers):
+            if worker.isRunning():
+                worker.wait(2000)
+        self._workers.clear()
         self.manager.close()
 
     def retranslate(self) -> None:
@@ -547,6 +681,7 @@ class DevicesPage(PageScaffold):
         self.search_input.setPlaceholderText(tr("devices.search"))
         self.add_btn.setText(tr("devices.btn.add"))
         self.refresh_btn.setText(tr("devices.btn.refresh"))
+        self.probe_btn.setText(tr("devices.btn.probe"))
         self.corrupt_banner.setText(tr("devices.corrupt_banner"))
         self._table_hdr.set_texts(tr("devices.table.title"))
         self._output_hdr.set_texts(tr("devices.details.output"))

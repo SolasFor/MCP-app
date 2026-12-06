@@ -11,7 +11,9 @@ import threading
 import time
 import unittest
 import zipfile
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from app.core.secret_store import SecretStore
@@ -23,14 +25,20 @@ from backend.extensions.models import (
     ExtensionToolSpec,
     InstalledExtension,
     check_api_compatibility,
+    compare_semver,
     migrate_extension_policy,
 )
 from backend.extensions.packaging import (
     create_extension_zip,
+    file_sha256,
     generate_signing_keypair,
     verify_and_extract_zip,
 )
-from backend.extensions.store import ExtensionStore
+from backend.extensions.store import (
+    ExtensionConfigConflictError,
+    ExtensionStore,
+    ExtensionTrustStoreError,
+)
 
 
 def _write_ext_dir(
@@ -1028,6 +1036,931 @@ if __name__ == "__main__":
             self.mgr.call_tool("v1full_ext", "mutate_repo", client_id="client-a", client_profile="allowlist")
         with self.assertRaises(PermissionError):
             self.mgr.call_tool("v1full_ext", "mutate_repo", client_id="client-a", client_profile="full")
+
+    def test_n11_forged_official_zip_malformed_metadata_case_collision_and_revoked_key(self) -> None:
+        # Strict manifest metadata validation
+        for bad_patch in (
+            {"category": "Bad Space!"},
+            {"publisher": "x" * 121},
+            {"publisher": "bad\x00pub"},
+            {"official": "true"},
+            {"permissions": "read_metrics"},
+            {"tools": ["not_a_dict"]},
+        ):
+            base = {
+                "id": "meta_chk",
+                "name": "Meta Check",
+                "version": "1.0.0",
+                "api_version": "1.0",
+                "entrypoint": "main.py",
+                "permissions": ["read_metrics"],
+                "tools": [{"name": "ping", "permission": "read_metrics", "read_only": True}],
+            }
+            base.update(bad_patch)
+            with self.assertRaises(ValueError, msg=repr(bad_patch)):
+                ExtensionManifest.from_dict(base)
+
+        self.assertEqual(compare_semver("1.0.0-rc.1", "1.0.0"), -1)
+        self.assertEqual(compare_semver("1.2.0", "1.1.9"), 1)
+        self.assertEqual(compare_semver("1.2.0", "1.2.0"), 0)
+
+        # Forged official=true in signed ZIP is never trusted as bundled official
+        priv, pub = generate_signing_keypair()
+        self.store.add_trusted_key("forge-key", pub)
+        src = _write_ext_dir(self.root / "forged_src", ext_id="forged_zip")
+        manifest_path = src / "manifest.json"
+        mobj = json.loads(manifest_path.read_text(encoding="utf-8"))
+        mobj["official"] = True
+        mobj["category"] = "security"
+        mobj["publisher"] = "Untrusted Org"
+        manifest_path.write_text(json.dumps(mobj), encoding="utf-8")
+        pkg = self.root / "forged_zip.zip"
+        create_extension_zip(src, pkg, private_key_b64=priv, key_id="forge-key")
+
+        preview = self.mgr.inspect_zip(pkg)
+        self.assertTrue(preview.manifest_official_claimed)
+        self.assertEqual(preview.source_kind, "signed_zip")
+        self.assertTrue(preview.warnings)
+
+        inst = self.mgr.install_zip(pkg, grant_permissions=("read_metrics",))
+        self.assertFalse(inst["official"])
+        self.assertTrue(inst["manifest_official_claimed"])
+        self.assertEqual(inst["source"], "signed_zip")
+        self.assertEqual(inst["verification_method"], "ed25519")
+        self.assertEqual(inst["signer_key_id"], "forge-key")
+        self.assertFalse(inst["publisher_verified"])
+        self.assertEqual(inst["category"], "security")
+        self.assertEqual(inst["publisher"], "Untrusted Org")
+
+        # Key revocation persists and blocks future verification or re-adding same key_id
+        self.store.revoke_trusted_key("forge-key", reason="compromised test key")
+        self.assertTrue(self.store.is_key_revoked("forge-key"))
+        with self.assertRaises(PermissionError):
+            self.store.add_trusted_key("forge-key", pub)
+        src2 = _write_ext_dir(self.root / "revoked_src", ext_id="revoked_ext")
+        pkg2 = self.root / "revoked.zip"
+        create_extension_zip(src2, pkg2, private_key_b64=priv, key_id="forge-key")
+        with self.assertRaises(PermissionError):
+            self.mgr.install_zip(pkg2)
+
+        # Case-colliding ZIP members & encrypted entries rejected
+        case_zip = self.root / "case_dup.zip"
+        with zipfile.ZipFile(case_zip, "w") as zf:
+            zf.writestr("manifest.json", (src / "manifest.json").read_bytes())
+            zf.writestr("main.py", b"print('a')\n")
+            zf.writestr("Main.py", b"print('b')\n")
+        with self.assertRaises(ValueError):
+            verify_and_extract_zip(case_zip, self.root / "x1", trusted_keys={}, expected_sha256=file_sha256(case_zip), owner_confirmed=True)
+
+        enc_zip = self.root / "encrypted.zip"
+        with zipfile.ZipFile(enc_zip, "w") as zf:
+            zi = zipfile.ZipInfo("main.py")
+            zi.flag_bits |= 0x1
+            zf.writestr(zi, b"abc")
+        with self.assertRaises(ValueError):
+            self.mgr.install_zip(enc_zip, owner_confirmed=True)
+
+    def test_n11_update_provenance_isolation_downgrade_corrupt_rollback_and_registry_guards(self) -> None:
+        # Install bundled official system_monitor
+        off = self.mgr.install_official("system_monitor", enable_after_install=False)
+        self.assertTrue(off["official"])
+        self.assertEqual(off["source"], "bundled_official")
+        self.assertEqual(off["verification_method"], "bundled_official")
+        self.assertTrue(off["publisher_verified"])
+
+        # Downgrade and equal-version updates are rejected without mutating installed files
+        priv, pub = generate_signing_keypair()
+        self.store.add_trusted_key("upd-n11", pub)
+        downgrade_src = _write_ext_dir(self.root / "sm_down", ext_id="system_monitor", version="0.9.0", api_version="1.0")
+        downgrade_zip = self.root / "sm_090.zip"
+        create_extension_zip(downgrade_src, downgrade_zip, private_key_b64=priv, key_id="upd-n11")
+        with self.assertRaises(ValueError):
+            self.mgr.update_zip("system_monitor", downgrade_zip)
+        self.assertEqual(self.mgr.info("system_monitor")["version"], "1.0.0")
+
+        # Update bundled official -> signed ZIP v2.0.0 MUST clear official trust!
+        upd_src = _write_ext_dir(self.root / "sm_v2", ext_id="system_monitor", version="2.0.0", api_version="1.0")
+        upd_m = json.loads((upd_src / "manifest.json").read_text(encoding="utf-8"))
+        upd_m["official"] = True
+        upd_m["tools"] = [{"name": "system_metrics", "permission": "read_metrics", "read_only": True}]
+        upd_m["permissions"] = ["read_metrics"]
+        (upd_src / "manifest.json").write_text(json.dumps(upd_m), encoding="utf-8")
+        upd_zip = self.root / "sm_200.zip"
+        create_extension_zip(upd_src, upd_zip, private_key_b64=priv, key_id="upd-n11")
+
+        # Simulated interrupted upsert leaves v1.0.0 intact and cleans up extracted v2.0.0 dir
+        with patch.object(self.store, "upsert", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.mgr.update_zip("system_monitor", upd_zip)
+        self.assertEqual(self.mgr.info("system_monitor")["version"], "1.0.0")
+        self.assertFalse(self.store.version_dir("system_monitor", "2.0.0").exists())
+
+        updated = self.mgr.update_zip("system_monitor", upd_zip)
+        self.assertEqual(updated["version"], "2.0.0")
+        self.assertFalse(updated["official"])
+        self.assertEqual(updated["source"], "signed_zip")
+        self.assertFalse(updated["publisher_verified"])
+        self.assertEqual(updated["previous_version"], "1.0.0")
+        self.assertEqual(updated["previous_provenance"]["source"], "bundled_official")
+
+        # Tampering with backup blocks rollback while leaving v2.0.0 active & intact
+        backup_main = self.store.backup_dir("system_monitor", "1.0.0") / "main.py"
+        orig_main_bytes = backup_main.read_bytes()
+        backup_main.write_bytes(orig_main_bytes + b"\n# tampered\n")
+        with self.assertRaises(RuntimeError):
+            self.mgr.rollback("system_monitor")
+        self.assertEqual(self.mgr.info("system_monitor")["version"], "2.0.0")
+
+        # Restore untampered backup -> rollback restores v1.0.0 AND bundled_official provenance!
+        backup_main.write_bytes(orig_main_bytes)
+        rolled = self.mgr.rollback("system_monitor")
+        self.assertEqual(rolled["version"], "1.0.0")
+        self.assertTrue(rolled["official"])
+        self.assertEqual(rolled["source"], "bundled_official")
+        self.assertTrue(rolled["publisher_verified"])
+
+        # Optimistic concurrency stamp check rejects stale write
+        stamp1 = self.store.registry_stamp()
+        self.mgr.set_client_access("system_monitor", ("client-x",), expected_stamp=stamp1)
+        with self.assertRaises(RuntimeError):
+            self.mgr.set_client_access("system_monitor", ("client-y",), expected_stamp=stamp1)
+        self.assertEqual(self.mgr.info("system_monitor")["allowed_clients"], ["client-x"])
+
+        # Corrupt registry.json fails closed on save_all/upsert without clobbering file
+        raw_corrupt = b"{not-valid-json"
+        self.store.registry_path.write_bytes(raw_corrupt)
+        self.assertEqual(self.store.load_all(), {})
+        self.assertIsNotNone(self.store.last_load_error)
+        with self.assertRaises(RuntimeError):
+            self.store.save_all({})
+        self.assertEqual(self.store.registry_path.read_bytes(), raw_corrupt)
+
+    def test_n11_cross_instance_and_cross_process_concurrency_conflicts(self) -> None:
+        priv, pub = generate_signing_keypair()
+        self.store.add_trusted_key("conc-k", pub)
+        src1 = _write_ext_dir(self.root / "conc_v1", ext_id="conc_ext", version="1.0.0", api_version="1.3")
+        pkg1 = self.root / "conc_1.zip"
+        create_extension_zip(src1, pkg1, private_key_b64=priv, key_id="conc-k")
+        src2 = _write_ext_dir(self.root / "conc_v2", ext_id="conc_ext", version="2.0.0", api_version="1.3")
+        pkg2 = self.root / "conc_2.zip"
+        create_extension_zip(src2, pkg2, private_key_b64=priv, key_id="conc-k")
+
+        self.mgr.install_zip(
+            pkg1,
+            grant_permissions=("read_metrics",),
+            allowed_clients=("client-a", "client-b"),
+            enable_after_install=False,
+        )
+        user_file = self.store.data_dir("conc_ext") / "state.txt"
+        user_file.write_text("user-owned-data", encoding="utf-8")
+
+        # 1. Two independent store/manager instances on disk: stale save_all / mutators fail closed.
+        store2 = ExtensionStore(self.root / "extensions", secret_store=SecretStore(self.root / "secrets"))
+        mgr2 = ExtensionManager(store2)
+        self.addCleanup(mgr2.shutdown_all)
+
+        loaded1 = self.store.load_all()
+        stamp_before = self.store.registry_stamp()
+        mgr2.set_client_access("conc_ext", ("client-b",))  # revoke client-a in mgr2
+
+        with self.assertRaises(ExtensionConfigConflictError):
+            self.store.save_all(loaded1)
+        for stale_action in (
+            lambda: self.mgr.set_client_access("conc_ext", ("client-a", "client-b"), expected_stamp=stamp_before),
+            lambda: self.mgr.set_capabilities("conc_ext", (), expected_stamp=stamp_before),
+            lambda: self.mgr.set_tool_enabled("conc_ext", "read_ping", False, expected_stamp=stamp_before),
+            lambda: self.mgr.set_all_tools_enabled("conc_ext", False, expected_stamp=stamp_before),
+            lambda: self.mgr.enable("conc_ext", expected_stamp=stamp_before),
+            lambda: self.mgr.disable("conc_ext", expected_stamp=stamp_before),
+            lambda: self.mgr.update_zip("conc_ext", pkg2, expected_stamp=stamp_before),
+            lambda: self.mgr.uninstall("conc_ext", expected_stamp=stamp_before),
+        ):
+            with self.assertRaises(ExtensionConfigConflictError):
+                stale_action()
+        self.assertEqual(mgr2.info("conc_ext")["allowed_clients"], ["client-b"])
+        self.assertEqual(user_file.read_text(encoding="utf-8"), "user-owned-data")
+
+        # 2. Failed update_zip transaction preserves v1.0.0 and user data; valid update creates backup for stale rollback test.
+        with patch.object(self.store, "upsert", side_effect=OSError("io fail")):
+            with self.assertRaises(OSError):
+                self.mgr.update_zip("conc_ext", pkg2)
+        self.assertEqual(self.mgr.info("conc_ext")["version"], "1.0.0")
+        self.assertEqual(user_file.read_text(encoding="utf-8"), "user-owned-data")
+
+        self.mgr.update_zip("conc_ext", pkg2)
+        stamp_v2 = self.store.registry_stamp()
+        mgr2.set_client_access("conc_ext", ())  # revoke client-b too
+        with self.assertRaises(ExtensionConfigConflictError):
+            self.mgr.rollback("conc_ext", expected_stamp=stamp_v2)
+        self.assertEqual(mgr2.info("conc_ext")["allowed_clients"], [])
+        self.assertEqual(mgr2.info("conc_ext")["version"], "2.0.0")
+
+        # 3. Real OS-level cross-process lock contention via subprocess for both registry and trusted_keys.
+        ready_flag = self.root / "lock_ready.flag"
+        child_script = (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "from backend.extensions.store import ExtensionStore\n"
+            "from backend.extensions.manager import ExtensionManager\n"
+            "base = Path(sys.argv[1])\n"
+            "ready = Path(sys.argv[2])\n"
+            "st = ExtensionStore(base)\n"
+            "mgr = ExtensionManager(st)\n"
+            "with st.lock():\n"
+            "    ready.write_text('locked', encoding='utf-8')\n"
+            "    time.sleep(0.25)\n"
+            "    mgr.set_client_access('conc_ext', ('client-child',))\n"
+            "with st.keys_lock():\n"
+            "    st.revoke_trusted_key('conc-k', reason='child-revoked')\n"
+        )
+        pre_child_stamp = self.store.registry_stamp()
+        pre_keys_stamp = self.store.trusted_keys_stamp()
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child_script, str(self.root / "extensions"), str(ready_flag)],
+            cwd=str(Path(__file__).resolve().parents[2]),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while not ready_flag.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(ready_flag.exists())
+            t0 = time.monotonic()
+            with self.assertRaises(ExtensionConfigConflictError):
+                self.mgr.set_client_access("conc_ext", ("client-parent-stale",), expected_stamp=pre_child_stamp)
+            waited = time.monotonic() - t0
+            self.assertGreaterEqual(waited, 0.12)
+            out, err = proc.communicate(timeout=10.0)
+            self.assertEqual(proc.returncode, 0, msg=f"stderr={err} stdout={out}")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+        self.assertEqual(self.mgr.info("conc_ext")["allowed_clients"], ["client-child"])
+        self.assertTrue(self.store.is_key_revoked("conc-k"))
+        with self.assertRaises(ExtensionConfigConflictError):
+            self.store.add_trusted_key("other-k", pub, expected_stamp=pre_keys_stamp)
+        with self.assertRaises(PermissionError):
+            self.store.add_trusted_key("conc-k", pub)
+
+        # Corrupt trusted_keys.json blocks key mutation fail closed without clobbering.
+        corrupt_keys_bytes = b"{corrupt-trusted-keys"
+        self.store.trusted_keys_path.write_bytes(corrupt_keys_bytes)
+        with self.assertRaises(RuntimeError):
+            self.store.revoke_trusted_key("conc-k")
+        self.assertEqual(self.store.trusted_keys_path.read_bytes(), corrupt_keys_bytes)
+
+    def test_n11_revoked_key_lifecycle_no_autodelete_and_rollback_blocked(self) -> None:
+        priv_a, pub_a = generate_signing_keypair()
+        priv_b, pub_b = generate_signing_keypair()
+        self.store.add_trusted_key("key-a", pub_a)
+        self.store.add_trusted_key("key-b", pub_b)
+
+        src_v1 = _write_ext_dir(self.root / "rk_v1", ext_id="rev_cycle", version="1.0.0", api_version="1.0")
+        zip_v1 = self.root / "rk_v1.zip"
+        create_extension_zip(src_v1, zip_v1, private_key_b64=priv_a, key_id="key-a")
+
+        src_v2 = _write_ext_dir(self.root / "rk_v2", ext_id="rev_cycle", version="2.0.0", api_version="1.0")
+        zip_v2 = self.root / "rk_v2.zip"
+        create_extension_zip(src_v2, zip_v2, private_key_b64=priv_b, key_id="key-b")
+
+        self.mgr.install_zip(
+            zip_v1,
+            grant_permissions=("read_metrics",),
+            allowed_clients=("client-a",),
+            enable_after_install=True,
+        )
+        data_file = self.store.data_dir("rev_cycle") / "user_state.txt"
+        data_file.write_text("keep-me", encoding="utf-8")
+
+        # Worker is running and serving calls before revocation.
+        self.assertTrue(self.mgr.call_tool("rev_cycle", "read_ping")["result"]["ok"])
+        self.assertIn("rev_cycle", self.mgr._hosts)
+
+        # Revoke key-a -> stops running worker immediately, preserves files & data, blocks call/enable/OAuth.
+        stopped = self.mgr.revoke_trusted_key("key-a", reason="compromised")
+        self.assertEqual(stopped, 1)
+        self.assertNotIn("rev_cycle", self.mgr._hosts)
+        self.assertTrue(data_file.is_file() and data_file.read_text(encoding="utf-8") == "keep-me")
+        self.assertTrue(self.store.version_dir("rev_cycle", "1.0.0").is_dir())
+
+        with self.assertRaises(PermissionError):
+            self.mgr.call_tool("rev_cycle", "read_ping")
+        with self.assertRaises(PermissionError):
+            self.mgr.call_tool("rev_cycle", "read_ping", client_id="client-a", client_profile="full")
+        with self.assertRaises(PermissionError):
+            self.mgr.get_ui("rev_cycle")
+        self.assertEqual(self.mgr.list_extensions(client_id="client-a", client_profile="full"), [])
+        with self.assertRaises(PermissionError):
+            self.mgr.info("rev_cycle", client_id="client-a", client_profile="full")
+        owner_view = self.mgr.info("rev_cycle")
+        self.assertTrue(owner_view["signing_key_revoked"])
+
+        self.mgr.disable("rev_cycle")
+        with self.assertRaises(PermissionError):
+            self.mgr.enable("rev_cycle")
+
+        # Updating to v2 signed by trusted key-b restores usability while preserving user data.
+        upd = self.mgr.update_zip("rev_cycle", zip_v2)
+        self.assertEqual(upd["version"], "2.0.0")
+        self.assertFalse(upd["signing_key_revoked"])
+        self.mgr.enable("rev_cycle")
+        self.assertTrue(self.mgr.call_tool("rev_cycle", "read_ping")["result"]["ok"])
+        self.assertEqual(data_file.read_text(encoding="utf-8"), "keep-me")
+
+        # Rollback back to v1 (signed by revoked key-a) MUST fail closed without stopping v2 or deleting data!
+        with self.assertRaises(PermissionError):
+            self.mgr.rollback("rev_cycle")
+        self.assertEqual(self.mgr.info("rev_cycle")["version"], "2.0.0")
+        self.assertTrue(self.mgr.call_tool("rev_cycle", "read_ping")["result"]["ok"])
+
+        # Even if stored previous_provenance.signer_key_id is tampered/cleared, backup SIGNATURE.ed25519 key_id blocks rollback.
+        rec = self.store.get("rev_cycle", strict=True)
+        assert rec is not None and rec.previous_provenance is not None
+        rec.previous_provenance = replace(
+            rec.previous_provenance,
+            signer_key_id="",
+            verified_by="sha256:spoofed",
+        )
+        self.store.upsert(rec)
+        with self.assertRaises(PermissionError):
+            self.mgr.rollback("rev_cycle")
+        self.assertEqual(self.mgr.info("rev_cycle")["version"], "2.0.0")
+
+        # Contrast case: bundled official v1 -> updated to v2 (key-b), then key-b is revoked -> rollback to official v1 works
+        # and NEVER restores client access / tool disables revoked on v2.
+        self.mgr.install_official("system_monitor", enable_after_install=False)
+        sm_v2_src = _write_ext_dir(self.root / "sm_rev_v2", ext_id="system_monitor", version="2.0.0", api_version="1.0")
+        sm_v2_zip = self.root / "sm_rev_v2.zip"
+        create_extension_zip(sm_v2_src, sm_v2_zip, private_key_b64=priv_b, key_id="key-b")
+        self.mgr.set_client_access("system_monitor", ("client-a",))
+        self.mgr.update_zip("system_monitor", sm_v2_zip)
+        self.mgr.set_client_access("system_monitor", ())  # revoke client access on v2
+        self.mgr.set_tool_enabled("system_monitor", "read_ping", False)
+        self.store.revoke_trusted_key("key-b", reason="key-b revoked")
+        with self.assertRaises(PermissionError):
+            self.mgr.enable("system_monitor")
+        rolled_off = self.mgr.rollback("system_monitor")
+        self.assertEqual(rolled_off["version"], "1.0.0")
+        self.assertTrue(rolled_off["official"])
+        self.assertEqual(rolled_off["allowed_clients"], [])
+        self.assertFalse(rolled_off["signing_key_revoked"])
+
+    def test_n11_concurrent_inspect_zip_and_list_extensions_no_lock_inversion(self) -> None:
+        from contextlib import contextmanager
+
+        priv, pub = generate_signing_keypair()
+        self.store.add_trusted_key("lock-order-k", pub)
+        src = _write_ext_dir(self.root / "lock_src", ext_id="lock_ext", version="1.0.0", api_version="1.0")
+        pkg = self.root / "lock_ext.zip"
+        create_extension_zip(src, pkg, private_key_b64=priv, key_id="lock-order-k")
+        self.mgr.install_zip(pkg, grant_permissions=("read_metrics",), enable_after_install=False)
+
+        # Deterministic cross-thread barrier reproducing the exact historical AB-BA interleaving:
+        # inspect_zip enters keys_lock -> signals -> waits until list_extensions holds store.lock + mgr._lock ->
+        # list_extensions then requests keys_lock via revoked_keys().
+        inspect_holds_keys_lock = threading.Event()
+        list_holds_mgr_lock = threading.Event()
+        orig_keys_lock = self.store.keys_lock
+        orig_load_all = self.store.load_all
+        inspect_tid: list[int] = []
+
+        @contextmanager
+        def instrumented_keys_lock(timeout: float = 10.0):
+            with orig_keys_lock(timeout=timeout):
+                if inspect_tid and threading.get_ident() == inspect_tid[0] and not inspect_holds_keys_lock.is_set():
+                    inspect_holds_keys_lock.set()
+                    if not list_holds_mgr_lock.wait(timeout=2.0):
+                        raise AssertionError("Timed out waiting for list_extensions to acquire manager lock")
+                yield
+
+        def instrumented_load_all(*, strict: bool = False):
+            res = orig_load_all(strict=strict)
+            if not list_holds_mgr_lock.is_set() and inspect_tid and threading.get_ident() != inspect_tid[0]:
+                if not inspect_holds_keys_lock.wait(timeout=2.0):
+                    raise AssertionError("Timed out waiting for inspect_zip to acquire keys_lock")
+                list_holds_mgr_lock.set()
+            return res
+
+        results: dict[str, Any] = {}
+        errors: list[BaseException] = []
+
+        def run_inspect() -> None:
+            inspect_tid.append(threading.get_ident())
+            try:
+                results["preview"] = self.mgr.inspect_zip(pkg)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        def run_list() -> None:
+            try:
+                results["listed"] = self.mgr.list_extensions()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t0 = time.monotonic()
+        with (
+            patch.object(self.store, "keys_lock", side_effect=instrumented_keys_lock),
+            patch.object(self.store, "load_all", side_effect=instrumented_load_all),
+        ):
+            t_insp = threading.Thread(target=run_inspect, daemon=True)
+            t_list = threading.Thread(target=run_list, daemon=True)
+            t_insp.start()
+            while not inspect_holds_keys_lock.is_set() and t_insp.is_alive():
+                time.sleep(0.005)
+            t_list.start()
+            t_insp.join(timeout=5.0)
+            t_list.join(timeout=5.0)
+        elapsed = time.monotonic() - t0
+
+        self.assertFalse(t_insp.is_alive(), "inspect_zip deadlocked")
+        self.assertFalse(t_list.is_alive(), "list_extensions deadlocked")
+        self.assertEqual(errors, [])
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(results["preview"].signature_status, "trusted")
+        self.assertEqual([x["id"] for x in results["listed"]], ["lock_ext"])
+
+        # Stress concurrent inspect_zip + list_extensions + revoke_trusted_key without lock inversion.
+        stress_errors: list[BaseException] = []
+        stop_stress = threading.Event()
+
+        def stress_inspector() -> None:
+            try:
+                for _ in range(25):
+                    if stop_stress.is_set():
+                        break
+                    prev = self.mgr.inspect_zip(pkg)
+                    if prev.signature_status not in ("trusted", "invalid"):
+                        raise AssertionError(f"Unexpected signature status: {prev.signature_status!r}")
+            except BaseException as exc:  # noqa: BLE001
+                stress_errors.append(exc)
+
+        def stress_lister() -> None:
+            try:
+                for _ in range(25):
+                    if stop_stress.is_set():
+                        break
+                    rows = self.mgr.list_extensions()
+                    if not rows or rows[0]["id"] != "lock_ext":
+                        raise AssertionError(f"Unexpected list output: {rows!r}")
+            except BaseException as exc:  # noqa: BLE001
+                stress_errors.append(exc)
+
+        th1 = threading.Thread(target=stress_inspector, daemon=True)
+        th2 = threading.Thread(target=stress_lister, daemon=True)
+        th1.start()
+        th2.start()
+        time.sleep(0.02)
+        self.mgr.revoke_trusted_key("lock-order-k", reason="concurrent revocation check")
+        th1.join(timeout=10.0)
+        th2.join(timeout=10.0)
+        stop_stress.set()
+
+        self.assertFalse(th1.is_alive())
+        self.assertFalse(th2.is_alive())
+        self.assertEqual(stress_errors, [])
+        self.assertEqual(self.mgr.inspect_zip(pkg).signature_status, "invalid")
+        self.assertTrue(self.mgr.info("lock_ext")["signing_key_revoked"])
+
+    def test_n11_corrupt_unreadable_trusted_keys_fails_closed(self) -> None:
+        # Step 1-2: Create Ed25519 keypair and install signed extension + official backup extension for rollback.
+        priv_a, pub_a = generate_signing_keypair()
+        priv_ok, pub_ok = generate_signing_keypair()
+        self.store.add_trusted_key("key-rev", pub_a)
+        self.store.add_trusted_key("key-ok", pub_ok)
+
+        rev_v1 = _write_ext_dir(self.root / "tk_rev_v1", ext_id="tk_rev", version="1.0.0", api_version="1.0")
+        rev_v1_zip = self.root / "tk_rev_v1.zip"
+        create_extension_zip(rev_v1, rev_v1_zip, private_key_b64=priv_a, key_id="key-rev")
+
+        rev_v2 = _write_ext_dir(self.root / "tk_rev_v2", ext_id="tk_rev", version="2.0.0", api_version="1.0")
+        rev_v2_zip = self.root / "tk_rev_v2.zip"
+        create_extension_zip(rev_v2, rev_v2_zip, private_key_b64=priv_a, key_id="key-rev")
+
+        self.mgr.install_zip(
+            rev_v1_zip,
+            grant_permissions=("read_metrics",),
+            allowed_clients=("client-a",),
+            enable_after_install=False,
+        )
+        # Update so a rollback backup exists.
+        self.mgr.update_zip("tk_rev", rev_v2_zip)
+        self.mgr.enable("tk_rev")
+        data_file = self.store.data_dir("tk_rev") / "user_state.txt"
+        data_file.write_text("preserve-me", encoding="utf-8")
+        self.assertTrue(self.mgr.call_tool("tk_rev", "read_ping")["result"]["ok"])
+
+        # Step 3-4: Revoke key and verify tool call is blocked.
+        self.mgr.revoke_trusted_key("key-rev", reason="compromised")
+        with self.assertRaises(PermissionError):
+            self.mgr.call_tool("tk_rev", "read_ping")
+
+        # Also install & start a non-revoked legacy 1.0 worker and a contextual 1.3 worker to test reconciliation.
+        ctx_body = """
+from backend.extensions.sdk import ExtensionApp
+app = ExtensionApp("tk_ctx", "1.0.0", api_version="1.3")
+@app.tool("read_ping")
+def read_ping():
+    return {"ok": True, "client": app.caller_context.client_id}
+if __name__ == "__main__":
+    raise SystemExit(app.run_stdio())
+"""
+        ctx_src = _write_ext_dir(
+            self.root / "tk_ctx",
+            ext_id="tk_ctx",
+            version="1.0.0",
+            api_version="1.3",
+            body=ctx_body,
+        )
+        ctx_zip = self.root / "tk_ctx.zip"
+        create_extension_zip(ctx_src, ctx_zip, private_key_b64=priv_ok, key_id="key-ok")
+        self.mgr.install_zip(
+            ctx_zip,
+            grant_permissions=("read_metrics",),
+            allowed_clients=("client-a",),
+            enable_after_install=True,
+        )
+
+        leg_src = _write_ext_dir(self.root / "tk_leg", ext_id="tk_leg", version="1.0.0", api_version="1.0")
+        leg_zip = self.root / "tk_leg.zip"
+        create_extension_zip(leg_src, leg_zip, private_key_b64=priv_ok, key_id="key-ok")
+        self.mgr.install_zip(
+            leg_zip,
+            grant_permissions=("read_metrics",),
+            allowed_clients=("client-a",),
+            enable_after_install=True,
+        )
+        self.assertTrue(self.mgr.call_tool("tk_ctx", "read_ping")["result"]["ok"])
+        self.assertTrue(self.mgr.call_tool("tk_leg", "read_ping")["result"]["ok"])
+        self.assertIn("tk_ctx", self.mgr._hosts)
+        self.assertIn("tk_leg", self.mgr._hosts)
+
+        # Prepare an unsigned ZIP too for inspect_zip & install_zip checks.
+        extra_src = _write_ext_dir(self.root / "tk_extra", ext_id="tk_extra", version="1.0.0", api_version="1.0")
+        unsigned_zip = self.root / "tk_unsigned.zip"
+        unsigned_sha = create_extension_zip(extra_src, unsigned_zip)
+        signed_extra_zip = self.root / "tk_signed_extra.zip"
+        create_extension_zip(extra_src, signed_extra_zip, private_key_b64=priv_ok, key_id="key-ok")
+
+        # Save valid trusted_keys.json bytes before corrupting it.
+        valid_keys_bytes = self.store.trusted_keys_path.read_bytes()
+
+        # Step 5: Corrupt trusted_keys.json on disk.
+        corrupt_bytes = b"{corrupt trusted keys"
+        self.store.trusted_keys_path.write_bytes(corrupt_bytes)
+
+        # Step 6: Trust-store getters must all fail closed (NEVER return empty dicts!).
+        for reader in (
+            self.store.key_trust_snapshot,
+            self.store.trusted_keys,
+            self.store.revoked_keys,
+            lambda: self.store.is_key_revoked("key-rev"),
+            lambda: self.store.is_key_revoked(""),
+        ):
+            with self.assertRaises(ExtensionTrustStoreError) as ctx_err:
+                reader()
+            self.assertIsInstance(ctx_err.exception, PermissionError)
+            self.assertIsInstance(ctx_err.exception, RuntimeError)
+        self.assertTrue(self.store.last_keys_error)
+
+        # Step 7: Revoked extension AND other operations fail closed; running workers stop cleanly.
+        with self.assertRaises(ExtensionTrustStoreError):
+            self.mgr.call_tool("tk_rev", "read_ping")
+        with self.assertRaises(ExtensionTrustStoreError):
+            self.mgr.call_tool("tk_rev", "read_ping", client_id="client-a", client_profile="full")
+
+        # Active workers stop on reconcile_contextual_workers().
+        stopped = self.mgr.reconcile_contextual_workers()
+        self.assertEqual(stopped, 2)
+        self.assertEqual(self.mgr._hosts, {})
+        self.assertEqual(self.mgr._contextual_policy, {})
+
+        # get_ui, rollback, install_zip, install_official, update_zip all fail closed.
+        with self.assertRaises(ExtensionTrustStoreError):
+            self.mgr.get_ui("tk_rev")
+        with self.assertRaises(ExtensionTrustStoreError):
+            self.mgr.get_ui("tk_leg")
+        with self.assertRaises(ExtensionTrustStoreError):
+            self.mgr.rollback("tk_rev")
+        with self.assertRaises(ExtensionTrustStoreError):
+            self.mgr.install_zip(signed_extra_zip, owner_confirmed=True)
+        with self.assertRaises(ExtensionTrustStoreError):
+            self.mgr.install_zip(unsigned_zip, expected_sha256=unsigned_sha, owner_confirmed=True)
+        with self.assertRaises(ExtensionTrustStoreError):
+            self.mgr.install_official("system_monitor", enable_after_install=False)
+
+        ctx_v2_src = _write_ext_dir(
+            self.root / "tk_ctx_v2",
+            ext_id="tk_ctx",
+            version="2.0.0",
+            api_version="1.3",
+            body=ctx_body,
+        )
+        ctx_v2_zip = self.root / "tk_ctx_v2.zip"
+        create_extension_zip(ctx_v2_src, ctx_v2_zip, private_key_b64=priv_ok, key_id="key-ok")
+        with self.assertRaises(ExtensionTrustStoreError):
+            self.mgr.update_zip("tk_ctx", ctx_v2_zip)
+
+        # inspect_zip fails closed (can_install == False) with diagnostic message and no deadlock.
+        prev_signed = self.mgr.inspect_zip(signed_extra_zip)
+        prev_unsigned = self.mgr.inspect_zip(unsigned_zip)
+        self.assertEqual(prev_signed.signature_status, "invalid")
+        self.assertFalse(prev_signed.can_install)
+        self.assertIn("trusted_keys.json", prev_signed.signature_error)
+        self.assertEqual(prev_unsigned.signature_status, "invalid")
+        self.assertFalse(prev_unsigned.can_install)
+
+        # Remote OAuth discovery fails closed while owner diagnostics remain accessible without crashing.
+        with self.assertRaises(ExtensionTrustStoreError):
+            self.mgr.list_extensions(client_id="client-a", client_profile="full")
+        with self.assertRaises(ExtensionTrustStoreError):
+            self.mgr.info("tk_rev", client_id="client-a", client_profile="full")
+
+        owner_list = self.mgr.list_extensions()
+        self.assertEqual(len(owner_list), 3)
+        self.assertTrue(all("trusted_keys.json" in item["trust_store_error"] for item in owner_list))
+        self.assertIn("trusted_keys.json", self.mgr.info("tk_rev")["trust_store_error"])
+
+        # Corrupt trusted_keys.json is NEVER auto-overwritten, user data/<id> is preserved, disable & enable checks behave safely.
+        self.assertEqual(self.store.trusted_keys_path.read_bytes(), corrupt_bytes)
+        self.assertEqual(data_file.read_text(encoding="utf-8"), "preserve-me")
+        self.mgr.disable("tk_rev")
+        with self.assertRaises(ExtensionTrustStoreError):
+            self.mgr.enable("tk_rev")
+        with self.assertRaises(ExtensionTrustStoreError):
+            self.mgr.call_tool("tk_leg", "read_ping")
+
+        # Concurrent inspect_zip + list_extensions under corrupt trusted_keys.json finishes cleanly without deadlock.
+        conc_errs: list[BaseException] = []
+
+        def _t_insp() -> None:
+            try:
+                for _ in range(10):
+                    p = self.mgr.inspect_zip(signed_extra_zip)
+                    if p.signature_status != "invalid":
+                        raise RuntimeError(f"Unexpected preview signature status: {p.signature_status!r}")
+            except BaseException as exc:  # noqa: BLE001
+                conc_errs.append(exc)
+
+        def _t_list() -> None:
+            try:
+                for _ in range(10):
+                    rows = self.mgr.list_extensions()
+                    if not rows or not rows[0]["trust_store_error"]:
+                        raise RuntimeError("Owner list did not report the corrupt trust store")
+            except BaseException as exc:  # noqa: BLE001
+                conc_errs.append(exc)
+
+        t1 = threading.Thread(target=_t_insp, daemon=True)
+        t2 = threading.Thread(target=_t_list, daemon=True)
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        self.assertFalse(t1.is_alive())
+        self.assertFalse(t2.is_alive())
+        self.assertEqual(conc_errs, [])
+
+        # Additional corrupt/unreadable/unsupported encodings also fail closed without overwriting.
+        malformed_payloads = [
+            b'{"version": 1, "keys": {}, "revoked_keys": {}, "revoked_keys": {}}',  # duplicate JSON key
+            b'{"version": 2, "keys": {}, "revoked_keys": {}}',  # unsupported version
+            b'{"keys": {}, "revoked_keys": {}}',  # missing version
+            b"{}",  # empty object
+            b'{"version": 1, "keys": {}, "revoked_keys": null}',  # null revoked_keys
+            b'{"version": 1, "keys": "bad", "revoked_keys": {}}',  # non-object keys
+            b"\xff\xfe\xfd",  # invalid UTF-8
+        ]
+        for payload in malformed_payloads:
+            self.store.trusted_keys_path.write_bytes(payload)
+            with self.assertRaises(ExtensionTrustStoreError):
+                self.store.key_trust_snapshot()
+            with self.assertRaises(ExtensionTrustStoreError):
+                self.mgr.call_tool("tk_leg", "read_ping")
+            self.assertEqual(self.store.trusted_keys_path.read_bytes(), payload)
+
+        # Unreadable/PermissionError during read_text on trusted_keys.json fails closed without touching disk.
+        self.store.trusted_keys_path.write_bytes(valid_keys_bytes)
+        orig_read_text = Path.read_text
+
+        def _deny_trusted_keys_read(path_self: Path, *args: Any, **kwargs: Any) -> str:
+            if path_self == self.store.trusted_keys_path:
+                raise PermissionError("access denied")
+            return orig_read_text(path_self, *args, **kwargs)
+
+        with patch.object(Path, "read_text", autospec=True, side_effect=_deny_trusted_keys_read):
+            with self.assertRaises(ExtensionTrustStoreError):
+                self.store.revoked_keys()
+            with self.assertRaises(ExtensionTrustStoreError):
+                self.mgr.call_tool("tk_leg", "read_ping")
+
+        # Directory at trusted_keys.json path fails closed without touching it.
+        self.store.trusted_keys_path.unlink()
+        self.store.trusted_keys_path.mkdir()
+        try:
+            with self.assertRaises(ExtensionTrustStoreError):
+                self.store.trusted_keys()
+            with self.assertRaises(ExtensionTrustStoreError):
+                self.mgr.call_tool("tk_leg", "read_ping")
+        finally:
+            self.store.trusted_keys_path.rmdir()
+
+        # Restore valid trusted_keys.json -> recovery works: revoked stays revoked, trusted works again.
+        self.store.trusted_keys_path.write_bytes(valid_keys_bytes)
+        trusted_after, revoked_after = self.store.key_trust_snapshot()
+        self.assertIsNone(self.store.last_keys_error)
+        self.assertIn("key-ok", trusted_after)
+        self.assertIn("key-rev", revoked_after)
+        self.assertEqual(self.mgr.info("tk_rev")["trust_store_error"], "")
+        self.assertTrue(self.mgr.info("tk_rev")["signing_key_revoked"])
+        with self.assertRaises(PermissionError):
+            self.mgr.enable("tk_rev")
+        self.assertTrue(self.mgr.call_tool("tk_leg", "read_ping")["result"]["ok"])
+        self.assertEqual(data_file.read_text(encoding="utf-8"), "preserve-me")
+
+    def test_n11_legacy_baseline_trusted_keys_migration_and_corrupt_new_format_rejection(self) -> None:
+        # 1. Exact historical b9cc5ef2 format: {"version": 1, "keys": {"legacy-k": pub}} (no revision/revoked_keys).
+        priv_legacy, pub_legacy = generate_signing_keypair()
+        priv_second, pub_second = generate_signing_keypair()
+        legacy_doc = {"version": 1, "keys": {"legacy-k": pub_legacy}}
+        self.store.trusted_keys_path.write_text(json.dumps(legacy_doc, indent=2), encoding="utf-8")
+
+        src = _write_ext_dir(self.root / "tk_legacy", ext_id="tk_legacy", version="1.0.0", api_version="1.0")
+        zip_path = self.root / "tk_legacy.zip"
+        create_extension_zip(src, zip_path, private_key_b64=priv_legacy, key_id="legacy-k")
+
+        preview = self.mgr.inspect_zip(zip_path)
+        self.assertEqual(preview.signature_status, "trusted")
+        self.assertEqual(preview.signer_key_id, "legacy-k")
+
+        # Disk file atomically migrated in-place to canonical schema v1 with revision=1 and empty revoked_keys.
+        migrated_on_disk = json.loads(self.store.trusted_keys_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            migrated_on_disk,
+            {
+                "version": 1,
+                "revision": 1,
+                "keys": {"legacy-k": pub_legacy},
+                "revoked_keys": {},
+            },
+        )
+        stamp_after_migrate = self.store.trusted_keys_stamp()
+        trusted_map, revoked_map = self.store.key_trust_snapshot()
+        self.assertEqual(trusted_map, {"legacy-k": pub_legacy})
+        self.assertEqual(revoked_map, {})
+        self.assertIsNone(self.store.last_keys_error)
+        self.assertEqual(self.store.trusted_keys_stamp(), stamp_after_migrate)
+
+        self.mgr.install_zip(
+            zip_path,
+            grant_permissions=("read_metrics",),
+            allowed_clients=("client-a",),
+            enable_after_install=True,
+        )
+        self.assertTrue(self.mgr.call_tool("tk_legacy", "read_ping")["result"]["ok"])
+
+        # Revocation after migration increments revision cleanly, records revoked_keys, and blocks call/enable/ui/re-trust.
+        stopped = self.mgr.revoke_trusted_key("legacy-k", reason="retired legacy key")
+        self.assertEqual(stopped, 1)
+        revoked_doc = json.loads(self.store.trusted_keys_path.read_text(encoding="utf-8"))
+        self.assertEqual(revoked_doc["revision"], 2)
+        self.assertEqual(revoked_doc["keys"], {})
+        self.assertIn("legacy-k", revoked_doc["revoked_keys"])
+        with self.assertRaises(PermissionError):
+            self.mgr.call_tool("tk_legacy", "read_ping")
+        with self.assertRaises(PermissionError):
+            self.mgr.enable("tk_legacy")
+        with self.assertRaises(PermissionError):
+            self.mgr.get_ui("tk_legacy")
+        with self.assertRaises(PermissionError):
+            self.store.add_trusted_key("legacy-k", pub_legacy)
+
+        # 2. Empty historical b9cc5ef2 doc {"version": 1, "keys": {}} + direct write with expected_stamp + cross-process read migration.
+        empty_legacy_store = ExtensionStore(
+            self.root / "ext_legacy_empty",
+            secret_store=SecretStore(self.root / "sec_legacy_empty"),
+        )
+        empty_legacy_store.trusted_keys_path.write_text(
+            json.dumps({"version": 1, "keys": {}}),
+            encoding="utf-8",
+        )
+        self.assertEqual(empty_legacy_store.trusted_keys(), {})
+        self.assertEqual(
+            json.loads(empty_legacy_store.trusted_keys_path.read_text(encoding="utf-8")),
+            {"version": 1, "revision": 1, "keys": {}, "revoked_keys": {}},
+        )
+
+        direct_write_store = ExtensionStore(
+            self.root / "ext_legacy_write",
+            secret_store=SecretStore(self.root / "sec_legacy_write"),
+        )
+        direct_write_store.trusted_keys_path.write_text(
+            json.dumps({"version": 1, "keys": {"legacy-k": pub_legacy}}),
+            encoding="utf-8",
+        )
+        legacy_stamp = direct_write_store.trusted_keys_stamp()
+        direct_write_store.add_trusted_key("second-k", pub_second, expected_stamp=legacy_stamp)
+        self.assertEqual(
+            json.loads(direct_write_store.trusted_keys_path.read_text(encoding="utf-8")),
+            {
+                "version": 1,
+                "revision": 1,
+                "keys": {"legacy-k": pub_legacy, "second-k": pub_second},
+                "revoked_keys": {},
+            },
+        )
+
+        # Cross-process concurrent legacy migration under .trusted_keys.lock converges safely on revision=1.
+        conc_store = ExtensionStore(
+            self.root / "ext_legacy_conc",
+            secret_store=SecretStore(self.root / "sec_legacy_conc"),
+        )
+        conc_store.trusted_keys_path.write_text(
+            json.dumps({"version": 1, "keys": {"legacy-k": pub_legacy, "second-k": pub_second}}),
+            encoding="utf-8",
+        )
+        repo_root = str(Path(__file__).resolve().parents[2])
+        child_code = (
+            "from pathlib import Path\n"
+            "from app.core.secret_store import SecretStore\n"
+            "from backend.extensions.store import ExtensionStore\n"
+            f"st = ExtensionStore(Path({str(conc_store.base_dir)!r}), secret_store=SecretStore(Path({str(self.root / 'sec_legacy_conc')!r})))\n"
+            "keys, revoked = st.key_trust_snapshot()\n"
+            "assert len(keys) == 2 and revoked == {}, (keys, revoked)\n"
+        )
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", child_code],
+                cwd=repo_root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for _ in range(3)
+        ]
+        try:
+            k_snap, r_snap = conc_store.key_trust_snapshot()
+            self.assertEqual(k_snap, {"legacy-k": pub_legacy, "second-k": pub_second})
+            self.assertEqual(r_snap, {})
+            for proc in procs:
+                out, err = proc.communicate(timeout=15)
+                self.assertEqual(proc.returncode, 0, msg=f"stdout={out}\nstderr={err}")
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+        self.assertEqual(
+            json.loads(conc_store.trusted_keys_path.read_text(encoding="utf-8")),
+            {
+                "version": 1,
+                "revision": 1,
+                "keys": {"legacy-k": pub_legacy, "second-k": pub_second},
+                "revoked_keys": {},
+            },
+        )
+
+        # 3. Corrupt NEW format or malformed schema variants MUST fail closed and NEVER be treated as legacy.
+        corrupt_new_payloads: list[dict[str, Any]] = [
+            {"version": 1, "revision": 2, "keys": {"second-k": pub_second}},  # missing revoked_keys
+            {"version": 1, "keys": {"second-k": pub_second}, "revoked_keys": {}},  # missing revision
+            {"version": 1, "revision": 0, "keys": {"second-k": pub_second}, "revoked_keys": {}},  # revision < 1
+            {"version": 1, "revision": -1, "keys": {"second-k": pub_second}, "revoked_keys": {}},  # negative revision
+            {"version": 1, "revision": True, "keys": {"second-k": pub_second}, "revoked_keys": {}},  # bool revision
+            {"version": 1, "revision": "2", "keys": {"second-k": pub_second}, "revoked_keys": {}},  # str revision
+            {"version": 1, "revision": None, "keys": {"second-k": pub_second}, "revoked_keys": {}},  # null revision
+            {"version": 1, "revision": 2, "keys": {"second-k": pub_second}, "revoked_keys": None},  # null revoked_keys
+            {"version": 1, "revision": 2, "keys": {"second-k": pub_second}, "revoked_keys": []},  # list revoked_keys
+            {"version": 1, "revision": 2, "keys": {"second-k": pub_second}, "revoked_keys": {"legacy-k": 123}},
+            {"version": 1, "keys": {"second-k": pub_second}, "revoked": {"legacy-k": {}}},  # renamed field
+            {"version": 1, "keys": {"second-k": pub_second}, "extra": 1},  # unknown key on legacy shape
+            {"version": 1, "revision": 2, "keys": {"second-k": pub_second}, "revoked_keys": {}, "extra": 1},
+            {"version": True, "keys": {"second-k": pub_second}},  # bool version on legacy shape
+            {"version": 2, "keys": {"second-k": pub_second}},  # unsupported version on legacy shape
+            {"version": 1, "keys": {"dup": pub_legacy, " dup ": pub_second}},  # whitespace-trimmed duplicate
+        ]
+        for payload in corrupt_new_payloads:
+            raw_bytes = json.dumps(payload).encode("utf-8")
+            self.store.trusted_keys_path.write_bytes(raw_bytes)
+            with self.assertRaises(ExtensionTrustStoreError, msg=f"Expected fail-closed for {payload!r}"):
+                self.store.key_trust_snapshot()
+            with self.assertRaises(ExtensionTrustStoreError, msg=f"Expected fail-closed for {payload!r}"):
+                self.store.trusted_keys()
+            with self.assertRaises(ExtensionTrustStoreError, msg=f"Expected fail-closed for {payload!r}"):
+                self.store.revoked_keys()
+            with self.assertRaises(ExtensionTrustStoreError, msg=f"Expected fail-closed for {payload!r}"):
+                self.mgr.call_tool("tk_legacy", "read_ping")
+            # Never auto-overwrite corrupt document.
+            self.assertEqual(self.store.trusted_keys_path.read_bytes(), raw_bytes)
 
 
 if __name__ == "__main__":

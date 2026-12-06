@@ -13,6 +13,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import paramiko
@@ -29,7 +30,7 @@ from backend.backup import BackupManager
 from backend.extensions.runtime import ExtensionProcessHost
 from backend.oauth_store import OAuthStore
 from backend.remote.models import DeviceProfile
-from backend.remote.ssh_client import SSHConnectionManager
+from backend.remote.ssh_client import SSHConnectionError, SSHConnectionManager
 from backend.remote.store import DeviceStore
 
 
@@ -197,22 +198,152 @@ class SftpReviewSecurityTests(unittest.TestCase):
             self.assertIn("/sandbox/.report.txt.mcp-", open_path)
             sftp_ovr.posix_rename.assert_called_once_with(open_path, "/sandbox/report.txt")
 
-            # Fallback when posix_rename raises EOPNOTSUPP cleans temp file and verifies fstat/inode on "wb"
+            # When posix_rename raises EOPNOTSUPP (or is unsupported), fail closed, clean temp file, and NEVER open "wb"
             sftp_fb = MagicMock()
             sftp_fb.normalize.side_effect = lambda p: p
             reg_fb = _stat_attr(mode=0o100600, size=5, ino=77, dev=3)
             sftp_fb.lstat.return_value = reg_fb
             stage_h = _MemSFTPHandle(stat_attr=_stat_attr(mode=0o100600, size=0, ino=78, dev=3))
-            wb_h = _MemSFTPHandle(stat_attr=_stat_attr(mode=0o100600, size=0, ino=77, dev=3))
-            sftp_fb.open.side_effect = [stage_h, wb_h]
+            sftp_fb.open.side_effect = [stage_h]
             sftp_fb.posix_rename.side_effect = OSError(errno.EOPNOTSUPP, "Operation unsupported")
             cli_fb = MagicMock()
             cli_fb.open_sftp.return_value = sftp_fb
             with patch.object(mgr, "_open_client", return_value=cli_fb):
-                res2 = mgr.sftp_upload(dev, "/sandbox/fallback.txt", b"abc")
-            self.assertEqual(res2["bytes_written"], 3)
+                with self.assertRaises(PermissionError):
+                    mgr.sftp_upload(dev, "/sandbox/fallback.txt", b"abc")
             sftp_fb.remove.assert_called_once()
-            self.assertEqual(sftp_fb.open.call_args_list[-1].args, ("/sandbox/fallback.txt", "wb"))
+            self.assertEqual(sftp_fb.open.call_count, 1)
+            self.assertEqual(sftp_fb.open.call_args.args[1], "wxb")
+
+            # Also refuse EOPNOTSUPP when server reports st_ino=0 (clean temp, zero extra opens)
+            sftp_zero_ino = MagicMock()
+            sftp_zero_ino.normalize.side_effect = lambda p: p
+            sftp_zero_ino.lstat.return_value = _stat_attr(mode=0o100600, size=5, ino=0, dev=0)
+            sftp_zero_ino.open.side_effect = [_MemSFTPHandle(stat_attr=_stat_attr(mode=0o100600, size=0, ino=0, dev=0))]
+            sftp_zero_ino.posix_rename.side_effect = OSError(errno.EOPNOTSUPP, "Operation unsupported")
+            cli_zero = MagicMock()
+            cli_zero.open_sftp.return_value = sftp_zero_ino
+            with patch.object(mgr, "_open_client", return_value=cli_zero):
+                with self.assertRaises(PermissionError):
+                    mgr.sftp_upload(dev, "/sandbox/no_ino.txt", b"abc")
+            sftp_zero_ino.remove.assert_called_once()
+            self.assertEqual(sftp_zero_ino.open.call_count, 1)
+
+    def test_sftp_overwrite_failure_never_clobbers_target_or_outside_files(self) -> None:
+        class _StatefulFakeSFTP:
+            def __init__(self, *, mode_override: str = "eopnotsupp") -> None:
+                self.mode_override = mode_override
+                self.files: dict[str, dict[str, Any]] = {
+                    "/sandbox/doc.txt": {"data": bytearray(b"ORIGINAL_IMPORTANT_DATA"), "ino": 100, "dev": 1, "mode": 0o100600, "flags": 0},
+                    "/outside/secret.txt": {"data": bytearray(b"OUTSIDE_SECRET"), "ino": 200, "dev": 1, "mode": 0o100600, "flags": 0},
+                }
+                self.parent_real = "/sandbox"
+                self.lstat_calls_on_doc = 0
+                self.posix_rename_calls = 0
+
+            def normalize(self, p: str) -> str:
+                if p == "/sandbox":
+                    return self.parent_real
+                if p == "/sandbox/doc.txt":
+                    return f"{self.parent_real}/doc.txt"
+                return p
+
+            def lstat(self, p: str) -> paramiko.SFTPAttributes:
+                if p == "/sandbox/doc.txt":
+                    self.lstat_calls_on_doc += 1
+                    rec = self.files[p]
+                    if self.mode_override == "inode_swap" and self.lstat_calls_on_doc >= 3:
+                        a = _stat_attr(mode=rec["mode"], size=len(rec["data"]), ino=999, dev=rec["dev"])
+                        return a
+                    if self.mode_override == "inode_vanish" and self.lstat_calls_on_doc >= 3:
+                        return _stat_attr(mode=rec["mode"], size=len(rec["data"]), ino=0, dev=0)
+                    if self.mode_override == "reparse" and self.lstat_calls_on_doc >= 3:
+                        a = _stat_attr(mode=rec["mode"], size=len(rec["data"]), ino=rec["ino"], dev=rec["dev"])
+                        a.st_flags = 0x0400  # type: ignore[attr-defined]
+                        return a
+                    if self.mode_override == "parent_escape" and self.lstat_calls_on_doc >= 2:
+                        self.parent_real = "/outside"
+                    return _stat_attr(mode=rec["mode"], size=len(rec["data"]), ino=rec["ino"], dev=rec["dev"])
+                if p in self.files:
+                    rec = self.files[p]
+                    return _stat_attr(mode=rec["mode"], size=len(rec["data"]), ino=rec["ino"], dev=rec["dev"])
+                raise FileNotFoundError(errno.ENOENT, "No such file")
+
+            def open(self, p: str, mode: str) -> Any:
+                if mode == "wxb":
+                    if p in self.files:
+                        raise FileExistsError(errno.EEXIST, "exists")
+                    self.files[p] = {"data": bytearray(), "ino": 500, "dev": 1, "mode": 0o100600, "flags": 0}
+                    fail_write = self.mode_override == "write_io_error"
+
+                    class _H:
+                        def __init__(self, rec: dict[str, Any]) -> None:
+                            self.rec = rec
+                        def __enter__(self) -> Any:
+                            return self
+                        def __exit__(self, *_a: object) -> None:
+                            return None
+                        def stat(self) -> paramiko.SFTPAttributes:
+                            return _stat_attr(mode=self.rec["mode"], size=len(self.rec["data"]), ino=self.rec["ino"], dev=self.rec["dev"])
+                        def write(self, d: bytes) -> int:
+                            if fail_write:
+                                raise OSError(errno.EIO, "disk write error")
+                            self.rec["data"].extend(d)
+                            return len(d)
+
+                    return _H(self.files[p])
+                if mode == "wb" and p in self.files:
+                    # Simulate real POSIX truncation if an insecure implementation opens "wb".
+                    self.files[p]["data"].clear()
+                raise AssertionError(f"Unexpected sftp.open({p!r}, {mode!r})")
+
+            def posix_rename(self, old: str, new: str) -> None:
+                self.posix_rename_calls += 1
+                if self.mode_override == "eopnotsupp":
+                    raise OSError(errno.EOPNOTSUPP, "posix-rename unsupported")
+                if self.mode_override == "attr_err":
+                    raise AttributeError("no posix_rename")
+                if self.parent_real != "/sandbox":
+                    # Would overwrite /outside/secret.txt if reached!
+                    self.files["/outside/secret.txt"]["data"] = bytearray(self.files[old]["data"])
+                    return
+                self.files[new] = self.files.pop(old)
+
+            def remove(self, p: str) -> None:
+                self.files.pop(p, None)
+
+            def close(self) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = SSHConnectionManager(DeviceStore(Path(tmp) / "devices.json"))
+            dev = self._device()
+            scenarios = [
+                ("eopnotsupp", PermissionError),
+                ("attr_err", PermissionError),
+                ("inode_swap", PermissionError),
+                ("inode_vanish", PermissionError),
+                ("reparse", PermissionError),
+                ("parent_escape", PermissionError),
+                ("write_io_error", SSHConnectionError),
+            ]
+            for scenario, expected_exc in scenarios:
+                with self.subTest(scenario=scenario):
+                    fake_sftp = _StatefulFakeSFTP(mode_override=scenario)
+                    cli = MagicMock()
+                    cli.open_sftp.return_value = fake_sftp
+                    with patch.object(mgr, "_open_client", return_value=cli):
+                        with self.assertRaises(expected_exc):
+                            mgr.sftp_upload(dev, "/sandbox/doc.txt", b"OVERWRITTEN")
+                    self.assertEqual(bytes(fake_sftp.files["/sandbox/doc.txt"]["data"]), b"ORIGINAL_IMPORTANT_DATA")
+                    self.assertEqual(bytes(fake_sftp.files["/outside/secret.txt"]["data"]), b"OUTSIDE_SECRET")
+                    self.assertEqual(
+                        set(fake_sftp.files.keys()),
+                        {"/sandbox/doc.txt", "/outside/secret.txt"},
+                        "Staging temp file leaked after failure",
+                    )
+                    if scenario not in ("eopnotsupp", "attr_err"):
+                        self.assertEqual(fake_sftp.posix_rename_calls, 0)
 
     def test_sftp_download_rejects_fstat_type_or_inode_swap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -29,7 +29,12 @@ from backend.extensions.packaging import (
     verify_extension_package,
 )
 from backend.extensions.sdk import ExtensionApp
-from backend.extensions.store import ExtensionStore, official_extensions_dir
+from backend.extensions.store import (
+    ExtensionConfigConflictError,
+    ExtensionStore,
+    ExtensionTrustStoreError,
+    official_extensions_dir,
+)
 
 __all__ = [
     "ALLOWED_EXTENSION_PERMISSIONS",
@@ -39,11 +44,13 @@ __all__ = [
     "EXTENSION_POLICY_UNIFIED",
     "DeclarativeUIComponent",
     "ExtensionApp",
+    "ExtensionConfigConflictError",
     "ExtensionManager",
     "ExtensionManifest",
     "ExtensionRuntimeStatus",
     "ExtensionStore",
     "ExtensionToolSpec",
+    "ExtensionTrustStoreError",
     "InstalledExtension",
     "PackageVerificationResult",
     "SDK_API_VERSION",

@@ -10,6 +10,8 @@
     "ru": "Строгая проверка http/https URL, изолированные профили браузера и явный локальный запуск браузера."
   },
   "author": "MCP-app",
+  "category": "browser",
+  "publisher": "MCP App Official",
   "official": true,
   "permissions": ["browser_control"],
   "min_profile": "full",

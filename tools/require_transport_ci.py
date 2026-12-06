@@ -16,13 +16,30 @@ import urllib.parse
 import urllib.request
 from zipfile import ZipFile
 
+try:
+    from tools.ci_scope import CIScope, changed_paths_for_range, compute_scope
+except ImportError:
+    from ci_scope import CIScope, changed_paths_for_range, compute_scope  # type: ignore[import-not-found,no-redef]
+
 WORKFLOW = ".github/workflows/transport-checks.yml"
 JOB = "Verify & Test (windows-latest)"
+INSTALLER_JOB = "Windows Installer RC (windows-latest)"
+UPDATER_JOB = "Signed Updater Acceptance (windows-latest)"
+ALLOWED_JOBS = frozenset({JOB, INSTALLER_JOB, UPDATER_JOB})
 REQUIRED_STEPS = frozenset({
     "CI scope", "Install pinned runtime and dev dependencies", "Compile modules",
     "Ruff lint check", "Mypy static type check", "License policy check",
     "SBOM generation smoke check", "Dependency vulnerability audit", "Unit tests",
     "Integration tests", "Verify ASGI app initialization",
+})
+INSTALLER_REQUIRED_STEPS = frozenset({
+    "Build PyInstaller, pinned cloudflared, portable ZIP, Setup.exe, SBOM and SHA256SUMS",
+    "Verify actual Windows installer, portable ZIP, SBOM and selftest",
+    "Test MCPApp-Setup installer, upgrade, and uninstall in clean environment",
+})
+UPDATER_REQUIRED_STEPS = frozenset({
+    "Install pinned acceptance dependencies",
+    "Build two disposable versions and exercise real update and recovery",
 })
 EVIDENCE_ARTIFACT = "transport-ci-evidence"
 EVIDENCE_FILENAME = "transport-ci-evidence.json"
@@ -214,6 +231,8 @@ def select_run(data: dict[str, Any], *, repo: str, repo_id: int, sha: str) -> di
     runs = complete_list(data, "workflow_runs")
     if not runs:
         raise ValueError("No exact main Transport run; dispatch Transport on main first")
+    if any(item.get("status") != "completed" for item in runs):
+        raise ValueError("Pending or in-progress main Transport run prevents verification")
     run = max(runs, key=lambda item: (item["created_at"], item["id"]))
     if (
         run["head_sha"] != sha
@@ -243,14 +262,17 @@ def verify_pr_evidence_payload(
     _require_sha(pr_sha, "pr_sha")
     _require_sha(expected_tree_sha, "expected_tree_sha")
     _positive_int(pr_number, "pr_number")
-    if payload.get("schema") != 1:
+    if type(payload.get("schema")) is not int or payload["schema"] != 1:
         raise ValueError("Unsupported Transport CI evidence schema")
     if payload.get("workflow") != WORKFLOW or payload.get("event") != "pull_request":
         raise ValueError("Transport CI evidence is not a pull_request run for transport-checks.yml")
-    if payload.get("run_id") != run["id"] or payload.get("run_attempt") != run["run_attempt"]:
+    if (
+        _positive_int(payload.get("run_id"), "evidence.run_id") != run["id"]
+        or _positive_int(payload.get("run_attempt"), "evidence.run_attempt") != run["run_attempt"]
+    ):
         raise ValueError("Transport CI evidence run identity mismatch")
     if (
-        payload.get("repository_id") != repo_id
+        _positive_int(payload.get("repository_id"), "evidence.repository_id") != repo_id
         or str(payload.get("repository") or "").casefold() != repo.casefold()
     ):
         raise ValueError("Transport CI evidence repository mismatch")
@@ -320,25 +342,75 @@ def select_pr_run(
     return run
 
 
-def require_jobs(data: dict[str, Any], run: dict[str, Any]) -> None:
-    jobs = complete_list(data, "jobs")
-    if len(jobs) != 1:
-        raise ValueError("Unexpected Transport job inventory")
-    job = jobs[0]
+def _validate_job_header(job: dict[str, Any], run: dict[str, Any]) -> None:
     if (
-        job["name"] != JOB
-        or job["head_sha"] != run["head_sha"]
+        job.get("head_sha") != run["head_sha"]
+        or type(job.get("run_id")) is not int
         or job["run_id"] != run["id"]
+        or type(job.get("run_attempt")) is not int
         or job["run_attempt"] != run["run_attempt"]
-        or job["status"] != "completed"
-        or job["conclusion"] != "success"
+        or job.get("status") != "completed"
     ):
+        raise ValueError(f"CI job {job.get('name')!r} does not match exact run attempt")
+
+
+def _require_job_steps(job: dict[str, Any], required_steps: frozenset[str], label: str) -> None:
+    steps = job.get("steps")
+    if not isinstance(steps, list):
+        raise ValueError(f"Malformed steps for {label}")
+    for name in required_steps:
+        matches = [step for step in steps if step.get("name") == name]
+        if len(matches) != 1 or matches[0].get("status") != "completed" or matches[0].get("conclusion") != "success":
+            raise ValueError(f"Missing or unsuccessful required {label}: {name}")
+
+
+def require_jobs(
+    data: dict[str, Any],
+    run: dict[str, Any],
+    *,
+    expected_scope: CIScope | None = None,
+) -> None:
+    scope = expected_scope or CIScope(
+        full=True,
+        installer=True,
+        updater=True,
+        docs_only=False,
+        reasons=("default_full",),
+    )
+    if scope.docs_only or not scope.full:
+        raise ValueError("Docs-only run cannot satisfy full release Transport CI")
+
+    jobs = complete_list(data, "jobs")
+    if len(jobs) != len(ALLOWED_JOBS):
+        raise ValueError("Unexpected Transport job inventory")
+
+    by_name: dict[str, dict[str, Any]] = {}
+    for job in jobs:
+        jname = str(job.get("name") or "")
+        if jname not in ALLOWED_JOBS or jname in by_name:
+            raise ValueError(f"Unexpected or duplicate CI job: {jname!r}")
+        by_name[jname] = job
+
+    transport_job = by_name[JOB]
+    _validate_job_header(transport_job, run)
+    if transport_job.get("conclusion") != "success":
         raise ValueError("Transport job does not match successful exact run attempt")
-    steps = job["steps"]
-    for name in REQUIRED_STEPS:
-        matches = [step for step in steps if step["name"] == name]
-        if len(matches) != 1 or matches[0]["status"] != "completed" or matches[0]["conclusion"] != "success":
-            raise ValueError(f"Missing or unsuccessful required source check: {name}")
+    _require_job_steps(transport_job, REQUIRED_STEPS, "source check")
+
+    for gate_name, gate_required, gate_steps in (
+        (INSTALLER_JOB, scope.installer, INSTALLER_REQUIRED_STEPS),
+        (UPDATER_JOB, scope.updater, UPDATER_REQUIRED_STEPS),
+    ):
+        gate_job = by_name[gate_name]
+        _validate_job_header(gate_job, run)
+        must_succeed = gate_required or (run.get("event") != "pull_request")
+        conclusion = gate_job.get("conclusion")
+        if conclusion == "success":
+            _require_job_steps(gate_job, gate_steps, gate_name)
+        elif conclusion == "skipped" and not must_succeed:
+            continue
+        else:
+            raise ValueError(f"Required CI gate {gate_name!r} was not successful (conclusion={conclusion!r})")
 
 
 class _SafeRedirect(urllib.request.HTTPRedirectHandler):
@@ -413,9 +485,10 @@ def _select_evidence_artifact(
     workflow_run = artifact.get("workflow_run") or {}
     if (
         artifact.get("expired") is not False
+        or type(workflow_run.get("id")) is not int
         or workflow_run.get("id") != run_id
         or workflow_run.get("head_sha") != head_sha
-        or not isinstance(artifact.get("size_in_bytes"), int)
+        or type(artifact.get("size_in_bytes")) is not int
         or not (0 < artifact["size_in_bytes"] <= MAX_EVIDENCE_BYTES)
         or not isinstance(artifact.get("digest"), str)
         or not _DIGEST_RE.fullmatch(artifact["digest"])
@@ -544,6 +617,23 @@ def verify_merged_pr_record(
     return matches[0]
 
 
+def _resolve_pr_expected_scope(base_sha: str, sha: str, *, repo_root: Path | None) -> CIScope:
+    try:
+        changed = changed_paths_for_range(base_sha, sha, repo_root=repo_root)
+    except (subprocess.SubprocessError, ValueError, OSError):
+        return CIScope(
+            full=True,
+            installer=True,
+            updater=True,
+            docs_only=False,
+            reasons=("diff_unavailable_conservative",),
+        )
+    scope = compute_scope(changed, force_full=False)
+    if scope.docs_only or not scope.full:
+        raise ValueError("Docs-only PR cannot satisfy release Transport CI reuse")
+    return scope
+
+
 def verify_transport_ci_details(
     *,
     repo: str,
@@ -560,7 +650,12 @@ def verify_transport_ci_details(
     main_runs = complete_list(main_data, "workflow_runs")
     if main_runs:
         run = select_run(main_data, repo=repo, repo_id=repo_id, sha=sha)
-        require_jobs(api_get(prefix + f"runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"), run)
+        main_scope = CIScope(full=True, installer=True, updater=True, docs_only=False, reasons=("main_manual",))
+        require_jobs(
+            api_get(prefix + f"runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"),
+            run,
+            expected_scope=main_scope,
+        )
         # Refuse a newer failed/pending attempt or run discovered during verification.
         current = select_run(api_get(main_query), repo=repo, repo_id=repo_id, sha=sha)
         if (current["id"], current["run_attempt"]) != (run["id"], run["run_attempt"]):
@@ -577,6 +672,7 @@ def verify_transport_ci_details(
         )
 
     base_sha, pr_sha, main_tree_sha = resolve_merged_pr_candidate(sha, repo_root=repo_root)
+    pr_scope = _resolve_pr_expected_scope(base_sha, sha, repo_root=repo_root)
     pulls_query = f"repos/{repo}/commits/{pr_sha}/pulls?per_page=100"
     pr = verify_merged_pr_record(
         api_get_list(pulls_query),
@@ -602,6 +698,7 @@ def verify_transport_ci_details(
     require_jobs(
         api_get(prefix + f"runs/{candidate_run['id']}/attempts/{candidate_run['run_attempt']}/jobs?per_page=100"),
         candidate_run,
+        expected_scope=pr_scope,
     )
 
     artifacts_query = prefix + f"runs/{candidate_run['id']}/artifacts?per_page=100"

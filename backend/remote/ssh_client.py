@@ -6,6 +6,7 @@ import errno
 import hmac
 import io
 import posixpath
+import re
 import secrets
 import socket
 import stat
@@ -31,8 +32,9 @@ from backend.remote.host_keys import (
 from backend.remote.models import (
     DeviceProfile,
     format_known_hosts_host,
-    normalize_posix_path,
-    validate_remote_posix_path,
+    normalize_sftp_path,
+    sftp_path_within_roots,
+    validate_remote_sftp_path,
 )
 from backend.remote.store import DeviceStore
 
@@ -178,18 +180,70 @@ def _is_sftp_unsupported(exc: BaseException) -> bool:
     return "unsupported" in msg or "not supported" in msg or "op_unsupported" in msg
 
 
+def _is_pos_int(val: Any) -> bool:
+    """Return True if `val` is a genuine positive integer (excluding bool)."""
+    return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+
+def _has_reported_inode(info: Any) -> bool:
+    """Return True when the remote SFTP server reports a nonzero inode number."""
+    return _is_pos_int(getattr(info, "st_ino", None))
+
+
 def _same_inode_when_reported(expected_lstat: Any, f_info: Any) -> bool:
-    """Compare nonzero (st_dev, st_ino) pairs reported by remote SFTP servers."""
+    """Compare nonzero (st_dev, st_ino) pairs reported by remote SFTP servers.
+
+    Fails closed when inode reporting disappears or appears asymmetrically between calls.
+    """
     exp_ino = getattr(expected_lstat, "st_ino", None)
     cur_ino = getattr(f_info, "st_ino", None)
-    if isinstance(exp_ino, int) and isinstance(cur_ino, int) and exp_ino > 0 and cur_ino > 0:
+    exp_has_ino = _is_pos_int(exp_ino)
+    cur_has_ino = _is_pos_int(cur_ino)
+    if exp_has_ino != cur_has_ino:
+        return False
+    if exp_has_ino:
         if exp_ino != cur_ino:
             return False
         exp_dev = getattr(expected_lstat, "st_dev", None)
         cur_dev = getattr(f_info, "st_dev", None)
-        if isinstance(exp_dev, int) and isinstance(cur_dev, int) and exp_dev > 0 and cur_dev > 0:
-            return exp_dev == cur_dev
+        exp_has_dev = _is_pos_int(exp_dev)
+        cur_has_dev = _is_pos_int(cur_dev)
+        if exp_has_dev != cur_has_dev:
+            return False
+        if exp_has_dev and exp_dev != cur_dev:
+            return False
     return True
+
+
+_WIN_DRIVE_ROOT_RE = re.compile(r"^/[A-Za-z]:/$")
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+
+
+def _has_reparse_or_symlink_attr(info: Any) -> bool:
+    """Return True if an SFTP stat/lstat record indicates a symlink or Windows reparse point."""
+    mode = getattr(info, "st_mode", None)
+    if isinstance(mode, int) and stat.S_ISLNK(mode):
+        return True
+    st_flags = getattr(info, "st_flags", None)
+    if isinstance(st_flags, int) and (st_flags & _FILE_ATTRIBUTE_REPARSE_POINT):
+        return True
+    ext = getattr(info, "attr", None)
+    if isinstance(ext, dict):
+        for raw_k, raw_v in ext.items():
+            k_str = (raw_k.decode("utf-8", "ignore") if isinstance(raw_k, (bytes, bytearray)) else str(raw_k)).strip()
+            v_str = (raw_v.decode("utf-8", "ignore") if isinstance(raw_v, (bytes, bytearray)) else str(raw_v)).strip()
+            candidate = ""
+            if k_str.lower() in ("win32-file-attributes", "attrib"):
+                candidate = v_str
+            elif v_str.lower() in ("win32-file-attributes", "attrib"):
+                candidate = k_str
+            if candidate:
+                try:
+                    if int(candidate, 0) & _FILE_ATTRIBUTE_REPARSE_POINT:
+                        return True
+                except ValueError:
+                    pass
+    return False
 
 
 def _verify_open_reg_handle(
@@ -205,7 +259,7 @@ def _verify_open_reg_handle(
     except (OSError, paramiko.SSHException) as exc:
         raise PermissionError(f"Cannot fstat opened SFTP target {clean_path!r}: {type(exc).__name__}") from exc
     mode = getattr(f_info, "st_mode", None)
-    if mode is None or stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+    if not isinstance(mode, int) or isinstance(mode, bool) or _has_reparse_or_symlink_attr(f_info) or not stat.S_ISREG(mode):
         raise PermissionError(f"Opened SFTP handle for {clean_path!r} is not a regular file")
     if expected_lstat is not None and not _same_inode_when_reported(expected_lstat, f_info):
         raise PermissionError(f"SFTP target {clean_path!r} changed inode between lstat and open")
@@ -214,11 +268,8 @@ def _verify_open_reg_handle(
     return f_info
 
 
-def _path_within_roots(candidate: str, allowed_norm: list[str]) -> bool:
-    return any(
-        root == "/" or candidate == root or candidate.startswith(root.rstrip("/") + "/")
-        for root in allowed_norm
-    )
+def _path_within_roots(candidate: str, allowed_norm: list[str], *, os_hint: str = "") -> bool:
+    return sftp_path_within_roots(candidate, allowed_norm, os_hint=os_hint)
 
 
 def _probe_missing_sftp_ancestor(sftp: paramiko.SFTPClient, cur: str, exc: BaseException) -> None:
@@ -236,39 +287,43 @@ def _probe_missing_sftp_ancestor(sftp: paramiko.SFTPClient, cur: str, exc: BaseE
             ) from lstat_exc
         return
     anc_mode = getattr(anc_lst, "st_mode", None)
-    if isinstance(anc_mode, int) and (stat.S_ISLNK(anc_mode) or not stat.S_ISDIR(anc_mode)):
+    if _has_reparse_or_symlink_attr(anc_lst) or (isinstance(anc_mode, int) and not stat.S_ISDIR(anc_mode)):
         raise PermissionError(f"Refusing dangling or unresolvable SFTP component {cur!r}") from exc
 
 
-def _resolve_sftp_write_parent(sftp: paramiko.SFTPClient, clean_path: str) -> str:
+def _resolve_sftp_write_parent(sftp: paramiko.SFTPClient, clean_path: str, *, os_hint: str = "") -> str:
     """Resolve the deepest existing canonical ancestor of `dirname(clean_path)` and rejoin tail parts."""
-    cur = posixpath.dirname(clean_path) or "/"
+    raw_dir = posixpath.dirname(clean_path) or "/"
+    cur = normalize_sftp_path(raw_dir, os_hint=os_hint)
     tail_parts: list[str] = []
     while True:
         try:
-            real_anc = normalize_posix_path(sftp.normalize(cur))
+            real_anc = normalize_sftp_path(sftp.normalize(cur), os_hint=os_hint)
             break
         except (OSError, paramiko.SSHException) as exc:
             _probe_missing_sftp_ancestor(sftp, cur, exc)
-            if cur == "/":
+            if cur == "/" or _WIN_DRIVE_ROOT_RE.match(cur):
                 raise PermissionError(
                     f"Unable to canonicalize remote SFTP path ancestor for {clean_path!r}"
                 ) from exc
-            leaf = posixpath.basename(cur)
+            leaf = posixpath.basename(cur.rstrip("/"))
             if leaf:
                 tail_parts.append(leaf)
-            cur = posixpath.dirname(cur) or "/"
+            parent_raw = posixpath.dirname(cur.rstrip("/")) or "/"
+            cur = normalize_sftp_path(parent_raw, os_hint=os_hint)
     if not tail_parts:
         return real_anc
-    return normalize_posix_path(posixpath.join(real_anc, *reversed(tail_parts)))
+    return normalize_sftp_path(posixpath.join(real_anc.rstrip("/") or "/", *reversed(tail_parts)), os_hint=os_hint)
 
 
 def _verify_existing_sftp_write_target(
     sftp: paramiko.SFTPClient,
     clean_path: str,
     allowed_norm: list[str],
+    *,
+    os_hint: str = "",
 ) -> None:
-    """Reject existing symlinks/special files at `clean_path` and verify canonical root membership."""
+    """Reject existing symlinks/reparse/special files at `clean_path` and verify canonical root membership."""
     try:
         target_lst = sftp.lstat(clean_path)
     except (OSError, paramiko.SSHException) as exc:
@@ -277,20 +332,22 @@ def _verify_existing_sftp_write_target(
                 f"Cannot inspect remote SFTP target {clean_path!r}: {type(exc).__name__}"
             ) from exc
         return
+    if _has_reparse_or_symlink_attr(target_lst):
+        raise PermissionError(f"Refusing SFTP write through symlink/reparse point: {clean_path!r}")
     mode = getattr(target_lst, "st_mode", None)
     if mode is not None and not isinstance(mode, int):
         return
-    if mode is None or stat.S_ISLNK(mode):
-        raise PermissionError(f"Refusing SFTP write through symlink: {clean_path!r}")
+    if mode is None:
+        raise PermissionError(f"Refusing SFTP write through unverified target mode: {clean_path!r}")
     if not stat.S_ISREG(mode):
         raise PermissionError(f"Refusing SFTP write to non-regular target: {clean_path!r}")
     try:
-        resolved_existing = normalize_posix_path(sftp.normalize(clean_path))
+        resolved_existing = normalize_sftp_path(sftp.normalize(clean_path), os_hint=os_hint)
     except (OSError, paramiko.SSHException) as exc:
         raise PermissionError(
             f"Cannot canonicalize existing SFTP target {clean_path!r}: {type(exc).__name__}"
         ) from exc
-    if not _path_within_roots(resolved_existing, allowed_norm):
+    if not _path_within_roots(resolved_existing, allowed_norm, os_hint=os_hint):
         raise PermissionError(
             f"Resolved existing SFTP target {resolved_existing!r} escapes allowed SFTP roots"
         )
@@ -671,13 +728,34 @@ class SSHConnectionManager:
         finally:
             client.close()
 
+    def probe_capabilities(self, device: DeviceProfile) -> Any:
+        """Probe OS and bounded read-only capabilities on an already-registered device."""
+        from backend.remote.onboarding import probe_session_capabilities
+
+        client = self._open_client(device, timeout=8.0)
+        try:
+            return probe_session_capabilities(client)
+        finally:
+            client.close()
+
     def probe_health(self, device: DeviceProfile) -> dict[str, Any]:
-        """Run bounded read-only health check with small backoff on transient socket failures."""
+        """Run OS-aware bounded read-only health check with small backoff on transient socket failures."""
         t0 = time.monotonic()
         last_err: Exception | None = None
         for attempt in range(self._health_backoff.max_attempts):
             try:
-                res = self.run_command(device, "uname -s -m", timeout=5)
+                if device.detected_os == "windows":
+                    res = self.run_command(device, "cmd.exe /d /c ver", timeout=5)
+                elif device.detected_os == "linux":
+                    res = self.run_command(device, "uname -s -m", timeout=5)
+                elif device.detected_os == "unknown":
+                    res = self.run_command(device, "uname -s -m", timeout=5)
+                else:
+                    res = self.run_command(device, "uname -s -m", timeout=5)
+                    if res["exit_code"] != 0:
+                        win_res = self.run_command(device, "cmd.exe /d /c ver", timeout=5)
+                        if win_res["exit_code"] == 0:
+                            res = win_res
                 latency_ms = int((time.monotonic() - t0) * 1000)
                 return {
                     "device_id": device.device_id,
@@ -695,6 +773,28 @@ class SSHConnectionManager:
         assert last_err is not None
         raise last_err
 
+    def _verify_sftp_write_canonical(
+        self,
+        sftp: paramiko.SFTPClient,
+        clean_path: str,
+        allowed_roots: tuple[str, ...],
+        *,
+        os_hint: str = "",
+    ) -> str:
+        allowed_norm = [normalize_sftp_path(r, os_hint=os_hint) for r in allowed_roots]
+        real_parent = _resolve_sftp_write_parent(sftp, clean_path, os_hint=os_hint)
+        real_target = normalize_sftp_path(
+            posixpath.join(real_parent.rstrip("/") or "/", posixpath.basename(clean_path.rstrip("/"))),
+            os_hint=os_hint,
+        )
+        if not (
+            _path_within_roots(real_parent, allowed_norm, os_hint=os_hint)
+            and _path_within_roots(real_target, allowed_norm, os_hint=os_hint)
+        ):
+            raise PermissionError(f"Resolved remote symlink/path {real_target!r} escapes allowed SFTP roots")
+        _verify_existing_sftp_write_target(sftp, clean_path, allowed_norm, os_hint=os_hint)
+        return real_parent
+
     def _verify_sftp_canonical(
         self,
         sftp: paramiko.SFTPClient,
@@ -702,24 +802,21 @@ class SSHConnectionManager:
         allowed_roots: tuple[str, ...],
         *,
         for_write: bool = False,
+        os_hint: str = "",
     ) -> str:
-        allowed_norm = [normalize_posix_path(r) for r in allowed_roots]
+        allowed_norm = [normalize_sftp_path(r, os_hint=os_hint) for r in allowed_roots]
         if not for_write:
             try:
-                resolved = normalize_posix_path(sftp.normalize(clean_path))
+                resolved = normalize_sftp_path(sftp.normalize(clean_path), os_hint=os_hint)
             except (OSError, paramiko.SSHException) as exc:
                 raise PermissionError(
                     f"Unable to canonicalize remote SFTP path {clean_path!r}: {type(exc).__name__}"
                 ) from exc
-            if not _path_within_roots(resolved, allowed_norm):
+            if not _path_within_roots(resolved, allowed_norm, os_hint=os_hint):
                 raise PermissionError(f"Resolved remote symlink/path {resolved!r} escapes allowed SFTP roots")
             return clean_path
 
-        real_parent = _resolve_sftp_write_parent(sftp, clean_path)
-        real_target = normalize_posix_path(posixpath.join(real_parent, posixpath.basename(clean_path)))
-        if not (_path_within_roots(real_parent, allowed_norm) and _path_within_roots(real_target, allowed_norm)):
-            raise PermissionError(f"Resolved remote symlink/path {real_target!r} escapes allowed SFTP roots")
-        _verify_existing_sftp_write_target(sftp, clean_path, allowed_norm)
+        self._verify_sftp_write_canonical(sftp, clean_path, allowed_roots, os_hint=os_hint)
         return clean_path
 
     def _inspect_regular_target(
@@ -729,7 +826,7 @@ class SSHConnectionManager:
         *,
         allow_absent: bool,
     ) -> Any | None:
-        """Inspect remote target via lstat and fail closed on symlinks, special files, or non-ENOENT errors."""
+        """Inspect remote target via lstat and fail closed on symlinks, reparse points, special files, or errors."""
         try:
             lst = sftp.lstat(clean_path)
         except (OSError, paramiko.SSHException) as exc:
@@ -739,26 +836,26 @@ class SSHConnectionManager:
                 raise SSHConnectionError(f"Remote SFTP file not found: {clean_path!r}") from exc
             raise PermissionError(f"Cannot lstat remote SFTP target {clean_path!r}: {type(exc).__name__}") from exc
         mode = getattr(lst, "st_mode", None)
-        if mode is None or stat.S_ISLNK(mode):
-            raise PermissionError(f"Refusing SFTP symlink target: {clean_path!r}")
+        if not isinstance(mode, int) or isinstance(mode, bool) or _has_reparse_or_symlink_attr(lst):
+            raise PermissionError(f"Refusing SFTP symlink/reparse target: {clean_path!r}")
         if not stat.S_ISREG(mode):
             raise PermissionError(f"Refusing SFTP non-regular target: {clean_path!r}")
         return lst
 
     def sftp_list(self, device: DeviceProfile, remote_path: str) -> dict[str, Any]:
-        clean = validate_remote_posix_path(remote_path, device.allowed_sftp_roots)
+        clean = validate_remote_sftp_path(remote_path, device.allowed_sftp_roots, os_hint=device.detected_os)
         client = self._open_client(device, timeout=10.0)
         sftp: paramiko.SFTPClient | None = None
         try:
             sftp = client.open_sftp()
-            self._verify_sftp_canonical(sftp, clean, device.allowed_sftp_roots)
+            self._verify_sftp_canonical(sftp, clean, device.allowed_sftp_roots, os_hint=device.detected_os)
             dir_lst = sftp.lstat(clean)
-            if dir_lst.st_mode is None or stat.S_ISLNK(dir_lst.st_mode) or not stat.S_ISDIR(dir_lst.st_mode):
+            if dir_lst.st_mode is None or _has_reparse_or_symlink_attr(dir_lst) or not stat.S_ISDIR(dir_lst.st_mode):
                 raise PermissionError(f"Refusing SFTP list of non-directory or symlink path: {clean!r}")
             entries = []
             for attr in sftp.listdir_attr(clean)[:250]:
                 mode = attr.st_mode or 0
-                kind = "symlink" if stat.S_ISLNK(mode) else ("dir" if stat.S_ISDIR(mode) else "file")
+                kind = "symlink" if _has_reparse_or_symlink_attr(attr) else ("dir" if stat.S_ISDIR(mode) else "file")
                 entries.append({
                     "name": attr.filename,
                     "type": kind,
@@ -782,12 +879,12 @@ class SSHConnectionManager:
         *,
         as_base64: bool = False,
     ) -> dict[str, Any]:
-        clean = validate_remote_posix_path(remote_path, device.allowed_sftp_roots)
+        clean = validate_remote_sftp_path(remote_path, device.allowed_sftp_roots, os_hint=device.detected_os)
         client = self._open_client(device, timeout=10.0)
         sftp: paramiko.SFTPClient | None = None
         try:
             sftp = client.open_sftp()
-            self._verify_sftp_canonical(sftp, clean, device.allowed_sftp_roots)
+            self._verify_sftp_canonical(sftp, clean, device.allowed_sftp_roots, os_hint=device.detected_os)
             lstat_info = self._inspect_regular_target(sftp, clean, allow_absent=False)
             assert lstat_info is not None
             declared_size = int(lstat_info.st_size or 0)
@@ -831,12 +928,17 @@ class SSHConnectionManager:
             raise PermissionError(
                 f"Upload payload ({len(data)} bytes) exceeds SFTP quota ({device.sftp_max_bytes} bytes)"
             )
-        clean = validate_remote_posix_path(remote_path, device.allowed_sftp_roots)
+        clean = validate_remote_sftp_path(remote_path, device.allowed_sftp_roots, os_hint=device.detected_os)
         client = self._open_client(device, timeout=10.0)
         sftp: paramiko.SFTPClient | None = None
         try:
             sftp = client.open_sftp()
-            self._verify_sftp_canonical(sftp, clean, device.allowed_sftp_roots, for_write=True)
+            expected_real_parent = self._verify_sftp_write_canonical(
+                sftp,
+                clean,
+                device.allowed_sftp_roots,
+                os_hint=device.detected_os,
+            )
             target_lstat = self._inspect_regular_target(sftp, clean, allow_absent=True)
             if target_lstat is None:
                 # Exclusive creation prevents following a symlink raced into place after lstat.
@@ -851,7 +953,15 @@ class SSHConnectionManager:
                         ) from exc
                     raise
             else:
-                self._upload_overwrite_staged(sftp, clean, data, target_lstat)
+                self._upload_overwrite_staged(
+                    sftp,
+                    clean,
+                    data,
+                    target_lstat,
+                    allowed_roots=device.allowed_sftp_roots,
+                    os_hint=device.detected_os,
+                    expected_real_parent=expected_real_parent,
+                )
             return {
                 "device_id": device.device_id,
                 "path": clean,
@@ -884,44 +994,75 @@ class SSHConnectionManager:
         clean: str,
         data: bytes,
         initial_lstat: Any,
+        *,
+        allowed_roots: tuple[str, ...] = (),
+        os_hint: str = "",
+        expected_real_parent: str = "",
     ) -> None:
-        """Overwrite an existing regular SFTP file via sibling exclusive staging + posix_rename."""
+        """Overwrite an existing regular SFTP file atomically via exclusive staging + posix_rename.
+
+        Fails closed whenever atomic `posix_rename` is unsupported or when parent directory,
+        target canonical path, file type/reparse attributes, or inode identity change.
+        Never truncates or opens the destination path directly with `"wb"`, and never performs
+        non-atomic `remove` + `rename`.
+        """
+        parent_dir = posixpath.dirname(clean.rstrip("/")) or "/"
+        if parent_dir.endswith(":") and len(parent_dir) == 3 and parent_dir.startswith("/"):
+            parent_dir += "/"
         tmp_clean = posixpath.join(
-            posixpath.dirname(clean) or "/",
-            f".{posixpath.basename(clean)}.mcp-{secrets.token_hex(6)}.tmp",
+            parent_dir,
+            f".{posixpath.basename(clean.rstrip('/'))}.mcp-{secrets.token_hex(6)}.tmp",
         )
+        allowed_norm = [normalize_sftp_path(r, os_hint=os_hint) for r in allowed_roots]
+        if allowed_norm:
+            tmp_norm = normalize_sftp_path(tmp_clean, os_hint=os_hint)
+            if not _path_within_roots(tmp_norm, allowed_norm, os_hint=os_hint):
+                raise PermissionError(f"Staging SFTP path {tmp_norm!r} escapes allowed SFTP roots")
         staged = False
         try:
             with sftp.open(tmp_clean, "wxb") as fh:
                 staged = True
                 _verify_open_reg_handle(fh, tmp_clean)
                 fh.write(data)
+            if allowed_norm:
+                cur_real_parent = _resolve_sftp_write_parent(sftp, clean, os_hint=os_hint)
+                cur_real_target = normalize_sftp_path(
+                    posixpath.join(
+                        cur_real_parent.rstrip("/") or "/",
+                        posixpath.basename(clean.rstrip("/")),
+                    ),
+                    os_hint=os_hint,
+                )
+                if not (
+                    _path_within_roots(cur_real_parent, allowed_norm, os_hint=os_hint)
+                    and _path_within_roots(cur_real_target, allowed_norm, os_hint=os_hint)
+                ):
+                    raise PermissionError(
+                        f"Resolved remote symlink/path {cur_real_target!r} escapes allowed SFTP roots"
+                    )
+                if expected_real_parent and cur_real_parent != expected_real_parent:
+                    raise PermissionError(
+                        f"SFTP parent directory changed before atomic rename: {clean!r}"
+                    )
+                _verify_existing_sftp_write_target(sftp, clean, allowed_norm, os_hint=os_hint)
             cur_lstat = self._inspect_regular_target(sftp, clean, allow_absent=False)
-            if cur_lstat is not None and not _same_inode_when_reported(initial_lstat, cur_lstat):
+            assert cur_lstat is not None
+            if not _same_inode_when_reported(initial_lstat, cur_lstat):
                 raise PermissionError(f"SFTP target {clean!r} changed inode before atomic rename")
             sftp.posix_rename(tmp_clean, clean)
             staged = False
-        except (OSError, paramiko.SSHException) as exc:
+        except BaseException as exc:
             if staged:
                 try:
                     sftp.remove(tmp_clean)
                 except (OSError, paramiko.SSHException):
                     pass
                 staged = False
-            if not _is_sftp_unsupported(exc):
-                raise
-            # Minimal/legacy SFTP servers without posix-rename fall back to verified in-place write.
-            cur_lstat = self._inspect_regular_target(sftp, clean, allow_absent=False)
-            assert cur_lstat is not None
-            if not _same_inode_when_reported(initial_lstat, cur_lstat):
-                raise PermissionError(f"SFTP target {clean!r} changed inode before overwrite") from exc
-            with sftp.open(clean, "wb") as fh:
-                _verify_open_reg_handle(fh, clean, expected_lstat=cur_lstat)
-                fh.write(data)
-        except BaseException:
-            if staged:
-                try:
-                    sftp.remove(tmp_clean)
-                except (OSError, paramiko.SSHException):
-                    pass
+            if isinstance(exc, (AttributeError, NotImplementedError)) or (
+                isinstance(exc, (OSError, paramiko.SSHException)) and _is_sftp_unsupported(exc)
+            ):
+                raise PermissionError(
+                    f"Refusing non-atomic SFTP overwrite on {clean!r}: "
+                    "server does not support atomic posix-rename"
+                ) from exc
             raise

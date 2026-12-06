@@ -44,8 +44,17 @@ class _TestSFTPServer(paramiko.SFTPServerInterface):
         self.root = root_dir.resolve()
 
     def _resolve(self, path: str) -> Path:
-        norm = posixpath.normpath("/" + (path or "/").lstrip("/"))
-        if norm.startswith("/sandbox/"):
+        raw = "/" + (path or "/").lstrip("/")
+        norm = posixpath.normpath(raw)
+        low = norm.lower()
+        if low.startswith("/c:/sandbox/"):
+            rel = norm[len("/C:/sandbox/"):]
+            target = (self.root / rel).resolve()
+        elif low == "/c:/sandbox":
+            target = self.root
+        elif low.startswith("/c:/escape_link"):
+            target = self.root.parent
+        elif norm.startswith("/sandbox/"):
             rel = norm[len("/sandbox/"):]
             target = (self.root / rel).resolve()
         elif norm == "/sandbox":
@@ -59,8 +68,13 @@ class _TestSFTPServer(paramiko.SFTPServerInterface):
 
     def canonicalize(self, path: str) -> str:
         norm = posixpath.normpath("/" + (path or "/").lstrip("/"))
+        low = norm.lower()
+        if low == "/c:/sandbox/escape_link" or low.startswith("/c:/sandbox/escape_link/"):
+            return "/C:/outside/forbidden"
         if norm == "/sandbox/escape_link" or norm.startswith("/sandbox/escape_link/"):
             return "/outside/forbidden"
+        if len(norm) >= 3 and norm[0] == "/" and norm[2] == ":" and norm[1].isalpha():
+            return "/" + norm[1].upper() + ":" + (norm[3:] or "/")
         return norm
 
     def list_folder(self, path: str) -> list[paramiko.SFTPAttributes] | int:
@@ -82,10 +96,17 @@ class _TestSFTPServer(paramiko.SFTPServerInterface):
 
     def lstat(self, path: str) -> paramiko.SFTPAttributes | int:
         norm = posixpath.normpath("/" + (path or "/").lstrip("/"))
-        if norm == "/sandbox/sym_secret.txt":
+        low = norm.lower()
+        if norm == "/sandbox/sym_secret.txt" or low == "/c:/sandbox/sym_secret.txt":
             attr = paramiko.SFTPAttributes()
             attr.st_mode = stat.S_IFLNK | 0o777
             attr.st_size = 12
+            return attr
+        if low in ("/sandbox/reparse_escape.txt", "/c:/sandbox/reparse_escape.txt"):
+            attr = paramiko.SFTPAttributes()
+            attr.st_mode = stat.S_IFREG | 0o644
+            attr.st_size = 12
+            attr.attr = {"win32-file-attributes": "0x0400"}
             return attr
         return self.stat(path)
 
@@ -203,23 +224,96 @@ class _TestSSHInterface(paramiko.ServerInterface):
                 time.sleep(0.15)
                 channel.sendall(b"job-done\n")
                 channel.send_exit_status(0)
+            elif "__LINUX_CAPS__" in stripped:
+                if self.os_flavor == "linux":
+                    channel.sendall(b"__LINUX_CAPS__\nhas_systemctl\nhas_proc_mem\nhas_df\n")
+                    channel.send_exit_status(0)
+                else:
+                    channel.sendall_stderr(b"'sh' is not recognized as an internal or external command\n")
+                    channel.send_exit_status(1)
+            elif "__WIN_CAPS__" in stripped:
+                if self.os_flavor == "windows":
+                    channel.sendall(b"__WIN_CAPS__\nhas_sc\nhas_powershell\n")
+                    channel.send_exit_status(0)
+                else:
+                    channel.sendall_stderr(b"cmd.exe: command not found\n")
+                    channel.send_exit_status(127)
+            elif "__WIN_METRICS__" in stripped:
+                if self.os_flavor == "windows":
+                    channel.sendall(
+                        b"__WIN_METRICS__\n"
+                        b"OS=Microsoft Windows 11 Pro 10.0.26100\n"
+                        b"UPTIME_S=3600\n"
+                        b"MEM_TOTAL_KB=16777216\n"
+                        b"MEM_FREE_KB=8388608\n"
+                        b"DISK=C: free=100000000 size=500000000\n"
+                    )
+                    channel.send_exit_status(0)
+                else:
+                    channel.sendall_stderr(b"powershell.exe: command not found\n")
+                    channel.send_exit_status(127)
+            elif "sc.exe query" in stripped:
+                if self.os_flavor == "windows":
+                    blocks = []
+                    for k, v in sorted(self.state["services"].items()):
+                        st_line = "4  RUNNING" if str(v).lower() in ("active", "running") else "1  STOPPED"
+                        blocks.append(f"SERVICE_NAME: {k}\n        TYPE               : 10  WIN32_OWN_PROCESS\n        STATE              : {st_line}\n")
+                    channel.sendall("\n".join(blocks).encode("utf-8"))
+                    channel.send_exit_status(0)
+                else:
+                    channel.sendall_stderr(b"sc.exe: command not found\n")
+                    channel.send_exit_status(127)
+            elif stripped.startswith("sc.exe start "):
+                if self.os_flavor == "windows":
+                    svc = stripped.split()[-1]
+                    self.state["services"][svc] = "running"
+                    channel.sendall(f"[SC] StartService {svc} RUNNING\n".encode("utf-8"))
+                    channel.send_exit_status(0)
+                else:
+                    channel.sendall_stderr(b"sc.exe: command not found\n")
+                    channel.send_exit_status(127)
+            elif stripped.startswith("sc.exe stop "):
+                if self.os_flavor == "windows":
+                    svc = stripped.split()[-1]
+                    self.state["services"][svc] = "stopped"
+                    channel.sendall(f"[SC] ControlService {svc} STOPPED\n".encode("utf-8"))
+                    channel.send_exit_status(0)
+                else:
+                    channel.sendall_stderr(b"sc.exe: command not found\n")
+                    channel.send_exit_status(127)
             elif "systemctl start " in cmd:
-                svc = cmd.strip().split()[-1]
-                self.state["services"][svc] = "active"
-                channel.sendall(f"started {svc}\n".encode("utf-8"))
-                channel.send_exit_status(0)
+                if self.os_flavor == "linux":
+                    svc = cmd.strip().split()[-1]
+                    self.state["services"][svc] = "active"
+                    channel.sendall(f"started {svc}\n".encode("utf-8"))
+                    channel.send_exit_status(0)
+                else:
+                    channel.sendall_stderr(b"'systemctl' is not recognized\n")
+                    channel.send_exit_status(127)
             elif "systemctl stop " in cmd:
-                svc = cmd.strip().split()[-1]
-                self.state["services"][svc] = "inactive"
-                channel.sendall(f"stopped {svc}\n".encode("utf-8"))
-                channel.send_exit_status(0)
+                if self.os_flavor == "linux":
+                    svc = cmd.strip().split()[-1]
+                    self.state["services"][svc] = "inactive"
+                    channel.sendall(f"stopped {svc}\n".encode("utf-8"))
+                    channel.send_exit_status(0)
+                else:
+                    channel.sendall_stderr(b"'systemctl' is not recognized\n")
+                    channel.send_exit_status(127)
             elif "systemctl list-units" in cmd:
-                lines = "".join(f"{k}.service loaded {v}\n" for k, v in sorted(self.state["services"].items()))
-                channel.sendall(lines.encode("utf-8"))
-                channel.send_exit_status(0)
+                if self.os_flavor == "linux":
+                    lines = "".join(f"{k}.service loaded {v}\n" for k, v in sorted(self.state["services"].items()))
+                    channel.sendall(lines.encode("utf-8"))
+                    channel.send_exit_status(0)
+                else:
+                    channel.sendall_stderr(b"'systemctl' is not recognized\n")
+                    channel.send_exit_status(127)
             elif "__MEM__" in cmd:
-                channel.sendall(b"Linux ci-host\n__UP__\n123.4 10.0\n__MEM__\nMemTotal: 8192000 kB\n__DF__\n/dev/sda1 1000 500 500 50% /\n")
-                channel.send_exit_status(0)
+                if self.os_flavor == "linux":
+                    channel.sendall(b"Linux ci-host\n__UP__\n123.4 10.0\n__MEM__\nMemTotal: 8192000 kB\n__DF__\n/dev/sda1 1000 500 500 50% /\n")
+                    channel.send_exit_status(0)
+                else:
+                    channel.sendall_stderr(b"Linux metrics unavailable\n")
+                    channel.send_exit_status(1)
             elif cmd.startswith("echo "):
                 channel.sendall((cmd[5:] + "\n").encode("utf-8"))
                 channel.send_exit_status(0)

@@ -34,8 +34,8 @@ from app.updater.recovery_startup import register_recovery_helper  # noqa: E402
 from app.updater.staging import extract_verified_portable_zip  # noqa: E402
 from tools.release_manifest import build_manifest_payload  # noqa: E402
 
-SOURCE = "1.2.3"
-TARGET = "1.2.4"
+SOURCE = "1.2.4"
+TARGET = "1.3.0"
 KEY_ID = "disposable-ci-acceptance"
 
 

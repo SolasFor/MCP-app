@@ -12,7 +12,9 @@ from backend.remote.models import (
     DevicePermissions,
     DeviceProfile,
     contains_shell_metacharacters,
+    normalize_sftp_path,
     validate_remote_posix_path,
+    validate_remote_sftp_path,
     validate_service_name,
 )
 from backend.remote.store import DeviceStore, import_ssh_config
@@ -124,6 +126,97 @@ Host db-staging
             self.mgr.ssh_execute("dev1", "rm -rf /", client_id="client-a", client_profile="allowlist")
         with self.assertRaises(PermissionError):
             self.mgr.remote_service_action("dev1", "postgres", "stop", client_id="client-a", client_profile="allowlist")
+
+    def test_windows_sftp_path_validation_unc_ads_reserved_and_cross_root_guards(self) -> None:
+        win_roots = ("C:\\Sandbox", "/D:/Logs")
+        self.assertEqual(normalize_sftp_path("c:\\sandbox\\sub\\app.log", os_hint="windows"), "/C:/sandbox/sub/app.log")
+        self.assertEqual(
+            validate_remote_sftp_path("/c:/SANDBOX/sub/app.log", win_roots, os_hint="windows"),
+            "/C:/SANDBOX/sub/app.log",
+        )
+        # Sibling prefix & different drive rejected
+        for outside in ("/C:/Sandbox2/file.txt", "E:\\Sandbox\\file.txt", "/sandbox/file.txt"):
+            with self.assertRaises(PermissionError):
+                validate_remote_sftp_path(outside, win_roots, os_hint="windows")
+        # UNC, mixed UNC, device namespaces, drive-relative, ADS, trailing dot/space, reserved device names rejected
+        for bad in (
+            "\\\\server\\share\\file.txt",
+            "//server/share/file.txt",
+            "\\/server/share/file.txt",
+            "/\\server\\share",
+            "\\\\?\\C:\\Sandbox\\a.txt",
+            "//?/C:/Sandbox/a.txt",
+            "\\??\\C:\\Sandbox\\a.txt",
+            "C:",
+            "C:rel\\file.txt",
+            "C:\\Sandbox\\file.txt:ads",
+            "/C:/Sandbox/file.txt::$DATA",
+            "C:\\Sandbox\\CON.txt",
+            "C:\\Sandbox\\nul",
+            "C:\\Sandbox\\dir \\file.txt",
+            "C:\\Sandbox\\trailing.",
+            "C:\\Sandbox\\..\\Windows\\win.ini",
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                normalize_sftp_path(bad, os_hint="windows")
+        # POSIX root '/' must NOT match Windows drive target
+        with self.assertRaises(PermissionError):
+            validate_remote_sftp_path("/C:/Sandbox/a.txt", ("/",), os_hint="windows")
+
+    def test_unknown_os_and_stale_capabilities_fail_closed_before_ssh(self) -> None:
+        self.store.upsert(
+            DeviceProfile(
+                device_id="win_stale",
+                name="Win Stale",
+                host="127.0.0.1",
+                port=2222,
+                username="ops",
+                detected_os="windows",
+                detected_capabilities=("ssh_exec", "linux_metrics", "linux_systemctl"),
+                permissions=DevicePermissions(metrics=True, service_control=True),
+            )
+        )
+        self.store.upsert(
+            DeviceProfile(
+                device_id="unk_box",
+                name="Unknown Box",
+                host="127.0.0.1",
+                port=2223,
+                username="ops",
+                detected_os="unknown",
+                detected_capabilities=("ssh_exec", "linux_metrics", "windows_sc"),
+                permissions=DevicePermissions(metrics=True, service_control=True),
+            )
+        )
+        # Missing permissions rejected before SSH
+        self.store.upsert(
+            DeviceProfile(
+                device_id="no_perm",
+                name="No Perm",
+                host="127.0.0.1",
+                port=2224,
+                username="ops",
+                detected_os="windows",
+                detected_capabilities=("windows_metrics", "windows_sc"),
+                permissions=DevicePermissions(metrics=False, service_control=False),
+            )
+        )
+        with self.assertRaises(PermissionError):
+            self.mgr.remote_metrics("win_stale")
+        with self.assertRaises(PermissionError):
+            self.mgr.remote_service_list("win_stale")
+        with self.assertRaises(PermissionError):
+            self.mgr.remote_service_action("win_stale", "spooler", "start")
+        with self.assertRaises(PermissionError):
+            self.mgr.remote_metrics("unk_box")
+        with self.assertRaises(PermissionError):
+            self.mgr.remote_service_list("unk_box")
+        with self.assertRaises(PermissionError):
+            self.mgr.remote_service_action("unk_box", "nginx", "stop")
+        with self.assertRaises(PermissionError):
+            self.mgr.remote_metrics("no_perm")
+        with self.assertRaises(PermissionError):
+            self.mgr.remote_service_list("no_perm")
 
 
 if __name__ == "__main__":

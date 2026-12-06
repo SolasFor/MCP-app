@@ -14,21 +14,70 @@ import unittest
 from unittest import mock
 from zipfile import ZipFile
 
-from tools.ci_scope import docs_only
+from tools.ci_scope import CIScope, _norm_path, changed_paths_for_range, compute_scope, docs_only
 from tools.require_transport_ci import (
+    ALLOWED_JOBS,
     EVIDENCE_ARTIFACT,
     EVIDENCE_FILENAME,
+    INSTALLER_JOB,
+    INSTALLER_REQUIRED_STEPS,
     JOB,
     REQUIRED_STEPS,
+    UPDATER_JOB,
+    UPDATER_REQUIRED_STEPS,
     WORKFLOW,
     build_evidence_payload,
+    encode_evidence,
     require_jobs,
     select_pr_run,
     select_run,
     verify_transport_ci,
     verify_transport_ci_details,
-    encode_evidence,
 )
+
+
+def _steps_ok(names: frozenset[str]) -> list[dict[str, Any]]:
+    return [{"name": name, "status": "completed", "conclusion": "success"} for name in sorted(names)]
+
+
+def _make_3jobs(
+    sha: str,
+    run_id: int,
+    run_attempt: int,
+    *,
+    transport_steps: list[dict[str, Any]] | None = None,
+    installer_conclusion: str = "success",
+    updater_conclusion: str = "success",
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "name": JOB,
+            "head_sha": sha,
+            "run_id": run_id,
+            "run_attempt": run_attempt,
+            "status": "completed",
+            "conclusion": "success",
+            "steps": transport_steps if transport_steps is not None else _steps_ok(REQUIRED_STEPS),
+        },
+        {
+            "name": INSTALLER_JOB,
+            "head_sha": sha,
+            "run_id": run_id,
+            "run_attempt": run_attempt,
+            "status": "completed",
+            "conclusion": installer_conclusion,
+            "steps": _steps_ok(INSTALLER_REQUIRED_STEPS) if installer_conclusion == "success" else [],
+        },
+        {
+            "name": UPDATER_JOB,
+            "head_sha": sha,
+            "run_id": run_id,
+            "run_attempt": run_attempt,
+            "status": "completed",
+            "conclusion": updater_conclusion,
+            "steps": _steps_ok(UPDATER_REQUIRED_STEPS) if updater_conclusion == "success" else [],
+        },
+    ]
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -64,18 +113,8 @@ class A34CIEvidenceTests(unittest.TestCase):
             "repository": {"id": 7, "full_name": self.repo},
             "head_repository": {"id": 7, "full_name": self.repo},
         }
-        self.job = {
-            "name": JOB,
-            "head_sha": self.sha,
-            "run_id": 20,
-            "run_attempt": 1,
-            "status": "completed",
-            "conclusion": "success",
-            "steps": [
-                {"name": name, "status": "completed", "conclusion": "success"}
-                for name in sorted(REQUIRED_STEPS)
-            ],
-        }
+        self.jobs = _make_3jobs(self.sha, 20, 1)
+        self.job = self.jobs[0]
 
     def select(self, runs: list[dict[str, Any]]) -> dict[str, Any]:
         return select_run(
@@ -87,7 +126,7 @@ class A34CIEvidenceTests(unittest.TestCase):
 
     def test_full_exact_manual_run_and_job_accepted(self) -> None:
         self.assertEqual(self.select([self.run]), self.run)
-        require_jobs({"total_count": 1, "jobs": [self.job]}, self.run)
+        require_jobs({"total_count": 3, "jobs": self.jobs}, self.run)
 
     def test_wrong_sha_branch_event_workflow_and_repository_rejected(self) -> None:
         for key, value in (
@@ -105,14 +144,30 @@ class A34CIEvidenceTests(unittest.TestCase):
         for conclusion, status in (("failure", "completed"), (None, "in_progress")):
             with self.subTest(status=status), self.assertRaises(ValueError):
                 self.select([self.run, {**self.run, "id": 21, "status": status, "conclusion": conclusion}])
+        older_in_prog = {
+            **self.run,
+            "id": 19,
+            "created_at": "2026-12-05T00:00:00Z",
+            "status": "in_progress",
+            "conclusion": None,
+        }
+        with self.assertRaises(ValueError):
+            self.select([older_in_prog, self.run])
         with self.assertRaises(ValueError):
             self.select([])
         with self.assertRaises(ValueError):
             select_run({"total_count": 2, "workflow_runs": [self.run]}, repo=self.repo, repo_id=7, sha=self.sha)
 
+    def test_bool_integers_rejected_fail_closed(self) -> None:
+        bad_jobs = copy.deepcopy(self.jobs)
+        bad_jobs[0]["run_attempt"] = True
+        with self.assertRaises(ValueError):
+            require_jobs({"total_count": 3, "jobs": bad_jobs}, self.run)
+
     def test_skipped_missing_duplicate_steps_and_wrong_attempt_fail_closed(self) -> None:
         for mode in ("skip", "missing", "duplicate", "attempt", "sha", "failure"):
-            job = copy.deepcopy(self.job)
+            jobs = copy.deepcopy(self.jobs)
+            job = jobs[0]
             if mode == "skip":
                 job["steps"][0]["conclusion"] = "skipped"
             elif mode == "missing":
@@ -126,7 +181,153 @@ class A34CIEvidenceTests(unittest.TestCase):
             else:
                 job["conclusion"] = "failure"
             with self.subTest(mode=mode), self.assertRaises(ValueError):
-                require_jobs({"total_count": 1, "jobs": [job]}, self.run)
+                require_jobs({"total_count": 3, "jobs": jobs}, self.run)
+
+    def test_ci_scope_matrix_conservative_and_pr_vs_manual(self) -> None:
+        # _norm_path must preserve leading dot in dotfiles / dotdirs while stripping './'
+        self.assertEqual(_norm_path(".github/workflows/build.yml"), ".github/workflows/build.yml")
+        self.assertEqual(_norm_path("./.github/workflows/build.yml"), ".github/workflows/build.yml")
+        self.assertEqual(_norm_path(".agents/rules/graphify.md"), ".agents/rules/graphify.md")
+        self.assertEqual(_norm_path("./.gitignore"), ".gitignore")
+
+        self.assertEqual(compute_scope(["README.md", "docs/mcp-gateway.md"]), CIScope(False, False, False, True, ("docs_only",)))
+
+        # Low-risk economy preserved for genuine UI, tunnel helpers, non-packaging backend features, tests, and agent meta
+        for path in (
+            "app/ui/theme.py",
+            "app/ui/pages/devices_page.py",
+            "app/core/tunnels/cloudflare.py",
+            "app/core/reconnect.py",
+            "backend/remote/manager.py",
+            "backend/extensions/manager.py",
+            "tests/unit/test_remote_security.py",
+            "tests/integration/test_n10_devices_capabilities.py",
+            ".agents/rules/graphify.md",
+            ".gitignore",
+        ):
+            with self.subTest(low_risk=path):
+                sc = compute_scope([path])
+                self.assertTrue(sc.full and not sc.installer and not sc.updater and not sc.docs_only, msg=repr(sc))
+
+        # Historical Installer-only stores/extensions/assets
+        for path in (
+            "backend/remote/store.py",
+            "backend/gateway/store.py",
+            "backend/extensions/store.py",
+            "extensions_official/system_monitor/manifest.json",
+            "app/assets/logo.png",
+        ):
+            with self.subTest(installer_only=path):
+                sc = compute_scope([path])
+                self.assertTrue(sc.full and sc.installer and not sc.updater, msg=repr(sc))
+
+        # Critical, release tooling, startup, permissions, migrations, dependencies, workflows & unknown files -> FULL (installer+updater)
+        for path in (
+            "tools/download_ci_artifact.py",
+            "backend/new_security_module.py",
+            "app/core/new_startup_helper.py",
+            "backend/new_sub/helper.py",
+            "tools/new_script.py",
+            ".pre-commit-config.yaml",
+            "new_root_script.py",
+            "./.github/workflows/build.yml",
+            ".github/workflows/transport-checks.yml",
+            "tools/offline_release.py",
+            "tools/refresh_release_assets.py",
+            "tools/prepare_offline_release.ps1",
+            "tools/updater_keygen.py",
+            "tools/release_manifest.py",
+            "tools/accept_signed_update.py",
+            "tools/verify_windows_installer.ps1",
+            "main.py",
+            "app/gui.py",
+            "app/selftest.py",
+            "app/migrate.py",
+            "app/core/atomic_io.py",
+            "app/core/autostart.py",
+            "app/core/acl_recovery.py",
+            "app/platform/windows.py",
+            "app/updater/manager.py",
+            "backend/server.py",
+            "backend/oauth_execution.py",
+            "backend/tool_permissions.py",
+            "backend/workspaces/migration_v3.py",
+            "requirements/runtime.lock",
+            "requirements/release.lock",
+            "packaging/build.ps1",
+            "pyproject.toml",
+            "tests/unit/test_a34_ci_evidence.py",
+        ):
+            with self.subTest(full_gates=path):
+                sc = compute_scope([path])
+                self.assertTrue(sc.full and sc.installer and sc.updater and not sc.docs_only, msg=f"{path} -> {sc}")
+
+        s_manual = compute_scope(["README.md"], force_full=True)
+        self.assertTrue(s_manual.full and s_manual.installer and s_manual.updater and not s_manual.docs_only)
+
+    def test_ci_scope_git_rename_and_delete_critical_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git(root, "init", "-b", "main")
+            _git(root, "config", "user.email", "qa@example.invalid")
+            _git(root, "config", "user.name", "QA")
+            (root / "app" / "ui").mkdir(parents=True)
+            (root / "app" / "updater").mkdir(parents=True)
+            (root / "app" / "ui" / "widget.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "app" / "updater" / "helper.py").write_text("y = 2\n", encoding="utf-8")
+            _git(root, "add", ".")
+            _git(root, "commit", "-m", "base")
+            c0 = _git(root, "rev-parse", "HEAD")
+
+            # Rename low-risk UI file into unknown app/core path (identical content) + delete updater file
+            (root / "app" / "core").mkdir(parents=True)
+            _git(root, "mv", "app/ui/widget.py", "app/core/new_startup_helper.py")
+            _git(root, "rm", "app/updater/helper.py")
+            _git(root, "commit", "-m", "rename and delete")
+            c1 = _git(root, "rev-parse", "HEAD")
+
+            changed = changed_paths_for_range(c0, c1, repo_root=root)
+            self.assertIn("app/core/new_startup_helper.py", changed)
+            self.assertIn("app/updater/helper.py", changed)
+            sc = compute_scope(changed)
+            self.assertTrue(sc.full and sc.installer and sc.updater)
+
+    def test_require_jobs_3job_inventory_and_scope_matrix(self) -> None:
+        # Legacy single-job payload MUST fail closed
+        with self.assertRaises(ValueError):
+            require_jobs({"total_count": 1, "jobs": [self.job]}, self.run)
+        # Duplicate / unexpected job names fail closed
+        with self.assertRaises(ValueError):
+            require_jobs({"total_count": 3, "jobs": [self.jobs[0], self.jobs[0], self.jobs[2]]}, self.run)
+        with self.assertRaises(ValueError):
+            extra = {**self.jobs[1], "name": "Unknown Job"}
+            require_jobs({"total_count": 3, "jobs": [self.jobs[0], extra, self.jobs[2]]}, self.run)
+        # Manual run rejects skipped installer/updater gates even if caller passes smaller scope
+        pr_run = {**self.run, "event": "pull_request", "head_branch": "dev"}
+        full_jobs_skip_both = _make_3jobs(self.sha, 20, 1, installer_conclusion="skipped", updater_conclusion="skipped")
+        with self.assertRaises(ValueError):
+            require_jobs({"total_count": 3, "jobs": full_jobs_skip_both}, self.run, expected_scope=CIScope(True, False, False, False))
+        # PR run accepts skipped optional gates when independent scope says unnecessary, rejects if required
+        require_jobs(
+            {"total_count": 3, "jobs": full_jobs_skip_both},
+            pr_run,
+            expected_scope=CIScope(True, False, False, False),
+        )
+        with self.assertRaises(ValueError):
+            require_jobs(
+                {"total_count": 3, "jobs": full_jobs_skip_both},
+                pr_run,
+                expected_scope=CIScope(True, True, False, False),
+            )
+        with self.assertRaises(ValueError):
+            require_jobs(
+                {"total_count": 3, "jobs": full_jobs_skip_both},
+                pr_run,
+                expected_scope=CIScope(True, False, True, False),
+            )
+        # Docs-only scope rejected for release verification
+        with self.assertRaises(ValueError):
+            require_jobs({"total_count": 3, "jobs": self.jobs}, pr_run, expected_scope=CIScope(False, False, False, True))
 
     def test_docs_only_allowlist_conservative(self) -> None:
         self.assertTrue(docs_only(["README.md", "docs/mcp-gateway.md", "docs/screenshots/n09/a.png"]))
@@ -265,17 +466,13 @@ class PrTransportReuseTests(unittest.TestCase):
             "head_repository": {"id": head_repo_id, "full_name": head_repo_name},
             "pull_requests": pull_requests,
         }
-        job = {
-            "name": JOB,
-            "head_sha": pr_sha,
-            "run_id": run_id,
-            "run_attempt": run_attempt,
-            "status": "completed",
-            "conclusion": "success",
-            "steps": steps_override
-            if steps_override is not None
-            else [{"name": name, "status": "completed", "conclusion": "success"} for name in sorted(REQUIRED_STEPS)],
-        }
+        jobs = _make_3jobs(
+            pr_sha,
+            run_id,
+            run_attempt,
+            transport_steps=steps_override,
+        )
+        job = jobs[0]
         evidence_payload = {
             "schema": 1,
             "workflow": WORKFLOW,
@@ -311,6 +508,7 @@ class PrTransportReuseTests(unittest.TestCase):
         return {
             "run": run,
             "job": job,
+            "jobs": jobs,
             "evidence": evidence_payload,
             "archive": archive,
             "artifact": artifact,
@@ -507,7 +705,7 @@ class PrTransportReuseTests(unittest.TestCase):
             values = pr_runs if pr_runs is not None else [bundle["run"]]
             key = "workflow_runs"
         elif f"runs/{bundle['run']['id']}/attempts/{bundle['run']['run_attempt']}/jobs" in path:
-            values, key = [bundle["job"]], "jobs"
+            values, key = bundle["jobs"], "jobs"
         elif f"runs/{bundle['run']['id']}/artifacts" in path:
             values = artifacts if artifacts is not None else [bundle["artifact"]]
             key = "artifacts"
@@ -749,7 +947,11 @@ class PrTransportReuseTests(unittest.TestCase):
                     api_get=lambda p: (
                         {"total_count": 0, "workflow_runs": []}
                         if f"head_sha={shas['merge_commit_sha']}" in p
-                        else ({"total_count": 1, "workflow_runs": [bundle["run"]]} if "workflows/" in p else {"total_count": 1, "jobs": [skipped_job]})
+                        else (
+                            {"total_count": 1, "workflow_runs": [bundle["run"]]}
+                            if "workflows/" in p
+                            else {"total_count": 3, "jobs": [skipped_job, *bundle["jobs"][1:]]}
+                        )
                     ),
                     api_get_list=lambda _p: [base_pr],
                     api_bytes=lambda _u: bundle["archive"],
@@ -918,6 +1120,37 @@ class PrTransportReuseTests(unittest.TestCase):
                     api_bytes=lambda _u: bundle["archive"],
                     repo_root=root,
                 )
+
+    def test_three_active_workflows_and_release_signer_isolated_import(self) -> None:
+        import sys
+
+        repo_root = Path(__file__).resolve().parents[2]
+        wf_dir = repo_root / ".github" / "workflows"
+        wf_files = sorted(p.name for p in wf_dir.glob("*.y*ml"))
+        self.assertEqual(wf_files, ["build.yml", "release-offline.yml", "transport-checks.yml"])
+        for wf_name in wf_files:
+            content = (wf_dir / wf_name).read_text(encoding="utf-8")
+            self.assertNotIn("actions/checkout@v4", content)
+            self.assertNotIn("actions/setup-python@v5", content)
+            self.assertNotIn("actions/upload-artifact@v4", content)
+
+        tc_text = (wf_dir / "transport-checks.yml").read_text(encoding="utf-8")
+        for job_name in ALLOWED_JOBS:
+            self.assertIn(job_name, tc_text)
+
+        # Simulate Release Signer isolated interpreter (-I -c) compatibility check
+        code = (
+            "import json, sys; "
+            f"sys.path.insert(0, {str(repo_root)!r}); "
+            "from tools.require_transport_ci import verify_transport_ci_details, TransportVerification; "
+            "v = TransportVerification(mode='main_manual', run_id=10, run_attempt=1, sha='a'*40, tested_tree_sha='b'*40); "
+            "print(json.dumps({'mode': v.mode, 'run_id': v.run_id, 'run_attempt': v.run_attempt, 'sha': v.sha, 'tested_tree_sha': v.tested_tree_sha}))"
+        )
+        res = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, check=True, timeout=20)
+        parsed = json.loads(res.stdout.strip())
+        self.assertEqual(parsed["mode"], "main_manual")
+        self.assertEqual(parsed["run_id"], 10)
+        self.assertEqual(parsed["tested_tree_sha"], "b" * 40)
 
 
 if __name__ == "__main__":

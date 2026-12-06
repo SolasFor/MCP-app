@@ -10,6 +10,8 @@
     "ru": "Состояние локального демона Docker, список контейнеров и образов при установленном Docker."
   },
   "author": "MCP-app",
+  "category": "containers",
+  "publisher": "MCP App Official",
   "official": true,
   "permissions": ["docker_read"],
   "min_profile": "allowlist",

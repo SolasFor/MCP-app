@@ -5,6 +5,7 @@ __all__ = [
     "AUTH_BEARER",
     "AUTH_HEADERS",
     "AUTH_NONE",
+    "GatewayConfigConflictError",
     "GatewayConfigStore",
     "GatewayRouter",
     "GatewayServerStatus",
@@ -35,5 +36,5 @@ from backend.gateway.models import (
     UpstreamToolEntry,
 )
 from backend.gateway.router import GatewayRouter
-from backend.gateway.store import GatewayConfigStore, solidworks_mcp_template
+from backend.gateway.store import GatewayConfigConflictError, GatewayConfigStore, solidworks_mcp_template
 from backend.gateway.upstream_client import UpstreamSessionHandle

@@ -56,6 +56,7 @@ from backend.gateway.client_configs import (
 from backend.gateway.discovery import (
     RemoteProbeResult,
     SecretStoreOAuthTokenStorage,
+    inspect_stdio_runtime,
     probe_remote_mcp_url,
     probe_stdio_mcp_server,
     run_upstream_oauth_flow,
@@ -64,6 +65,7 @@ from backend.gateway.models import (
     AUTH_BEARER,
     AUTH_HEADERS,
     AUTH_NONE,
+    GATEWAY_POLICY_VERSION,
     ISOLATION_PER_CLIENT,
     ISOLATION_SHARED,
     SERVER_ID_RE,
@@ -73,8 +75,16 @@ from backend.gateway.models import (
     UpstreamServerProfile,
     normalize_server_id,
 )
-from backend.gateway.security import validate_upstream_url
-from backend.gateway.store import GatewayConfigStore
+from backend.gateway.security import (
+    DEDUP_EXACT,
+    DEDUP_ID_CONFLICT,
+    DEDUP_POTENTIAL,
+    allocate_unique_server_id,
+    classify_server_dedup,
+    detect_untrusted_launcher,
+    validate_upstream_url,
+)
+from backend.gateway.store import GatewayConfigConflictError, GatewayConfigStore
 
 AUTH_UI_OAUTH = "oauth"
 
@@ -203,6 +213,7 @@ class GatewayManualForm(QWidget):
     ) -> None:
         super().__init__(parent)
         self.store = store
+        self._expected_stamp = self.store.expected_stamp()
         self._base = existing or UpstreamServerProfile(server_id="", name="")
         self._is_new = is_new
         self._id_manually_edited = not is_new or bool(self._base.server_id)
@@ -280,13 +291,14 @@ class GatewayManualForm(QWidget):
         )
         self.cmd_row.setText(self._base.command)
         self.cmd_edit = self.cmd_row.edit
-        self.cmd_row.textChanged.connect(lambda _t: self.validity_changed.emit())
+        self.cmd_row.textChanged.connect(lambda _t: self._on_form_edited())
         stdio_l.addWidget(self.cmd_row)
 
         stdio_l.addWidget(make_field_label(tr("gateway.dlg.args"), self.stdio_container))
         args_text = shlex.join(self._base.args) if self._base.args else ""
         self.args_edit = QLineEdit(args_text, self.stdio_container)
         self.args_edit.setObjectName("ModalInput")
+        self.args_edit.textChanged.connect(lambda _t: self._on_form_edited())
         stdio_l.addWidget(self.args_edit)
 
         stdio_l.addWidget(make_field_label(tr("gateway.dlg.cwd"), self.stdio_container))
@@ -297,6 +309,7 @@ class GatewayManualForm(QWidget):
         )
         self.cwd_row.setText(self._base.cwd)
         self.cwd_edit = self.cwd_row.edit
+        self.cwd_row.textChanged.connect(lambda _t: self._on_form_edited())
         stdio_l.addWidget(self.cwd_row)
 
         stdio_l.addWidget(make_field_label(tr("gateway.modal.env"), self.stdio_container))
@@ -478,6 +491,7 @@ class GatewayManualForm(QWidget):
         self.allow_local_chk = QCheckBox(tr("gateway.dlg.allow_local"), self)
         self.allow_local_chk.setObjectName("ModalCheck")
         self.allow_local_chk.setChecked(self._base.allow_local_endpoint)
+        self.allow_local_chk.toggled.connect(lambda _c: self._update_precheck_banner())
         self.allow_redirects_chk = QCheckBox(tr("gateway.dlg.allow_redirects"), self)
         self.allow_redirects_chk.setObjectName("ModalCheck")
         self.allow_redirects_chk.setChecked(self._base.allow_redirects)
@@ -506,6 +520,13 @@ class GatewayManualForm(QWidget):
 
         root.addWidget(self.advanced_section)
 
+        # Read-only static pre-check banner (never spawns processes or hits network)
+        self.precheck_lbl = QLabel("", self)
+        self.precheck_lbl.setObjectName("ModalBannerWarn")
+        self.precheck_lbl.setWordWrap(True)
+        self.precheck_lbl.hide()
+        root.addWidget(self.precheck_lbl)
+
         # Probe result banner (hidden until explicit "Test" click)
         self.probe_status_lbl = QLabel("", self)
         self.probe_status_lbl.setObjectName("ModalMutedNote")
@@ -522,6 +543,11 @@ class GatewayManualForm(QWidget):
 
         self._sync_transport_visibility(initial_transport)
         self._sync_auth_visibility()
+        self._update_precheck_banner()
+
+    def _on_form_edited(self) -> None:
+        self._update_precheck_banner()
+        self.validity_changed.emit()
 
     def _on_name_changed(self, text: str) -> None:
         if self._is_new and not self._id_manually_edited:
@@ -530,16 +556,94 @@ class GatewayManualForm(QWidget):
             self.id_edit.setText(slug)
             self.id_edit.blockSignals(False)
         self._invalidate_oauth_if_unbound()
+        self._update_precheck_banner()
         self.validity_changed.emit()
 
     def _on_id_edited(self, text: str) -> None:
         self._id_manually_edited = bool(text.strip())
         self._invalidate_oauth_if_unbound()
+        self._update_precheck_banner()
         self.validity_changed.emit()
 
     def _on_url_changed(self, _text: str) -> None:
         self._invalidate_oauth_if_unbound()
+        self._update_precheck_banner()
         self.validity_changed.emit()
+
+    def _update_precheck_banner(self) -> None:
+        if not hasattr(self, "precheck_lbl"):
+            return
+        transport = self.current_transport()
+        sid = self._resolve_target_server_id()
+        warnings: list[str] = []
+        errors: list[str] = []
+
+        if self._is_new and sid and self.store.get(sid) is not None:
+            errors.append(tr("gateway.modal.id_conflict", sid=sid))
+
+        if transport == TRANSPORT_STDIO:
+            cmd = self.cmd_edit.text().strip()
+            args = _split_args(self.args_edit.text())
+            cwd = self.cwd_edit.text().strip()
+            if cmd:
+                rt = inspect_stdio_runtime(cmd, args, cwd)
+                if not rt.ok:
+                    warnings.append(rt.error_message)
+                if detect_untrusted_launcher(cmd, args):
+                    warnings.append(tr("gateway.precheck.launcher_warn", command=cmd))
+            cand = UpstreamServerProfile(
+                server_id=sid or "cand",
+                name=self.name_edit.text().strip() or "cand",
+                transport=TRANSPORT_STDIO,
+                command=cmd,
+                args=args,
+                cwd=cwd,
+            )
+        else:
+            url = self.url_edit.text().strip()
+            allow_local = self.allow_local_chk.isChecked()
+            if url:
+                try:
+                    validate_upstream_url(url, allow_local_endpoint=allow_local)
+                except ValueError as exc:
+                    errors.append(str(exc))
+            ui_auth = str(self.auth_combo.currentData() or AUTH_NONE)
+            if ui_auth == AUTH_BEARER and not self.bearer_edit.text().strip() and (
+                self._is_new or self._base.auth_mode != AUTH_BEARER or not self._base.auth_secret_ref
+            ):
+                warnings.append(tr("gateway.precheck.bearer_empty"))
+            elif ui_auth == AUTH_HEADERS:
+                _p, new_h, pres_h = self.headers_editor.collect(self._base.headers_secret_refs)
+                if not new_h and not pres_h:
+                    warnings.append(tr("gateway.precheck.headers_empty"))
+            cand = UpstreamServerProfile(
+                server_id=sid or "cand",
+                name=self.name_edit.text().strip() or "cand",
+                transport=transport,
+                url=url,
+                auth_mode=AUTH_BEARER if ui_auth in (AUTH_BEARER, AUTH_UI_OAUTH) else ui_auth,
+            )
+
+        existing = [p for p in self.store.list_profiles() if self._is_new or p.server_id != self._base.server_id]
+        if (transport == TRANSPORT_STDIO and cand.command) or (transport != TRANSPORT_STDIO and cand.url):
+            dedup = classify_server_dedup(cand, existing)
+            if dedup.kind == DEDUP_EXACT and dedup.matched_server_id:
+                warnings.append(tr("gateway.precheck.dedup_exact", existing=dedup.matched_server_id))
+            elif dedup.kind == DEDUP_POTENTIAL and dedup.matched_server_id:
+                warnings.append(
+                    tr("gateway.precheck.dedup_potential", existing=dedup.matched_server_id, reason=dedup.reason)
+                )
+
+        if errors:
+            self.precheck_lbl.setObjectName("ModalBannerErr")
+            self.precheck_lbl.setText("\n".join(errors + warnings))
+            self.precheck_lbl.show()
+        elif warnings:
+            self.precheck_lbl.setObjectName("ModalBannerWarn")
+            self.precheck_lbl.setText("\n".join(warnings))
+            self.precheck_lbl.show()
+        else:
+            self.precheck_lbl.hide()
 
     def _resolve_target_server_id(self) -> str:
         if not self._is_new:
@@ -654,6 +758,7 @@ class GatewayManualForm(QWidget):
         self.allow_redirects_chk.setVisible(not is_stdio)
         if not is_stdio:
             self._sync_auth_visibility()
+        self._update_precheck_banner()
         top = self.window()
         if top is not None:
             top.adjustSize()
@@ -664,6 +769,7 @@ class GatewayManualForm(QWidget):
         self.bearer_panel.setVisible(auth == AUTH_BEARER)
         self.headers_panel.setVisible(auth == AUTH_HEADERS)
         self.oauth_panel.setVisible(auth == AUTH_UI_OAUTH)
+        self._update_precheck_banner()
         top = self.window()
         if top is not None:
             top.adjustSize()
@@ -1036,6 +1142,11 @@ class GatewayManualForm(QWidget):
                 headers_secret_refs = preserved_hdr_refs
                 secret_headers = new_hdrs or None
 
+        allowed_tools = _parse_csv(self.allowed_tools_edit.text())
+        denied_tools = _parse_csv(self.denied_tools_edit.text())
+        restrict_tools = bool(allowed_tools) or (
+            self._base.restrict_tools and allowed_tools == self._base.allowed_tools
+        )
         profile = UpstreamServerProfile(
             server_id=sid,
             name=name,
@@ -1056,17 +1167,38 @@ class GatewayManualForm(QWidget):
             session_isolation=str(self.isolation_combo.currentData() or ISOLATION_PER_CLIENT),
             min_profile=str(self.profile_combo.currentData() or "allowlist"),
             allowed_clients=self._base.allowed_clients,
-            allowed_tools=_parse_csv(self.allowed_tools_edit.text()),
-            denied_tools=_parse_csv(self.denied_tools_edit.text()),
+            allowed_tools=allowed_tools,
+            denied_tools=denied_tools,
             timeout_seconds=float(self.timeout_spin.value()),
             max_response_bytes=self._base.max_response_bytes,
             approved_by_owner=self.approve_chk.isChecked(),
             notes=self.notes_edit.text().strip(),
+            policy_version=GATEWAY_POLICY_VERSION,
+            restrict_clients=self._base.restrict_clients,
+            denied_clients=self._base.denied_clients,
+            restrict_tools=restrict_tools,
+            client_tool_policies=dict(self._base.client_tool_policies),
         )
-        # Validate profile + URL BEFORE promoting any staged OAuth secrets into target server_id
+        # Validate profile + URL AND verify store revision BEFORE promoting staged OAuth secrets
         pre_errors = self.store.validate_profile(profile)
         if pre_errors:
             SilentMessageBox.warning(self, self.windowTitle(), "\n".join(pre_errors))
+            return None
+        try:
+            self.store.assert_writable(expected_stamp=self._expected_stamp)
+        except GatewayConfigConflictError as exc:
+            SilentMessageBox.warning(
+                self,
+                self.windowTitle(),
+                tr("gateway.conflict.modal", reason=SecretRedactor().redact_text(str(exc))),
+            )
+            return None
+        except (ValueError, OSError) as exc:
+            SilentMessageBox.warning(
+                self,
+                self.windowTitle(),
+                tr("gateway.modal.import_storage_error", reason=SecretRedactor().redact_text(str(exc))),
+            )
             return None
 
         target_storage: SecretStoreOAuthTokenStorage | None = None
@@ -1128,12 +1260,14 @@ class GatewayManualForm(QWidget):
                 secret_env=new_secret_env or None,
                 bearer_token=bearer_token,
                 secret_headers=secret_headers,
+                expected_stamp=self._expected_stamp,
             )
         except Exception as exc:  # noqa: BLE001
             _rollback_target_oauth()
             safe_reason = redactor.redact_text(str(exc))
+            key = "gateway.conflict.modal" if isinstance(exc, GatewayConfigConflictError) else "gateway.modal.import_storage_error"
             SilentMessageBox.warning(
-                self, self.windowTitle(), tr("gateway.modal.import_storage_error", reason=safe_reason)
+                self, self.windowTitle(), tr(key, reason=safe_reason)
             )
             return None
 
@@ -1145,6 +1279,7 @@ class GatewayManualForm(QWidget):
 
         if orig_staging_id:
             self._cleanup_staging_id(orig_staging_id)
+        self._expected_stamp = self.store.expected_stamp()
         self._cleanup_staged_oauth()
         return self.store.get(profile.server_id)
 
@@ -1169,6 +1304,7 @@ class AddMcpServerWizard(SilentDialog):
     ) -> None:
         super().__init__(parent)
         self.store = store
+        self._expected_stamp = self.store.expected_stamp()
         self.saved_server_ids: list[str] = []
         self.discovered_tools_by_server: dict[str, list[str]] = {}
         self._detected_sources: list[DetectedClientSource] = []
@@ -1327,7 +1463,7 @@ class AddMcpServerWizard(SilentDialog):
         hdr_row.setSpacing(6)
         code_icon = QLabel(code_hdr)
         code_icon.setPixmap(icons.vector_icon("code", theme.TEXT_MUTED, 14).pixmap(14, 14))
-        code_lbl = QLabel("JSON", code_hdr)
+        code_lbl = QLabel("JSON / TOML", code_hdr)
         code_lbl.setObjectName("ModalFieldLabel")
 
         self.format_json_btn = QPushButton("", code_hdr)
@@ -1413,7 +1549,8 @@ class AddMcpServerWizard(SilentDialog):
         self.review_selector_scroll.setObjectName("ModalListBox")
         self.review_selector_scroll.setWidgetResizable(True)
         self.review_selector_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.review_selector_scroll.setMaximumHeight(96)
+        self.review_selector_scroll.setMinimumHeight(84)
+        self.review_selector_scroll.setMaximumHeight(112)
         self.review_selector_vp = QWidget(self.review_selector_scroll)
         self.review_selector_vp.setObjectName("ModalListViewport")
         self.review_selector_lay = QVBoxLayout(self.review_selector_vp)
@@ -1464,6 +1601,17 @@ class AddMcpServerWizard(SilentDialog):
         self.rev_args_edit.textChanged.connect(self._on_review_field_edited)
         fl.addWidget(self.rev_args_edit)
 
+        self.rev_cwd_lbl = make_field_label(tr("gateway.dlg.cwd"), form_box)
+        fl.addWidget(self.rev_cwd_lbl)
+        self.rev_cwd_row = PathBrowseRow(
+            mode="dir",
+            dialog_title=tr("gateway.dlg.cwd"),
+            parent=form_box,
+        )
+        self.rev_cwd_edit = self.rev_cwd_row.edit
+        self.rev_cwd_row.textChanged.connect(self._on_review_field_edited)
+        fl.addWidget(self.rev_cwd_row)
+
         row_pol = QHBoxLayout()
         row_pol.setSpacing(8)
         p_col = QVBoxLayout()
@@ -1507,6 +1655,24 @@ class AddMcpServerWizard(SilentDialog):
         self.rev_conflict_lbl.hide()
         fl.addWidget(self.rev_conflict_lbl)
 
+        self.rev_conflict_actions = QWidget(form_box)
+        ca_row = QHBoxLayout(self.rev_conflict_actions)
+        ca_row.setContentsMargins(0, 0, 0, 0)
+        ca_row.setSpacing(8)
+        self.rev_new_id_btn = QPushButton(tr("gateway.modal.btn_assign_unique_id"), self.rev_conflict_actions)
+        self.rev_new_id_btn.setObjectName("ModalSecondary")
+        self.rev_new_id_btn.setAutoDefault(False)
+        self.rev_new_id_btn.clicked.connect(self._assign_unique_id_to_active_review_item)
+        self.rev_skip_item_btn = QPushButton(tr("gateway.modal.btn_skip_item"), self.rev_conflict_actions)
+        self.rev_skip_item_btn.setObjectName("ModalGhostBtn")
+        self.rev_skip_item_btn.setAutoDefault(False)
+        self.rev_skip_item_btn.clicked.connect(self._skip_active_review_item)
+        ca_row.addWidget(self.rev_new_id_btn)
+        ca_row.addWidget(self.rev_skip_item_btn)
+        ca_row.addStretch(1)
+        self.rev_conflict_actions.hide()
+        fl.addWidget(self.rev_conflict_actions)
+
         lay.addWidget(form_box)
 
         self.rev_import_secrets_chk = QCheckBox("", w)
@@ -1514,6 +1680,12 @@ class AddMcpServerWizard(SilentDialog):
         self.rev_import_secrets_chk.setChecked(False)
         self.rev_import_secrets_chk.hide()
         lay.addWidget(self.rev_import_secrets_chk)
+
+        self.rev_approve_stdio_chk = QCheckBox(tr("gateway.modal.review_approve_stdio_chk"), w)
+        self.rev_approve_stdio_chk.setObjectName("ModalCheck")
+        self.rev_approve_stdio_chk.setChecked(False)
+        self.rev_approve_stdio_chk.hide()
+        lay.addWidget(self.rev_approve_stdio_chk)
 
         self.rev_confirm_chk = QCheckBox(tr("gateway.modal.review_confirm_chk"), w)
         self.rev_confirm_chk.setObjectName("ModalCheck")
@@ -1590,7 +1762,8 @@ class AddMcpServerWizard(SilentDialog):
 
             chk = QCheckBox(row_frame)
             chk.setObjectName("ModalCheck")
-            chk.setChecked(not bool(cand.duplicate_of))
+            is_blocking_dup = cand.dedup_kind in (DEDUP_EXACT, DEDUP_ID_CONFLICT) or bool(cand.duplicate_of)
+            chk.setChecked(not is_blocking_dup)
             chk.toggled.connect(lambda _c: self._sync_footer_state())
             row_l.addWidget(chk, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -1605,8 +1778,16 @@ class AddMcpServerWizard(SilentDialog):
                 sub_text = f"{transport_lbl} · {target}" if target else transport_lbl
             else:
                 sub_text = transport_lbl
-            if cand.duplicate_of:
+            if cand.dedup_kind == DEDUP_EXACT and cand.matched_server_id:
+                sub_text = f"{sub_text} · {tr('gateway.dedup.exact', existing=cand.matched_server_id)}"
+            elif cand.dedup_kind == DEDUP_ID_CONFLICT and cand.matched_server_id:
+                sub_text = f"{sub_text} · {tr('gateway.dedup.id_conflict', existing=cand.matched_server_id)}"
+            elif cand.dedup_kind == DEDUP_POTENTIAL and cand.matched_server_id:
+                sub_text = f"{sub_text} · {tr('gateway.dedup.potential', existing=cand.matched_server_id)}"
+            elif cand.duplicate_of:
                 sub_text = f"{sub_text} · {tr('gateway.modal.duplicate_tag', existing=cand.duplicate_of)}"
+            if cand.validation_errors:
+                sub_text = f"{sub_text} · {cand.validation_errors[0]}"
             sub_lbl = QLabel(sub_text, row_frame)
             sub_lbl.setObjectName("ModalMutedNote")
             sub_lbl.setWordWrap(True)
@@ -1615,8 +1796,9 @@ class AddMcpServerWizard(SilentDialog):
             row_l.addLayout(text_col, 1)
 
             right_icon = QLabel(row_frame)
-            icon_name = "warning" if cand.duplicate_of else "gateway"
-            icon_color = theme.WARN if cand.duplicate_of else theme.TEXT_MUTED
+            has_warn = is_blocking_dup or cand.dedup_kind == DEDUP_POTENTIAL or bool(cand.validation_errors)
+            icon_name = "warning" if has_warn else "gateway"
+            icon_color = (theme.ERR if cand.validation_errors else theme.WARN) if has_warn else theme.TEXT_MUTED
             right_icon.setPixmap(icons.vector_icon(icon_name, icon_color, 15).pixmap(15, 15))
             row_l.addWidget(right_icon, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -1825,6 +2007,10 @@ class AddMcpServerWizard(SilentDialog):
             self.rev_import_secrets_chk.setChecked(False)
             self.rev_import_secrets_chk.hide()
 
+        has_stdio = any(cand.profile.transport == TRANSPORT_STDIO for cand in selected)
+        self.rev_approve_stdio_chk.setChecked(False)
+        self.rev_approve_stdio_chk.setVisible(has_stdio)
+
         self.rev_confirm_chk.setChecked(False)
         self._rebuild_review_selector()
         self._load_review_item(0)
@@ -1834,6 +2020,39 @@ class AddMcpServerWizard(SilentDialog):
 
     def _exit_review(self) -> None:
         self.set_mode(self._source_mode_before_review)
+
+    def _assign_unique_id_to_active_review_item(self) -> None:
+        if not (0 <= self._active_review_idx < len(self._review_items)):
+            return
+        item = self._review_items[self._active_review_idx]
+        taken = {p.server_id for p in self.store.list_profiles()}
+        for idx, other in enumerate(self._review_items):
+            if idx != self._active_review_idx:
+                sid = str(other.get("server_id") or "").strip().lower()
+                if sid:
+                    taken.add(sid)
+        new_id = allocate_unique_server_id(str(item.get("server_id") or item.get("name") or "server"), taken)
+        item["server_id"] = new_id
+        self.rev_id_edit.setText(new_id)
+
+    def _skip_active_review_item(self) -> None:
+        if not (0 <= self._active_review_idx < len(self._review_items)):
+            return
+        self._review_items.pop(self._active_review_idx)
+        if not self._review_items:
+            self._exit_review()
+            return
+        self._active_review_idx = min(self._active_review_idx, len(self._review_items) - 1)
+        self.review_heading_lbl.setText(
+            tr("gateway.modal.review_title", count=len(self._review_items))
+        )
+        has_stdio = any(it.get("transport") == TRANSPORT_STDIO for it in self._review_items)
+        self.rev_approve_stdio_chk.setVisible(has_stdio)
+        if not has_stdio:
+            self.rev_approve_stdio_chk.setChecked(False)
+        self._rebuild_review_selector()
+        self._load_review_item(self._active_review_idx)
+        self._sync_footer_state()
 
     def _rebuild_review_selector(self) -> None:
         self._clear_layout(self.review_selector_lay)
@@ -1866,6 +2085,7 @@ class AddMcpServerWizard(SilentDialog):
             self.rev_id_edit,
             self.rev_target_edit,
             self.rev_args_edit,
+            self.rev_cwd_edit,
             self.rev_profile_combo,
             self.rev_timeout_spin,
             self.rev_allow_local_chk,
@@ -1879,6 +2099,9 @@ class AddMcpServerWizard(SilentDialog):
         self.rev_args_lbl.setVisible(is_stdio)
         self.rev_args_edit.setVisible(is_stdio)
         self.rev_args_edit.setText(str(item["args"]))
+        self.rev_cwd_lbl.setVisible(is_stdio)
+        self.rev_cwd_row.setVisible(is_stdio)
+        self.rev_cwd_edit.setText(str(item["cwd"]))
         self.rev_profile_combo.setCurrentIndex(
             max(self.rev_profile_combo.findData(str(item["min_profile"])), 0)
         )
@@ -1891,6 +2114,7 @@ class AddMcpServerWizard(SilentDialog):
             self.rev_id_edit,
             self.rev_target_edit,
             self.rev_args_edit,
+            self.rev_cwd_edit,
             self.rev_profile_combo,
             self.rev_timeout_spin,
             self.rev_allow_local_chk,
@@ -1915,6 +2139,7 @@ class AddMcpServerWizard(SilentDialog):
         item["server_id"] = self.rev_id_edit.text().strip().lower()
         item["target"] = self.rev_target_edit.text().strip()
         item["args"] = self.rev_args_edit.text().strip()
+        item["cwd"] = self.rev_cwd_edit.text().strip()
         item["min_profile"] = str(self.rev_profile_combo.currentData() or "allowlist")
         item["timeout"] = float(self.rev_timeout_spin.value())
         item["allow_local"] = self.rev_allow_local_chk.isChecked()
@@ -1924,6 +2149,7 @@ class AddMcpServerWizard(SilentDialog):
         self,
         *,
         import_secrets: bool,
+        approve_stdio_execution: bool = False,
     ) -> tuple[
         list[
             tuple[
@@ -1966,13 +2192,16 @@ class AddMcpServerWizard(SilentDialog):
                 "name": str(item["name"]) or sid,
                 "command": str(item["target"]) if is_stdio else "",
                 "args": list(_split_args(str(item["args"]))) if is_stdio else [],
+                "cwd": str(item.get("cwd") or "") if is_stdio else "",
                 "url": "" if is_stdio else str(item["target"]),
                 "min_profile": str(item["min_profile"]),
                 "timeout_seconds": float(item["timeout"]),  # type: ignore[arg-type]
                 "allow_local_endpoint": False if is_stdio else bool(item["allow_local"]),
                 "enabled": False,
                 "autostart": False,
-                "approved_by_owner": True,
+                # Separate config saving from STDIO execution approval: imported STDIO remains
+                # unapproved until explicitly confirmed by the owner.
+                "approved_by_owner": bool(approve_stdio_execution) if is_stdio else True,
             }
             if not import_secrets and cand.profile.auth_mode in (AUTH_BEARER, AUTH_HEADERS):
                 prof_dict["auth_mode"] = AUTH_NONE
@@ -1992,15 +2221,19 @@ class AddMcpServerWizard(SilentDialog):
     def _validate_review_items(self) -> bool:
         if not self._review_items:
             self.rev_conflict_lbl.hide()
+            self.rev_conflict_actions.hide()
             return False
         _entries, errors = self._prepare_review_batch(
-            import_secrets=self.rev_import_secrets_chk.isChecked()
+            import_secrets=self.rev_import_secrets_chk.isChecked(),
+            approve_stdio_execution=self.rev_approve_stdio_chk.isChecked(),
         )
         if errors:
             self.rev_conflict_lbl.setText("\n".join(errors))
             self.rev_conflict_lbl.show()
+            self.rev_conflict_actions.show()
             return False
         self.rev_conflict_lbl.hide()
+        self.rev_conflict_actions.hide()
         return True
 
     def done(self, result: int) -> None:
@@ -2035,7 +2268,11 @@ class AddMcpServerWizard(SilentDialog):
             SilentMessageBox.warning(self, self.windowTitle(), tr("gateway.wizard.need_approval"))
             return
         import_secrets = self.rev_import_secrets_chk.isChecked()
-        prepared, pre_errors = self._prepare_review_batch(import_secrets=import_secrets)
+        approve_stdio = self.rev_approve_stdio_chk.isChecked()
+        prepared, pre_errors = self._prepare_review_batch(
+            import_secrets=import_secrets,
+            approve_stdio_execution=approve_stdio,
+        )
         if pre_errors:
             self.rev_conflict_lbl.setText("\n".join(pre_errors))
             self.rev_conflict_lbl.show()
@@ -2043,10 +2280,22 @@ class AddMcpServerWizard(SilentDialog):
             return
 
         try:
-            batch_errors = self.store.upsert_batch(prepared, require_new=True)
+            batch_errors = self.store.upsert_batch(
+                prepared,
+                require_new=True,
+                expected_stamp=self._expected_stamp,
+            )
+        except GatewayConfigConflictError as exc:
+            msg = tr("gateway.conflict.modal", reason=SecretRedactor().redact_text(str(exc)))
+            self.rev_conflict_lbl.setText(msg)
+            self.rev_conflict_lbl.show()
+            SilentMessageBox.warning(self, self.windowTitle(), msg)
+            return
         except Exception as exc:  # noqa: BLE001
             SilentMessageBox.warning(
-                self, self.windowTitle(), tr("gateway.modal.import_storage_error", reason=str(exc))
+                self,
+                self.windowTitle(),
+                tr("gateway.modal.import_storage_error", reason=SecretRedactor().redact_text(str(exc))),
             )
             return
 

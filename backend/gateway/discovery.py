@@ -21,6 +21,7 @@ from mcp.client.session import ClientSession
 from mcp.client.sse import sse_client
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.types import PaginatedRequestParams
 from mcp.shared.auth import (
     AuthorizationCodeResult,
     OAuthClientInformationFull,
@@ -68,9 +69,24 @@ class RemoteProbeResult:
     oauth_issuer: str = ""
     message: str = ""
     warnings: tuple[str, ...] = ()
+    capabilities: tuple[str, ...] = ()
+    tools_supported: bool = True
 
 
-def _extract_server_meta(init_res: Any, tools_res: Any) -> tuple[str, str, str, tuple[str, ...]]:
+def _capability_names(caps: Any) -> tuple[str, ...]:
+    if caps is None:
+        return ()
+    out: list[str] = []
+    if getattr(caps, "tools", None) is not None:
+        out.append("tools")
+    if getattr(caps, "resources", None) is not None:
+        out.append("resources")
+    if getattr(caps, "prompts", None) is not None:
+        out.append("prompts")
+    return tuple(out)
+
+
+def _extract_server_meta(init_res: Any, tool_names: tuple[str, ...] | list[str]) -> tuple[str, str, str, tuple[str, ...]]:
     """Read server metadata and tools cleanly across mcp SDK snake_case/camelCase versions."""
     srv_info = getattr(init_res, "server_info", None) or getattr(init_res, "serverInfo", None)
     srv_name = str(getattr(srv_info, "name", "") or "")
@@ -80,8 +96,37 @@ def _extract_server_meta(init_res: Any, tools_res: Any) -> tuple[str, str, str, 
         or getattr(init_res, "protocolVersion", "")
         or ""
     )
-    tool_names = tuple(t.name for t in (getattr(tools_res, "tools", None) or ()))
-    return srv_name, srv_ver, proto, tool_names
+    return srv_name, srv_ver, proto, tuple(tool_names)
+
+
+async def _probe_session_tools(
+    session: ClientSession,
+    init_res: Any,
+    *,
+    timeout: float,
+) -> tuple[tuple[str, ...], tuple[str, ...], bool, tuple[str, ...]]:
+    """Query `tools/list` boundedly only when `capabilities.tools` is advertised."""
+    caps = getattr(init_res, "capabilities", None)
+    cap_names = _capability_names(caps)
+    if caps is None or getattr(caps, "tools", None) is None:
+        return (), cap_names, False, ("Upstream server initialized, but does not advertise MCP 'tools' capability.",)
+
+    names: list[str] = []
+    cursor: str | None = None
+    seen: set[str] = set()
+    for _ in range(10):
+        page_params = PaginatedRequestParams(cursor=cursor) if cursor else None
+        res = await asyncio.wait_for(session.list_tools(params=page_params), timeout=timeout)
+        names.extend(str(t.name) for t in (getattr(res, "tools", None) or ()))
+        next_c = getattr(res, "next_cursor", None) or getattr(res, "nextCursor", None)
+        if not next_c:
+            break
+        c_str = str(next_c)
+        if c_str in seen:
+            return tuple(names), cap_names, True, ("Pagination cursor cycle detected during tools/list probe.",)
+        seen.add(c_str)
+        cursor = c_str
+    return tuple(names), cap_names, True, ()
 
 
 def extract_package_source(command: str, args: tuple[str, ...] | list[str]) -> str:
@@ -284,7 +329,9 @@ async def probe_remote_mcp_url(
                     async with streamable_http_client(clean_url, http_client=http_client) as (r_stream, w_stream):
                         async with ClientSession(r_stream, w_stream, read_timeout_seconds=timeout) as session:
                             init_res = await asyncio.wait_for(session.initialize(), timeout=timeout)
-                            tools_res = await asyncio.wait_for(session.list_tools(), timeout=timeout)
+                            tool_names_p, caps_p, tools_ok_p, warns_p = await _probe_session_tools(
+                                session, init_res, timeout=timeout
+                            )
                 else:
                     def _sse_factory(
                         headers: dict[str, str] | None = None,
@@ -311,9 +358,11 @@ async def probe_remote_mcp_url(
                     ) as (r_stream, w_stream):
                         async with ClientSession(r_stream, w_stream, read_timeout_seconds=timeout) as session:
                             init_res = await asyncio.wait_for(session.initialize(), timeout=timeout)
-                            tools_res = await asyncio.wait_for(session.list_tools(), timeout=timeout)
+                            tool_names_p, caps_p, tools_ok_p, warns_p = await _probe_session_tools(
+                                session, init_res, timeout=timeout
+                            )
 
-                srv_name, srv_ver, proto, tool_names = _extract_server_meta(init_res, tools_res)
+                srv_name, srv_ver, proto, tool_names = _extract_server_meta(init_res, tool_names_p)
                 return RemoteProbeResult(
                     status="ok",
                     transport=candidate_transport,
@@ -321,7 +370,14 @@ async def probe_remote_mcp_url(
                     server_version=srv_ver,
                     protocol_version=proto,
                     tools=tool_names,
-                    message="Connected and verified MCP compatibility.",
+                    message=(
+                        "Connected and verified MCP compatibility."
+                        if tools_ok_p
+                        else "Connected, but server does not advertise MCP tools capability."
+                    ),
+                    warnings=warns_p,
+                    capabilities=caps_p,
+                    tools_supported=tools_ok_p,
                 )
         except Exception as exc:  # noqa: BLE001
             text = str(exc)
@@ -551,8 +607,10 @@ async def run_upstream_oauth_flow(
             async with streamable_http_client(clean_url, http_client=http_client) as (r_stream, w_stream):
                 async with ClientSession(r_stream, w_stream, read_timeout_seconds=20.0) as session:
                     init_res = await asyncio.wait_for(session.initialize(), timeout=20.0)
-                    tools_res = await asyncio.wait_for(session.list_tools(), timeout=20.0)
-        srv_name, srv_ver, proto, tool_names = _extract_server_meta(init_res, tools_res)
+                    tool_names_p, caps_p, tools_ok_p, warns_p = await _probe_session_tools(
+                        session, init_res, timeout=20.0
+                    )
+        srv_name, srv_ver, proto, tool_names = _extract_server_meta(init_res, tool_names_p)
         secret_ref = SecretStore.secret_ref("external_oauth", f"gateway_{server_id}_bearer")
         return (
             RemoteProbeResult(
@@ -564,6 +622,9 @@ async def run_upstream_oauth_flow(
                 tools=tool_names,
                 auth_kind="oauth",
                 message="Upstream OAuth authentication succeeded.",
+                warnings=warns_p,
+                capabilities=caps_p,
+                tools_supported=tools_ok_p,
             ),
             secret_ref,
         )
@@ -605,8 +666,10 @@ async def probe_stdio_mcp_server(
         async with stdio_client(params) as (r_stream, w_stream):
             async with ClientSession(r_stream, w_stream, read_timeout_seconds=timeout) as session:
                 init_res = await asyncio.wait_for(session.initialize(), timeout=timeout)
-                tools_res = await asyncio.wait_for(session.list_tools(), timeout=timeout)
-        srv_name, srv_ver, proto, tool_names = _extract_server_meta(init_res, tools_res)
+                tool_names_p, caps_p, tools_ok_p, warns_p = await _probe_session_tools(
+                    session, init_res, timeout=timeout
+                )
+        srv_name, srv_ver, proto, tool_names = _extract_server_meta(init_res, tool_names_p)
         return RemoteProbeResult(
             status="ok",
             transport=TRANSPORT_STDIO,
@@ -614,7 +677,14 @@ async def probe_stdio_mcp_server(
             server_version=srv_ver,
             protocol_version=proto,
             tools=tool_names,
-            message="STDIO server initialized successfully.",
+            message=(
+                "STDIO server initialized successfully."
+                if tools_ok_p
+                else "STDIO server initialized, but does not advertise MCP tools capability."
+            ),
+            warnings=warns_p,
+            capabilities=caps_p,
+            tools_supported=tools_ok_p,
         )
     except Exception as exc:  # noqa: BLE001
         return RemoteProbeResult(

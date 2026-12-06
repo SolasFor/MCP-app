@@ -925,6 +925,16 @@ class _ActiveSessionToolTracker:
                 return True
         return False
 
+    def evict_client(self, client_id: str) -> None:
+        if not client_id:
+            return
+        for session, (principal, _names) in list(self._sessions.items()):
+            if getattr(principal, "client_id", None) == client_id:
+                self._sessions.pop(session, None)
+
+    def clear(self) -> None:
+        self._sessions.clear()
+
     async def check_and_notify(self) -> None:
         if oauth_provider is None or oauth_execution is None:
             return
@@ -938,7 +948,12 @@ class _ActiveSessionToolTracker:
             )
             try:
                 gw_names = frozenset(
-                    t.name for t in GATEWAY_ROUTER.list_authorized_tools(principal, oauth_execution)
+                    t.name
+                    for t in GATEWAY_ROUTER.list_authorized_tools(
+                        principal,
+                        oauth_execution,
+                        desktop_policy_store=DESKTOP_POLICY_STORE,
+                    )
                 )
             except Exception:  # noqa: BLE001
                 gw_names = frozenset()
@@ -4469,12 +4484,19 @@ AUTOMATION_SCHEDULER._async_executor = _execute_scheduled_tool_async
 
 def _policy_fingerprint() -> tuple[Any, ...]:
     oauth_stat = None
+    oauth_wal_stat = None
     if oauth_provider is not None and oauth_provider.store is not None:
         try:
             st = oauth_provider.store.path.stat()
             oauth_stat = (st.st_mtime_ns, st.st_size)
         except OSError:
             oauth_stat = None
+        try:
+            wal_path = Path(f"{oauth_provider.store.path}-wal")
+            wst = wal_path.stat()
+            oauth_wal_stat = (wst.st_mtime_ns, wst.st_size)
+        except OSError:
+            oauth_wal_stat = None
     desktop_stat = None
     try:
         st = DESKTOP_POLICY_STORE.path.stat()
@@ -4482,13 +4504,14 @@ def _policy_fingerprint() -> tuple[Any, ...]:
     except OSError:
         desktop_stat = None
     gw_stat = GATEWAY_STORE.disk_stamp()
+    gw_vault_stat = GATEWAY_STORE.vault_stamp()
     ext_stat = None
     try:
         st = EXTENSION_MANAGER.store.registry_path.stat()
         ext_stat = (st.st_mtime_ns, st.st_size)
     except OSError:
         ext_stat = None
-    return (oauth_stat, desktop_stat, gw_stat, ext_stat)
+    return (oauth_stat, oauth_wal_stat, desktop_stat, gw_stat, gw_vault_stat, ext_stat)
 
 
 def _contextual_extension_client_valid(
@@ -4551,8 +4574,13 @@ def build_app():
                         if ticks % 12 == 0:
                             logger.warning("Contextual extension revocation check failed; retrying")
                     cur_fp = _policy_fingerprint()
-                    if cur_fp != last_fp:
+                    if cur_fp != last_fp or GATEWAY_ROUTER.has_dirty_servers():
                         last_fp = cur_fp
+                        await GATEWAY_ROUTER.reconcile_live_state(
+                            oauth_provider.store if oauth_provider is not None else None,
+                            oauth_execution,
+                            desktop_policy_store=DESKTOP_POLICY_STORE,
+                        )
                         await SESSION_TRACKER.check_and_notify()
 
             watcher_task = asyncio.create_task(_watch())
@@ -4686,6 +4714,7 @@ class _SecurityAdminController:
         await asyncio.to_thread(EXTENSION_MANAGER.stop_contextual_workers, cid)
         METRICS_REGISTRY.evict_client(cid)
         await SESSION_TRACKER.check_and_notify()
+        SESSION_TRACKER.evict_client(cid)
         SECURITY_AUDIT.record_event(
             category="revoke",
             event="client_revoked",
@@ -4704,7 +4733,7 @@ class _SecurityAdminController:
 
     async def reset_client_overrides(self, client_id: str, body: dict[str, Any]) -> dict[str, Any]:
         self._require_revision(body.get("expected_revision"))
-        _, approvals = self._require_writable_oauth()
+        store, approvals = self._require_writable_oauth()
         cid = self._require_client(client_id)
         approvals.clear_client_profile(cid)
         approvals.clear_client_allowlist(cid)
@@ -4714,6 +4743,9 @@ class _SecurityAdminController:
             DESKTOP_POLICY_STORE.set_client_override(cid, "inherit")
         except ValueError:
             pass
+        await GATEWAY_ROUTER.reconcile_live_state(
+            store, approvals, desktop_policy_store=DESKTOP_POLICY_STORE
+        )
         await asyncio.to_thread(EXTENSION_MANAGER.stop_contextual_workers, cid)
         METRICS_REGISTRY.evict_client(cid)
         await SESSION_TRACKER.check_and_notify()
@@ -4729,7 +4761,7 @@ class _SecurityAdminController:
 
     async def set_client_profile(self, client_id: str, body: dict[str, Any]) -> dict[str, Any]:
         self._require_revision(body.get("expected_revision"))
-        _, approvals = self._require_writable_oauth()
+        store, approvals = self._require_writable_oauth()
         cid = self._require_client(client_id)
         prof = str(body.get("profile") or "").strip().lower()
         if prof in ("", "inherit", "default"):
@@ -4756,6 +4788,9 @@ class _SecurityAdminController:
                 denied_tools=list(tp.get("denied_tools") or ()),
                 allowed_tools_only=list(tp.get("allowed_tools_only") or ()),
             )
+        await GATEWAY_ROUTER.reconcile_live_state(
+            store, approvals, desktop_policy_store=DESKTOP_POLICY_STORE
+        )
         await asyncio.to_thread(EXTENSION_MANAGER.stop_contextual_workers, cid)
         await SESSION_TRACKER.check_and_notify()
         eff = approvals.profile_for(cid)
@@ -4802,13 +4837,16 @@ class _SecurityAdminController:
 
     async def revoke_temp_grant(self, grant_id: str, expected_revision: str = "") -> dict[str, Any]:
         self._require_revision(expected_revision)
-        _, approvals = self._require_writable_oauth()
+        store, approvals = self._require_writable_oauth()
         clean_gid = str(grant_id or "").strip()
         if not clean_gid:
             raise ValueError("grant_id is required")
         removed = approvals.revoke_temporary_grant(clean_gid)
         if not removed:
             raise KeyError(f"Unknown temporary grant: {clean_gid!r}")
+        await GATEWAY_ROUTER.reconcile_live_state(
+            store, approvals, desktop_policy_store=DESKTOP_POLICY_STORE
+        )
         await asyncio.to_thread(EXTENSION_MANAGER.stop_contextual_workers)
         await SESSION_TRACKER.check_and_notify()
         SECURITY_AUDIT.record_event(
@@ -4834,15 +4872,12 @@ class _SecurityAdminController:
                     TASK_MANAGER.cancel(rec.task_id, owner_client_id=rec.owner_client_id)
                 except (KeyError, PermissionError, RuntimeError):
                     pass
-        if oauth_provider is not None and active:
-            for cli in store.list_clients():
-                cid = str(cli.get("client_id") or "")
-                if cid:
-                    await GATEWAY_ROUTER.disconnect_client(cid)
-        if active:
+            await GATEWAY_ROUTER.close_all()
             await asyncio.to_thread(EXTENSION_MANAGER.stop_contextual_workers)
             METRICS_REGISTRY.clear_clients()
         await SESSION_TRACKER.check_and_notify()
+        if active:
+            SESSION_TRACKER.clear()
         SECURITY_AUDIT.record_event(
             category="emergency",
             event="emergency_stop_triggered" if active else "emergency_stop_cleared",

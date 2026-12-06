@@ -5,6 +5,7 @@ Each OAuth client can have an owner-selected profile overriding the global defau
 """
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable, Collection
 import time
 from typing import Any
@@ -218,6 +219,33 @@ def make_tool_middleware(
         except Exception:  # noqa: BLE001
             pass
 
+    def _router_accepts_kw(fn: Any, kw: str) -> bool:
+        try:
+            sig = inspect.signature(fn)
+            return kw in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            return False
+
+    def _list_gateway_tools(principal: Any) -> list[Any]:
+        if gateway_router is None:
+            return []
+        if _router_accepts_kw(gateway_router.list_authorized_tools, "desktop_policy_store"):
+            return list(
+                gateway_router.list_authorized_tools(
+                    principal, execution, desktop_policy_store=desktop_policy_store
+                )
+            )
+        return list(gateway_router.list_authorized_tools(principal, execution))
+
+    async def _call_gateway_tool(name: str, arguments: Any, principal: Any) -> Any:
+        if _router_accepts_kw(gateway_router.call_authorized_tool, "desktop_policy_store"):
+            return await gateway_router.call_authorized_tool(
+                name, arguments, principal, execution, desktop_policy_store=desktop_policy_store
+            )
+        return await gateway_router.call_authorized_tool(name, arguments, principal, execution)
+
     async def restrict_tools(ctx, call_next):
         principal = get_access_token()
         clean_cid = _clean_client_id(principal)
@@ -262,9 +290,7 @@ def make_tool_middleware(
             gw_names: frozenset[str] = frozenset()
             if gateway_router is not None:
                 try:
-                    gw_names = frozenset(
-                        t.name for t in gateway_router.list_authorized_tools(principal, execution)
-                    )
+                    gw_names = frozenset(t.name for t in _list_gateway_tools(principal))
                 except Exception:  # noqa: BLE001
                     gw_names = frozenset()
             session_tracker.observe(ctx.session, principal, allowed | gw_names)
@@ -298,9 +324,7 @@ def make_tool_middleware(
                             else getattr(params, "arguments", None)
                         )
                         try:
-                            res = await gateway_router.call_authorized_tool(
-                                name, arguments, principal, execution
-                            )
+                            res = await _call_gateway_tool(name, arguments, principal)
                         except PermissionError as exc:
                             _audit_denied(principal, name, str(exc))
                             raise MCPError(code=FORBIDDEN_TOOL, message=str(exc)) from exc
@@ -352,7 +376,7 @@ def make_tool_middleware(
             if gateway_router is not None:
                 await gateway_router.ensure_initialized()
                 await gateway_router.sync_dirty()
-                extra_tools = gateway_router.list_authorized_tools(principal, execution)
+                extra_tools = _list_gateway_tools(principal)
                 if session_tracker is not None and getattr(ctx, "session", None) is not None:
                     session_tracker.observe(
                         ctx.session,

@@ -18,7 +18,12 @@ from backend.desktop.models import (
 )
 from backend.extensions.manager import ExtensionManager
 from backend.extensions.models import InstalledExtension
-from backend.gateway.models import UpstreamServerProfile
+from backend.gateway.models import (
+    SERVER_ID_RE,
+    UpstreamServerProfile,
+    loads_json_rejecting_duplicates,
+    normalize_server_id,
+)
 from backend.oauth_execution import PROFILE_FULL, PROFILE_SAFE, ExecutionApprovals
 from backend.oauth_store import OAuthStore, canonical_oauth_urls
 from backend.remote.models import DeviceProfile
@@ -167,21 +172,52 @@ def _read_extensions_ro(ext_dir: Path | None) -> tuple[list[InstalledExtension],
 
 
 def _read_gateway_ro(path: Path | None) -> tuple[list[UpstreamServerProfile], str]:
-    parsed, err = _load_json_dict(path)
-    if err:
-        return [], err
-    if parsed is None:
+    if path is None or not path.exists():
         return [], ""
+    try:
+        parsed = loads_json_rejecting_duplicates(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return [], f"{path.name}: {exc}"
+    if not isinstance(parsed, dict):
+        return [], f"{path.name}: root object expected"
+    raw_ver = parsed.get("version")
+    if raw_ver is not None and (isinstance(raw_ver, bool) or raw_ver not in (1, 2)):
+        return [], "gateway/servers.json: unsupported version"
     items_raw = parsed.get("servers")
-    if not isinstance(items_raw, dict):
+    if items_raw is not None and not isinstance(items_raw, dict):
         return [], "gateway/servers.json: invalid servers map"
+    if not isinstance(items_raw, dict):
+        return [], ""
     items: list[UpstreamServerProfile] = []
+    corrupt_found = False
+    norm_groups: dict[str, list[str]] = {}
+    for raw_k in items_raw:
+        key_s = str(raw_k)
+        norm_groups.setdefault(normalize_server_id(key_s), []).append(key_s)
     for sid, entry in items_raw.items():
-        if not isinstance(entry, dict):
+        if not isinstance(sid, str) or not SERVER_ID_RE.fullmatch(sid):
+            corrupt_found = True
             continue
-        prof = UpstreamServerProfile.from_dict({"server_id": sid, **entry})
-        if not prof.validate():
+        if len(norm_groups.get(normalize_server_id(sid), ())) > 1:
+            corrupt_found = True
+            continue
+        if not isinstance(entry, dict):
+            corrupt_found = True
+            continue
+        inner_id = entry.get("server_id")
+        if "server_id" in entry and inner_id is not None and (not isinstance(inner_id, str) or inner_id != sid):
+            corrupt_found = True
+            continue
+        prof = UpstreamServerProfile.from_dict({**entry, "server_id": sid}, strict_storage=True)
+        if prof.policy_corrupt:
+            corrupt_found = True
             items.append(prof)
+        elif not prof.validate():
+            items.append(prof)
+        else:
+            corrupt_found = True
+    if corrupt_found:
+        return items, "gateway/servers.json: corrupt server policy"
     return items, ""
 
 
@@ -339,13 +375,24 @@ def _eval_gateway_for_client(
     accessible: list[str] = []
     for prof in profiles:
         if (
-            eff_profile != PROFILE_SAFE
+            not prof.policy_corrupt
             and prof.enabled
             and prof.approved_by_owner
             and _PROFILE_RANK.get(eff_profile, 0) >= _PROFILE_RANK.get(prof.min_profile, 1)
-            and (not prof.allowed_clients or client_id in prof.allowed_clients)
+            and prof.is_client_allowed(client_id)
         ):
-            accessible.append(prof.server_id)
+            global_locked_all = bool(
+                prof.restrict_tools
+                and (not prof.allowed_tools or all(t in prof.denied_tools for t in prof.allowed_tools))
+            )
+            cpol = prof.client_tool_policies.get(client_id)
+            client_locked_all = bool(
+                cpol is not None
+                and cpol.restrict_tools
+                and (not cpol.allowed_tools or all(t in cpol.denied_tools for t in cpol.allowed_tools))
+            )
+            if not global_locked_all and not client_locked_all:
+                accessible.append(prof.server_id)
     return {
         "total": len(profiles),
         "accessible": len(accessible),
@@ -597,6 +644,7 @@ class SecurityCenterService:
         potential_allowed: frozenset[str],
         resource_access: dict[str, dict[str, Any]],
         approvals: ExecutionApprovals,
+        desktop_reader: _ReadOnlyDesktopView,
         emergency_stopped: bool,
         online: bool,
     ) -> list[dict[str, Any]]:
@@ -644,20 +692,31 @@ class SecurityCenterService:
                 "is_gateway": False,
             })
         tools_out.extend(
-            self._build_gateway_tools(cid, tok_scopes, has_active_tok, approvals, online)
+            self._build_gateway_tools(
+                cid,
+                tok_scopes,
+                has_active_tok,
+                approvals,
+                online,
+                desktop_policy_store=desktop_reader,
+            )
         )
         return tools_out
 
     @staticmethod
     def _gateway_tool_entry(
-        gw_entry: Any, prof: UpstreamServerProfile, gw_ok: bool, has_active_tok: bool
+        gw_entry: Any,
+        prof: UpstreamServerProfile,
+        gw_ok: bool,
+        has_active_tok: bool,
+        deny_reasons: list[str] | None = None,
     ) -> dict[str, Any]:
         if gw_ok:
             status = "allowed" if has_active_tok else "conditional"
             reasons = [] if has_active_tok else ["no_active_access_token"]
         else:
             status = "denied"
-            reasons = ["gateway_policy_denied"]
+            reasons = list(deny_reasons or ["gateway_policy_denied"])
         return {
             "name": gw_entry.namespaced_name,
             "description": str(getattr(gw_entry, "description", "") or ""),
@@ -675,6 +734,8 @@ class SecurityCenterService:
         has_active_tok: bool,
         approvals: ExecutionApprovals,
         online: bool,
+        *,
+        desktop_policy_store: Any = None,
     ) -> list[dict[str, Any]]:
         if not online or self.gateway_router is None:
             return []
@@ -686,9 +747,30 @@ class SecurityCenterService:
             if prof is None:
                 continue
             gw_ok = self.gateway_router._is_authorized(
-                prof, gw_entry.raw_name, eval_principal, approvals, namespaced_name=gw_entry.namespaced_name
+                prof,
+                gw_entry.raw_name,
+                eval_principal,
+                approvals,
+                namespaced_name=gw_entry.namespaced_name,
+                desktop_policy_store=desktop_policy_store,
             )
-            out.append(self._gateway_tool_entry(gw_entry, prof, gw_ok, has_active_tok))
+            deny_reasons: list[str] = []
+            if not gw_ok:
+                if prof.policy_corrupt or self.gateway_router.store.last_load_error:
+                    deny_reasons.append("gateway_policy_corrupt")
+                elif not prof.approved_by_owner:
+                    deny_reasons.append("gateway_unapproved")
+                elif not prof.enabled:
+                    deny_reasons.append("gateway_server_disabled")
+                elif not prof.is_client_allowed(cid):
+                    deny_reasons.append("gateway_client_denied")
+                elif not prof.is_tool_allowed_for_client(
+                    cid, gw_entry.raw_name, namespaced_name=gw_entry.namespaced_name
+                ):
+                    deny_reasons.append("gateway_tool_denied")
+                else:
+                    deny_reasons.append("gateway_policy_denied")
+            out.append(self._gateway_tool_entry(gw_entry, prof, gw_ok, has_active_tok, deny_reasons))
         return out
 
     def _evaluate_client(
@@ -751,7 +833,8 @@ class SecurityCenterService:
             eff_policy=eff_policy, custom_al=custom_al, tool_policy=tool_policy,
             temp_grants=temp_grants, desktop_policy=desktop_policy, dt_view=dt_view,
             dt_control=dt_control, live_allowed=live_allowed, potential_allowed=potential_allowed,
-            resource_access=res_access, approvals=approvals, emergency_stopped=emergency_stopped, online=online,
+            resource_access=res_access, approvals=approvals, desktop_reader=dt_reader,
+            emergency_stopped=emergency_stopped, online=online,
         )
         live_session = (
             bool(self.session_tracker.has_recent_session(cid))

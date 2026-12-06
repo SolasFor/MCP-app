@@ -13,10 +13,10 @@ The historical prompts have a non-executable archive warning at the top. The v1.
 
 ## Project history through v1.2.2
 
-- [PROGRESS-through-v1.2.2.md](PROGRESS-through-v1.2.2.md): full historical log (unchanged).
-- [AGENTS-through-v1.2.2.md](AGENTS-through-v1.2.2.md), [ROADMAP-through-v1.2.2.md](ROADMAP-through-v1.2.2.md), [DESIGN-through-v1.2.2.md](DESIGN-through-v1.2.2.md): snapshots before consolidation, preserved verbatim. Old paths and instructions are historical. Active docs: [AGENTS](../../AGENTS.md), [ROADMAP](../../ROADMAP.md), [design](../DESIGN.md).
+- [PROGRESS-through-v1.2.2.md](PROGRESS-through-v1.2.2.md): historical log (obsolete roadmap references removed; original in Git history).
+- [AGENTS-through-v1.2.2.md](AGENTS-through-v1.2.2.md), [ROADMAP-through-v1.2.2.md](ROADMAP-through-v1.2.2.md), [DESIGN-through-v1.2.2.md](DESIGN-through-v1.2.2.md): snapshots before consolidation; obsolete roadmap references removed, original revisions retained in Git history. Old paths and instructions are historical. Active docs: [AGENTS](../../AGENTS.md), [ROADMAP](../../ROADMAP.md), [design](../DESIGN.md).
 
 ## History through N09
 
-- [ROADMAP-through-N09.md](ROADMAP-through-N09.md): preserved pre-A3 roadmap, historical paths and statuses.
+- [ROADMAP-through-N09.md](ROADMAP-through-N09.md): pre-A3 roadmap, historical paths and statuses; obsolete roadmap references removed.
 - [roadmap-v1.0.0.md](roadmap-v1.0.0.md): historical technical specification; not a current task.

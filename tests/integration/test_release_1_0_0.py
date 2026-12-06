@@ -18,7 +18,7 @@ from app import __version__
 from app.config import PROVIDER_CF_QUICK, Settings
 from app.core.redaction import SecretRedactor
 from app.core.secret_store import SecretStore
-from backend.automation import AutomationScheduler, BackupManager, ScheduleSpec
+from backend.backup import BackupManager
 from backend.gateway.store import GatewayConfigStore
 from backend.oauth_execution import ExecutionApprovals
 from backend.oauth_store import OAuthStore
@@ -113,12 +113,6 @@ class Release100E2ETests(unittest.TestCase):
             dev = DeviceStore(root / "remote" / "devices.json", secret_store=SecretStore(root / "secrets"))
             self.assertEqual(dev.load_all(), {})
 
-            auto_dir = root / "automation"
-            auto_dir.mkdir()
-            (auto_dir / "schedules.json").write_text("{bad", encoding="utf-8")
-            sched = AutomationScheduler(auto_dir)
-            self.assertEqual(sched.list_schedules(), [])
-
             # Restore clean config roundtrip
             cfg_file.write_text('{"theme_mode": "light", "language": "en"}', encoding="utf-8")
             zpath = root / "release-backup.zip"
@@ -127,7 +121,7 @@ class Release100E2ETests(unittest.TestCase):
             BackupManager.restore_backup(zpath, root)
             self.assertIn("light", cfg_file.read_text(encoding="utf-8"))
 
-    def test_concurrent_clients_midflight_revoke_and_schedule_pause(self) -> None:
+    def test_concurrent_clients_midflight_revoke_denies_calls(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             issuer = "https://conc.example.com"
@@ -154,31 +148,10 @@ class Release100E2ETests(unittest.TestCase):
             self.assertIn(EXEC_WINDOWS, DEFAULT_REGISTRY.allowed_tools(store, tok_allow, exec_app))
             self.assertIn(SERVER_LIST, DEFAULT_REGISTRY.allowed_tools(store, tok_allow, exec_app))
 
-            sched = AutomationScheduler(
-                root / "automation",
-                executor=lambda sp, _idem: {"ok": True, "tool": sp.tool_name},
-                permission_checker=lambda sp: (
-                    exec_app.client_approved(sp.client_id),
-                    "" if exec_app.client_approved(sp.client_id) else "Revoked",
-                ),
-            )
-            sched.upsert_schedule(
-                ScheduleSpec(
-                    schedule_id="client-job",
-                    name="Client Job",
-                    trigger_type="interval",
-                    tool_name="server_info",
-                    client_id="c-allow",
-                )
-            )
-            self.assertEqual(sched.trigger_now("client-job")["status"], "succeeded")
-
-            # Mid-flight revoke -> denies client calls & auto-pauses schedule
+            # Mid-flight revoke -> denies client calls immediately
             store.revoke_client("c-allow")
             with self.assertRaises(PermissionError):
                 DEFAULT_REGISTRY.authorize_call(EXEC_WINDOWS, store, tok_allow, exec_app)
-            self.assertEqual(sched.trigger_now("client-job")["status"], "paused_revoked")
-            self.assertFalse(sched.list_schedules()[0]["enabled"])
 
     def test_output_flood_truncation_and_redaction(self) -> None:
         secret = "release-top-secret-flood-999111"

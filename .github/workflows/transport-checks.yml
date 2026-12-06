@@ -74,3 +74,17 @@ jobs:
           MCP_ALLOW_QUERY_TOKEN: "0"
           MCP_JSON_RESPONSE: "1"
         run: python -c "from backend.server import build_app; assert build_app() is not None; print('MCP ASGI app created')"
+      - name: Record Transport CI evidence
+        if: steps.scope.outputs.full == 'true'
+        shell: pwsh
+        run: |
+          python tools/require_transport_ci.py --write-evidence | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'transport-ci-evidence.json') -Encoding utf8NoBOM
+          if ($LASTEXITCODE -ne 0) { throw 'Transport CI evidence generation failed' }
+      - name: Upload Transport CI evidence
+        if: steps.scope.outputs.full == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: transport-ci-evidence
+          path: ${{ runner.temp }}/transport-ci-evidence.json
+          if-no-files-found: error
+          retention-days: 30

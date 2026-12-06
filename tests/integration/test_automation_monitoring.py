@@ -1,10 +1,6 @@
 """Integration tests for N07A retired automation and preserved backup/updater behavior."""
 from __future__ import annotations
 
-import asyncio
-import base64
-import hashlib
-import io
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -16,11 +12,8 @@ import tempfile
 import time
 import unittest
 import urllib.request
-import zipfile
 from pathlib import Path
 
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from PyQt6.QtWidgets import QApplication
 from starlette.testclient import TestClient
 
@@ -31,9 +24,9 @@ from app.ui.pages.gateway_page import GatewayPage
 from app.ui.pages.logs_page import LogsPage
 from app.ui.pages.settings_page import SettingsPage
 from app.ui.pages.tasks_page import TasksPage
-from backend.automation import BackupManager, ScheduleSpec, StagedUpdater, UpdateCandidate
+from backend.backup import BackupManager
+from backend.monitoring import MetricsRegistry
 from tests.fixtures.n07a_environment import assert_server_isolated, isolated_env, isolated_server
-from backend.automation.monitoring import MetricsRegistry
 
 
 def _free_port() -> int:
@@ -57,48 +50,10 @@ class AutomationMonitoringIntegrationTests(unittest.TestCase):
                 MCP_PUBLIC_URL="https://stage11.example.com/mcp",
             ) as srv:
                 assert_server_isolated(srv, tpath)
+                self.assertFalse(hasattr(srv, "AUTOMATION_SCHEDULER"))
+                self.assertFalse(hasattr(srv, "invoke_playground_tool"))
 
-                # 1. Playground allowed & denied calls + metrics + zero leftover SQLite clients
-                before_clients = len(srv.oauth_provider.store.list_clients())
-                allowed_res = asyncio.run(
-                    srv.invoke_playground_tool("server_info", {}, profile="safe")
-                )
-                self.assertTrue(allowed_res["allowed"])
-                self.assertFalse(allowed_res["is_error"])
-
-                denied_res = asyncio.run(
-                    srv.invoke_playground_tool(
-                        "oauth_windows_command", {"command": "whoami"}, profile="safe"
-                    )
-                )
-                self.assertFalse(denied_res["allowed"])
-
-                allowed_dev = asyncio.run(
-                    srv.invoke_playground_tool("device_list", {}, profile="allowlist")
-                )
-                self.assertTrue(allowed_dev["allowed"])
-                self.assertFalse(allowed_dev["is_error"])
-                self.assertEqual(len(srv.oauth_provider.store.list_clients()), before_clients)
-
-                snap = srv.METRICS_REGISTRY.snapshot()
-                self.assertGreaterEqual(snap["total_requests"], 3)
-                self.assertGreaterEqual(snap["error_requests"], 1)
-
-                # 2. Live scheduler startup + event + revoke flow
-                srv.AUTOMATION_SCHEDULER.upsert_schedule(
-                    ScheduleSpec(
-                        schedule_id="evt-check",
-                        name="On Tunnel",
-                        trigger_type="event",
-                        event_name="tunnel.ready",
-                        tool_name="server_info",
-                    )
-                )
-                ev_runs = srv.AUTOMATION_SCHEDULER.emit_event("tunnel.ready")
-                self.assertEqual(len(ev_runs), 1)
-                self.assertEqual(ev_runs[0]["status"], "succeeded")
-
-                # 3. Local Admin REST API scoped access & secret redaction
+                # Local Admin REST API scoped access & secret redaction on retired automation routes
                 admin_app = srv.build_local_admin_app(read_only_token="int-admin-ro-token")
                 tc = TestClient(
                     admin_app, base_url="http://127.0.0.1:8001", client=("127.0.0.1", 52000)
@@ -134,7 +89,7 @@ class AutomationMonitoringIntegrationTests(unittest.TestCase):
                 self.assertNotIn("int-owner-secret-token-1234", diag_resp.text)
                 self.assertNotIn("int-admin-write-token-5678", diag_resp.text)
 
-    def test_backup_restore_and_signed_updater_rollback(self) -> None:
+    def test_backup_restore_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "cfg"
             root.mkdir()
@@ -145,34 +100,6 @@ class AutomationMonitoringIntegrationTests(unittest.TestCase):
             res = BackupManager.restore_backup(zip_path, root)
             self.assertEqual((root / "settings.json").read_text(encoding="utf-8"), '{"v":1}')
             self.assertTrue(Path(res["rollback_snapshot"]).is_file())
-
-            # StagedUpdater Ed25519 sign -> stage -> apply -> rollback
-            priv = Ed25519PrivateKey.generate()
-            pub_b64 = base64.b64encode(
-                priv.public_key().public_bytes(
-                    encoding=serialization.Encoding.Raw,
-                    format=serialization.PublicFormat.Raw,
-                )
-            ).decode("ascii")
-            updater = StagedUpdater(Path(tmp) / "upd", trusted_pubkeys={"rel1": pub_b64})
-
-            install_dir = Path(tmp) / "app_dir"
-            install_dir.mkdir()
-            (install_dir / "marker.txt").write_text("old-0.9.8", encoding="utf-8")
-
-            buf = io.BytesIO()
-            with zipfile.ZipFile(buf, "w") as zf:
-                zf.writestr("marker.txt", "new-0.9.9")
-            payload = buf.getvalue()
-            sha = hashlib.sha256(payload).hexdigest()
-            sig_b64 = base64.b64encode(priv.sign(sha.encode("ascii"))).decode("ascii")
-            cand = UpdateCandidate("0.9.9", "rel", "https://example/a.zip", sha, sig_b64=sig_b64, key_id="rel1")
-
-            staged = updater.stage_bytes(cand, payload)
-            updater.apply_staged(cand, staged, install_dir=install_dir, owner_explicit_install=True)
-            self.assertEqual((install_dir / "marker.txt").read_text(encoding="utf-8"), "new-0.9.9")
-            self.assertTrue(updater.rollback_last("0.9.9", install_dir=install_dir))
-            self.assertEqual((install_dir / "marker.txt").read_text(encoding="utf-8"), "old-0.9.8")
 
     def test_headless_backend_subprocess_serves_health(self) -> None:
         port = _free_port()

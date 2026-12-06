@@ -702,7 +702,7 @@ class N06Step4AdminApiAndLiveEnforcementTests(unittest.TestCase):
     def test_admin_api_security_routes_security_guards_and_409_conflict(self) -> None:
         from starlette.testclient import TestClient
 
-        from backend.automation.admin_api import SecurityRevisionConflictError, build_admin_app
+        from backend.admin_api import SecurityRevisionConflictError, build_admin_app
 
         seen: list[tuple[str, Any]] = []
 
@@ -744,10 +744,6 @@ class N06Step4AdminApiAndLiveEnforcementTests(unittest.TestCase):
                 "write-tok": frozenset({"admin:read", "admin:write"}),
                 "read-tok": frozenset({"admin:read"}),
             },
-            snapshot_provider=lambda: {"status": "ok"},
-            scheduler_list_provider=list,
-            scheduler_trigger_fn=lambda sid: {},
-            diagnostics_export_fn=lambda: "{}",
             security_snapshot_fn=_snap,
             security_events_fn=_events,
             security_revoke_client_fn=_revoke,
@@ -828,7 +824,6 @@ try:
     from tests.fixtures.n07a_environment import assert_server_isolated, close_server
     import backend.server as srv
     assert_server_isolated(srv, Path(os.environ["MCP_ISOLATION_ROOT"]))
-    from backend.automation.scheduler import ScheduleSpec
     from backend.desktop.models import DesktopPolicy
     from backend.gateway.models import ISOLATION_PER_CLIENT, UpstreamServerProfile
     from backend.remote.models import DevicePermissions, DeviceProfile
@@ -893,12 +888,6 @@ try:
         owner_client_id="c-live", profile="full", title="queued-task",
         spec=TaskSpec(kind="windows", command="whoami"),
     )
-    sched_spec = ScheduleSpec.from_dict({
-        "schedule_id": "s-live", "name": "Live Sched", "trigger_type": "interval", "interval_seconds": 60,
-        "tool_name": EXEC_WINDOWS, "arguments": {"command": "whoami", "shell": "cmd"}, "client_id": "c-live",
-    })
-    srv.AUTOMATION_SCHEDULER.upsert_schedule(sched_spec, actor_id="c-live", actor_profile="full")
-    assert srv._scheduler_permission_check(sched_spec)[0] is True
 
     adm_tc = TestClient(srv.build_local_admin_app(), base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
     hdr = {"Authorization": f"Bearer {srv.ADMIN_TOKEN}"}
@@ -916,7 +905,6 @@ try:
     assert r_emg.status_code == 200, r_emg.text
     assert srv.oauth_execution.emergency_stopped() is True
     assert srv.DESKTOP_POLICY_STORE.load().emergency_stop is True
-    assert srv._scheduler_permission_check(sched_spec)[0] is False
     try:
         srv._live_client_authorizer("c-live", WS_RUN_TASK)
         raise AssertionError("Expected emergency stop denial")
@@ -951,7 +939,6 @@ try:
     dt_after = srv.DESKTOP_POLICY_STORE.load()
     assert dt_after.allowed_clients == ("c-live",)
     assert dt_after.client_overrides.get("c-live") is None
-    assert srv._scheduler_permission_check(sched_spec)[0] is False
 
     for tcheck in (EXEC_WINDOWS, SERVER_START, WS_RUN_TASK, RM_SSH_EXECUTE, DT_SCREENSHOT):
         try:

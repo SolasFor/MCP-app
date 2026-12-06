@@ -675,33 +675,6 @@ class N0502EffectiveSSHEndpointAuthTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             resolve_effective_ssh_target("bad-port", ssh_config_path=self.cfg_path)
 
-        # 5. Scheduler checks deny allowlisted alias resolving to unauthorized effective host
-        from backend.automation.scheduler import ScheduleSpec
-
-        self.cfg_path.write_text("Host sched-alias\n  HostName unauth.example.invalid\n", encoding="utf-8")
-        self.exec_approvals.set_policy(windows="", hosts="sched-alias", ssh_commands="uname -a")
-        sched_ssh = ScheduleSpec(
-            schedule_id="s-ssh",
-            name="sched ssh",
-            trigger_type="cron",
-            client_id="c-allow",
-            tool_name="oauth_ssh_command",
-            cron_expr="*/5 * * * *",
-            arguments={"host": "sched-alias", "command": "uname -a"},
-        )
-        sched_task = ScheduleSpec(
-            schedule_id="s-task",
-            name="sched task",
-            trigger_type="cron",
-            client_id="c-allow",
-            tool_name="task_start",
-            cron_expr="*/5 * * * *",
-            arguments={"kind": "ssh", "host": "sched-alias", "command": "uname -a"},
-        )
-        with patch.object(Path, "home", return_value=self.root):
-            self.assertIsNotNone(self.srv._scheduler_check_ssh_args(sched_ssh, PROFILE_ALLOWLIST, is_owner=False))
-            self.assertIsNotNone(self.srv._scheduler_check_task_start_args(sched_task, PROFILE_ALLOWLIST, is_owner=False))
-
 
 class N0503BoundedTailscaleDiscoveryTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -1029,23 +1002,11 @@ class N05FinalUnifiedSSHTrustContractTests(unittest.TestCase):
         return st
 
     def test_registered_pinned_device_rejects_mismatched_key_in_system_known_hosts_across_all_paths(self) -> None:
-        from backend.automation.scheduler import ScheduleSpec
-
         managed_kh = self.dev_store.managed_known_hosts_path
         self._write_known_hosts_line(managed_kh, self.key_a)
         self._write_known_hosts_line(self.user_kh, self.key_b)
         self.dev_store.upsert(self._make_pinned_device("dev_pin_a", self.key_a, kh_path=managed_kh))
         self.exec_approvals.set_policy(windows="", hosts="127.0.0.1", ssh_commands="echo ok")
-
-        sched_spec = ScheduleSpec(
-            schedule_id="sched-ssh-pin",
-            name="SSH Pin Check",
-            tool_name="oauth_ssh_command",
-            arguments={"host": "127.0.0.1", "user": "ops", "port": self.ssh_srv.port, "command": "echo ok"},
-            trigger_type="interval",
-            interval_seconds=60,
-            client_id="c-allow",
-        )
 
         async def _flow() -> None:
             # Server presents key_b (trusted in user known_hosts) while device is pinned to key_a:
@@ -1075,11 +1036,6 @@ class N05FinalUnifiedSSHTrustContractTests(unittest.TestCase):
             self.assertEqual(st_failed["status"], "failed")
             self.assertEqual(self.ssh_srv.auth_attempts, [])
 
-            with self.assertRaises(RuntimeError) as sched_ctx:
-                await self.srv._execute_scheduled_tool_async(sched_spec, "idem-key-b")
-            self.assertIn("❌", str(sched_ctx.exception))
-            self.assertEqual(self.ssh_srv.auth_attempts, [])
-
             # Rotate server to approved key_a (absent from user ~/.ssh/known_hosts!) -> all paths succeed
             self.ssh_srv.rotate_host_key(self.key_a)
             res_ok = await self.srv.oauth_ssh_command(
@@ -1098,9 +1054,6 @@ class N05FinalUnifiedSSHTrustContractTests(unittest.TestCase):
             tid_ok = created_ok["task_id"]
             st_ok = await self._await_task_terminal(tid_ok)
             self.assertEqual(st_ok["status"], "succeeded")
-
-            sched_ok = await self.srv._execute_scheduled_tool_async(sched_spec, "idem-key-a")
-            self.assertIn("Exit code: 0", sched_ok.get("text", ""))
 
             # Rotate server back to unpinned key_b -> task_restart worker rejects key_b pre-auth
             self.ssh_srv.rotate_host_key(self.key_b)
@@ -1121,23 +1074,11 @@ class N05FinalUnifiedSSHTrustContractTests(unittest.TestCase):
             self._run_as_client("c-allow", _flow())
 
     def test_conflicting_trust_sources_fail_closed_across_all_paths(self) -> None:
-        from backend.automation.scheduler import ScheduleSpec
-
         managed_kh = self.dev_store.managed_known_hosts_path
         alt_kh = self.root / "remote" / "alt_known_hosts"
         self._write_known_hosts_line(managed_kh, self.key_a)
         self._write_known_hosts_line(alt_kh, self.key_b)
         self.exec_approvals.set_policy(windows="", hosts="127.0.0.1", ssh_commands="echo ok")
-
-        sched_spec = ScheduleSpec(
-            schedule_id="sched-ssh-conflict",
-            name="SSH Conflict",
-            tool_name="oauth_ssh_command",
-            arguments={"host": "127.0.0.1", "user": "ops", "port": self.ssh_srv.port, "command": "echo ok"},
-            trigger_type="interval",
-            interval_seconds=60,
-            client_id="c-allow",
-        )
 
         # Case 1: Two registered DeviceProfiles disagree on pinned host key for same endpoint
         self.dev_store.upsert(self._make_pinned_device("dev_1", self.key_a, kh_path=managed_kh))
@@ -1167,8 +1108,6 @@ class N05FinalUnifiedSSHTrustContractTests(unittest.TestCase):
                 self.srv.task_start(command="echo ok", kind="ssh", host="127.0.0.1", user="ops", port=self.ssh_srv.port),
             )
             self.assertTrue(getattr(res_task, "is_error", False))
-            ok_sched, _ = self.srv._scheduler_permission_check(sched_spec)
-            self.assertFalse(ok_sched)
             self.assertEqual(self.ssh_srv.auth_attempts, [])
 
         # Case 2: Single registered DeviceProfile whose pin conflicts with its own known_hosts_path
@@ -1185,8 +1124,6 @@ class N05FinalUnifiedSSHTrustContractTests(unittest.TestCase):
                 self.srv.run_ssh_command("127.0.0.1", "echo ok", user="ops", port=self.ssh_srv.port)
             )
             self.assertIn("Отказано", res_legacy2)
-            ok_sched2, _ = self.srv._scheduler_permission_check(sched_spec)
-            self.assertFalse(ok_sched2)
             self.assertEqual(self.ssh_srv.auth_attempts, [])
 
         # Case 3: Reparse/symlink known_hosts_path fails closed

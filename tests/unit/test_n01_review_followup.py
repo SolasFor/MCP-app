@@ -18,7 +18,6 @@ from unittest.mock import MagicMock, patch
 import paramiko
 import psutil
 from mcp.shared.auth import OAuthClientInformationFull
-from mcp.types import CallToolResult, TextContent
 from pydantic import AnyHttpUrl
 from PyQt6.QtWidgets import QApplication
 
@@ -26,19 +25,12 @@ from app.core.acl_recovery import diagnose_data_acls
 from app.core.atomic_io import atomic_write_json, atomic_write_text
 from app.core.secret_store import SecretStore
 from app.platform.base import ProcessJobHandle
-from backend.automation.backup_updater import BackupManager, StagedUpdater, UpdateCandidate
-from backend.automation.scheduler import AutomationScheduler, ScheduleSpec
+from backend.backup import BackupManager
 from backend.extensions.runtime import ExtensionProcessHost
-from backend.gateway.models import TRANSPORT_STDIO, UpstreamServerProfile
-from backend.gateway.router import UpstreamToolEntry
-from backend.oauth_execution import PROFILE_ALLOWLIST, PROFILE_FULL, PROFILE_SAFE
 from backend.oauth_store import OAuthStore
 from backend.remote.models import DeviceProfile
 from backend.remote.ssh_client import SSHConnectionManager
 from backend.remote.store import DeviceStore
-from backend.tool_registry import EXEC_WINDOWS, TASK_START, WS_WRITE
-from backend.workspaces.models import WorkspacePermissions, WorkspaceProfile
-from tests.fixtures.n07a_environment import isolated_server
 
 
 def _stat_attr(*, mode: int, size: int = 0, ino: int = 0, dev: int = 0) -> paramiko.SFTPAttributes:
@@ -430,339 +422,20 @@ for line in sys.stdin:
                 host.stop()
 
 
-class AutomationSecurityFollowupTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.app = QApplication.instance() or QApplication([])
-
-    def test_scheduler_principal_binding_validation_and_fail_closed_checker(self) -> None:
-        with self.assertRaises(ValueError):
-            ScheduleSpec.from_dict(
-                {
-                    "schedule_id": "s1",
-                    "name": "Empty client",
-                    "trigger_type": "interval",
-                    "tool_name": "server_info",
-                    "client_id": "",
-                }
-            )
-        with self.assertRaises(ValueError):
-            ScheduleSpec(
-                schedule_id="s1",
-                name="Reserved",
-                trigger_type="interval",
-                tool_name="server_info",
-                client_id="mcp-app-user",
-            )
-
-        with tempfile.TemporaryDirectory() as tmp:
-            def _raising_checker(_spec: ScheduleSpec) -> tuple[bool, str]:
-                raise RuntimeError("sqlite unavailable")
-
-            sched = AutomationScheduler(Path(tmp), permission_checker=_raising_checker)
-
-            # Non-owner Full Access client cannot spoof client_id="owner" or another client
-            with self.assertRaises(PermissionError):
-                sched.upsert_schedule(
-                    ScheduleSpec(
-                        schedule_id="escalate-owner",
-                        name="Escalate",
-                        trigger_type="interval",
-                        tool_name="server_info",
-                        client_id="owner",
-                    ),
-                    actor_id="client-full",
-                    actor_profile="full",
-                )
-            with self.assertRaises(PermissionError):
-                sched.upsert_schedule(
-                    ScheduleSpec(
-                        schedule_id="escalate-peer",
-                        name="Peer",
-                        trigger_type="interval",
-                        tool_name="server_info",
-                        client_id="client-other",
-                    ),
-                    actor_id="client-full",
-                    actor_profile="full",
-                )
-
-            # Owner creates an owner schedule; client-full cannot overwrite or remove it
-            sched.upsert_schedule(
-                ScheduleSpec(
-                    schedule_id="owner-job",
-                    name="Owner Job",
-                    trigger_type="interval",
-                    tool_name="server_info",
-                    client_id="owner",
-                ),
-                actor_id="owner",
-                actor_profile="full",
-            )
-            with self.assertRaises(PermissionError):
-                sched.remove_schedule("owner-job", actor_id="client-full", actor_profile="full")
-
-            # permission_checker exception must fail closed (paused_revoked)
-            run = sched.trigger_now("owner-job", trigger="manual")
-            self.assertEqual(run["status"], "paused_revoked")
-            self.assertFalse(sched.list_schedules()[0]["enabled"])
-
-    def test_end_to_end_scheduler_execution_profiles_revocation_task_start_gateway_and_isolation(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tpath = Path(tmp)
-            ws_dir = tpath / "repo_ws"
-            ws_dir.mkdir(parents=True)
-            (ws_dir / "note.txt").write_text("hello", encoding="utf-8")
-
-            with isolated_server(
-                tpath,
-                MCP_SECRET_TOKEN="review-owner-secret-9999",
-                MCP_ADMIN_TOKEN="review-admin-secret-8888",
-                MCP_PUBLIC_URL="https://review.example.com/mcp",
-            ) as srv:
-                    assert srv.oauth_provider is not None
-                    assert srv.oauth_execution is not None
-
-                    for cid, prof in (
-                        ("client-safe", PROFILE_SAFE),
-                        ("client-allow", PROFILE_ALLOWLIST),
-                        ("client-full", PROFILE_FULL),
-                        ("client-other", PROFILE_FULL),
-                    ):
-                        srv.oauth_provider.store.save_client(
-                            OAuthClientInformationFull(
-                                client_id=cid,
-                                client_name=cid,
-                                redirect_uris=[AnyHttpUrl("http://127.0.0.1/cb")],
-                            )
-                        )
-                        srv.oauth_provider.store.mark_approved(cid)
-                        srv.oauth_execution.set_client_profile(cid, prof)
-
-                    srv.oauth_execution.set_policy(
-                        windows="whoami",
-                        hosts="srv-ok",
-                        ssh_commands="uname -a",
-                    )
-
-                    # Workspace strictly allowing ONLY client-other (full must NOT escalate to owner!)
-                    srv.WORKSPACE_STORE.upsert_workspace(
-                        WorkspaceProfile(
-                            workspace_id="priv_ws",
-                            name="Private WS",
-                            root_path=str(ws_dir),
-                            allowed_clients=("client-other",),
-                            min_profile="allowlist",
-                            permissions=WorkspacePermissions(read=True, write=True),
-                        )
-                    )
-
-                    # 1. Safe client: server_info succeeds, execution/task tools fail check
-                    self.assertTrue(
-                        srv._scheduler_permission_check(
-                            ScheduleSpec(
-                                schedule_id="safe-info",
-                                name="Safe Info",
-                                trigger_type="interval",
-                                tool_name="server_info",
-                                client_id="client-safe",
-                            )
-                        )[0]
-                    )
-                    self.assertFalse(
-                        srv._scheduler_permission_check(
-                            ScheduleSpec(
-                                schedule_id="safe-task",
-                                name="Safe Task",
-                                trigger_type="interval",
-                                tool_name=TASK_START,
-                                arguments={"kind": "windows", "command": "whoami"},
-                                client_id="client-safe",
-                            )
-                        )[0]
-                    )
-
-                    # 2. Allowlist client: task_start validates windows & ssh args + shell/timeout
-                    self.assertTrue(
-                        srv._scheduler_permission_check(
-                            ScheduleSpec(
-                                schedule_id="allow-task-ok",
-                                name="Allow Task OK",
-                                trigger_type="interval",
-                                tool_name=TASK_START,
-                                arguments={"kind": "windows", "command": "whoami", "shell": "cmd", "timeout": 10},
-                                client_id="client-allow",
-                            )
-                        )[0]
-                    )
-                    self.assertFalse(
-                        srv._scheduler_permission_check(
-                            ScheduleSpec(
-                                schedule_id="allow-task-bad-cmd",
-                                name="Allow Task Bad",
-                                trigger_type="interval",
-                                tool_name=TASK_START,
-                                arguments={"kind": "windows", "command": "powershell -c id"},
-                                client_id="client-allow",
-                            )
-                        )[0]
-                    )
-                    self.assertFalse(
-                        srv._scheduler_permission_check(
-                            ScheduleSpec(
-                                schedule_id="allow-task-ps",
-                                name="Allow Task PS",
-                                trigger_type="interval",
-                                tool_name=TASK_START,
-                                arguments={"kind": "windows", "command": "whoami", "shell": "powershell"},
-                                client_id="client-allow",
-                            )
-                        )[0]
-                    )
-                    self.assertFalse(
-                        srv._scheduler_permission_check(
-                            ScheduleSpec(
-                                schedule_id="allow-task-ssh-bad",
-                                name="Allow Task SSH Bad",
-                                trigger_type="interval",
-                                tool_name=TASK_START,
-                                arguments={"kind": "ssh", "host": "evil-host", "command": "uname -a"},
-                                client_id="client-allow",
-                            )
-                        )[0]
-                    )
-
-                    # 3. Real execution for full client (cmd runs) & NO privilege escalation on restricted workspace
-                    full_exec_spec = ScheduleSpec(
-                        schedule_id="full-echo",
-                        name="Full Echo",
-                        trigger_type="interval",
-                        tool_name=EXEC_WINDOWS,
-                        arguments={"command": "echo scheduled-full-ok", "shell": "cmd", "timeout": 10},
-                        client_id="client-full",
-                    )
-                    srv.AUTOMATION_SCHEDULER.upsert_schedule(full_exec_spec, actor_id="client-full", actor_profile="full")
-                    res_full = srv.AUTOMATION_SCHEDULER.trigger_now("full-echo", trigger="manual")
-                    self.assertEqual(res_full["status"], "succeeded", res_full)
-                    self.assertIn("scheduled-full-ok", res_full["result_summary"])
-
-                    # Workspace escape check: client-full cannot write into client-other's workspace!
-                    ws_escape_spec = ScheduleSpec(
-                        schedule_id="full-ws-escape",
-                        name="WS Escape",
-                        trigger_type="interval",
-                        tool_name=WS_WRITE,
-                        arguments={"workspace_id": "priv_ws", "relative_path": "pwn.txt", "content": "nope"},
-                        client_id="client-full",
-                    )
-                    srv.AUTOMATION_SCHEDULER.upsert_schedule(ws_escape_spec, actor_id="client-full", actor_profile="full")
-                    res_escape = srv.AUTOMATION_SCHEDULER.trigger_now("full-ws-escape", trigger="manual")
-                    self.assertEqual(res_escape["status"], "failed")
-                    self.assertFalse((ws_dir / "pwn.txt").exists())
-
-                    # Unattended Desktop control tools are forbidden even for approved owner/full schedules
-                    with self.assertRaises(PermissionError):
-                        srv.AUTOMATION_SCHEDULER.upsert_schedule(
-                            ScheduleSpec(
-                                schedule_id="bad-dt",
-                                name="Bad Desktop",
-                                trigger_type="interval",
-                                tool_name="desktop_click",
-                                arguments={"x": 10, "y": 10},
-                                client_id="client-full",
-                            ),
-                            actor_id="client-full",
-                            actor_profile="full",
-                        )
-
-                    # 4. Gateway tool authorization + live revocation / profile downgrade
-                    gw_prof = UpstreamServerProfile(
-                        server_id="demo_gw",
-                        name="Demo GW",
-                        transport=TRANSPORT_STDIO,
-                        command="python",
-                        min_profile="allowlist",
-                        allowed_clients=("client-full",),
-                        enabled=True,
-                        approved_by_owner=True,
-                    )
-                    srv.GATEWAY_STORE.upsert(gw_prof)
-                    srv.GATEWAY_ROUTER._server_tools["demo_gw"] = [
-                        UpstreamToolEntry(
-                            server_id="demo_gw",
-                            raw_name="ping",
-                            namespaced_name="gw__demo_gw__ping",
-                            description="Ping",
-                            input_schema={"type": "object"},
-                        )
-                    ]
-                    srv.GATEWAY_ROUTER._rebuild_catalog()
-                    gw_spec = ScheduleSpec(
-                        schedule_id="gw-call",
-                        name="GW Call",
-                        trigger_type="interval",
-                        tool_name="gw__demo_gw__ping",
-                        arguments={"x": 1},
-                        client_id="client-full",
-                    )
-                    srv.AUTOMATION_SCHEDULER.upsert_schedule(gw_spec, actor_id="client-full", actor_profile="full")
-                    fake_gw_handle = MagicMock()
-
-                    async def _fake_call_tool(name: str, args: dict | None) -> CallToolResult:
-                        return CallToolResult(content=[TextContent(type="text", text=f"gw-ok:{name}")], isError=False)
-
-                    fake_gw_handle.call_tool = _fake_call_tool
-                    with patch.object(srv.GATEWAY_ROUTER, "_get_or_connect", return_value=fake_gw_handle):
-                        gw_res = srv.AUTOMATION_SCHEDULER.trigger_now("gw-call", trigger="manual")
-                    self.assertEqual(gw_res["status"], "succeeded", gw_res)
-
-                    # Downgrade client-full -> allowlist with denied_tools -> paused_revoked
-                    srv.oauth_execution.set_client_tool_policy("client-full", denied_tools=("gw__demo_gw__ping",))
-                    gw_denied = srv.AUTOMATION_SCHEDULER.trigger_now("gw-call", trigger="manual")
-                    self.assertEqual(gw_denied["status"], "paused_revoked")
-
-                    # 5. Revoke OAuth client after schedule creation -> paused_revoked on next run
-                    srv.oauth_provider.store.revoke_client("client-full")
-                    revoked_run = srv.AUTOMATION_SCHEDULER.trigger_now("full-echo", trigger="manual")
-                    self.assertEqual(revoked_run["status"], "paused_revoked")
-
-
 class AtomicIoAndAclFollowupTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_atomic_write_and_updater_stage_clean_tmp_on_enospc(self) -> None:
+    def test_atomic_write_cleans_tmp_on_enospc(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             dest = root / "diag.json"
             dest.write_text('{"preserved":true}', encoding="utf-8")
 
-            updater = StagedUpdater(
-                root / "updates",
-                trusted_pubkeys={"k1": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="},
-            )
-            payload = b"update-zip-bytes"
-            import hashlib
-            sha = hashlib.sha256(payload).hexdigest()
-            cand = UpdateCandidate(
-                version="1.0.3",
-                changelog="c",
-                asset_url="https://example.com/u.zip",
-                sha256=sha,
-                sig_b64="AAAA",
-                key_id="k1",
-            )
-
-            with (
-                patch("os.replace", side_effect=OSError(errno.ENOSPC, "No space left")),
-                patch("backend.automation.backup_updater.Ed25519PublicKey.from_public_bytes") as mock_pub,
-            ):
-                mock_pub.return_value = MagicMock()
+            with patch("os.replace", side_effect=OSError(errno.ENOSPC, "No space left")):
                 with self.assertRaises(OSError):
                     atomic_write_text(dest, '{"replacement":true}', restrict_acl=True)
-                with self.assertRaises(OSError):
-                    updater.stage_bytes(cand, payload)
 
             self.assertEqual(json.loads(dest.read_text(encoding="utf-8")), {"preserved": True})
             self.assertEqual([p.name for p in root.rglob("*.tmp")], [])

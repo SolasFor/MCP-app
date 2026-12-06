@@ -23,7 +23,7 @@ from app.ui.components.log_viewer import LogViewerWidget
 from app.ui.components.management_layout import ManagementTabs
 from app.ui.i18n import tr
 from app.ui.pages.base import PageScaffold
-from backend.automation.monitoring import (
+from backend.monitoring import (
     MetricsRegistry,
     filter_audit_entries,
 )

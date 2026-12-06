@@ -27,7 +27,7 @@ from app.platform import ProcessIdentity, get_platform
 from app.ui import theme
 from app.ui.i18n import LANG_EN, i18n
 from app.ui.pages.workspaces_page import WorkspacesPage
-from backend.automation.admin_api import build_admin_app
+from backend.admin_api import build_admin_app
 from backend.process_runner import ProcessRunner
 from backend.servers.manager import ServerManager
 from backend.servers.models import RestartConfig, ServerProfile
@@ -59,10 +59,6 @@ class _TestAdminServer:
         self.token = token
         app = build_admin_app(
             admin_tokens={token: frozenset({"admin:read", "admin:write"})},
-            snapshot_provider=lambda: {"status": "ok"},
-            scheduler_list_provider=list,
-            scheduler_trigger_fn=lambda sid: {},
-            diagnostics_export_fn=lambda: "{}",
             server_list_provider=lambda: server_manager.list_servers(client_id="owner"),
             server_status_fn=lambda n: server_manager.status_server(n, client_id="owner"),
             server_start_fn=lambda n, wid, wait_r: server_manager.start_server(

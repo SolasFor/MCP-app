@@ -97,7 +97,7 @@ def cross_process_lock(lock_path: Path, timeout: float = 10.0) -> Iterator[None]
     Global lock acquisition hierarchy across MCP-app stores/managers (outer -> inner):
     1. WorkspaceStore.lock() (.workspaces.lock)
     2. ServerConfigStore.lock() (.managed_servers.lock)
-    3. AutomationScheduler lock (.automation.lock)
+    3. Legacy schedule coordinator lock (.automation.lock)
     4. ServerManager runtime lock (.managed_servers.runtime.lock)
     5. In-memory store/manager threading.RLock (leaf lock only)
     """

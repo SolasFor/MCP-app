@@ -1,7 +1,6 @@
 """Integration tests for N08 backend telemetry endpoint, OAuth/task/gateway counts, and HomePage."""
 from __future__ import annotations
 
-import asyncio
 import gc
 import os
 import tempfile
@@ -28,7 +27,6 @@ from app.ui.components.cards import Card
 from app.ui.home_telemetry import _ACTIVE_TELEMETRY_WORKERS, HomeTelemetryController
 from app.ui.i18n import LANG_EN, LANG_RU, i18n
 from app.ui.main_window import MainWindow
-from backend.automation.scheduler import ScheduleSpec
 from backend.gateway.models import UpstreamServerProfile
 from backend.gateway.store import GatewayConfigStore
 from backend.tasks.models import STATUS_FAILED, STATUS_SUCCEEDED, TaskSpec
@@ -276,7 +274,7 @@ class N08BackendTelemetryIntegrationTests(unittest.TestCase):
 
     def test_synthetic_tool_names_aggregated_and_single_counted_in_both_auth_modes(self) -> None:
         synthetic_name = "synthetic.probe/v1:unregistered_tool"
-        # Part A: OAuth enabled mode (make_tool_middleware + invoke_playground_tool + scheduler)
+        # Part A: OAuth enabled mode (make_tool_middleware + MetricsRegistry)
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_a:
             root_a = Path(tmp_a)
             with isolated_server(
@@ -378,25 +376,19 @@ class N08BackendTelemetryIntegrationTests(unittest.TestCase):
                 self.assertEqual(snap_oauth["tools"]["server_info"]["calls"], 1)
                 self.assertEqual(snap_oauth["tools"]["oauth_windows_command"]["calls"], 1)
 
-                # Direct server.py helpers must also avoid storing arbitrary tool names and never double-count
-                async def _exercise_server_helpers() -> None:
-                    await srv.invoke_playground_tool("synthetic_pg_tool")
-                    await srv.invoke_playground_tool("synthetic_pg_bad_profile", profile="bogus")
-                    await srv.invoke_playground_tool("server_info")
-                    with self.assertRaises(PermissionError):
-                        await srv._execute_scheduled_tool_async(
-                            ScheduleSpec(
-                                schedule_id="s1",
-                                name="s1",
-                                trigger_type="interval",
-                                tool_name="synthetic_sched_tool",
-                                client_id="owner",
-                                interval_seconds=60,
-                            ),
-                            "idem-1",
-                        )
-
-                asyncio.run(_exercise_server_helpers())
+                # Direct MetricsRegistry calls must avoid storing arbitrary tool names or ephemeral client IDs
+                srv.METRICS_REGISTRY.record_call(
+                    "synthetic_pg_tool", 1.0, error=True, client_id="playground-ephemeral-1", known_tool=False
+                )
+                srv.METRICS_REGISTRY.record_call(
+                    "synthetic_pg_bad_profile", 1.0, error=True, known_tool=False
+                )
+                srv.METRICS_REGISTRY.record_call(
+                    "server_info", 1.0, error=False, known_tool=True
+                )
+                srv.METRICS_REGISTRY.record_call(
+                    "synthetic_sched_tool", 1.0, error=True, known_tool=False
+                )
                 snap_oauth_after = srv.METRICS_REGISTRY.snapshot(include_tools=True)
                 self.assertNotIn("synthetic_pg_tool", snap_oauth_after["tools"])
                 self.assertNotIn("synthetic_pg_bad_profile", snap_oauth_after["tools"])
@@ -405,6 +397,8 @@ class N08BackendTelemetryIntegrationTests(unittest.TestCase):
                 self.assertEqual(snap_oauth_after["tools"]["server_info"]["calls"], 2)
                 self.assertEqual(snap_oauth_after["total_requests"], 10)
                 self.assertEqual(snap_oauth_after["tool_calls"], 7)
+                active_ids, _ = srv.METRICS_REGISTRY.active_clients_info()
+                self.assertNotIn("playground-ephemeral-1", active_ids)
 
         # Part B: Non-OAuth Bearer mode (make_metrics_middleware)
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_b:

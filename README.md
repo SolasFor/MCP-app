@@ -132,12 +132,12 @@ powershell -File packaging\build.ps1 -Python python
 Сборка использует закреплённые версии `requirements/runtime.lock` и `requirements/build.txt`, проверенный cloudflared, PyInstaller onedir и Inno Setup 6. Создаёт EXE, Portable ZIP, установщик, лицензионные материалы, SHA-256 и SBOM. Для полного релиза требуется также отдельная проверка соответствующих исходников и условий распространения нативных зависимостей. Не используйте собственную подпись как способ обойти производственные ограничения автообновлений.
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements/dev.txt
 $env:QT_QPA_PLATFORM = 'offscreen'
-.\.venv\Scripts\python.exe -m unittest discover -s tests/unit -p 'test_*.py'
-.\.venv\Scripts\python.exe -m unittest discover -s tests/integration -p 'test_*.py'
-.\.venv\Scripts\python.exe -m ruff check app backend tests tools
-.\.venv\Scripts\python.exe -m mypy
+# Полная локальная CI-эквивалентная проверка (compileall, ruff, mypy, licenses, SBOM, pip_audit, unit, integration, ASGI smoke)
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify_local.ps1 -Mode Full
+
+# Быстрая проверка только затронутых модулей и тестов
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify_local.ps1 -Mode Targeted
 ```
 
 [CI](.github/workflows/) · [ROADMAP](ROADMAP.md) · [Архитектура и критерии приёмки](docs/acceptance-criteria.md)

@@ -953,11 +953,11 @@
 
 ## N05 — MERGED / v1.1.0 — подготовка выпуска (2026-11-28)
 - PR #41 объединён по разрешению владельца: 759d44e11d950a17095b54ce6dff0e1285e2baca; проверенный HEAD a55ead0, 4/4 CI SUCCESS. Независимый прогон: N05 27 PASS/1 SKIPPED, N03 5 PASS. Полный 424 PASS/1 SKIPPED и frozen smoke по отчёту AG.
-- Версия 1.1.0 для промежуточного выпуска. Публикация только gated Build; unsigned auto-install и boot-recovery BLOCKED. N06–N12 feature-first, P2/P3 в docs/deferred-review.md; N13 комплексная доработка. N06 не начат. PR #32 не изменять.
+- Версия 1.1.0 для промежуточного выпуска. Публикация только gated Build; unsigned auto-install и boot-recovery BLOCKED. N06–N11 feature-first, P2/P3 в docs/deferred-review.md; N13 комплексная доработка. N06 не начат. PR #32 не изменять.
 
 ## v1.1.0 — PUBLISHED / N06 — подготовка (2026-11-28)
 - GitHub Release v1.1.0 опубликован 2026-11-28 15:20:30 UTC, Latest, не draft/pre-release, tag -> 5ffa0f01fd56fae0ebb0e1cbe69548834166955b. Gated Build https://github.com/SolasFor/MCP-app/actions/runs/46158637069: Verify Ubuntu, Verify Windows, Build Windows, Publish gated release SUCCESS, clean install/upgrade/uninstall PASS. Проверены метаданные пяти assets (Setup, portable, SBOM, SHA256SUMS, manifest); не скачивали и не пересобирали независимо.
-- N06: feat/n06-security-center, план ANTIGRAVITY_PROMPT.md. Feature-first N06–N12; P2/P3 в deferred-review до N13; обязательные security/CI gates сохранены. Реализация N06 не начата, версия 1.1.0. Production auto-install/boot-recovery BLOCKED, реальные данные не трогать, PR #32 не изменять.
+- N06: feat/n06-security-center, план ANTIGRAVITY_PROMPT.md. Feature-first N06–N11; P2/P3 в deferred-review до N13; обязательные security/CI gates сохранены. Реализация N06 не начата, версия 1.1.0. Production auto-install/boot-recovery BLOCKED, реальные данные не трогать, PR #32 не изменять.
 
 ## N06 — Центр безопасности — VERIFIED (локальная приёмка; ожидает PR/CI и ревью владельца перед merge, 2026-11-28)
 - **Базовый коммит / ветка / версия / PR**: подготовительная база `b2f9ae3` (`main` `5ffa0f0`, версия `1.1.0` сохранена, PR #32 и реальные данные не затронуты, `PRODUCTION_TRUST_ROOTS = ()` и `PRODUCTION_PUBLISHER_THUMBPRINTS = ()` сохранены). Ветка: `feat/n06-security-center`, [PR #42](https://github.com/SolasFor/MCP-app/pull/42).
@@ -984,7 +984,7 @@
 - D06–D08 оставлены в docs/deferred-review.md до N13. N07: feat/n07-connection-recovery, ANTIGRAVITY_PROMPT.md; реализация не начата. Версия 1.1.0, PR #32 не изменять, production gates N02 BLOCKED, новый релиз не публиковался.
 
 ## 2026-11-29 — N06A/N06B
-Исходная ветка feat/n07-connection-recovery, 897ae9e, чистое дерево; origin/main 34a9f0f. PR #42 MERGED, Windows/Linux Verify & Test, windows-package, SonarCloud SUCCESS; релиз v1.1.0 от 2026-11-28. N06A IN_PROGRESS: предварительные публичные источники и локальная инвентаризация; pinned source/license audit NOT_RUN. N06B TODO, N12 отложен, N07 не начат. Только документы; тесты приложения NOT_RUN.
+Исходная ветка feat/n07-connection-recovery, 897ae9e, чистое дерево; origin/main 34a9f0f. PR #42 MERGED, Windows/Linux Verify & Test, windows-package, SonarCloud SUCCESS; релиз v1.1.0 от 2026-11-28. N06A IN_PROGRESS: предварительные публичные источники и локальная инвентаризация; pinned source/license audit NOT_RUN. N06B TODO, N07 не начат. Только документы; тесты приложения NOT_RUN.
 
 
 ## N06A — Сравнительный аудит готовых технологий (VERIFIED локально; ожидает независимой приёмки ChatGPT и владельца, 2026-11-29)
@@ -1017,7 +1017,7 @@
 - **Следующий шаг**: независимая приёмка ChatGPT и отдельное разрешение владельца на переход к `N06B` (выполнен далее на ветке `feat/n06b-navigation-simplification`).
 
 ## N06B — Упрощение навигации MCP App и уточнения N06A (VERIFIED локально; ожидает независимой приёмки ChatGPT и владельца перед N07, 2026-11-29)
-- **База / Git-синхронизация / ветка / версия**: подготовительная ветка `docs/n06a-n06b-preparation` в `D:/Coding/MCP App` fast-forward обновлена до `7f37c7d` (`comparative_audit_technologies_n06a`); создана feature-ветка `feat/n06b-navigation-simplification`; версия `1.1.0` (`app.__version__`) не изменялась; `PR #32`, реальный `%APPDATA%\MCPApp`, работающий `dist/` и глобальные настройки AG не затронуты; N07 и N12 не начинались.
+- **База / Git-синхронизация / ветка / версия**: подготовительная ветка `docs/n06a-n06b-preparation` в `D:/Coding/MCP App` fast-forward обновлена до `7f37c7d` (`comparative_audit_technologies_n06a`); создана feature-ветка `feat/n06b-navigation-simplification`; версия `1.1.0` (`app.__version__`) не изменялась; `PR #32`, реальный `%APPDATA%\MCPApp`, работающий `dist/` и глобальные настройки AG не затронуты; N07 не начинался.
 - **Уточнения N06A ([`docs/technology-reuse.md`](docs/technology-reuse.md), [`docs/third-party-licenses.md`](docs/third-party-licenses.md), [`ROADMAP.md`](ROADMAP.md), [`docs/acceptance-criteria.md`](docs/acceptance-criteria.md))**:
   - `Tenacity`: уточнено, что он **избыточен** (покрыт `BackoffPolicy` + Qt `QTimer` с привязкой к `_run_id`), а не доказанно несовместим с Qt.
   - `Windows-MCP`: уточнено, что риски упаковки `comtypes` в PyInstaller носят статический характер и при пересмотре требовали бы практического подтверждения (`REJECT` сохраняется из-за `Python >= 3.14`, телеметрии `posthog` и наличия собственного `ctypes` `Win32DesktopBackend`).
@@ -1113,7 +1113,7 @@
 ### N07 — независимая приёмка и merge PR #44 (ChatGPT)
 - Финальный HEAD 20484744e7a4840c10084b494d0dccd828b02aa2; GitHub CI/Sonar 4/4 SUCCESS подтверждены перед merge, HEAD совпадает с проверенным. Независимые локальные целевые тесты 55/55 PASS: N07 recovery 7, provider security 4, connection manager 6, reconnect/resilience 4, N06 security 12, N07 integration 22. Проверены кодовые участки bounded recovery/cancel, issuer isolation, ownership и health probes. PR #44 MERGED с разрешения владельца; merge a8cff4da8b76180aeedb4e6cce667f23a38af580.
 - Реальные Cloudflare/ngrok/Tailscale и физическое sleep/network switch NOT_RUN; signing/production updater и GPL/LGPL gates сохраняются. Релиз не публиковался. N08 не начат.
-- Новая ветка docs/n07-design-references от merge. Галерея и 47 PNG-референсов (44 сочетания 11 страниц × 2 темы × 2 размера + 3 дополнительных снимка), спецификация и план N07A–N07D. N12 исключён. Это документационные материалы, не реализация UI; требуется согласование владельца. HTML-проверки не заменяют реальные Qt/DPI-тесты. N07A–N07D не начаты.
+- Новая ветка docs/n07-design-references от merge. Галерея и 47 PNG-референсов (44 сочетания 11 страниц × 2 темы × 2 размера + 3 дополнительных снимка), спецификация и план N07A–N07D. Это документационные материалы, не реализация UI; требуется согласование владельца. HTML-проверки не заменяют реальные Qt/DPI-тесты. N07A–N07D не начаты.
 
 ### N07A local acceptance
 Croli run ba8a42dd-5fa3-46ee-b714-d1bbe9f3ddee completed. Independent target suite: 54 PASS, 1 SKIPPED (obsolete long-running scheduler UI/background lifecycle). Restored confirmed backup UI regression, 4/4 N06B PASS. Ruff and mypy PASS. Legacy authenticated endpoints return 410; archive bytes unchanged during startup and retired requests. Historical ResourceWarning remains. CI pending; no N08, merge or release.
@@ -1349,4 +1349,4 @@ Rebuilt common Qt geometry from original reference CSS and copied all 19 origina
 - The public release contains seven verified assets: `MCPApp-Setup-1.2.2.exe`, `MCPApp-1.2.2-portable.zip`, `release-approval.json`, `SBOM.cdx.json`, `SHA256SUMS.txt`, `update-manifest.json`, and `update-manifest.json.sig`. Exact GitHub SHA-256 asset digests are recorded in `docs/releases/v1.2.2-compliance.md`.
 - Signed updater acceptance run `46750911701`: eight Installed/Portable scenarios PASS (update, tamper rejection, interrupted helper rollback and interrupted checkpoint recovery). GitHub-hosted Windows build 26100. Physical power-loss testing and separate native desktop Windows 10/11 certification remain NOT_RUN.
 - Production updater uses owner-pinned Ed25519 schema-v2 trust and signed exact-source rollback. First transition from v1.2.1 to v1.2.2 is manual; subsequent checks/downloads require explicit user action. Authenticode is not the updater trust root; unsigned updates remain prohibited.
-- N08–N11 remain TODO and are not authorized to start; N12 is CANCELLED; N13 remains the final hardening stage. Current next boundary is Stage A post-release maintenance only.
+- N08–N11 remain TODO and are not authorized to start; N13 remains the final hardening stage. Current next boundary is Stage A post-release maintenance only.

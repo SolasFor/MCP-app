@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from backend.automation.monitoring import MetricsRegistry, SystemMetricsSampler
+from backend.monitoring import MetricsRegistry, SystemMetricsSampler
 from backend.tool_permissions import make_metrics_middleware
 
 

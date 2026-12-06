@@ -1703,7 +1703,8 @@ if __name__ == "__main__":
             try:
                 for _ in range(10):
                     p = self.mgr.inspect_zip(signed_extra_zip)
-                    assert p.signature_status == "invalid"
+                    if p.signature_status != "invalid":
+                        raise RuntimeError(f"Unexpected preview signature status: {p.signature_status!r}")
             except BaseException as exc:  # noqa: BLE001
                 conc_errs.append(exc)
 
@@ -1711,7 +1712,8 @@ if __name__ == "__main__":
             try:
                 for _ in range(10):
                     rows = self.mgr.list_extensions()
-                    assert rows and rows[0]["trust_store_error"]
+                    if not rows or not rows[0]["trust_store_error"]:
+                        raise RuntimeError("Owner list did not report the corrupt trust store")
             except BaseException as exc:  # noqa: BLE001
                 conc_errs.append(exc)
 

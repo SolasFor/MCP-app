@@ -10,6 +10,8 @@
     "ru": "Минимальный шаблон SDK v1.0 для создания изолированных расширений MCP App."
   },
   "author": "MCP-app",
+  "category": "templates",
+  "publisher": "MCP App",
   "official": false,
   "permissions": ["read_metrics"],
   "min_profile": "allowlist",

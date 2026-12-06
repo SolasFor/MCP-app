@@ -14,6 +14,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
 
+from app.core.atomic_io import is_reparse_or_symlink
 from backend.extensions.models import ExtensionManifest, check_api_compatibility
 
 MAX_PACKAGE_FILES = 200
@@ -32,6 +33,10 @@ class PackageVerificationResult:
     verified_by: str
     file_count: int
     total_bytes: int
+    source_kind: str = "pinned_zip"
+    verification_method: str = "pinned_sha256"
+    signer_key_id: str = ""
+    manifest_official_claimed: bool = False
 
 
 @dataclass(frozen=True)
@@ -49,6 +54,11 @@ class PackagePreviewResult:
     requires_sha_pin: bool
     file_count: int
     total_bytes: int
+    source_kind: str = "pinned_zip"
+    verification_method: str = "pinned_sha256"
+    signer_key_id: str = ""
+    manifest_official_claimed: bool = False
+    warnings: tuple[str, ...] = ()
 
     @property
     def can_install(self) -> bool:
@@ -96,12 +106,35 @@ def _iter_directory_files(root: Path) -> list[tuple[str, Path]]:
 
 def build_checksums_payload(root: Path) -> bytes:
     """Build canonical CHECKSUMS.sha256 JSON payload excluding signature/checksum files."""
+    digests = compute_directory_digests(root, exclude_sig_files=True)
+    return json.dumps(digests, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def compute_directory_digests(root: Path, *, exclude_sig_files: bool = False) -> dict[str, str]:
+    """Compute sorted SHA-256 file digest map for an extracted extension/backup directory."""
+    resolved = root.resolve()
+    if is_reparse_or_symlink(resolved):
+        raise ValueError(f"Symlink/reparse root prohibited: {root}")
     digests: dict[str, str] = {}
-    for rel, path in _iter_directory_files(root):
-        if rel in (CHECKSUMS_FILE, SIGNATURE_FILE):
+    for rel, path in _iter_directory_files(resolved):
+        if is_reparse_or_symlink(path):
+            raise ValueError(f"Symlink/reparse file prohibited: {rel!r}")
+        if exclude_sig_files and rel in (CHECKSUMS_FILE, SIGNATURE_FILE):
             continue
         digests[rel] = file_sha256(path)
-    return json.dumps(digests, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return digests
+
+
+def verify_directory_digests(root: Path, expected: dict[str, str]) -> None:
+    """Verify extracted backup directory matches exact recorded file inventory and SHA-256 digests."""
+    if not expected:
+        raise RuntimeError("Backup integrity digests missing; refusing unverified rollback")
+    actual = compute_directory_digests(root, exclude_sig_files=False)
+    if set(actual.keys()) != set(expected.keys()):
+        raise RuntimeError("Backup file inventory mismatch; refusing corrupt rollback")
+    for rel, digest in expected.items():
+        if actual.get(rel) != digest:
+            raise RuntimeError(f"Backup checksum mismatch for {rel!r}; refusing corrupt rollback")
 
 
 def generate_signing_keypair() -> tuple[str, str]:
@@ -158,9 +191,12 @@ def _validate_zip_entries(zf: zipfile.ZipFile) -> tuple[list[zipfile.ZipInfo], i
     entries: list[zipfile.ZipInfo] = []
     total_size = 0
     seen: set[str] = set()
+    seen_ci: set[str] = set()
     for info in zf.infolist():
         if info.is_dir():
             continue
+        if info.flag_bits & 0x1:
+            raise ValueError(f"Encrypted archive entry prohibited: {info.filename!r}")
         posix = _safe_rel_posix(info.filename)
         mode = (info.external_attr >> 16) & 0xFFFF
         if stat.S_ISLNK(mode):
@@ -173,9 +209,11 @@ def _validate_zip_entries(zf: zipfile.ZipFile) -> tuple[list[zipfile.ZipInfo], i
         if total_size > MAX_PACKAGE_UNCOMPRESSED_BYTES:
             raise ValueError("Archive uncompressed total exceeds size limit")
         rel_str = posix.as_posix()
-        if rel_str in seen:
-            raise ValueError(f"Duplicate archive entry: {rel_str!r}")
+        rel_ci = rel_str.casefold()
+        if rel_str in seen or rel_ci in seen_ci:
+            raise ValueError(f"Duplicate or case-colliding archive entry: {rel_str!r}")
         seen.add(rel_str)
+        seen_ci.add(rel_ci)
         entries.append(info)
     if not entries:
         raise ValueError("Extension archive is empty")
@@ -187,6 +225,7 @@ def verify_and_extract_zip(
     dest_dir: Path,
     *,
     trusted_keys: dict[str, str],
+    revoked_keys: frozenset[str] | set[str] = frozenset(),
     expected_sha256: str = "",
     owner_confirmed: bool = False,
 ) -> PackageVerificationResult:
@@ -221,8 +260,17 @@ def verify_and_extract_zip(
     if manifest.entrypoint not in members:
         raise ValueError(f"Extension package missing declared entrypoint: {manifest.entrypoint!r}")
 
-    verified_by = _verify_trust(members, pkg_sha, pin=pin, trusted_keys=trusted_keys, owner_confirmed=owner_confirmed)
+    verified_by = _verify_trust(
+        members,
+        pkg_sha,
+        pin=pin,
+        trusted_keys=trusted_keys,
+        revoked_keys=revoked_keys,
+        owner_confirmed=owner_confirmed,
+    )
 
+    if is_reparse_or_symlink(dest_dir):
+        raise ValueError(f"Refusing extraction into symlink/reparse path: {dest_dir}")
     target_root = dest_dir.resolve()
     target_root.mkdir(parents=True, exist_ok=True)
     for rel, raw in members.items():
@@ -232,12 +280,19 @@ def verify_and_extract_zip(
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(raw)
 
+    signer_id = verified_by[len("ed25519:"):] if verified_by.startswith("ed25519:") else ""
+    src_kind = "signed_zip" if signer_id else "pinned_zip"
+    ver_method = "ed25519" if signer_id else "pinned_sha256"
     return PackageVerificationResult(
         manifest=manifest,
         package_sha256=pkg_sha,
         verified_by=verified_by,
         file_count=len(members),
         total_bytes=actual_bytes or declared_bytes,
+        source_kind=src_kind,
+        verification_method=ver_method,
+        signer_key_id=signer_id,
+        manifest_official_claimed=bool(manifest.official),
     )
 
 
@@ -247,6 +302,7 @@ def _verify_trust(
     *,
     pin: str,
     trusted_keys: dict[str, str],
+    revoked_keys: frozenset[str] | set[str] = frozenset(),
     owner_confirmed: bool,
 ) -> str:
     has_checksums = CHECKSUMS_FILE in members
@@ -265,6 +321,8 @@ def _verify_trust(
         key_id = str(sig_obj.get("key_id") or "").strip()
         alg = str(sig_obj.get("alg") or "").strip()
         sig_b64 = str(sig_obj.get("sig_b64") or "").strip()
+        if key_id and key_id in revoked_keys:
+            raise PermissionError(f"Extension signing key is revoked: {key_id!r}")
         pub_b64 = trusted_keys.get(key_id, "")
         if alg != "Ed25519" or not pub_b64 or not sig_b64:
             raise PermissionError(f"Untrusted or unknown extension signing key: {key_id!r}")
@@ -294,6 +352,7 @@ def inspect_extension_zip(
     zip_path: Path,
     *,
     trusted_keys: dict[str, str],
+    revoked_keys: frozenset[str] | set[str] = frozenset(),
 ) -> PackagePreviewResult:
     """Safely inspect an extension ZIP in memory without extracting or running any code."""
     archive = Path(zip_path).resolve()
@@ -378,10 +437,18 @@ def inspect_extension_zip(
         )
 
     has_sig_meta = CHECKSUMS_FILE in members or SIGNATURE_FILE in members
+    warnings: list[str] = []
+    if manifest.official:
+        warnings.append("Manifest declares official=true, which is ignored for third-party/ZIP packages.")
     if has_sig_meta:
         try:
             verified_by = _verify_trust(
-                members, pkg_sha, pin="", trusted_keys=trusted_keys, owner_confirmed=False
+                members,
+                pkg_sha,
+                pin="",
+                trusted_keys=trusted_keys,
+                revoked_keys=revoked_keys,
+                owner_confirmed=False,
             )
             sig_status = "trusted"
             sig_err = ""
@@ -397,6 +464,7 @@ def inspect_extension_zip(
         sig_err = ""
         requires_pin = True
 
+    signer_id = verified_by[len("ed25519:"):] if verified_by.startswith("ed25519:") else ""
     return PackagePreviewResult(
         zip_path=archive,
         package_sha256=pkg_sha,
@@ -409,6 +477,11 @@ def inspect_extension_zip(
         requires_sha_pin=requires_pin,
         file_count=len(members),
         total_bytes=actual_bytes or declared_bytes,
+        source_kind="signed_zip" if signer_id else "pinned_zip",
+        verification_method="ed25519" if signer_id else "pinned_sha256",
+        signer_key_id=signer_id,
+        manifest_official_claimed=bool(manifest.official),
+        warnings=tuple(warnings),
     )
 
 
@@ -416,6 +489,7 @@ def verify_extension_package(
     zip_path: Path,
     *,
     trusted_keys: dict[str, str],
+    revoked_keys: frozenset[str] | set[str] = frozenset(),
     expected_sha256: str = "",
     owner_confirmed: bool = False,
 ) -> PackageVerificationResult:
@@ -429,11 +503,23 @@ def verify_extension_package(
         entries, declared = _validate_zip_entries(zf)
         members = {_safe_rel_posix(info.filename).as_posix(): zf.read(info.filename) for info in entries}
     manifest = ExtensionManifest.from_dict(json.loads(members[MANIFEST_FILE].decode("utf-8")))
-    verified_by = _verify_trust(members, pkg_sha, pin=pin, trusted_keys=trusted_keys, owner_confirmed=owner_confirmed)
+    verified_by = _verify_trust(
+        members,
+        pkg_sha,
+        pin=pin,
+        trusted_keys=trusted_keys,
+        revoked_keys=revoked_keys,
+        owner_confirmed=owner_confirmed,
+    )
+    signer_id = verified_by[len("ed25519:"):] if verified_by.startswith("ed25519:") else ""
     return PackageVerificationResult(
         manifest=manifest,
         package_sha256=pkg_sha,
         verified_by=verified_by,
         file_count=len(members),
         total_bytes=declared,
+        source_kind="signed_zip" if signer_id else "pinned_zip",
+        verification_method="ed25519" if signer_id else "pinned_sha256",
+        signer_key_id=signer_id,
+        manifest_official_claimed=bool(manifest.official),
     )

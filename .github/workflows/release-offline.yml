@@ -54,10 +54,10 @@ jobs:
     if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Install pinned dependencies
@@ -144,13 +144,13 @@ jobs:
             test -z "$VERIFY_ONLY_RUN_ID"
             python tools/release_preflight.py --verified "$RUNNER_TEMP/verified" --run-id "$RUN_ID" --artifact-id "$ARTIFACT_ID"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: inputs.mode == 'release' && inputs.publish == false
         with:
           name: release-preflight
           path: ${{ runner.temp }}/release-preflight.json
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: offline-verified-release
           path: ${{ runner.temp }}/verified/*
@@ -165,10 +165,10 @@ jobs:
       contents: write
       actions: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Install pinned dependencies
@@ -288,7 +288,7 @@ jobs:
           python tools/refresh_release_assets.py snapshot --tag "$RELEASE_TAG" --backup "$RUNNER_TEMP/refresh-backup" --verified "$RUNNER_TEMP/verified"
       - name: Retain durable recovery metadata before mutating the release
         if: inputs.mode == 'refresh_manifest'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: refresh-metadata-backup
           path: ${{ runner.temp }}/refresh-backup/*

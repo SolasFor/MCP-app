@@ -285,10 +285,15 @@ class InstallZipDialog(SilentDialog):
         manifest = preview.manifest
         if manifest is not None:
             self.ext_name_lbl.setText(manifest.name or manifest.id)
-            self.ext_meta_lbl.setText(
-                tr("extensions.dlg.version_tools", version=manifest.version, count=len(manifest.tools))
-            )
+            meta_line = tr("extensions.dlg.version_tools", version=manifest.version, count=len(manifest.tools))
+            meta_line += f" · {manifest.category}"
+            if manifest.publisher:
+                meta_line += f" · {tr('reference.publisher_unverified', publisher=manifest.publisher)}"
+            self.ext_meta_lbl.setText(meta_line)
             desc = (manifest.description or "").strip()
+            if preview.manifest_official_claimed:
+                warn = tr("extensions.dlg.official_claimed_warn")
+                desc = f"{warn}\n{desc}" if desc else warn
             self.ext_desc_lbl.setText(desc)
             self.ext_desc_lbl.setVisible(bool(desc))
             self._populate_permissions(manifest.permissions)
@@ -1161,20 +1166,39 @@ class ExtensionsPage(PageScaffold):
         self.installed_table.setRowCount(len(self._installed_cache))
         for row, item in enumerate(self._installed_cache):
             st = item["runtime"]["state"]
+            key_revoked = bool(item.get("signing_key_revoked"))
+            trust_err = str(item.get("trust_store_error") or "").strip()
+            if trust_err:
+                status_cell = tr("extensions.status.trust_store_error")
+            elif key_revoked:
+                status_cell = tr("extensions.status.key_revoked")
+            else:
+                status_cell = tr(f"extensions.status.{st}")
+            trust_cell = item["verified_by"] or item["source"]
+            if trust_err:
+                trust_cell = f"{trust_cell} [{tr('extensions.status.trust_store_error')}]"
+            elif key_revoked:
+                trust_cell = f"{trust_cell} [{tr('extensions.status.key_revoked')}]"
             cells = [
                 item["id"],
                 item["name"],
                 item["version"],
-                tr(f"extensions.status.{st}"),
-                item["verified_by"] or item["source"],
+                status_cell,
+                trust_cell,
                 ", ".join(item["granted_permissions"]) or "—",
             ]
             for col, text in enumerate(cells):
                 cell = QTableWidgetItem(text)
+                if trust_err and col in (3, 4):
+                    cell.setToolTip(trust_err)
                 if col == 3:
-                    color = theme.OK if st == "running" else (theme.ERR if st == "crashed" else theme.IDLE)
+                    is_err = bool(trust_err) or key_revoked or st == "crashed"
+                    color = theme.ERR if is_err else (theme.OK if st == "running" else theme.IDLE)
                     cell.setData(Qt.ItemDataRole.UserRole, color)
-                    cell.setData(Qt.ItemDataRole.UserRole + 42, "ok" if st == "running" else ("err" if st == "crashed" else "idle"))
+                    cell.setData(
+                        Qt.ItemDataRole.UserRole + 42,
+                        "err" if is_err else ("ok" if st == "running" else "idle"),
+                    )
                 self.installed_table.setItem(row, col, cell)
             self.installed_table.set_row_actions_cell(row, 6, tooltip=tr("common.actions"))
         self.installed_table.resizeColumnsToContents()
@@ -1199,11 +1223,43 @@ class ExtensionsPage(PageScaffold):
         item = self._installed_at(row)
         if item is None:
             return []
-        return [(tr("reference.version"), str(item.get("version") or "—")),
-                (tr("reference.source"), str(item.get("source") or "—")),
-                (tr("reference.status"), tr(f"extensions.status.{item['runtime']['state']}")),
-                (tr("reference.trust"), str(item.get("verified_by") or "—")),
-                (tr("reference.execution"), tr("reference.process_isolation"))]
+        pub_raw = str(item.get("publisher") or "—")
+        pub_text = (
+            pub_raw
+            if (item.get("publisher_verified") or pub_raw == "—")
+            else tr("reference.publisher_unverified", publisher=pub_raw)
+        )
+        trust_parts = [str(item.get("verification_method") or item.get("verified_by") or "—")]
+        if item.get("signer_key_id"):
+            trust_parts.append(f"key:{item['signer_key_id']}")
+        elif item.get("verified_by"):
+            trust_parts.append(str(item["verified_by"]))
+        trust_err = str(item.get("trust_store_error") or "").strip()
+        if trust_err:
+            trust_parts.append(tr("extensions.status.trust_store_error"))
+        elif item.get("signing_key_revoked"):
+            trust_parts.append(tr("extensions.status.key_revoked"))
+        sha = str(item.get("package_sha256") or "")
+        short_sha = f"{sha[:12]}…{sha[-6:]}" if len(sha) > 20 else (sha or "—")
+        if trust_err:
+            status_text = tr("extensions.status.trust_store_error")
+        elif item.get("signing_key_revoked"):
+            status_text = tr("extensions.status.key_revoked")
+        else:
+            status_text = tr(f"extensions.status.{item['runtime']['state']}")
+        fields = [
+            (tr("reference.version"), str(item.get("version") or "—")),
+            (tr("reference.category"), str(item.get("category") or "general")),
+            (tr("reference.publisher"), pub_text),
+            (tr("reference.source"), str(item.get("source") or "—")),
+            (tr("reference.trust"), " · ".join(dict.fromkeys(trust_parts))),
+            ("SHA-256", short_sha),
+            (tr("reference.status"), status_text),
+            (tr("reference.execution"), tr("reference.process_isolation")),
+        ]
+        if trust_err:
+            fields.append((tr("extensions.reference.trust_error"), trust_err))
+        return fields
 
     def _installed_at(self, row: int) -> dict[str, Any] | None:
         if 0 <= row < len(self._installed_cache):
@@ -1277,7 +1333,10 @@ class ExtensionsPage(PageScaffold):
             MenuActionSpec(
                 key="rollback",
                 label=tr("extensions.btn.rollback"),
-                callback=lambda eid=ext_id: self._rollback_extension(eid),
+                callback=lambda i=item: self._rollback_extension(
+                    str(i["id"]),
+                    expected_stamp=str(i.get("registry_stamp") or "") or None,
+                ),
                 icon_name="refresh",
             ),
             MenuActionSpec(
@@ -1467,8 +1526,12 @@ class ExtensionsPage(PageScaffold):
         enabled: bool,
         switch: ToggleSwitch,
     ) -> None:
+        item = self._selected_installed()
+        expected_stamp = str((item or {}).get("registry_stamp") or "") or None
         try:
-            updated = self.manager.set_tool_enabled(ext_id, tool_name, enabled)
+            updated = self.manager.set_tool_enabled(
+                ext_id, tool_name, enabled, expected_stamp=expected_stamp
+            )
         except Exception as exc:  # noqa: BLE001
             actual_item: dict[str, Any] | None = None
             try:
@@ -1504,8 +1567,11 @@ class ExtensionsPage(PageScaffold):
             return
         ext_id = str(item.get("id") or "")
         ext_name = str(item.get("name") or ext_id)
+        expected_stamp = str(item.get("registry_stamp") or "") or None
         try:
-            updated = self.manager.set_all_tools_enabled(ext_id, enabled)
+            updated = self.manager.set_all_tools_enabled(
+                ext_id, enabled, expected_stamp=expected_stamp
+            )
         except Exception as exc:  # noqa: BLE001
             actual_item: dict[str, Any] | None = None
             try:
@@ -1553,8 +1619,11 @@ class ExtensionsPage(PageScaffold):
         else:
             perm_set.discard(perm)
         ordered = [p for p in requested if p in perm_set]
+        expected_stamp = str((item or {}).get("registry_stamp") or "") or None
         try:
-            updated = self.manager.set_capabilities(ext_id, ordered)
+            updated = self.manager.set_capabilities(
+                ext_id, ordered, expected_stamp=expected_stamp
+            )
         except Exception as exc:  # noqa: BLE001
             actual_item: dict[str, Any] | None = None
             try:
@@ -1703,13 +1772,15 @@ class ExtensionsPage(PageScaffold):
             SilentMessageBox.warning(self, tr("extensions.title"), str(exc))
 
     def _toggle_extension(self, item: dict[str, Any]) -> None:
+        expected_stamp = str(item.get("registry_stamp") or "") or None
         try:
             if item["enabled"]:
-                self.manager.disable(item["id"])
+                self.manager.disable(item["id"], expected_stamp=expected_stamp)
             else:
-                self.manager.enable(item["id"])
+                self.manager.enable(item["id"], expected_stamp=expected_stamp)
             self.refresh_all()
         except Exception as exc:  # noqa: BLE001
+            self.refresh_all()
             SilentMessageBox.warning(self, tr("extensions.title"), str(exc))
 
     def toggle_selected(self) -> None:
@@ -1718,6 +1789,7 @@ class ExtensionsPage(PageScaffold):
             self._toggle_extension(item)
 
     def _edit_permissions_extension(self, item: dict[str, Any]) -> None:
+        expected_stamp = str(item.get("registry_stamp") or "") or self.manager.store.registry_stamp()
         oauth_url = self._oauth_url_provider() if self._oauth_url_provider is not None else ""
         clients, clients_err = load_oauth_clients_for_extension_dialog(
             self._oauth_store_path_fn(), oauth_url
@@ -1737,10 +1809,16 @@ class ExtensionsPage(PageScaffold):
                 tr("extensions.dlg.clients_load_error", reason=clients_err),
             )
             return
-        self.manager.set_client_access(
-            item["id"],
-            dlg.allowed_clients(),
-        )
+        try:
+            self.manager.set_client_access(
+                item["id"],
+                dlg.allowed_clients(),
+                expected_stamp=expected_stamp,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.refresh_all()
+            SilentMessageBox.warning(self, tr("extensions.dlg.perms_title"), str(exc))
+            return
         self.toast_requested.emit(tr("extensions.toast.saved"))
         self.refresh_all()
 
@@ -1798,6 +1876,7 @@ class ExtensionsPage(PageScaffold):
             self._edit_owner_settings_extension(item)
 
     def _update_zip_extension(self, item: dict[str, Any]) -> None:
+        expected_stamp = str(item.get("registry_stamp") or "") or self.manager.store.registry_stamp()
         dlg = InstallZipDialog(
             manager=self.manager,
             expected_ext_id=str(item["id"]),
@@ -1812,10 +1891,12 @@ class ExtensionsPage(PageScaffold):
                 Path(dlg.path_edit.text().strip()),
                 expected_sha256=dlg.effective_expected_sha256(),
                 owner_confirmed=dlg.confirm_chk.isChecked(),
+                expected_stamp=expected_stamp,
             )
             self.toast_requested.emit(tr("extensions.toast.updated", name=res["name"]))
             self.refresh_all()
         except Exception as exc:  # noqa: BLE001
+            self.refresh_all()
             SilentMessageBox.warning(self, tr("extensions.title"), str(exc))
 
     def update_selected_zip(self) -> None:
@@ -1823,21 +1904,33 @@ class ExtensionsPage(PageScaffold):
         if item:
             self._update_zip_extension(item)
 
-    def _rollback_extension(self, ext_id: str) -> None:
+    def _rollback_extension(
+        self, ext_id: str, *, expected_stamp: str | None = None
+    ) -> None:
         try:
-            res = self.manager.rollback(ext_id)
+            res = self.manager.rollback(ext_id, expected_stamp=expected_stamp)
             self.toast_requested.emit(tr("extensions.toast.rolled_back", name=res["name"]))
             self.refresh_all()
         except Exception as exc:  # noqa: BLE001
+            self.refresh_all()
             SilentMessageBox.warning(self, tr("extensions.title"), str(exc))
 
     def rollback_selected(self) -> None:
         item = self._selected_installed()
         if item:
-            self._rollback_extension(item["id"])
+            self._rollback_extension(
+                item["id"],
+                expected_stamp=str(item.get("registry_stamp") or "") or None,
+            )
 
     def _uninstall_extension(self, item: dict[str, Any]) -> None:
-        self.manager.uninstall(item["id"], keep_data=True)
+        expected_stamp = str(item.get("registry_stamp") or "") or None
+        try:
+            self.manager.uninstall(item["id"], keep_data=True, expected_stamp=expected_stamp)
+        except Exception as exc:  # noqa: BLE001
+            self.refresh_all()
+            SilentMessageBox.warning(self, tr("extensions.title"), str(exc))
+            return
         if self._selected_id == item["id"]:
             self._selected_id = None
         self.toast_requested.emit(tr("extensions.toast.removed", name=item["name"]))

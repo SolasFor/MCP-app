@@ -10,6 +10,8 @@
     "ru": "Телеметрия CPU, RAM, дисков и топ-процессов системы через psutil."
   },
   "author": "MCP-app",
+  "category": "monitoring",
+  "publisher": "MCP App Official",
   "official": true,
   "permissions": ["read_metrics", "process_info"],
   "min_profile": "allowlist",

@@ -143,6 +143,11 @@ class AutomationMonitoringIntegrationTests(unittest.TestCase):
                     proc.wait(timeout=5.0)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+                    proc.wait(timeout=2.0)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
                     proc.wait(timeout=5.0)
 
     def test_retired_ui_keeps_tasks_audit_gateway_and_settings(self) -> None:

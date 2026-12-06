@@ -5,6 +5,7 @@ import base64
 import getpass
 import inspect
 import os
+import re
 import secrets
 import threading
 import time
@@ -25,6 +26,129 @@ from backend.remote.models import (
 )
 from backend.remote.ssh_client import SSHConnectionError, SSHConnectionManager, SSHTrustPolicy
 from backend.remote.store import DeviceStore
+
+
+_LINUX_METRICS_CMD = (
+    "sh -c 'uname -a; "
+    "echo __UP__; cat /proc/uptime 2>/dev/null || uptime; "
+    "echo __MEM__; head -n 5 /proc/meminfo 2>/dev/null || true; "
+    "echo __DF__; df -kP / 2>/dev/null | tail -n 2 || true'"
+)
+_WINDOWS_METRICS_CMD = (
+    'powershell.exe -NoProfile -NonInteractive -Command "'
+    "$os=Get-CimInstance Win32_OperatingSystem; "
+    "$up=[int]((Get-Date)-$os.LastBootUpTime).TotalSeconds; "
+    "$disk=Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object -First 1 DeviceID,FreeSpace,Size; "
+    "Write-Output '__WIN_METRICS__'; "
+    "Write-Output ('OS='+$os.Caption+' '+$os.Version); "
+    "Write-Output ('UPTIME_S='+$up); "
+    "Write-Output ('MEM_TOTAL_KB='+$os.TotalVisibleMemorySize); "
+    "Write-Output ('MEM_FREE_KB='+$os.FreePhysicalMemory); "
+    "if($disk){Write-Output ('DISK='+$disk.DeviceID+' free='+$disk.FreeSpace+' size='+$disk.Size)}\""
+)
+_LINUX_SYSTEMCTL_LIST_CMD = (
+    "sh -c 'systemctl list-units --type=service --no-pager --plain | head -n 40'"
+)
+_LINUX_SERVICE_LIST_CMD = "sh -c 'service --status-all 2>&1 | head -n 40'"
+_WINDOWS_SC_LIST_CMD = "cmd.exe /d /c sc.exe query state= all"
+_WIN_SVC_NAME_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
+
+
+def _parse_linux_metrics(text: str) -> dict[str, Any]:
+    parsed: dict[str, Any] = {}
+    section = ""
+    df_lines: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line in ("__UP__", "__MEM__", "__DF__"):
+            section = line
+            continue
+        if not line:
+            continue
+        if section == "__UP__" and "uptime_seconds" not in parsed:
+            first_tok = line.split()[0]
+            try:
+                parsed["uptime_seconds"] = int(float(first_tok))
+            except ValueError:
+                pass
+        elif section == "__MEM__":
+            m = re.match(r"^(MemTotal|MemAvailable|MemFree):\s+(\d+)\s+kB", line)
+            if m:
+                parsed[m.group(1).lower() + "_kb"] = int(m.group(2))
+        elif section == "__DF__":
+            df_lines.append(line)
+    if df_lines:
+        parsed["disk_summary"] = df_lines[-1]
+    return parsed
+
+
+def _parse_windows_metrics(text: str) -> dict[str, Any]:
+    parsed: dict[str, Any] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        if key == "OS":
+            parsed["os_caption"] = val.strip()
+        elif key == "UPTIME_S":
+            try:
+                parsed["uptime_seconds"] = int(val.strip())
+            except ValueError:
+                pass
+        elif key == "MEM_TOTAL_KB":
+            try:
+                parsed["memtotal_kb"] = int(val.strip())
+            except ValueError:
+                pass
+        elif key == "MEM_FREE_KB":
+            try:
+                parsed["memfree_kb"] = int(val.strip())
+            except ValueError:
+                pass
+        elif key == "DISK":
+            parsed["disk_summary"] = val.strip()
+    return parsed
+
+
+def _parse_linux_services(text: str, *, mode: str) -> list[dict[str, str]]:
+    services: list[dict[str, str]] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if mode == "systemctl":
+            parts = line.split()
+            if parts and parts[0].endswith(".service"):
+                name = parts[0][:-len(".service")]
+                state = parts[2] if len(parts) >= 3 else "unknown"
+                services.append({"name": name, "state": state})
+        else:
+            m = re.match(r"^\[\s*([+-?])\s*\]\s+(\S+)$", line)
+            if m:
+                state = "active" if m.group(1) == "+" else ("inactive" if m.group(1) == "-" else "unknown")
+                services.append({"name": m.group(2), "state": state})
+    return services[:40]
+
+
+def _parse_windows_services(text: str) -> list[dict[str, str]]:
+    services: list[dict[str, str]] = []
+    cur: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("SERVICE_NAME:"):
+            if cur.get("name"):
+                services.append(cur)
+                if len(services) >= 40:
+                    cur = {}
+                    break
+            cur = {"name": line.split(":", 1)[1].strip(), "state": "unknown"}
+        elif line.startswith("STATE") and ":" in line and cur:
+            state_part = line.split(":", 1)[1].strip().split()
+            cur["state"] = state_part[-1].lower() if state_part else "unknown"
+    if cur.get("name") and len(services) < 40:
+        services.append(cur)
+    return services
 
 
 class RemoteManager:
@@ -431,12 +555,16 @@ class RemoteManager:
                 )
                 res = self.ssh.run_command(live_dev, live_cmd, timeout=timeout)
                 with self._lock:
+                    if rec.state == "cancelled":
+                        return
                     rec.exit_code = int(res["exit_code"])
                     rec.output = self._redactor.redact_text((res["stdout"] + "\n" + res["stderr"]).strip())
                     rec.state = "succeeded" if rec.exit_code == 0 else "failed"
                     rec.finished_at = time.time()
             except SSHConnectionError as exc:
                 with self._lock:
+                    if rec.state == "cancelled":
+                        return
                     rec.state = "disconnected"
                     rec.disconnect_note = (
                         f"{exc}. Remote process stop/resume cannot be confirmed after SSH disconnect."
@@ -444,6 +572,8 @@ class RemoteManager:
                     rec.finished_at = time.time()
             except Exception as exc:  # noqa: BLE001
                 with self._lock:
+                    if rec.state == "cancelled":
+                        return
                     rec.state = "failed"
                     rec.output = self._redactor.redact_text(str(exc))
                     rec.finished_at = time.time()
@@ -456,6 +586,17 @@ class RemoteManager:
             rec = self._jobs.get(job_id)
             if rec is None:
                 raise KeyError(f"Unknown remote job: {job_id}")
+            return rec.to_dict()
+
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            if rec is None:
+                raise KeyError(f"Unknown remote job: {job_id}")
+            if rec.state == "running":
+                rec.state = "cancelled"
+                rec.disconnect_note = "Cancelled locally by operator; remote process stop cannot be confirmed."
+                rec.finished_at = time.time()
             return rec.to_dict()
 
     def sftp_list(
@@ -527,6 +668,87 @@ class RemoteManager:
         self._log(dev.device_id, f"[sftp_upload] path={res['path']} bytes={res['bytes_written']}")
         return res
 
+    def _persist_probed_capabilities(self, snapshot: DeviceProfile, probe: Any) -> DeviceProfile:
+        with self._lock:
+            latest = self.store.get(snapshot.device_id, strict=True)
+            if latest is not None and (
+                latest.host,
+                latest.port,
+                latest.username,
+                latest.pinned_host_key_sha256,
+            ) == (
+                snapshot.host,
+                snapshot.port,
+                snapshot.username,
+                snapshot.pinned_host_key_sha256,
+            ):
+                latest.detected_os = probe.detected_os
+                latest.detected_capabilities = tuple(probe.capabilities)
+                self.store.upsert(latest)
+                return latest
+        snapshot.detected_os = probe.detected_os
+        snapshot.detected_capabilities = tuple(probe.capabilities)
+        return snapshot
+
+    def probe_capabilities(
+        self,
+        device_id: str,
+        *,
+        client_id: str = "owner",
+        client_profile: str = "full",
+        from_oauth: bool = False,
+    ) -> dict[str, Any]:
+        dev, _ = self._authorize(
+            device_id,
+            client_id=client_id,
+            client_profile=client_profile,
+            from_oauth=from_oauth,
+            tool_name="probe_capabilities",
+        )
+        probe = self.ssh.probe_capabilities(dev)
+        if not from_oauth and client_id == "owner":
+            self._persist_probed_capabilities(dev, probe)
+        self._log(dev.device_id, f"[probe] os={probe.detected_os} caps={','.join(probe.capabilities)}")
+        return {
+            "device_id": dev.device_id,
+            "detected_os": probe.detected_os,
+            "os_detail": self._redactor.redact_text(probe.os_detail),
+            "capabilities": list(probe.capabilities),
+            "warnings": list(probe.warnings),
+        }
+
+    def _resolve_device_platform(
+        self,
+        dev: DeviceProfile,
+        *,
+        required_by_os: dict[str, tuple[str, ...]],
+        operation: str,
+        persist: bool = True,
+    ) -> DeviceProfile:
+        if dev.detected_os == "unknown":
+            raise PermissionError(
+                f"Device {dev.device_id!r} OS is unknown; refusing cross-OS guessing for {operation}"
+            )
+        if not dev.detected_os:
+            probe = self.ssh.probe_capabilities(dev)
+            if persist:
+                dev = self._persist_probed_capabilities(dev, probe)
+            else:
+                dev.detected_os = probe.detected_os
+                dev.detected_capabilities = tuple(probe.capabilities)
+            self._log(dev.device_id, f"[probe] os={probe.detected_os} caps={','.join(probe.capabilities)}")
+        if dev.detected_os not in ("linux", "windows"):
+            raise PermissionError(
+                f"Device {dev.device_id!r} OS ({dev.detected_os or 'unknown'}) is not supported for {operation}"
+            )
+        required_caps = required_by_os.get(dev.detected_os, ())
+        caps = set(dev.detected_capabilities)
+        if not any(cap in caps for cap in required_caps):
+            raise PermissionError(
+                f"Device {dev.device_id!r} ({dev.detected_os}) lacks required capability {required_caps} for {operation}"
+            )
+        return dev
+
     def remote_metrics(
         self,
         device_id: str,
@@ -543,18 +765,39 @@ class RemoteManager:
             from_oauth=from_oauth,
             tool_name="remote_metrics",
         )
-        probe = (
-            "sh -c 'uname -a; "
-            "echo __UP__; cat /proc/uptime 2>/dev/null || uptime; "
-            "echo __MEM__; head -n 5 /proc/meminfo 2>/dev/null || true; "
-            "echo __DF__; df -kP / 2>/dev/null | tail -n 2 || true'"
+        dev = self._resolve_device_platform(
+            dev,
+            required_by_os={
+                "linux": ("linux_metrics",),
+                "windows": ("windows_metrics", "windows_powershell"),
+            },
+            operation="remote_metrics",
+            persist=(not from_oauth) and client_id == "owner",
         )
-        res = self.ssh.run_command(dev, probe, timeout=8)
-        self._log(dev.device_id, f"[metrics] exit={res['exit_code']}")
+        caps = set(dev.detected_capabilities)
+        if dev.detected_os == "windows":
+            if not ({"windows_metrics", "windows_powershell"} & caps):
+                raise PermissionError(f"Device {dev.device_id!r} lacks Windows metrics capability")
+            res = self.ssh.run_command(dev, _WINDOWS_METRICS_CMD, timeout=10)
+            stdout_clean = self._redactor.redact_text(res["stdout"].strip())
+            marker_ok = res["exit_code"] == 0 and "__WIN_METRICS__" in stdout_clean
+            parsed = _parse_windows_metrics(stdout_clean) if marker_ok else {}
+            status = "ok" if (marker_ok and parsed) else "unavailable"
+        else:
+            if "linux_metrics" not in caps:
+                raise PermissionError(f"Device {dev.device_id!r} lacks Linux metrics capability")
+            res = self.ssh.run_command(dev, _LINUX_METRICS_CMD, timeout=8)
+            stdout_clean = self._redactor.redact_text(res["stdout"].strip())
+            parsed = _parse_linux_metrics(stdout_clean) if res["exit_code"] == 0 else {}
+            status = "ok" if (res["exit_code"] == 0 and bool(stdout_clean)) else "unavailable"
+        self._log(dev.device_id, f"[metrics] os={dev.detected_os} exit={res['exit_code']} status={status}")
         return {
             "device_id": dev.device_id,
+            "os": dev.detected_os,
+            "status": status,
             "exit_code": res["exit_code"],
-            "metrics_text": self._redactor.redact_text(res["stdout"].strip()),
+            "metrics_text": stdout_clean,
+            "metrics": parsed,
         }
 
     def remote_service_list(
@@ -573,15 +816,42 @@ class RemoteManager:
             from_oauth=from_oauth,
             tool_name="remote_service_list",
         )
-        res = self.ssh.run_command(
+        dev = self._resolve_device_platform(
             dev,
-            "sh -c 'if command -v systemctl >/dev/null 2>&1; then systemctl list-units --type=service --no-pager --plain | head -n 40; else service --status-all 2>&1 | head -n 40; fi'",
-            timeout=10,
+            required_by_os={
+                "linux": ("linux_systemctl", "linux_service"),
+                "windows": ("windows_sc",),
+            },
+            operation="remote_service_list",
+            persist=(not from_oauth) and client_id == "owner",
         )
+        caps = set(dev.detected_capabilities)
+        if dev.detected_os == "windows":
+            if "windows_sc" not in caps:
+                raise PermissionError(f"Device {dev.device_id!r} lacks Windows sc.exe capability")
+            res = self.ssh.run_command(dev, _WINDOWS_SC_LIST_CMD, timeout=10)
+            out_clean = self._redactor.redact_text("\n".join(res["stdout"].splitlines()[:200]).strip())
+            parsed = _parse_windows_services(out_clean) if res["exit_code"] == 0 else []
+            status = "ok" if (res["exit_code"] == 0 and bool(out_clean)) else "unavailable"
+        else:
+            if "linux_systemctl" in caps:
+                res = self.ssh.run_command(dev, _LINUX_SYSTEMCTL_LIST_CMD, timeout=10)
+                mode = "systemctl"
+            elif "linux_service" in caps:
+                res = self.ssh.run_command(dev, _LINUX_SERVICE_LIST_CMD, timeout=10)
+                mode = "service"
+            else:
+                raise PermissionError(f"Device {dev.device_id!r} lacks Linux service list capability")
+            out_clean = self._redactor.redact_text(res["stdout"].strip())
+            parsed = _parse_linux_services(out_clean, mode=mode) if res["exit_code"] == 0 else []
+            status = "ok" if (res["exit_code"] == 0 and bool(out_clean)) else "unavailable"
         return {
             "device_id": dev.device_id,
+            "os": dev.detected_os,
+            "status": status,
             "exit_code": res["exit_code"],
-            "services_output": self._redactor.redact_text(res["stdout"].strip()),
+            "services_output": out_clean,
+            "services": parsed,
         }
 
     def remote_service_action(
@@ -609,11 +879,35 @@ class RemoteManager:
         if not is_owner and eff_profile != "full":
             if not dev.allowed_services or svc not in dev.allowed_services:
                 raise PermissionError(f"Service {svc!r} is not in allowed_services allowlist")
-        # Never elevate via sudo automatically; invoke direct service manager with explicit user rights.
-        res = self.ssh.run_command(dev, f"systemctl {action} {svc}", timeout=15)
-        self._log(dev.device_id, f"[service] {action} {svc} exit={res['exit_code']}")
+        dev = self._resolve_device_platform(
+            dev,
+            required_by_os={
+                "linux": ("linux_systemctl", "linux_service"),
+                "windows": ("windows_sc",),
+            },
+            operation=f"remote_service_{action}",
+            persist=(not from_oauth) and client_id == "owner",
+        )
+        caps = set(dev.detected_capabilities)
+        # Never elevate via sudo or UAC automatically; invoke direct service manager with explicit user rights.
+        if dev.detected_os == "windows":
+            if "windows_sc" not in caps:
+                raise PermissionError(f"Device {dev.device_id!r} lacks Windows sc.exe service control capability")
+            if not _WIN_SVC_NAME_RE.match(svc):
+                raise ValueError(f"Invalid Windows service name: {service_name!r}")
+            cmd = f"sc.exe {action} {svc}"
+        else:
+            if "linux_systemctl" in caps:
+                cmd = f"systemctl {action} {svc}"
+            elif "linux_service" in caps:
+                cmd = f"service {svc} {action}"
+            else:
+                raise PermissionError(f"Device {dev.device_id!r} lacks Linux service control capability")
+        res = self.ssh.run_command(dev, cmd, timeout=15)
+        self._log(dev.device_id, f"[service] os={dev.detected_os} {action} {svc} exit={res['exit_code']}")
         return {
             "device_id": dev.device_id,
+            "os": dev.detected_os,
             "service": svc,
             "action": action,
             "exit_code": res["exit_code"],

@@ -84,6 +84,28 @@ class LocalQaRunnerTests(unittest.TestCase):
             self.assertNotIn("MCP_SECRET_TOKEN", raw_report)
             self.assertNotIn("GH_TOKEN", raw_report)
 
+    def test_ci_scope_cli_manual_outputs_all_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gh_out = Path(tmp) / "github_output.txt"
+            env = dict(os.environ)
+            env["CI_EVENT"] = "workflow_dispatch"
+            env["GITHUB_OUTPUT"] = str(gh_out)
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "ci_scope.py")],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=20,
+            )
+            self.assertIn("full=True", proc.stdout)
+            text = gh_out.read_text(encoding="utf-8")
+            self.assertIn("full=true\n", text)
+            self.assertIn("installer=true\n", text)
+            self.assertIn("updater=true\n", text)
+            self.assertIn("docs_only=false\n", text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -566,6 +566,87 @@ class ExtensionsIntegrationTests(unittest.TestCase):
         finally:
             page.shutdown()
 
+    def test_n11_extensions_ui_provenance_official_warning_conflict_and_process_isolation(self) -> None:
+        from app.ui.pages.extensions_page import ExtensionPermissionsDialog, InstallZipDialog, SilentMessageBox
+
+        page = ExtensionsPage(extensions_dir=self.root / "ext_n11_ui")
+        try:
+            priv, pub = generate_signing_keypair()
+            page.manager.store.add_trusted_key("ui-n11", pub)
+            src = self.root / "src_n11_ui"
+            _make_signed_ext(src, version="1.0.0", priv_b64=priv, key_id="ui-n11", zip_path=self.root / "tmp_n11.zip")
+            mpath = src / "manifest.json"
+            mdata = json.loads(mpath.read_text(encoding="utf-8"))
+            mdata["official"] = True
+            mdata["category"] = "utilities"
+            mdata["publisher"] = "ThirdParty UI"
+            mpath.write_text(json.dumps(mdata), encoding="utf-8")
+            zip_path = self.root / "ui_n11_forged.zip"
+            create_extension_zip(src, zip_path, private_key_b64=priv, key_id="ui-n11")
+
+            i18n.set_language(LANG_EN)
+            page.retranslate()
+            dlg = InstallZipDialog(manager=page.manager, parent=page)
+            dlg.load_zip_file(zip_path)
+            self.assertIn("official=true", dlg.ext_desc_lbl.text())
+            self.assertIn("utilities", dlg.ext_meta_lbl.text())
+            self.assertIn("ThirdParty UI", dlg.ext_meta_lbl.text())
+            dlg.close()
+
+            page.manager.install_zip(zip_path, grant_permissions=("read_metrics",), enable_after_install=False)
+            page.refresh_all()
+            fields = dict(page._reference_extension_fields(0))
+            self.assertEqual(fields["Category"], "utilities")
+            self.assertIn("unverified", fields["Publisher"].lower())
+            self.assertEqual(fields["Source"], "signed_zip")
+            self.assertIn("not an OS sandbox", fields["Execution"])
+
+            # Stale permissions dialog refuses to overwrite concurrent client grant change
+            stale_item = page._installed_at(0)
+            assert stale_item is not None
+            page.manager.set_client_access("note_counter", ("concurrent-client",))
+
+            class _FakePermsDlg:
+                def exec(self) -> int:
+                    return ExtensionPermissionsDialog.DialogCode.Accepted
+
+                def allowed_clients(self) -> tuple[str, ...]:
+                    return ("stale-client",)
+
+            with patch(
+                "app.ui.pages.extensions_page.load_oauth_clients_for_extension_dialog",
+                return_value=([("stale-client", "Stale"), ("concurrent-client", "Concurrent")], ""),
+            ), patch(
+                "app.ui.pages.extensions_page.ExtensionPermissionsDialog",
+                return_value=_FakePermsDlg(),
+            ), patch.object(SilentMessageBox, "warning") as warn_mock:
+                page._edit_permissions_extension(stale_item)
+            warn_mock.assert_called_once()
+            self.assertEqual(page.manager.info("note_counter")["allowed_clients"], ["concurrent-client"])
+
+            # External second manager instance mutating registry causes stale toggle/rollback/uninstall UI actions to fail closed.
+            ext_store2 = ExtensionStore(self.root / "ext_n11_ui", secret_store=page.manager.store._secrets)
+            ext_mgr2 = ExtensionManager(ext_store2)
+            self.addCleanup(ext_mgr2.shutdown_all)
+
+            page.refresh_all()
+            stale_row = page._installed_at(0)
+            assert stale_row is not None
+            ext_mgr2.set_client_access("note_counter", ())  # external instance revokes all clients
+            with patch.object(SilentMessageBox, "warning") as warn2:
+                page._toggle_extension(stale_row)
+            warn2.assert_called_once()
+            self.assertEqual(ext_mgr2.info("note_counter")["allowed_clients"], [])
+            self.assertFalse(ext_mgr2.info("note_counter")["enabled"])
+
+            stale_row2 = dict(stale_row)
+            with patch.object(SilentMessageBox, "warning") as warn3:
+                page._uninstall_extension(stale_row2)
+            warn3.assert_called_once()
+            self.assertEqual(ext_mgr2.info("note_counter")["id"], "note_counter")
+        finally:
+            page.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

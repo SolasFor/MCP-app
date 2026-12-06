@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import threading
@@ -22,8 +23,11 @@ from backend.extensions.models import (
     ExtensionManifest,
     ExtensionRuntimeStatus,
     ExtensionToolSpec,
+    ExtensionVersionProvenance,
     InstalledExtension,
     check_api_compatibility,
+    compare_semver,
+    infer_provenance_from_legacy,
     migrate_extension_policy,
     normalize_disabled_tools,
     normalize_extension_access_mode,
@@ -32,14 +36,45 @@ from backend.extensions.models import (
 )
 from backend.extensions.packaging import (
     MANIFEST_FILE,
+    SIGNATURE_FILE,
     PackagePreviewResult,
     bytes_sha256,
+    compute_directory_digests,
     create_extension_zip,
     inspect_extension_zip,
     verify_and_extract_zip,
+    verify_directory_digests,
 )
 from backend.extensions.runtime import ExtensionProcessHost
-from backend.extensions.store import ExtensionStore, official_extensions_dir
+from backend.extensions.store import (
+    ExtensionStore,
+    ExtensionTrustStoreError,
+    official_extensions_dir,
+)
+
+
+def _provenance_signer_key_id(prov: ExtensionVersionProvenance | None, verified_by: str = "") -> str:
+    if prov is not None:
+        if prov.signer_key_id:
+            return prov.signer_key_id.strip()
+        if prov.verified_by.startswith("ed25519:"):
+            return prov.verified_by[len("ed25519:"):].strip()
+    if verified_by.startswith("ed25519:"):
+        return verified_by[len("ed25519:"):].strip()
+    return ""
+
+
+def _backup_signature_key_id(backup_dir: Path) -> str:
+    sig_path = backup_dir / SIGNATURE_FILE
+    if not sig_path.is_file():
+        return ""
+    try:
+        sig_obj = json.loads(sig_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Corrupt backup signature metadata: {exc}") from exc
+    if not isinstance(sig_obj, dict):
+        raise RuntimeError("Malformed backup signature metadata")
+    return str(sig_obj.get("key_id") or "").strip()
 
 _OPENCODE_PROFILE_KEYS = (
     "provider",
@@ -201,7 +236,14 @@ class ExtensionManager:
                 continue
             if manifest.id == "starter_template":
                 continue
-            if q and q not in manifest.id.lower() and q not in manifest.name.lower() and q not in manifest.description.lower():
+            if (
+                q
+                and q not in manifest.id.lower()
+                and q not in manifest.name.lower()
+                and q not in manifest.description.lower()
+                and q not in manifest.category.lower()
+                and q not in manifest.publisher.lower()
+            ):
                 continue
             rec = installed.get(manifest.id)
             items.append({
@@ -209,6 +251,9 @@ class ExtensionManager:
                 "name": manifest.name,
                 "version": manifest.version,
                 "api_version": manifest.api_version,
+                "category": manifest.category,
+                "publisher": manifest.publisher,
+                "official": bool(manifest.official),
                 "description": manifest.description,
                 "descriptions": dict(manifest.descriptions),
                 "permissions": list(manifest.permissions),
@@ -261,6 +306,59 @@ class ExtensionManager:
             )
         return True, ""
 
+    @staticmethod
+    def _extension_revoked_key_id(
+        ext: InstalledExtension,
+        *,
+        revoked: dict[str, Any],
+    ) -> str:
+        key_id = _provenance_signer_key_id(ext.provenance, ext.verified_by)
+        if key_id and key_id in revoked:
+            return key_id
+        return ""
+
+    def _assert_extension_not_revoked_locked(
+        self,
+        ext: InstalledExtension,
+        *,
+        revoked: dict[str, Any] | None = None,
+    ) -> None:
+        rev_map = revoked if revoked is not None else self.store.revoked_keys()
+        key_id = self._extension_revoked_key_id(ext, revoked=rev_map)
+        if key_id:
+            raise PermissionError(
+                f"Extension {ext.manifest.id!r} was signed by revoked key {key_id!r}; "
+                "update to a trusted package or uninstall"
+            )
+
+    def revoke_trusted_key(
+        self,
+        key_id: str,
+        *,
+        reason: str = "",
+        expected_stamp: str | None = None,
+    ) -> int:
+        """Persistently revoke an Ed25519 key and immediately stop any active workers signed by it.
+
+        Installed extension directories and user `data/<id>` directories are never auto-deleted.
+        """
+        clean_key = (key_id or "").strip()
+        with self.store.lock(), self._lock:
+            try:
+                self.store.revoke_trusted_key(clean_key, reason=reason, expected_stamp=expected_stamp)
+            except ExtensionTrustStoreError:
+                for ext_id in tuple(self._hosts):
+                    self._stop_host_locked(ext_id)
+                raise
+            installed = self.store.load_all()
+            stopped = 0
+            for ext_id in tuple(self._hosts):
+                ext = installed.get(ext_id)
+                if ext is None or _provenance_signer_key_id(ext.provenance, ext.verified_by) == clean_key:
+                    self._stop_host_locked(ext_id)
+                    stopped += 1
+            return stopped
+
     def list_extensions(
         self,
         query: str = "",
@@ -272,61 +370,93 @@ class ExtensionManager:
         q = (query or "").strip().lower()
         items: list[dict[str, Any]] = []
         is_non_owner = client_id is not None and client_id != "owner"
-        for ext in self.store.load_all().values():
-            if q and q not in ext.manifest.id.lower() and q not in ext.manifest.name.lower():
-                continue
-            if is_non_owner:
-                assert client_id is not None
-                allowed, _reason = self.is_client_allowed(ext, client_id, client_profile)
-                if not allowed:
+        with self.store.lock(), self._lock:
+            all_installed = self.store.load_all()
+            reg_stamp = self.store.registry_stamp()
+            trust_store_error = ""
+            try:
+                revoked_map = self.store.revoked_keys()
+            except ExtensionTrustStoreError as exc:
+                if is_non_owner:
+                    raise
+                trust_store_error = str(exc)
+                revoked_map = {}
+            for ext in all_installed.values():
+                if q and q not in ext.manifest.id.lower() and q not in ext.manifest.name.lower():
                     continue
-                visible_tools = [
-                    t
-                    for t in ext.manifest.tools
-                    if self.is_tool_allowed(ext, t, client_id, client_profile)[0]
-                ]
-                allowed_clients_out = [client_id] if client_id in ext.allowed_clients else []
-                approved_tools_out = [t.name for t in visible_tools]
-            else:
-                visible_tools = list(ext.manifest.tools)
-                allowed_clients_out = list(ext.allowed_clients)
-                approved_tools_out = [
-                    t.name for t in ext.manifest.tools if t.name not in ext.disabled_tools
-                ]
+                key_revoked = bool(self._extension_revoked_key_id(ext, revoked=revoked_map))
+                if is_non_owner:
+                    assert client_id is not None
+                    if key_revoked:
+                        continue
+                    allowed, _reason = self.is_client_allowed(ext, client_id, client_profile)
+                    if not allowed:
+                        continue
+                    visible_tools = [
+                        t
+                        for t in ext.manifest.tools
+                        if self.is_tool_allowed(ext, t, client_id, client_profile)[0]
+                    ]
+                    allowed_clients_out = [client_id] if client_id in ext.allowed_clients else []
+                    approved_tools_out = [t.name for t in visible_tools]
+                else:
+                    visible_tools = list(ext.manifest.tools)
+                    allowed_clients_out = list(ext.allowed_clients)
+                    approved_tools_out = [
+                        t.name for t in ext.manifest.tools if t.name not in ext.disabled_tools
+                    ]
 
-            st = self.status(ext.manifest.id)
-            record: dict[str, Any] = {
-                "id": ext.manifest.id,
-                "name": ext.manifest.name,
-                "version": ext.manifest.version,
-                "api_version": ext.manifest.api_version,
-                "description": ext.manifest.description,
-                "descriptions": dict(ext.manifest.descriptions),
-                "official": ext.manifest.official,
-                "enabled": ext.enabled,
-                "source": ext.source,
-                "verified_by": ext.verified_by,
-                "package_sha256": ext.package_sha256,
-                "min_profile": ext.manifest.min_profile,
-                "requested_permissions": list(ext.manifest.permissions),
-                "granted_permissions": list(ext.granted_permissions),
-                "allowed_clients": allowed_clients_out,
-                "approved_tools": approved_tools_out,
-                "policy_version": int(ext.policy_version),
-                "tools": [t.to_dict() for t in visible_tools],
-                "ui_components": [c.to_dict() for c in ext.manifest.ui_components],
-                "secret_keys": list(ext.manifest.secret_keys),
-                "previous_version": ext.previous_version,
-                "runtime": st.to_dict(),
-            }
-            if not is_non_owner:
-                record["disabled_tools"] = list(ext.disabled_tools)
-                record["configured_secret_keys"] = list(
-                    self.store.configured_secret_keys(ext.manifest.id, ext.manifest.secret_keys)
+                st = self._status_locked(ext)
+                prov = ext.provenance or infer_provenance_from_legacy(
+                    manifest=ext.manifest,
+                    raw_source=ext.source,
+                    verified_by=ext.verified_by,
+                    package_sha256=ext.package_sha256,
+                    installed_at=ext.installed_at,
                 )
-                if ext.manifest.owner_settings:
-                    record["owner_settings"] = self.get_owner_settings(ext.manifest.id)
-            items.append(record)
+                record: dict[str, Any] = {
+                    "id": ext.manifest.id,
+                    "name": ext.manifest.name,
+                    "version": ext.manifest.version,
+                    "api_version": ext.manifest.api_version,
+                    "category": ext.manifest.category,
+                    "publisher": ext.manifest.publisher,
+                    "publisher_verified": prov.publisher_verified,
+                    "description": ext.manifest.description,
+                    "descriptions": dict(ext.manifest.descriptions),
+                    "official": ext.is_trusted_official,
+                    "manifest_official_claimed": bool(ext.manifest.official),
+                    "signing_key_revoked": key_revoked,
+                    "trust_store_error": trust_store_error,
+                    "enabled": ext.enabled,
+                    "source": ext.source,
+                    "verification_method": prov.verification_method,
+                    "signer_key_id": prov.signer_key_id,
+                    "verified_by": ext.verified_by,
+                    "package_sha256": ext.package_sha256,
+                    "min_profile": ext.manifest.min_profile,
+                    "requested_permissions": list(ext.manifest.permissions),
+                    "granted_permissions": list(ext.granted_permissions),
+                    "allowed_clients": allowed_clients_out,
+                    "approved_tools": approved_tools_out,
+                    "policy_version": int(ext.policy_version),
+                    "tools": [t.to_dict() for t in visible_tools],
+                    "ui_components": [c.to_dict() for c in ext.manifest.ui_components],
+                    "secret_keys": list(ext.manifest.secret_keys),
+                    "previous_version": ext.previous_version,
+                    "provenance": prov.to_dict(),
+                    "previous_provenance": ext.previous_provenance.to_dict() if ext.previous_provenance is not None else None,
+                    "registry_stamp": reg_stamp,
+                    "runtime": st.to_dict(),
+                }
+                if not is_non_owner:
+                    record["disabled_tools"] = list(ext.disabled_tools)
+                    record["configured_secret_keys"] = list(
+                        self.store.configured_secret_keys(ext.manifest.id, ext.manifest.secret_keys)
+                    )
+                    if ext.manifest.owner_settings:
+                        record["owner_settings"] = self.get_owner_settings(ext.manifest.id)
+                items.append(record)
         return items
 
     def info(
@@ -337,22 +467,186 @@ class ExtensionManager:
         client_profile: str = "full",
     ) -> dict[str, Any]:
         clean = validate_extension_id(ext_id)
-        ext = self.store.get(clean)
-        if ext is None:
-            raise KeyError(f"Extension not installed: {clean}")
-        if client_id is not None and client_id != "owner":
-            allowed, reason = self.is_client_allowed(ext, client_id, client_profile)
-            if not allowed:
-                raise PermissionError(reason)
-        for item in self.list_extensions(client_id=client_id, client_profile=client_profile):
-            if item["id"] == clean:
-                return item
+        with self.store.lock(), self._lock:
+            ext = self.store.get(clean)
+            if ext is None:
+                raise KeyError(f"Extension not installed: {clean}")
+            if client_id is not None and client_id != "owner":
+                self._assert_extension_not_revoked_locked(ext)
+                allowed, reason = self.is_client_allowed(ext, client_id, client_profile)
+                if not allowed:
+                    raise PermissionError(reason)
+            for item in self.list_extensions(client_id=client_id, client_profile=client_profile):
+                if item["id"] == clean:
+                    return item
         raise KeyError(f"Extension not installed: {clean}")
 
     # ------------------------------------------------------------------ Install / Update / Rollback
     def inspect_zip(self, zip_path: Path) -> PackagePreviewResult:
         """Inspect an extension ZIP package without extracting or executing code."""
-        return inspect_extension_zip(Path(zip_path), trusted_keys=self.store.trusted_keys())
+        clean_zip = Path(zip_path)
+        try:
+            trusted, revoked = self.store.key_trust_snapshot()
+        except ExtensionTrustStoreError as exc:
+            base = inspect_extension_zip(
+                clean_zip,
+                trusted_keys={},
+                revoked_keys=frozenset(),
+            )
+            return PackagePreviewResult(
+                zip_path=base.zip_path,
+                package_sha256=base.package_sha256,
+                structure_valid=base.structure_valid,
+                structure_error=base.structure_error,
+                manifest=base.manifest,
+                signature_status="invalid",
+                signature_error=str(exc),
+                verified_by="",
+                requires_sha_pin=False,
+                file_count=base.file_count,
+                total_bytes=base.total_bytes,
+                source_kind=base.source_kind,
+                verification_method=base.verification_method,
+                signer_key_id="",
+                manifest_official_claimed=base.manifest_official_claimed,
+                warnings=(*base.warnings, str(exc)),
+            )
+        return inspect_extension_zip(
+            clean_zip,
+            trusted_keys=trusted,
+            revoked_keys=set(revoked.keys()),
+        )
+
+    def _install_zip_locked(
+        self,
+        zip_path: Path,
+        *,
+        expected_sha256: str = "",
+        owner_confirmed: bool = False,
+        grant_permissions: tuple[str, ...] | None = None,
+        allowed_clients: tuple[str, ...] = (),
+        approved_tools: tuple[str, ...] = (),
+        access_mode: str = "allowlist",
+        policy_version: int = EXTENSION_POLICY_UNIFIED,
+        disabled_tools: tuple[str, ...] = (),
+        bundled_official: bool = False,
+    ) -> str:
+        self.store.assert_writable()
+        locked_stamp = self.store.registry_stamp()
+        staging = self.store.base_dir / f".stage_{os.getpid()}_{secrets.token_hex(6)}"
+        target_dir: Path | None = None
+        target_existed = False
+        try:
+            trusted, revoked = self.store.key_trust_snapshot()
+            ver = verify_and_extract_zip(
+                Path(zip_path),
+                staging,
+                trusted_keys=trusted,
+                revoked_keys=set(revoked.keys()),
+                expected_sha256=expected_sha256,
+                owner_confirmed=owner_confirmed,
+            )
+            compat_ok, compat_msg = check_api_compatibility(ver.manifest.api_version)
+            if not compat_ok:
+                raise ValueError(compat_msg)
+            existing = self.store.get(ver.manifest.id, strict=True)
+            if existing is not None:
+                raise ValueError(f"Extension {ver.manifest.id!r} already installed; use update_zip()")
+
+            target_dir = self.store.version_dir(ver.manifest.id, ver.manifest.version)
+            target_existed = target_dir.exists()
+            self.store.copy_tree_clean(staging, target_dir)
+            data_dir = self.store.data_dir(ver.manifest.id)
+            granted = self._normalize_granted(ver.manifest, grant_permissions)
+            valid_tools = {t.name for t in ver.manifest.tools}
+            norm_clients = tuple(
+                dict.fromkeys(c.strip() for c in allowed_clients if c and c.strip())
+            )
+            norm_disabled = normalize_disabled_tools(ver.manifest, disabled_tools)
+            norm_mode = normalize_extension_access_mode(access_mode)
+            if (
+                isinstance(policy_version, bool)
+                or policy_version != EXTENSION_POLICY_UNIFIED
+                or approved_tools
+                or norm_mode == "full"
+            ):
+                eff_ver = (
+                    policy_version
+                    if (isinstance(policy_version, bool) or policy_version != EXTENSION_POLICY_UNIFIED)
+                    else EXTENSION_POLICY_EXPLICIT
+                )
+                norm_ver, norm_clients, norm_disabled, _ = migrate_extension_policy(
+                    ver.manifest,
+                    raw_policy_version=eff_ver,
+                    raw_access_mode=access_mode,
+                    raw_allowed_clients=norm_clients,
+                    raw_approved_tools=tuple(t for t in approved_tools if t in valid_tools),
+                    raw_disabled_tools=norm_disabled,
+                )
+            else:
+                norm_ver = EXTENSION_POLICY_UNIFIED
+            now = time.time()
+            if bundled_official:
+                verified_by = f"official:{bytes_sha256(ver.package_sha256.encode('ascii'))[:12]}"
+                prov = ExtensionVersionProvenance(
+                    version=ver.manifest.version,
+                    source="bundled_official",
+                    verification_method="bundled_official",
+                    package_sha256=ver.package_sha256,
+                    verified_by=verified_by,
+                    signer_key_id="",
+                    publisher=ver.manifest.publisher,
+                    publisher_verified=bool(ver.manifest.official),
+                    manifest_official_claimed=bool(ver.manifest.official),
+                    installed_at=now,
+                )
+            else:
+                verified_by = ver.verified_by
+                prov = ExtensionVersionProvenance(
+                    version=ver.manifest.version,
+                    source=ver.source_kind,
+                    verification_method=ver.verification_method,
+                    package_sha256=ver.package_sha256,
+                    verified_by=verified_by,
+                    signer_key_id=ver.signer_key_id,
+                    publisher=ver.manifest.publisher,
+                    publisher_verified=False,
+                    manifest_official_claimed=bool(ver.manifest.official),
+                    installed_at=now,
+                )
+            rec = InstalledExtension(
+                manifest=ver.manifest,
+                enabled=False,
+                source=prov.source,
+                package_sha256=ver.package_sha256,
+                verified_by=verified_by,
+                granted_permissions=granted,
+                allowed_clients=norm_clients,
+                approved_tools=(),
+                disabled_tools=norm_disabled,
+                policy_version=norm_ver,
+                access_mode="allowlist",
+                install_dir=str(target_dir),
+                data_dir=str(data_dir),
+                previous_version="",
+                installed_at=now,
+                updated_at=now,
+                provenance=prov,
+                previous_provenance=None,
+            )
+            self._upsert_record(rec, locked_stamp)
+            self.store.append_log(
+                ver.manifest.id,
+                f"Installed v{ver.manifest.version} ({prov.source}:{verified_by}, sha256={ver.package_sha256[:12]})",
+                redactor=self._redactor,
+            )
+            return ver.manifest.id
+        except BaseException:
+            if target_dir is not None and not target_existed and target_dir.exists():
+                shutil.rmtree(target_dir, ignore_errors=True)
+            raise
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
 
     def install_zip(
         self,
@@ -369,85 +663,22 @@ class ExtensionManager:
         disabled_tools: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         """Verify, check compatibility, extract, and register a packaged extension ZIP."""
-        with self._lock:
-            staging = self.store.base_dir / f".stage_{os.getpid()}_{int(time.time() * 1000)}"
-            try:
-                ver = verify_and_extract_zip(
-                    Path(zip_path),
-                    staging,
-                    trusted_keys=self.store.trusted_keys(),
-                    expected_sha256=expected_sha256,
-                    owner_confirmed=owner_confirmed,
-                )
-                compat_ok, compat_msg = check_api_compatibility(ver.manifest.api_version)
-                if not compat_ok:
-                    raise ValueError(compat_msg)
-                existing = self.store.get(ver.manifest.id)
-                if existing is not None:
-                    raise ValueError(f"Extension {ver.manifest.id!r} already installed; use update_zip()")
-
-                target_dir = self.store.version_dir(ver.manifest.id, ver.manifest.version)
-                self.store.copy_tree_clean(staging, target_dir)
-                data_dir = self.store.data_dir(ver.manifest.id)
-                granted = self._normalize_granted(ver.manifest, grant_permissions)
-                valid_tools = {t.name for t in ver.manifest.tools}
-                norm_clients = tuple(
-                    dict.fromkeys(c.strip() for c in allowed_clients if c and c.strip())
-                )
-                norm_disabled = normalize_disabled_tools(ver.manifest, disabled_tools)
-                norm_mode = normalize_extension_access_mode(access_mode)
-                if (
-                    isinstance(policy_version, bool)
-                    or policy_version != EXTENSION_POLICY_UNIFIED
-                    or approved_tools
-                    or norm_mode == "full"
-                ):
-                    eff_ver = (
-                        policy_version
-                        if (isinstance(policy_version, bool) or policy_version != EXTENSION_POLICY_UNIFIED)
-                        else EXTENSION_POLICY_EXPLICIT
-                    )
-                    norm_ver, norm_clients, norm_disabled, _ = migrate_extension_policy(
-                        ver.manifest,
-                        raw_policy_version=eff_ver,
-                        raw_access_mode=access_mode,
-                        raw_allowed_clients=norm_clients,
-                        raw_approved_tools=tuple(t for t in approved_tools if t in valid_tools),
-                        raw_disabled_tools=norm_disabled,
-                    )
-                else:
-                    norm_ver = EXTENSION_POLICY_UNIFIED
-                now = time.time()
-                rec = InstalledExtension(
-                    manifest=ver.manifest,
-                    enabled=False,
-                    source="zip",
-                    package_sha256=ver.package_sha256,
-                    verified_by=ver.verified_by,
-                    granted_permissions=granted,
-                    allowed_clients=norm_clients,
-                    approved_tools=(),
-                    disabled_tools=norm_disabled,
-                    policy_version=norm_ver,
-                    access_mode="allowlist",
-                    install_dir=str(target_dir),
-                    data_dir=str(data_dir),
-                    previous_version="",
-                    installed_at=now,
-                    updated_at=now,
-                )
-                self.store.upsert(rec)
-                self.store.append_log(
-                    ver.manifest.id,
-                    f"Installed v{ver.manifest.version} ({ver.verified_by}, sha256={ver.package_sha256[:12]})",
-                    redactor=self._redactor,
-                )
-            finally:
-                shutil.rmtree(staging, ignore_errors=True)
-
-        if enable_after_install:
-            self.enable(ver.manifest.id)
-        return self.info(ver.manifest.id)
+        with self.store.lock(), self._lock:
+            ext_id = self._install_zip_locked(
+                zip_path,
+                expected_sha256=expected_sha256,
+                owner_confirmed=owner_confirmed,
+                grant_permissions=grant_permissions,
+                allowed_clients=allowed_clients,
+                approved_tools=approved_tools,
+                access_mode=access_mode,
+                policy_version=policy_version,
+                disabled_tools=disabled_tools,
+                bundled_official=False,
+            )
+            if enable_after_install:
+                self._enable_locked(ext_id)
+            return self.info(ext_id)
 
     def install_official(
         self,
@@ -461,29 +692,26 @@ class ExtensionManager:
         src_dir = (self.catalog_dir / clean).resolve()
         if not src_dir.is_dir() or not (src_dir / MANIFEST_FILE).is_file():
             raise KeyError(f"Official extension not found in catalog: {clean}")
-        tmp_zip = self.store.base_dir / f".official_{clean}_{os.getpid()}.zip"
-        try:
-            sha = create_extension_zip(src_dir, tmp_zip)
-            self.install_zip(
-                tmp_zip,
-                expected_sha256=sha,
-                owner_confirmed=True,
-                grant_permissions=grant_permissions if grant_permissions is not None else (),
-                enable_after_install=False,
-            )
-            with self._lock:
-                rec = self.store.get(clean)
-                assert rec is not None
-                rec.source = "official"
-                rec.verified_by = f"official:{bytes_sha256(sha.encode('ascii'))[:12]}"
-                if grant_permissions is None:
-                    rec.granted_permissions = tuple(rec.manifest.permissions)
-                self.store.upsert(rec)
-        finally:
-            tmp_zip.unlink(missing_ok=True)
-        if enable_after_install:
-            self.enable(clean)
-        return self.info(clean)
+        manifest_obj = ExtensionManifest.from_dict(
+            json.loads((src_dir / MANIFEST_FILE).read_text(encoding="utf-8"))
+        )
+        effective_perms = grant_permissions if grant_permissions is not None else tuple(manifest_obj.permissions)
+        with self.store.lock(), self._lock:
+            tmp_zip = self.store.base_dir / f".official_{clean}_{os.getpid()}_{secrets.token_hex(6)}.zip"
+            try:
+                sha = create_extension_zip(src_dir, tmp_zip)
+                self._install_zip_locked(
+                    tmp_zip,
+                    expected_sha256=sha,
+                    owner_confirmed=True,
+                    grant_permissions=effective_perms,
+                    bundled_official=True,
+                )
+            finally:
+                tmp_zip.unlink(missing_ok=True)
+            if enable_after_install:
+                self._enable_locked(clean)
+            return self.info(clean)
 
     def update_zip(
         self,
@@ -492,22 +720,28 @@ class ExtensionManager:
         *,
         expected_sha256: str = "",
         owner_confirmed: bool = False,
+        expected_stamp: str | None = None,
     ) -> dict[str, Any]:
-        """Update an existing extension while preserving its data directory and creating rollback backup."""
+        """Update an existing extension while preserving its data directory and creating verified rollback backup."""
         clean = validate_extension_id(ext_id)
-        with self._lock:
-            existing = self.store.get(clean)
+        with self.store.lock(), self._lock:
+            self.store.assert_writable(expected_stamp=expected_stamp)
+            existing = self.store.get(clean, strict=True)
             if existing is None:
                 raise KeyError(f"Extension not installed: {clean}")
+            locked_stamp = self.store.registry_stamp()
             was_enabled = existing.enabled
-            self._stop_host_locked(clean)
 
-            staging = self.store.base_dir / f".stage_upd_{clean}_{os.getpid()}"
+            staging = self.store.base_dir / f".stage_upd_{clean}_{os.getpid()}_{secrets.token_hex(6)}"
+            new_dir: Path | None = None
+            new_dir_existed = False
             try:
+                trusted, revoked = self.store.key_trust_snapshot()
                 ver = verify_and_extract_zip(
                     Path(zip_path),
                     staging,
-                    trusted_keys=self.store.trusted_keys(),
+                    trusted_keys=trusted,
+                    revoked_keys=set(revoked.keys()),
                     expected_sha256=expected_sha256,
                     owner_confirmed=owner_confirmed,
                 )
@@ -516,13 +750,41 @@ class ExtensionManager:
                 compat_ok, compat_msg = check_api_compatibility(ver.manifest.api_version)
                 if not compat_ok:
                     raise ValueError(compat_msg)
+                if compare_semver(ver.manifest.version, existing.manifest.version) <= 0:
+                    raise ValueError(
+                        f"Downgrade or equal version update rejected ({existing.manifest.version} -> {ver.manifest.version}); use rollback for previous release"
+                    )
 
                 old_dir = Path(existing.install_dir)
+                backup_digests: dict[str, str] = {}
                 if old_dir.is_dir():
                     backup = self.store.backup_dir(clean, existing.manifest.version)
                     self.store.copy_tree_clean(old_dir, backup)
+                    backup_digests = compute_directory_digests(backup, exclude_sig_files=False)
+
+                old_prov = existing.provenance or infer_provenance_from_legacy(
+                    manifest=existing.manifest,
+                    raw_source=existing.source,
+                    verified_by=existing.verified_by,
+                    package_sha256=existing.package_sha256,
+                    installed_at=existing.installed_at,
+                )
+                prev_prov = ExtensionVersionProvenance(
+                    version=existing.manifest.version,
+                    source=old_prov.source,
+                    verification_method=old_prov.verification_method,
+                    package_sha256=old_prov.package_sha256 or existing.package_sha256,
+                    verified_by=old_prov.verified_by or existing.verified_by,
+                    signer_key_id=old_prov.signer_key_id,
+                    publisher=old_prov.publisher or existing.manifest.publisher,
+                    publisher_verified=old_prov.publisher_verified,
+                    manifest_official_claimed=old_prov.manifest_official_claimed,
+                    installed_at=old_prov.installed_at or existing.installed_at,
+                    backup_file_digests=backup_digests,
+                )
 
                 new_dir = self.store.version_dir(clean, ver.manifest.version)
+                new_dir_existed = new_dir.exists()
                 self.store.copy_tree_clean(staging, new_dir)
 
                 # Keep only previously granted permissions that still exist in new manifest.
@@ -542,10 +804,24 @@ class ExtensionManager:
                             redactor=self._redactor,
                         )
                 next_disabled = normalize_disabled_tools(ver.manifest, disabled_set)
+                now = time.time()
+                # ZIP updates NEVER inherit prior bundled_official trust.
+                new_prov = ExtensionVersionProvenance(
+                    version=ver.manifest.version,
+                    source=ver.source_kind,
+                    verification_method=ver.verification_method,
+                    package_sha256=ver.package_sha256,
+                    verified_by=ver.verified_by,
+                    signer_key_id=ver.signer_key_id,
+                    publisher=ver.manifest.publisher,
+                    publisher_verified=False,
+                    manifest_official_claimed=bool(ver.manifest.official),
+                    installed_at=now,
+                )
                 rec = InstalledExtension(
                     manifest=ver.manifest,
                     enabled=was_enabled,
-                    source=existing.source,
+                    source=new_prov.source,
                     package_sha256=ver.package_sha256,
                     verified_by=ver.verified_by,
                     granted_permissions=kept_perms,
@@ -558,74 +834,139 @@ class ExtensionManager:
                     data_dir=existing.data_dir or str(self.store.data_dir(clean)),
                     previous_version=existing.manifest.version,
                     installed_at=existing.installed_at,
-                    updated_at=time.time(),
+                    updated_at=now,
+                    provenance=new_prov,
+                    previous_provenance=prev_prov,
                 )
-                self.store.upsert(rec)
+                self._stop_host_locked(clean)
+                self._upsert_record(rec, locked_stamp)
                 self.store.append_log(
                     clean,
-                    f"Updated v{existing.manifest.version} -> v{ver.manifest.version}",
+                    f"Updated v{existing.manifest.version} -> v{ver.manifest.version} ({new_prov.source})",
                     redactor=self._redactor,
                 )
+                if was_enabled:
+                    self._ensure_host_started_locked(rec)
+            except BaseException:
+                if new_dir is not None and not new_dir_existed and new_dir.exists():
+                    shutil.rmtree(new_dir, ignore_errors=True)
+                raise
             finally:
                 shutil.rmtree(staging, ignore_errors=True)
 
-        if was_enabled:
-            self.enable(clean)
-        return self.info(clean)
+            return self.info(clean)
 
-    def rollback(self, ext_id: str) -> dict[str, Any]:
-        """Restore the previous installed version from backup without losing `data/<id>`."""
+    def rollback(
+        self,
+        ext_id: str,
+        *,
+        expected_stamp: str | None = None,
+    ) -> dict[str, Any]:
+        """Restore the previous installed version after verifying backup integrity, trust, and provenance."""
         clean = validate_extension_id(ext_id)
-        with self._lock:
-            existing = self.store.get(clean)
+        with self.store.lock(), self._lock:
+            self.store.assert_writable(expected_stamp=expected_stamp)
+            existing = self.store.get(clean, strict=True)
             if existing is None:
                 raise KeyError(f"Extension not installed: {clean}")
-            if not existing.previous_version:
-                raise RuntimeError("No previous version backup available for rollback")
+            locked_stamp = self.store.registry_stamp()
+            if not existing.previous_version or existing.previous_provenance is None:
+                raise RuntimeError("No verified previous version backup available for rollback")
+            prev_prov = existing.previous_provenance
             backup = self.store.backup_dir(clean, existing.previous_version)
             if not backup.is_dir() or not (backup / MANIFEST_FILE).is_file():
                 raise RuntimeError("Backup directory missing or incomplete")
-            was_enabled = existing.enabled
-            self._stop_host_locked(clean)
+
+            revoked_map = self.store.revoked_keys()
+            prev_key = _provenance_signer_key_id(prev_prov, prev_prov.verified_by)
+            sig_key = _backup_signature_key_id(backup)
+            if prev_key and sig_key and prev_key != sig_key:
+                raise RuntimeError("Backup signature key ID does not match recorded rollback provenance")
+            for candidate_key in (prev_key, sig_key):
+                if candidate_key and candidate_key in revoked_map:
+                    raise PermissionError(
+                        f"Refusing rollback of {clean!r} to v{existing.previous_version}: "
+                        f"signing key {candidate_key!r} is revoked"
+                    )
+
+            verify_directory_digests(backup, prev_prov.backup_file_digests)
 
             restored_manifest = ExtensionManifest.from_dict(
                 json.loads((backup / MANIFEST_FILE).read_text(encoding="utf-8"))
             )
+            if restored_manifest.version != existing.previous_version or restored_manifest.id != clean:
+                raise RuntimeError("Backup manifest identity/version does not match recorded rollback metadata")
+            was_enabled = existing.enabled
+
             restored_dir = self.store.version_dir(clean, restored_manifest.version)
-            self.store.copy_tree_clean(backup, restored_dir)
-            kept_perms = tuple(p for p in existing.granted_permissions if p in restored_manifest.permissions)
-            rec = InstalledExtension(
-                manifest=restored_manifest,
-                enabled=was_enabled,
-                source=existing.source,
-                package_sha256=existing.package_sha256,
-                verified_by=existing.verified_by,
-                granted_permissions=kept_perms,
-                allowed_clients=existing.allowed_clients,
-                approved_tools=(),
-                disabled_tools=normalize_disabled_tools(restored_manifest, existing.disabled_tools),
-                policy_version=EXTENSION_POLICY_UNIFIED,
-                access_mode="allowlist",
-                install_dir=str(restored_dir),
-                data_dir=existing.data_dir or str(self.store.data_dir(clean)),
-                previous_version="",
-                installed_at=existing.installed_at,
-                updated_at=time.time(),
-            )
-            self.store.upsert(rec)
-            self.store.append_log(clean, f"Rolled back to v{restored_manifest.version}", redactor=self._redactor)
+            restored_existed = restored_dir.exists()
+            try:
+                self.store.copy_tree_clean(backup, restored_dir)
+                kept_perms = tuple(p for p in existing.granted_permissions if p in restored_manifest.permissions)
+                restored_prov = ExtensionVersionProvenance(
+                    version=prev_prov.version,
+                    source=prev_prov.source,
+                    verification_method=prev_prov.verification_method,
+                    package_sha256=prev_prov.package_sha256,
+                    verified_by=prev_prov.verified_by,
+                    signer_key_id=prev_prov.signer_key_id,
+                    publisher=prev_prov.publisher or restored_manifest.publisher,
+                    publisher_verified=prev_prov.publisher_verified,
+                    manifest_official_claimed=prev_prov.manifest_official_claimed,
+                    installed_at=prev_prov.installed_at,
+                    backup_file_digests={},
+                )
+                rec = InstalledExtension(
+                    manifest=restored_manifest,
+                    enabled=was_enabled,
+                    source=restored_prov.source,
+                    package_sha256=restored_prov.package_sha256,
+                    verified_by=restored_prov.verified_by,
+                    granted_permissions=kept_perms,
+                    allowed_clients=existing.allowed_clients,
+                    approved_tools=(),
+                    disabled_tools=normalize_disabled_tools(restored_manifest, existing.disabled_tools),
+                    policy_version=EXTENSION_POLICY_UNIFIED,
+                    access_mode="allowlist",
+                    install_dir=str(restored_dir),
+                    data_dir=existing.data_dir or str(self.store.data_dir(clean)),
+                    previous_version="",
+                    installed_at=existing.installed_at,
+                    updated_at=time.time(),
+                    provenance=restored_prov,
+                    previous_provenance=None,
+                )
+                self._stop_host_locked(clean)
+                self._upsert_record(rec, locked_stamp)
+                self.store.append_log(
+                    clean,
+                    f"Rolled back to v{restored_manifest.version} ({restored_prov.source})",
+                    redactor=self._redactor,
+                )
+                if was_enabled:
+                    self._ensure_host_started_locked(rec)
+            except BaseException:
+                if not restored_existed and restored_dir.exists() and str(restored_dir) != existing.install_dir:
+                    shutil.rmtree(restored_dir, ignore_errors=True)
+                raise
 
-        if was_enabled:
-            self.enable(clean)
-        return self.info(clean)
+            return self.info(clean)
 
-    def uninstall(self, ext_id: str, *, keep_data: bool = True) -> dict[str, Any]:
+    def uninstall(
+        self,
+        ext_id: str,
+        *,
+        keep_data: bool = True,
+        expected_stamp: str | None = None,
+    ) -> dict[str, Any]:
         clean = validate_extension_id(ext_id)
-        with self._lock:
-            self._stop_host_locked(clean)
-            removed = self.store.remove(clean)
+        with self.store.lock(), self._lock:
+            self.store.assert_writable(expected_stamp=expected_stamp)
+            locked_stamp = self.store.registry_stamp()
+            removed = self._remove_record(clean, locked_stamp)
             if removed is None:
                 raise KeyError(f"Extension not installed: {clean}")
+            self._stop_host_locked(clean)
             shutil.rmtree(self.store.installed_root / clean, ignore_errors=True)
             shutil.rmtree(self.store.backups_root / clean, ignore_errors=True)
             if not keep_data:
@@ -643,13 +984,34 @@ class ExtensionManager:
                 valid.append(perm)
         return tuple(valid)
 
-    def set_client_access(self, ext_id: str, allowed_clients: Iterable[str]) -> dict[str, Any]:
+    def _upsert_record(self, ext: InstalledExtension, expected_stamp: str | None = None) -> None:
+        if expected_stamp is not None and getattr(self.store.upsert, "__func__", None) is ExtensionStore.upsert:
+            self.store.upsert(ext, expected_stamp=expected_stamp)
+        else:
+            self.store.upsert(ext)
+
+    def _remove_record(
+        self, ext_id: str, expected_stamp: str | None = None
+    ) -> InstalledExtension | None:
+        if expected_stamp is not None and getattr(self.store.remove, "__func__", None) is ExtensionStore.remove:
+            return self.store.remove(ext_id, expected_stamp=expected_stamp)
+        return self.store.remove(ext_id)
+
+    def set_client_access(
+        self,
+        ext_id: str,
+        allowed_clients: Iterable[str],
+        *,
+        expected_stamp: str | None = None,
+    ) -> dict[str, Any]:
         """Atomically update which OAuth clients may invoke an extension without altering tools/capabilities."""
         clean = validate_extension_id(ext_id)
-        with self._lock:
-            ext = self.store.get(clean)
+        with self.store.lock(), self._lock:
+            self.store.assert_writable(expected_stamp=expected_stamp)
+            ext = self.store.get(clean, strict=True)
             if ext is None:
                 raise KeyError(f"Extension not installed: {clean}")
+            locked_stamp = self.store.registry_stamp()
             old_policy = self._worker_policy(ext)
             ext.allowed_clients = tuple(
                 dict.fromkeys(str(c).strip() for c in allowed_clients if str(c).strip())
@@ -658,36 +1020,50 @@ class ExtensionManager:
             ext.access_mode = "allowlist"
             ext.approved_tools = ()
             ext.updated_at = time.time()
-            self.store.upsert(ext)
-            if supports_caller_context(ext.manifest.api_version) and old_policy != self._worker_policy(ext):
+            self._upsert_record(ext, locked_stamp)
+            if (
+                (supports_caller_context(ext.manifest.api_version) and old_policy != self._worker_policy(ext))
+                or self.store.last_keys_error is not None
+            ):
                 self._stop_host_locked(clean)
             self.store.append_log(
                 clean,
                 f"Updated client access: clients={len(ext.allowed_clients)}",
                 redactor=self._redactor,
             )
-        return self.info(clean)
+            return self.info(clean)
 
-    def set_capabilities(self, ext_id: str, granted_permissions: Iterable[str]) -> dict[str, Any]:
+    def set_capabilities(
+        self,
+        ext_id: str,
+        granted_permissions: Iterable[str],
+        *,
+        expected_stamp: str | None = None,
+    ) -> dict[str, Any]:
         """Atomically update manifest capability grants for an extension."""
         clean = validate_extension_id(ext_id)
-        with self._lock:
-            ext = self.store.get(clean)
+        with self.store.lock(), self._lock:
+            self.store.assert_writable(expected_stamp=expected_stamp)
+            ext = self.store.get(clean, strict=True)
             if ext is None:
                 raise KeyError(f"Extension not installed: {clean}")
+            locked_stamp = self.store.registry_stamp()
             old_policy = self._worker_policy(ext)
             ext.granted_permissions = self._normalize_granted(ext.manifest, tuple(granted_permissions))
             ext.policy_version = EXTENSION_POLICY_UNIFIED
             ext.updated_at = time.time()
-            self.store.upsert(ext)
-            if supports_caller_context(ext.manifest.api_version) and old_policy != self._worker_policy(ext):
+            self._upsert_record(ext, locked_stamp)
+            if (
+                (supports_caller_context(ext.manifest.api_version) and old_policy != self._worker_policy(ext))
+                or self.store.last_keys_error is not None
+            ):
                 self._stop_host_locked(clean)
             self.store.append_log(
                 clean,
                 f"Updated capabilities: permissions={list(ext.granted_permissions)}",
                 redactor=self._redactor,
             )
-        return self.info(clean)
+            return self.info(clean)
 
     def set_permissions(
         self,
@@ -698,12 +1074,15 @@ class ExtensionManager:
         approved_tools: tuple[str, ...] | None = None,
         access_mode: str | None = None,
         policy_version: int | None = None,
+        expected_stamp: str | None = None,
     ) -> dict[str, Any]:
         clean = validate_extension_id(ext_id)
-        with self._lock:
-            ext = self.store.get(clean)
+        with self.store.lock(), self._lock:
+            self.store.assert_writable(expected_stamp=expected_stamp)
+            ext = self.store.get(clean, strict=True)
             if ext is None:
                 raise KeyError(f"Extension not installed: {clean}")
+            locked_stamp = self.store.registry_stamp()
             old_policy = self._worker_policy(ext)
             ext.granted_permissions = self._normalize_granted(ext.manifest, granted_permissions)
             next_clients = (
@@ -742,8 +1121,11 @@ class ExtensionManager:
             ext.approved_tools = ()
             ext.access_mode = "allowlist"
             ext.updated_at = time.time()
-            self.store.upsert(ext)
-            if supports_caller_context(ext.manifest.api_version) and old_policy != self._worker_policy(ext):
+            self._upsert_record(ext, locked_stamp)
+            if (
+                (supports_caller_context(ext.manifest.api_version) and old_policy != self._worker_policy(ext))
+                or self.store.last_keys_error is not None
+            ):
                 # Conservative restart: an opt-in worker may own long-lived work.
                 self._stop_host_locked(clean)
             self.store.append_log(
@@ -752,7 +1134,7 @@ class ExtensionManager:
                 f"disabled_tools={len(ext.disabled_tools)} permissions={list(ext.granted_permissions)}",
                 redactor=self._redactor,
             )
-        return self.info(clean)
+            return self.info(clean)
 
     def _apply_disabled_tools_locked(
         self,
@@ -760,23 +1142,34 @@ class ExtensionManager:
         ext: InstalledExtension,
         next_disabled: tuple[str, ...],
         log_action: str,
+        *,
+        expected_stamp: str | None = None,
     ) -> None:
         old_disabled = ext.disabled_tools
         ext.disabled_tools = next_disabled
         ext.updated_at = time.time()
-        self.store.upsert(ext)
+        self._upsert_record(ext, expected_stamp)
         if supports_caller_context(ext.manifest.api_version) and old_disabled != next_disabled:
             self._stop_host_locked(clean)
         self.store.append_log(clean, log_action, redactor=self._redactor)
 
-    def set_tool_enabled(self, ext_id: str, tool_name: str, enabled: bool) -> dict[str, Any]:
+    def set_tool_enabled(
+        self,
+        ext_id: str,
+        tool_name: str,
+        enabled: bool,
+        *,
+        expected_stamp: str | None = None,
+    ) -> dict[str, Any]:
         """Atomically enable or disable a single extension tool globally without changing client grants."""
         clean = validate_extension_id(ext_id)
         t_clean = (tool_name or "").strip()
-        with self._lock:
-            ext = self.store.get(clean)
+        with self.store.lock(), self._lock:
+            self.store.assert_writable(expected_stamp=expected_stamp)
+            ext = self.store.get(clean, strict=True)
             if ext is None:
                 raise KeyError(f"Extension not installed: {clean}")
+            locked_stamp = self.store.registry_stamp()
             manifest_names = [t.name for t in ext.manifest.tools]
             if t_clean not in manifest_names:
                 raise KeyError(f"Tool {t_clean!r} is not declared by extension {clean!r}")
@@ -792,16 +1185,25 @@ class ExtensionManager:
                 ext,
                 next_disabled,
                 f"Global tool availability updated: {t_clean}={'enabled' if enabled else 'disabled'}",
+                expected_stamp=locked_stamp,
             )
-        return self.info(clean)
+            return self.info(clean)
 
-    def set_all_tools_enabled(self, ext_id: str, enabled: bool) -> dict[str, Any]:
+    def set_all_tools_enabled(
+        self,
+        ext_id: str,
+        enabled: bool,
+        *,
+        expected_stamp: str | None = None,
+    ) -> dict[str, Any]:
         """Atomically enable or disable all declared tools of an extension globally."""
         clean = validate_extension_id(ext_id)
-        with self._lock:
-            ext = self.store.get(clean)
+        with self.store.lock(), self._lock:
+            self.store.assert_writable(expected_stamp=expected_stamp)
+            ext = self.store.get(clean, strict=True)
             if ext is None:
                 raise KeyError(f"Extension not installed: {clean}")
+            locked_stamp = self.store.registry_stamp()
             declared_names = [t.name for t in ext.manifest.tools]
             declared_set = set(declared_names)
             # Off-manifest disabled tools survive bulk Enable All / Disable All across versions.
@@ -816,15 +1218,17 @@ class ExtensionManager:
                 next_disabled,
                 f"Global tool availability bulk updated: all={'enabled' if enabled else 'disabled'} "
                 f"({len(ext.manifest.tools)} tools)",
+                expected_stamp=locked_stamp,
             )
-        return self.info(clean)
+            return self.info(clean)
 
     def configured_secret_keys(self, ext_id: str) -> tuple[str, ...]:
         clean = validate_extension_id(ext_id)
-        ext = self.store.get(clean)
-        if ext is None:
-            raise KeyError(f"Extension not installed: {clean}")
-        return self.store.configured_secret_keys(clean, ext.manifest.secret_keys)
+        with self.store.lock(), self._lock:
+            ext = self.store.get(clean)
+            if ext is None:
+                raise KeyError(f"Extension not installed: {clean}")
+            return self.store.configured_secret_keys(clean, ext.manifest.secret_keys)
 
     def _restart_running_host_on_secret_change_locked(self, ext: InstalledExtension, clean: str) -> None:
         was_running = clean in self._hosts and self._hosts[clean].is_alive()
@@ -835,7 +1239,7 @@ class ExtensionManager:
 
     def set_secret(self, ext_id: str, key: str, value: str) -> str:
         clean = validate_extension_id(ext_id)
-        with self._lock:
+        with self.store.lock(), self._lock:
             ext = self.store.get(clean)
             if ext is None:
                 raise KeyError(f"Extension not installed: {clean}")
@@ -848,7 +1252,7 @@ class ExtensionManager:
 
     def delete_secret(self, ext_id: str, key: str) -> bool:
         clean = validate_extension_id(ext_id)
-        with self._lock:
+        with self.store.lock(), self._lock:
             ext = self.store.get(clean)
             if ext is None:
                 raise KeyError(f"Extension not installed: {clean}")
@@ -885,30 +1289,31 @@ class ExtensionManager:
     def get_owner_settings(self, ext_id: str) -> list[dict[str, Any]]:
         """Read declared owner-local settings and their current owner-config.json values."""
         clean = validate_extension_id(ext_id)
-        ext = self.store.get(clean)
-        if ext is None:
-            raise KeyError(f"Extension not installed: {clean}")
-        if not ext.manifest.owner_settings:
-            return []
-        data_dir = Path(ext.data_dir or self.store.data_dir(clean))
-        cfg_path = data_dir / "owner-config.json"
-        try:
-            cfg = self._read_owner_config_file(cfg_path)
-        except (OSError, PermissionError, ValueError):
-            cfg = {}
-        out: list[dict[str, Any]] = []
-        for spec in ext.manifest.owner_settings:
-            cur: Any = cfg
-            for part in spec.json_path.split("."):
-                cur = cur.get(part) if isinstance(cur, dict) else None
-            val = cur if isinstance(cur, str) and cur in spec.choices else spec.default
-            out.append({**spec.to_dict(), "current_value": val})
-        return out
+        with self.store.lock(), self._lock:
+            ext = self.store.get(clean)
+            if ext is None:
+                raise KeyError(f"Extension not installed: {clean}")
+            if not ext.manifest.owner_settings:
+                return []
+            data_dir = Path(ext.data_dir or self.store.data_dir(clean))
+            cfg_path = data_dir / "owner-config.json"
+            try:
+                cfg = self._read_owner_config_file(cfg_path)
+            except (OSError, PermissionError, ValueError):
+                cfg = {}
+            out: list[dict[str, Any]] = []
+            for spec in ext.manifest.owner_settings:
+                cur: Any = cfg
+                for part in spec.json_path.split("."):
+                    cur = cur.get(part) if isinstance(cur, dict) else None
+                val = cur if isinstance(cur, str) and cur in spec.choices else spec.default
+                out.append({**spec.to_dict(), "current_value": val})
+            return out
 
     def set_owner_setting(self, ext_id: str, key: str, value: str) -> dict[str, Any]:
         """Atomically persist one owner-local extension setting and stop active workers."""
         clean = validate_extension_id(ext_id)
-        with self._lock:
+        with self.store.lock(), self._lock:
             ext = self.store.get(clean)
             if ext is None:
                 raise KeyError(f"Extension not installed: {clean}")
@@ -978,18 +1383,36 @@ class ExtensionManager:
             existing.declared_secrets = secrets
         return existing
 
-    def _worker_policy(self, ext: InstalledExtension) -> tuple[Any, ...]:
+    def _worker_policy(
+        self,
+        ext: InstalledExtension,
+        *,
+        revoked: dict[str, Any] | None = None,
+    ) -> tuple[Any, ...]:
         # Only lifecycle-relevant fields; not timestamps or log updates.
+        revoked_state: Any
+        try:
+            rev_map = revoked if revoked is not None else self.store.revoked_keys()
+        except ExtensionTrustStoreError:
+            revoked_state = "__trust_store_error__"
+        else:
+            revoked_state = bool(self._extension_revoked_key_id(ext, revoked=rev_map))
         return (
             ext.enabled, ext.manifest.version, ext.manifest.api_version,
             ext.install_dir, ext.manifest.entrypoint, ext.manifest.min_profile,
             ext.granted_permissions, ext.allowed_clients,
             ext.disabled_tools, ext.policy_version,
+            revoked_state,
             self.store.declared_secrets_fingerprint(ext.manifest.id, ext.manifest.secret_keys),
         )
 
     def _ensure_host_started_locked(self, ext: InstalledExtension) -> ExtensionProcessHost:
         cid = ext.manifest.id
+        try:
+            self._assert_extension_not_revoked_locked(ext)
+        except PermissionError:
+            self._stop_host_locked(cid)
+            raise
         tracked = self._contextual_policy.get(cid)
         contextual = supports_caller_context(ext.manifest.api_version)
         secret_fp = self.store.declared_secrets_fingerprint(cid, ext.manifest.secret_keys)
@@ -1024,71 +1447,92 @@ class ExtensionManager:
         self._contextual_profiles.pop(ext_id, None)
         self._contextual_remote.pop(ext_id, None)
 
-    def enable(self, ext_id: str) -> dict[str, Any]:
-        clean = validate_extension_id(ext_id)
-        with self._lock:
-            ext = self.store.get(clean)
-            if ext is None:
-                raise KeyError(f"Extension not installed: {clean}")
-            ext.enabled = True
-            ext.updated_at = time.time()
-            self.store.upsert(ext)
-            self._ensure_host_started_locked(ext)
-            self.store.append_log(clean, "Extension enabled", redactor=self._redactor)
-        return self.info(clean)
+    def _enable_locked(self, clean: str, *, expected_stamp: str | None = None) -> None:
+        self.store.assert_writable(expected_stamp=expected_stamp)
+        ext = self.store.get(clean, strict=True)
+        if ext is None:
+            raise KeyError(f"Extension not installed: {clean}")
+        try:
+            self._assert_extension_not_revoked_locked(ext)
+        except PermissionError:
+            self._stop_host_locked(clean)
+            raise
+        locked_stamp = self.store.registry_stamp()
+        ext.enabled = True
+        ext.updated_at = time.time()
+        self._upsert_record(ext, locked_stamp)
+        self._ensure_host_started_locked(ext)
+        self.store.append_log(clean, "Extension enabled", redactor=self._redactor)
 
-    def disable(self, ext_id: str) -> dict[str, Any]:
+    def enable(self, ext_id: str, *, expected_stamp: str | None = None) -> dict[str, Any]:
         clean = validate_extension_id(ext_id)
-        with self._lock:
-            ext = self.store.get(clean)
+        with self.store.lock(), self._lock:
+            self._enable_locked(clean, expected_stamp=expected_stamp)
+            return self.info(clean)
+
+    def disable(self, ext_id: str, *, expected_stamp: str | None = None) -> dict[str, Any]:
+        clean = validate_extension_id(ext_id)
+        with self.store.lock(), self._lock:
+            self.store.assert_writable(expected_stamp=expected_stamp)
+            ext = self.store.get(clean, strict=True)
             if ext is None:
                 raise KeyError(f"Extension not installed: {clean}")
+            locked_stamp = self.store.registry_stamp()
             ext.enabled = False
             ext.updated_at = time.time()
-            self.store.upsert(ext)
+            self._upsert_record(ext, locked_stamp)
             self._stop_host_locked(clean)
             self.store.append_log(clean, "Extension disabled", redactor=self._redactor)
-        return self.info(clean)
+            return self.info(clean)
 
-    def status(self, ext_id: str) -> ExtensionRuntimeStatus:
-        clean = validate_extension_id(ext_id)
-        with self._lock:
-            ext = self.store.get(clean)
-            if ext is None:
-                raise KeyError(f"Extension not installed: {clean}")
-            host = self._hosts.get(clean)
-            if not ext.enabled:
-                return ExtensionRuntimeStatus(extension_id=clean, state="disabled")
-            if host is None:
-                return ExtensionRuntimeStatus(extension_id=clean, state="stopped")
-            if host.is_alive():
-                return ExtensionRuntimeStatus(
-                    extension_id=clean,
-                    state="running",
-                    pid=host.pid,
-                    restarts=host.restarts,
-                    last_error=host.last_error,
-                )
-            if host.has_crashed():
-                return ExtensionRuntimeStatus(
-                    extension_id=clean,
-                    state="crashed",
-                    restarts=host.restarts,
-                    last_error=host.last_error or "Worker exited unexpectedly",
-                )
+    def _status_locked(self, ext: InstalledExtension | None, ext_id: str = "") -> ExtensionRuntimeStatus:
+        clean = ext.manifest.id if ext is not None else ext_id
+        if ext is None:
+            raise KeyError(f"Extension not installed: {clean}")
+        host = self._hosts.get(clean)
+        if not ext.enabled:
+            return ExtensionRuntimeStatus(extension_id=clean, state="disabled")
+        if host is None:
+            return ExtensionRuntimeStatus(extension_id=clean, state="stopped")
+        if host.is_alive():
             return ExtensionRuntimeStatus(
                 extension_id=clean,
-                state="stopped",
+                state="running",
+                pid=host.pid,
                 restarts=host.restarts,
                 last_error=host.last_error,
             )
+        if host.has_crashed():
+            return ExtensionRuntimeStatus(
+                extension_id=clean,
+                state="crashed",
+                restarts=host.restarts,
+                last_error=host.last_error or "Worker exited unexpectedly",
+            )
+        return ExtensionRuntimeStatus(
+            extension_id=clean,
+            state="stopped",
+            restarts=host.restarts,
+            last_error=host.last_error,
+        )
+
+    def status(self, ext_id: str) -> ExtensionRuntimeStatus:
+        clean = validate_extension_id(ext_id)
+        with self.store.lock(), self._lock:
+            ext = self.store.get(clean)
+            return self._status_locked(ext, clean)
 
     def get_ui(self, ext_id: str) -> dict[str, Any]:
         clean = validate_extension_id(ext_id)
-        with self._lock:
+        with self.store.lock(), self._lock:
             ext = self.store.get(clean)
             if ext is None:
                 raise KeyError(f"Extension not installed: {clean}")
+            try:
+                self._assert_extension_not_revoked_locked(ext)
+            except PermissionError:
+                self._stop_host_locked(clean)
+                raise
             dynamic: dict[str, Any] = {}
             if ext.enabled:
                 host = self._ensure_host_started_locked(ext)
@@ -1114,7 +1558,7 @@ class ExtensionManager:
         validate_caller: Callable[[], tuple[str, str]] | None = None,
     ) -> dict[str, Any]:
         clean = validate_extension_id(ext_id)
-        with self._lock:
+        with self.store.lock(), self._lock:
             if validate_caller is not None:
                 verified_id, client_profile = validate_caller()
                 if verified_id != client_id:
@@ -1122,6 +1566,11 @@ class ExtensionManager:
             ext = self.store.get(clean)
             if ext is None:
                 raise KeyError(f"Extension not installed: {clean}")
+            try:
+                self._assert_extension_not_revoked_locked(ext)
+            except PermissionError:
+                self._stop_host_locked(clean)
+                raise
             if not ext.enabled:
                 raise PermissionError(f"Extension {clean!r} is disabled")
             allowed_client, client_reason = self.is_client_allowed(
@@ -1147,7 +1596,7 @@ class ExtensionManager:
                     self._stop_host_locked(clean)
             host = self._ensure_host_started_locked(ext)
 
-            # Re-verify caller identity and fresh persisted policy immediately before dispatch
+            # Re-verify caller identity, key revocation, and fresh persisted policy immediately before dispatch
             # (covers live disk edits, revocation, or global tool disable happening concurrently with startup).
             if validate_caller is not None:
                 verified_id, client_profile = validate_caller()
@@ -1157,6 +1606,11 @@ class ExtensionManager:
             if fresh_ext is None:
                 self._stop_host_locked(clean)
                 raise KeyError(f"Extension not installed: {clean}")
+            try:
+                self._assert_extension_not_revoked_locked(fresh_ext)
+            except PermissionError:
+                self._stop_host_locked(clean)
+                raise
             if not fresh_ext.enabled:
                 if supports_caller_context(fresh_ext.manifest.api_version):
                     self._stop_host_locked(clean)
@@ -1211,27 +1665,41 @@ class ExtensionManager:
         validate_remote: Callable[[str, str, tuple[str, str]], bool] | None = None,
         emergency_checker: Callable[[], bool] | None = None,
     ) -> int:
-        """Stop opt-in workers after persisted policy or effective OAuth changes.
+        """Stop opt-in workers (or any active worker on key revocation) after policy/OAuth changes.
 
         The optional checker can only stop workers. It never authorizes new calls
         or receives credentials. Recheck on a timer to detect grant expiry.
         """
-        with self._lock:
-            if not self._contextual_policy:
+        with self.store.lock(), self._lock:
+            if not self._contextual_policy and not self._hosts:
                 return 0
             current = self.store.load_all()
+            trust_store_corrupt = False
+            try:
+                revoked_map = self.store.revoked_keys()
+            except ExtensionTrustStoreError:
+                trust_store_corrupt = True
+                revoked_map = {}
             try:
                 emergency = emergency_checker is not None and emergency_checker()
             except Exception:  # noqa: BLE001
                 emergency = True
             count = 0
+            stopped_ids: set[str] = set()
             for ext_id, previous in tuple(self._contextual_policy.items()):
                 ext = current.get(ext_id)
-                try:
-                    policy_changed = ext is None or not ext.enabled or self._worker_policy(ext) != previous
-                except Exception:  # noqa: BLE001
+                if trust_store_corrupt:
                     policy_changed = True
-                invalid = emergency or policy_changed
+                else:
+                    try:
+                        policy_changed = (
+                            ext is None
+                            or not ext.enabled
+                            or self._worker_policy(ext, revoked=revoked_map) != previous
+                        )
+                    except Exception:  # noqa: BLE001
+                        policy_changed = True
+                invalid = emergency or trust_store_corrupt or policy_changed
                 if not invalid and validate_remote is not None:
                     try:
                         invalid = any(
@@ -1241,6 +1709,20 @@ class ExtensionManager:
                     except Exception:  # noqa: BLE001
                         invalid = True
                 if invalid:
+                    self._stop_host_locked(ext_id)
+                    stopped_ids.add(ext_id)
+                    count += 1
+            # Also immediately stop any legacy active worker whose signing key was revoked, corrupt trust store, or uninstalled.
+            for ext_id in tuple(self._hosts):
+                if ext_id in stopped_ids:
+                    continue
+                ext = current.get(ext_id)
+                if (
+                    trust_store_corrupt
+                    or ext is None
+                    or not ext.enabled
+                    or bool(self._extension_revoked_key_id(ext, revoked=revoked_map))
+                ):
                     self._stop_host_locked(ext_id)
                     count += 1
             return count

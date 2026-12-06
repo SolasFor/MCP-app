@@ -94,6 +94,7 @@ function Invoke-InstallerScenario([bool]$PreviousReleaseMigration) {
         "1.2.3" = @{ Version = "1.2.2"; Sha256 = "137a4d57ea1b0eedf7a3a6ba82defac3bc4d09d61831b8deee32e6c1b1f54a58"; Commit = "ecb4840b2bfaf5be8e92b343510723a6b4f3d250" }
         "1.2.4" = @{ Version = "1.2.3"; Sha256 = "71f84bf5c7a8d225a559490d9a149db4a2f3033a517db224181bc0198c0f505c"; Commit = "99b30c98527b190491c5dd2a3769457bc7525fbf" }
         "1.2.5" = @{ Version = "1.2.4"; Sha256 = "cb2211ae6951c2ab786c5823d6226cd91c9fd3f5be85e85335c2b7a2e8dd7299"; Commit = "55c191c69bb0f49157bbd33e12bd9eeaa5a8aac7" }
+        "1.3.0" = @{ Version = "1.2.4"; Sha256 = "cb2211ae6951c2ab786c5823d6226cd91c9fd3f5be85e85335c2b7a2e8dd7299"; Commit = "55c191c69bb0f49157bbd33e12bd9eeaa5a8aac7" }
       }
       $pin = $MigrationPins[$version]
       if (-not $pin) { throw "No pinned previous release for $version; update migration pins before acceptance" }

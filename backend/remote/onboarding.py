@@ -464,6 +464,92 @@ def _detect_os_from_session(client: paramiko.SSHClient) -> tuple[str, str]:
     return "unknown", (uname_out or ver_out or "Unidentified SSH platform")[:200]
 
 
+_LINUX_CAP_PROBE = (
+    "sh -c 'echo __LINUX_CAPS__; "
+    "command -v systemctl >/dev/null 2>&1 && echo has_systemctl; "
+    "command -v service >/dev/null 2>&1 && echo has_service; "
+    "test -r /proc/meminfo && echo has_proc_mem; "
+    "command -v df >/dev/null 2>&1 && echo has_df'"
+)
+_WINDOWS_CAP_PROBE = (
+    'cmd.exe /d /c "(echo __WIN_CAPS__) & '
+    "(where sc.exe >nul 2>nul && echo has_sc) & "
+    '(where powershell.exe >nul 2>nul && echo has_powershell)"'
+)
+
+
+def _probe_platform_capabilities(client: paramiko.SSHClient, detected_os: str) -> tuple[list[str], list[str]]:
+    """Run bounded read-only OS-specific capability discovery without sudo/UAC."""
+    caps: list[str] = []
+    warnings: list[str] = []
+    if detected_os == "linux":
+        code, out = _exec_bounded_probe_cmd(client, _LINUX_CAP_PROBE, timeout=4.0)
+        tokens = {line.strip() for line in out.splitlines() if line.strip()}
+        if code == 0 and "__LINUX_CAPS__" in tokens:
+            if "has_proc_mem" in tokens or "has_df" in tokens:
+                caps.append("linux_metrics")
+            if "has_systemctl" in tokens:
+                caps.append("linux_systemctl")
+            if "has_service" in tokens:
+                caps.append("linux_service")
+        else:
+            warnings.append("Linux metrics/service capabilities could not be verified on this SSH account.")
+    elif detected_os == "windows":
+        _code, out = _exec_bounded_probe_cmd(client, _WINDOWS_CAP_PROBE, timeout=4.0)
+        tokens = {line.strip().lower() for line in out.splitlines() if line.strip()}
+        if "__win_caps__" in tokens:
+            if "has_powershell" in tokens:
+                caps.extend(["windows_powershell", "windows_metrics"])
+            if "has_sc" in tokens:
+                caps.append("windows_sc")
+            if "has_powershell" not in tokens and "has_sc" not in tokens:
+                warnings.append("Neither PowerShell CIM nor sc.exe was reported on this Windows host.")
+        else:
+            warnings.append("Windows metrics/service capabilities could not be verified on this SSH account.")
+    else:
+        warnings.append("OS was not recognized as Linux or Windows; device-specific N10 tools may be unavailable.")
+    return caps, warnings
+
+
+def probe_session_capabilities(
+    client: paramiko.SSHClient,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> RemoteCapabilityProbeResult:
+    """Detect OS and bounded read-only capabilities on an already-verified open SSH session."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise TimeoutError("Remote probe cancelled")
+    caps: list[str] = ["ssh_exec"]
+    warnings: list[str] = []
+    detected_os, os_detail = _detect_os_from_session(client)
+    plat_caps, plat_warnings = _probe_platform_capabilities(client, detected_os)
+    caps.extend(plat_caps)
+    warnings.extend(plat_warnings)
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise TimeoutError("Remote probe cancelled")
+    sftp: paramiko.SFTPClient | None = None
+    try:
+        sftp = client.open_sftp()
+        sftp.normalize(".")
+        caps.append("sftp")
+    except (OSError, paramiko.SSHException):
+        warnings.append("SFTP subsystem is unavailable or disabled on this SSH account.")
+    finally:
+        if sftp is not None:
+            try:
+                sftp.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    return RemoteCapabilityProbeResult(
+        detected_os=detected_os,
+        os_detail=os_detail,
+        capabilities=tuple(dict.fromkeys(caps)),
+        warnings=tuple(warnings),
+    )
+
+
 def probe_remote_os_and_capabilities(
     ssh_client: SSHConnectionManager,
     host: str,
@@ -487,8 +573,6 @@ def probe_remote_os_and_capabilities(
 
     clean_host = validate_host(host)
     clean_user = validate_ssh_username(username, required=True)
-    caps: list[str] = ["ssh_exec"]
-    warnings: list[str] = []
 
     with ssh_client.open_verified_session(
         host=clean_host,
@@ -502,32 +586,7 @@ def probe_remote_os_and_capabilities(
         known_hosts_path=known_hosts_path,
         timeout=8.0,
     ) as client:
-        if cancel_event is not None and cancel_event.is_set():
-            raise TimeoutError("Remote probe cancelled")
-        detected_os, os_detail = _detect_os_from_session(client)
-        if detected_os == "unknown":
-            warnings.append("OS was not recognized as Linux or Windows; device-specific N10 tools may be unavailable.")
-
-        sftp: paramiko.SFTPClient | None = None
-        try:
-            sftp = client.open_sftp()
-            sftp.normalize(".")
-            caps.append("sftp")
-        except (OSError, paramiko.SSHException):
-            warnings.append("SFTP subsystem is unavailable or disabled on this SSH account.")
-        finally:
-            if sftp is not None:
-                try:
-                    sftp.close()
-                except Exception:  # noqa: BLE001
-                    pass
-
-    return RemoteCapabilityProbeResult(
-        detected_os=detected_os,
-        os_detail=os_detail,
-        capabilities=tuple(caps),
-        warnings=tuple(warnings),
-    )
+        return probe_session_capabilities(client, cancel_event=cancel_event)
 
 
 def _write_exclusive_key_files(

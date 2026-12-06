@@ -600,7 +600,10 @@ class WorkspacesPage(PageScaffold):
         self._snapshot: WorkspaceServersSnapshot | None = None
         self._snapshots: dict[str, dict[str, Any]] = {}
         self._active_server_name: str | None = None
+        self._pending_lock = threading.Lock()
         self._pending_threads: set[threading.Thread] = set()
+        self._inflight_ops: int = 0
+        self._closing: bool = False
 
         self._op_finished.connect(self._on_op_finished)
         self._build_ui()
@@ -1543,40 +1546,57 @@ class WorkspacesPage(PageScaffold):
             SilentMessageBox.warning(self, tr("servers.title"), str(exc))
 
     # ------------------------------ Non-Blocking Background Execution ------------------------------
+    def _has_pending_ops(self) -> bool:
+        with self._pending_lock:
+            return bool(self._pending_threads) or self._inflight_ops > 0
+
     def _spawn_op(self, kind: str, target_name: str, fn) -> None:  # noqa: ANN001
         holder: list[threading.Thread] = []
 
         def _worker() -> None:
+            res: object = None
+            err = ""
             try:
                 res = fn()
-                err = ""
             except Exception as exc:  # noqa: BLE001
                 res = None
                 err = self._redactor.redact_text(str(exc)) or type(exc).__name__
             finally:
-                if holder:
-                    self._pending_threads.discard(holder[0])
-            self._op_finished.emit(kind, res, err, target_name)
+                with self._pending_lock:
+                    closing = self._closing
+                if not closing:
+                    self._op_finished.emit(kind, res, err, target_name)
+                with self._pending_lock:
+                    if closing:
+                        self._inflight_ops = max(0, self._inflight_ops - 1)
+                    if holder:
+                        self._pending_threads.discard(holder[0])
 
         t = threading.Thread(target=_worker, daemon=True, name=f"mcp-ws-ui-{kind}")
         holder.append(t)
-        self._pending_threads.add(t)
+        with self._pending_lock:
+            self._inflight_ops += 1
+            self._pending_threads.add(t)
         t.start()
 
     def _on_op_finished(self, kind: str, result: object, err: str, target_name: str) -> None:
-        if err:
-            SilentMessageBox.warning(self, tr("workspaces.title"), err)
+        try:
+            if err:
+                SilentMessageBox.warning(self, tr("workspaces.title"), err)
+                self.reload()
+                return
+            res = result if isinstance(result, dict) else {}
+            if kind == "task":
+                self.reload()
+                self.details_view.setPlainText(
+                    self._redactor.redact_text(json.dumps(res, indent=2, ensure_ascii=False))
+                )
+                return
+            self._emit_server_op_toast(kind, res, target_name)
             self.reload()
-            return
-        res = result if isinstance(result, dict) else {}
-        if kind == "task":
-            self.reload()
-            self.details_view.setPlainText(
-                self._redactor.redact_text(json.dumps(res, indent=2, ensure_ascii=False))
-            )
-            return
-        self._emit_server_op_toast(kind, res, target_name)
-        self.reload()
+        finally:
+            with self._pending_lock:
+                self._inflight_ops = max(0, self._inflight_ops - 1)
 
     def _emit_server_op_toast(self, kind: str, res: dict[str, Any], name: str) -> None:
         if kind == "start":
@@ -1747,13 +1767,13 @@ class WorkspacesPage(PageScaffold):
         """Pump Qt events until background UI server/task operations finish."""
         deadline = time.monotonic() + timeout
         app = QApplication.instance()
-        while self._pending_threads and time.monotonic() < deadline:
+        while self._has_pending_ops() and time.monotonic() < deadline:
             if app is not None:
                 app.processEvents()
             time.sleep(0.01)
         if app is not None:
             app.processEvents()
-        return not self._pending_threads
+        return not self._has_pending_ops()
 
     def start_autostart_servers(self) -> None:
         self.runtime_proxy.start_autostart_servers()
@@ -1762,6 +1782,11 @@ class WorkspacesPage(PageScaffold):
     def shutdown(self) -> None:
         self._poll_timer.stop()
         self.wait_for_pending_ops(timeout=3.0)
+        with self._pending_lock:
+            self._closing = True
+            pending = list(self._pending_threads)
+        for t in pending:
+            t.join(timeout=0.5)
         self.server_manager.close()
         self.manager.close()
         self._local_runner.close()

@@ -137,28 +137,104 @@ def contains_shell_metacharacters(command: str) -> bool:
     return bool(_SHELL_META_RE.search(command or ""))
 
 
-def normalize_posix_path(raw: str) -> str:
-    s = (raw or "").strip().replace("\\", "/")
-    if not s or "\x00" in s or "\r" in s or "\n" in s:
+_WIN_DRIVE_PREFIX_RE = re.compile(r"^/([A-Za-z]):(/.*)?$")
+_WIN_BARE_DRIVE_RE = re.compile(r"^[A-Za-z]:$")
+_WIN_DRIVE_REL_RE = re.compile(r"^[A-Za-z]:[^/\\]")
+_WIN_ABS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_WIN_RESERVED_DEVICE_RE = re.compile(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)", re.IGNORECASE)
+
+
+def is_windows_sftp_path(path: str) -> bool:
+    """Return True when normalized canonical SFTP path carries a Windows drive prefix (`/C:/...`)."""
+    return bool(_WIN_DRIVE_PREFIX_RE.match(path or ""))
+
+
+def sftp_path_within_roots(candidate: str, allowed_norm: list[str] | tuple[str, ...], *, os_hint: str = "") -> bool:
+    """Check canonical SFTP `candidate` stays strictly inside at least one canonical `allowed_norm` root."""
+    cand_win = is_windows_sftp_path(candidate)
+    win_mode = cand_win or os_hint.strip().lower() == "windows"
+    cand_cmp = candidate.casefold() if win_mode else candidate
+    for root in allowed_norm:
+        root_win = is_windows_sftp_path(root)
+        if cand_win != root_win:
+            continue
+        root_cmp = root.casefold() if win_mode else root
+        if root_cmp == "/" and not cand_win:
+            return True
+        if cand_cmp == root_cmp or cand_cmp.startswith(root_cmp.rstrip("/") + "/"):
+            return True
+    return False
+
+
+def _validate_windows_segments(parts: list[str], raw: str) -> None:
+    for seg in parts:
+        if ":" in seg:
+            raise ValueError(f"Alternate data streams or colons are prohibited in Windows SFTP path: {raw!r}")
+        if seg.endswith(" ") or seg.endswith("."):
+            raise ValueError(f"Trailing spaces or dots are prohibited in Windows SFTP path: {raw!r}")
+        if _WIN_RESERVED_DEVICE_RE.match(seg):
+            raise ValueError(f"Reserved Windows device name prohibited in SFTP path: {raw!r}")
+
+
+def normalize_sftp_path(raw: str, *, os_hint: str = "") -> str:
+    """Normalize and validate an absolute POSIX or Windows OpenSSH SFTP path (rejecting UNC/ADS/traversal)."""
+    if not isinstance(raw, str):
         raise ValueError("Invalid remote path")
+    trimmed = raw.strip()
+    if not trimmed or "\x00" in trimmed or "\r" in trimmed or "\n" in trimmed:
+        raise ValueError("Invalid remote path")
+    if (
+        trimmed.startswith(("\\\\", "//", "\\/", "/\\", "\\??\\"))
+        or trimmed.lower().startswith(("//?/", "\\\\?\\"))
+    ):
+        raise ValueError(f"UNC or device namespace SFTP path is prohibited: {raw!r}")
+    if _WIN_BARE_DRIVE_RE.match(trimmed) or _WIN_DRIVE_REL_RE.match(trimmed):
+        raise ValueError(f"Drive-relative or bare Windows drive SFTP path is prohibited: {raw!r}")
+
+    s = trimmed.replace("\\", "/")
+    if _WIN_ABS_DRIVE_RE.match(s):
+        s = "/" + s
+    win_match = _WIN_DRIVE_PREFIX_RE.match(s)
+    hint_win = os_hint.strip().lower() == "windows"
+
+    if win_match:
+        drive = win_match.group(1).upper()
+        tail = win_match.group(2) or "/"
+        raw_parts = [p for p in tail.split("/") if p not in ("", ".")]
+        if any(p == ".." for p in raw_parts):
+            raise ValueError(f"Traversal segments ('..') prohibited in remote path: {raw!r}")
+        _validate_windows_segments(raw_parts, raw)
+        joined = posixpath.normpath("/" + "/".join(raw_parts))
+        return f"/{drive}:{joined}"
+
     if not s.startswith("/"):
         raise ValueError(f"Remote SFTP path must be absolute: {raw!r}")
     parts = [p for p in s.split("/") if p not in ("", ".")]
     if any(p == ".." for p in parts):
         raise ValueError(f"Traversal segments ('..') prohibited in remote path: {raw!r}")
+    if hint_win:
+        _validate_windows_segments(parts, raw)
     return posixpath.normpath("/" + "/".join(parts))
+
+
+def validate_remote_sftp_path(raw: str, allowed_roots: tuple[str, ...], *, os_hint: str = "") -> str:
+    """Validate canonical POSIX or Windows OpenSSH SFTP path stays inside at least one allowed SFTP root."""
+    if not allowed_roots:
+        raise PermissionError("No SFTP roots configured for this device")
+    clean = normalize_sftp_path(raw, os_hint=os_hint)
+    allowed_norm = [normalize_sftp_path(r, os_hint=os_hint) for r in allowed_roots]
+    if sftp_path_within_roots(clean, allowed_norm, os_hint=os_hint):
+        return clean
+    raise PermissionError(f"Remote path {clean!r} is outside allowed SFTP roots")
+
+
+def normalize_posix_path(raw: str) -> str:
+    return normalize_sftp_path(raw)
 
 
 def validate_remote_posix_path(raw: str, allowed_roots: tuple[str, ...]) -> str:
     """Validate absolute canonical POSIX path stays inside at least one allowed SFTP root."""
-    if not allowed_roots:
-        raise PermissionError("No SFTP roots configured for this device")
-    clean = normalize_posix_path(raw)
-    for root_raw in allowed_roots:
-        root = normalize_posix_path(root_raw)
-        if root == "/" or clean == root or clean.startswith(root.rstrip("/") + "/"):
-            return clean
-    raise PermissionError(f"Remote path {clean!r} is outside allowed SFTP roots")
+    return validate_remote_sftp_path(raw, allowed_roots)
 
 
 @dataclass(frozen=True)
@@ -241,14 +317,16 @@ class DeviceProfile:
             setattr(self, sfield, val.strip())
 
     def _normalize_allowlists_and_os(self) -> None:
-        self.sftp_max_bytes = max(1024, min(_strict_int(self.sftp_max_bytes, "sftp_max_bytes"), MAX_SFTP_HARD_LIMIT))
-        self.allowed_sftp_roots = tuple(normalize_posix_path(r) for r in self.allowed_sftp_roots if r.strip())
-        self.allowed_commands = tuple(c.strip() for c in self.allowed_commands if c.strip())
-        self.allowed_services = tuple(validate_service_name(s) for s in self.allowed_services if s.strip())
-        self.allowed_clients = tuple(c.strip() for c in self.allowed_clients if c.strip())
         self.detected_os = _strict_str(self.detected_os, "detected_os").strip().lower()
         if self.detected_os not in VALID_DETECTED_OS:
             raise ValueError(f"Unsupported detected_os: {self.detected_os!r}")
+        self.sftp_max_bytes = max(1024, min(_strict_int(self.sftp_max_bytes, "sftp_max_bytes"), MAX_SFTP_HARD_LIMIT))
+        self.allowed_sftp_roots = tuple(
+            normalize_sftp_path(r, os_hint=self.detected_os) for r in self.allowed_sftp_roots if r.strip()
+        )
+        self.allowed_commands = tuple(c.strip() for c in self.allowed_commands if c.strip())
+        self.allowed_services = tuple(validate_service_name(s) for s in self.allowed_services if s.strip())
+        self.allowed_clients = tuple(c.strip() for c in self.allowed_clients if c.strip())
         self.detected_capabilities = tuple(
             c.strip() for c in self.detected_capabilities if isinstance(c, str) and c.strip()
         )

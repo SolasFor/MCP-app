@@ -10,6 +10,8 @@
     "ru": "Безопасный read-only осмотр Git-репозиториев с подавлением выполнения хуков."
   },
   "author": "MCP-app",
+  "category": "developer-tools",
+  "publisher": "MCP App Official",
   "official": true,
   "permissions": ["git_read", "workspace_read"],
   "min_profile": "allowlist",

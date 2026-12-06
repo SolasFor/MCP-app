@@ -27,7 +27,7 @@ from tools.require_transport_ci import (
     select_run,
     verify_transport_ci,
     verify_transport_ci_details,
-    write_evidence_file,
+    encode_evidence,
 )
 
 
@@ -390,47 +390,49 @@ class PrTransportReuseTests(unittest.TestCase):
                     base_sha=base_sha,
                 )
 
+    def _pr_event_env(self, root: Path, shas: dict[str, str]) -> dict[str, str]:
+        event_path = root / "event.json"
+        event_path.write_text(
+            json.dumps(
+                {
+                    "pull_request": {
+                        "number": 77,
+                        "base": {
+                            "ref": "main",
+                            "sha": shas["merge_base_sha"],
+                            "repo": {"id": 7, "full_name": "owner/repo"},
+                        },
+                        "head": {
+                            "ref": "dev",
+                            "sha": shas["pr_sha"],
+                            "repo": {"id": 7, "full_name": "owner/repo"},
+                        },
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        return {
+            "GITHUB_REPOSITORY": "owner/repo",
+            "GITHUB_REPOSITORY_ID": "7",
+            "GITHUB_RUN_ID": "201",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_EVENT_PATH": str(event_path),
+            "GITHUB_SHA": shas["merge_commit_sha"],
+        }
+
     def test_write_evidence_file_records_and_verifies_real_git_merge_tree(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             shas = self._init_repo_with_merge_and_ff(root)
             _git(root, "checkout", shas["merge_commit_sha"])
-            event_path = root / "event.json"
-            event_path.write_text(
-                json.dumps(
-                    {
-                        "pull_request": {
-                            "number": 77,
-                            "base": {
-                                "ref": "main",
-                                "sha": shas["merge_base_sha"],
-                                "repo": {"id": 7, "full_name": "owner/repo"},
-                            },
-                            "head": {
-                                "ref": "dev",
-                                "sha": shas["pr_sha"],
-                                "repo": {"id": 7, "full_name": "owner/repo"},
-                            },
-                        }
-                    }
-                ),
-                encoding="utf-8",
-            )
-            env = {
-                "GITHUB_REPOSITORY": "owner/repo",
-                "GITHUB_REPOSITORY_ID": "7",
-                "GITHUB_RUN_ID": "201",
-                "GITHUB_RUN_ATTEMPT": "1",
-                "GITHUB_EVENT_NAME": "pull_request",
-                "GITHUB_EVENT_PATH": str(event_path),
-                "GITHUB_SHA": shas["merge_commit_sha"],
-            }
+            env = self._pr_event_env(root, shas)
             # Untracked build artifacts (e.g. build/SBOM.cdx.json) must not block recording
             (root / "build").mkdir(exist_ok=True)
             (root / "build" / "SBOM.cdx.json").write_text("{}", encoding="utf-8")
             with mock.patch.dict(os.environ, env, clear=False):
-                out_file = write_evidence_file(root / "evidence" / EVIDENCE_FILENAME, repo_root=root)
-            payload = json.loads(out_file.read_text(encoding="utf-8"))
+                payload = json.loads(encode_evidence(repo_root=root))
             self.assertEqual(payload["tested_tree_sha"], shas["merge_tree_sha"])
             self.assertEqual(payload["pr"]["number"], 77)
             self.assertEqual(payload["pr"]["base_sha"], shas["merge_base_sha"])
@@ -461,36 +463,7 @@ class PrTransportReuseTests(unittest.TestCase):
             root = Path(tmp)
             shas = self._init_repo_with_merge_and_ff(root)
             _git(root, "checkout", shas["merge_commit_sha"])
-            event_path = root / "event.json"
-            event_path.write_text(
-                json.dumps(
-                    {
-                        "pull_request": {
-                            "number": 77,
-                            "base": {
-                                "ref": "main",
-                                "sha": shas["merge_base_sha"],
-                                "repo": {"id": 7, "full_name": "owner/repo"},
-                            },
-                            "head": {
-                                "ref": "dev",
-                                "sha": shas["pr_sha"],
-                                "repo": {"id": 7, "full_name": "owner/repo"},
-                            },
-                        }
-                    }
-                ),
-                encoding="utf-8",
-            )
-            pr_env = {
-                "GITHUB_REPOSITORY": "owner/repo",
-                "GITHUB_REPOSITORY_ID": "7",
-                "GITHUB_RUN_ID": "201",
-                "GITHUB_RUN_ATTEMPT": "1",
-                "GITHUB_EVENT_NAME": "pull_request",
-                "GITHUB_EVENT_PATH": str(event_path),
-                "GITHUB_SHA": shas["merge_commit_sha"],
-            }
+            pr_env = self._pr_event_env(root, shas)
             dispatch_env = {
                 "GITHUB_REPOSITORY": "owner/repo",
                 "GITHUB_REPOSITORY_ID": "7",
@@ -517,39 +490,30 @@ class PrTransportReuseTests(unittest.TestCase):
             root = Path(tmp)
             shas = self._init_repo_with_merge_and_ff(root)
             _git(root, "checkout", shas["merge_commit_sha"])
-            event_path = root / "event.json"
-            event_path.write_text(
-                json.dumps(
-                    {
-                        "pull_request": {
-                            "number": 77,
-                            "base": {
-                                "ref": "main",
-                                "sha": shas["merge_base_sha"],
-                                "repo": {"id": 7, "full_name": "owner/repo"},
-                            },
-                            "head": {
-                                "ref": "dev",
-                                "sha": shas["pr_sha"],
-                                "repo": {"id": 7, "full_name": "owner/repo"},
-                            },
-                        }
-                    }
-                ),
-                encoding="utf-8",
-            )
-            base_env = {
-                "GITHUB_REPOSITORY": "owner/repo",
-                "GITHUB_REPOSITORY_ID": "7",
-                "GITHUB_RUN_ID": "201",
-                "GITHUB_RUN_ATTEMPT": "1",
-                "GITHUB_EVENT_NAME": "pull_request",
-                "GITHUB_EVENT_PATH": str(event_path),
-            }
+            base_env = self._pr_event_env(root, shas)
             for bad_sha in (shas["pr_sha"], shas["merge_base_sha"], ""):
                 env = {**base_env, "GITHUB_SHA": bad_sha}
                 with self.subTest(github_sha=bad_sha), mock.patch.dict(os.environ, env, clear=False), self.assertRaises(ValueError):
                     build_evidence_payload(repo_root=root)
+
+    def _fixture_api(self, path: str, sha: str, bundle: dict[str, Any], *,
+                     main_runs: list[dict[str, Any]] | None = None,
+                     pr_runs: list[dict[str, Any]] | None = None,
+                     artifacts: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        if f"branch=main&head_sha={sha}" in path:
+            values = main_runs if main_runs is not None else []
+            key = "workflow_runs"
+        elif f"head_sha={bundle['run']['head_sha']}" in path:
+            values = pr_runs if pr_runs is not None else [bundle["run"]]
+            key = "workflow_runs"
+        elif f"runs/{bundle['run']['id']}/attempts/{bundle['run']['run_attempt']}/jobs" in path:
+            values, key = [bundle["job"]], "jobs"
+        elif f"runs/{bundle['run']['id']}/artifacts" in path:
+            values = artifacts if artifacts is not None else [bundle["artifact"]]
+            key = "artifacts"
+        else:
+            raise AssertionError(f"Unexpected api path: {path}")
+        return {"total_count": len(values), key: values}
 
     def test_pr_transport_reuse_accepts_exact_merge_empty_post_merge_prs_and_ff(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -578,15 +542,7 @@ class PrTransportReuseTests(unittest.TestCase):
             ]
 
             def api_get(path: str) -> dict[str, Any]:
-                if f"head_sha={shas['merge_commit_sha']}" in path:
-                    return {"total_count": 0, "workflow_runs": []}
-                if f"head_sha={shas['pr_sha']}" in path:
-                    return {"total_count": 1, "workflow_runs": [bundle["run"]]}
-                if "runs/201/attempts/1/jobs" in path:
-                    return {"total_count": 1, "jobs": [bundle["job"]]}
-                if "runs/201/artifacts" in path:
-                    return {"total_count": 1, "artifacts": [bundle["artifact"]]}
-                raise AssertionError(f"Unexpected api path: {path}")
+                return self._fixture_api(path, shas["merge_commit_sha"], bundle)
 
             details = verify_transport_ci_details(
                 repo="owner/repo",
@@ -623,15 +579,7 @@ class PrTransportReuseTests(unittest.TestCase):
             ]
 
             def api_get_ff(path: str) -> dict[str, Any]:
-                if f"branch=main&head_sha={shas['ff_pr_sha']}" in path:
-                    return {"total_count": 0, "workflow_runs": []}
-                if f"head_sha={shas['ff_pr_sha']}" in path:
-                    return {"total_count": 1, "workflow_runs": [ff_bundle["run"]]}
-                if "runs/202/attempts/1/jobs" in path:
-                    return {"total_count": 1, "jobs": [ff_bundle["job"]]}
-                if "runs/202/artifacts" in path:
-                    return {"total_count": 1, "artifacts": [ff_bundle["artifact"]]}
-                raise AssertionError(f"Unexpected api path: {path}")
+                return self._fixture_api(path, shas["ff_pr_sha"], ff_bundle)
 
             ff_msg = verify_transport_ci(
                 repo="owner/repo",
@@ -644,26 +592,31 @@ class PrTransportReuseTests(unittest.TestCase):
             )
             self.assertIn("pr=#78", ff_msg)
 
+    def _merge_case(self, shas: dict[str, str], *, pull_requests: list[dict[str, Any]] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+        base_pr = {
+            "number": 77,
+            "merged_at": "2026-12-06T02:00:00Z",
+            "merge_commit_sha": shas["merge_commit_sha"],
+            "base": {"ref": "main", "sha": shas["merge_base_sha"], "repo": {"id": 7, "full_name": "owner/repo"}},
+            "head": {"sha": shas["pr_sha"], "repo": {"id": 7, "full_name": "owner/repo"}},
+        }
+        bundle = self._make_pr_bundle(
+            pr_number=77,
+            base_sha=shas["merge_base_sha"],
+            pr_sha=shas["pr_sha"],
+            tested_tree_sha=shas["merge_tree_sha"],
+            checked_out_sha=shas["merge_commit_sha"],
+            run_id=201,
+            artifact_id=9001,
+            pull_requests=pull_requests,
+        )
+        return base_pr, bundle
+
     def test_pr_transport_reuse_rejects_stale_base_tree_mismatch_missing_evidence_and_abuse(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             shas = self._init_repo_with_merge_and_ff(root)
-            base_pr = {
-                "number": 77,
-                "merged_at": "2026-12-06T02:00:00Z",
-                "merge_commit_sha": shas["merge_commit_sha"],
-                "base": {"ref": "main", "sha": shas["merge_base_sha"], "repo": {"id": 7, "full_name": "owner/repo"}},
-                "head": {"sha": shas["pr_sha"], "repo": {"id": 7, "full_name": "owner/repo"}},
-            }
-            bundle = self._make_pr_bundle(
-                pr_number=77,
-                base_sha=shas["merge_base_sha"],
-                pr_sha=shas["pr_sha"],
-                tested_tree_sha=shas["merge_tree_sha"],
-                checked_out_sha=shas["merge_commit_sha"],
-                run_id=201,
-                artifact_id=9001,
-            )
+            base_pr, bundle = self._merge_case(shas)
 
             # 1. Missing PR metadata (commits/{pr}/pulls == [] or missing evidence artifact)
             with self.assertRaises(ValueError):
@@ -681,19 +634,7 @@ class PrTransportReuseTests(unittest.TestCase):
                     repo="owner/repo",
                     repo_id=7,
                     sha=shas["merge_commit_sha"],
-                    api_get=lambda p: (
-                        {"total_count": 0, "workflow_runs": []}
-                        if f"head_sha={shas['merge_commit_sha']}" in p
-                        else (
-                            {"total_count": 1, "workflow_runs": [bundle["run"]]}
-                            if "workflows/" in p
-                            else (
-                                {"total_count": 1, "jobs": [bundle["job"]]}
-                                if "/jobs" in p
-                                else {"total_count": 0, "artifacts": []}
-                            )
-                        )
-                    ),
+                    api_get=lambda p: self._fixture_api(p, shas["merge_commit_sha"], bundle, artifacts=[]),
                     api_get_list=lambda _p: [base_pr],
                     api_bytes=lambda _u: bundle["archive"],
                     repo_root=root,
@@ -734,19 +675,7 @@ class PrTransportReuseTests(unittest.TestCase):
                     repo="owner/repo",
                     repo_id=7,
                     sha=shas["empty_advance_merge_sha"],
-                    api_get=lambda p: (
-                        {"total_count": 0, "workflow_runs": []}
-                        if f"head_sha={shas['empty_advance_merge_sha']}" in p
-                        else (
-                            {"total_count": 1, "workflow_runs": [stale_base_bundle["run"]]}
-                            if "workflows/" in p
-                            else (
-                                {"total_count": 1, "jobs": [stale_base_bundle["job"]]}
-                                if "/jobs" in p
-                                else {"total_count": 1, "artifacts": [stale_base_bundle["artifact"]]}
-                            )
-                        )
-                    ),
+                    api_get=lambda p: self._fixture_api(p, shas["empty_advance_merge_sha"], stale_base_bundle),
                     api_get_list=lambda _p: [advanced_pr],
                     api_bytes=lambda _u: stale_base_bundle["archive"],
                     repo_root=root,
@@ -768,19 +697,7 @@ class PrTransportReuseTests(unittest.TestCase):
                     repo="owner/repo",
                     repo_id=7,
                     sha=shas["merge_commit_sha"],
-                    api_get=lambda p: (
-                        {"total_count": 0, "workflow_runs": []}
-                        if f"head_sha={shas['merge_commit_sha']}" in p
-                        else (
-                            {"total_count": 1, "workflow_runs": [bad_tree_bundle["run"]]}
-                            if "workflows/" in p
-                            else (
-                                {"total_count": 1, "jobs": [bad_tree_bundle["job"]]}
-                                if "/jobs" in p
-                                else {"total_count": 1, "artifacts": [bad_tree_bundle["artifact"]]}
-                            )
-                        )
-                    ),
+                    api_get=lambda p: self._fixture_api(p, shas["merge_commit_sha"], bad_tree_bundle),
                     api_get_list=lambda _p: [base_pr],
                     api_bytes=lambda _u: bad_tree_bundle["archive"],
                     repo_root=root,
@@ -802,19 +719,7 @@ class PrTransportReuseTests(unittest.TestCase):
                     repo="owner/repo",
                     repo_id=7,
                     sha=shas["merge_commit_sha"],
-                    api_get=lambda p: (
-                        {"total_count": 0, "workflow_runs": []}
-                        if f"head_sha={shas['merge_commit_sha']}" in p
-                        else (
-                            {"total_count": 1, "workflow_runs": [wrong_pr_evidence["run"]]}
-                            if "workflows/" in p
-                            else (
-                                {"total_count": 1, "jobs": [wrong_pr_evidence["job"]]}
-                                if "/jobs" in p
-                                else {"total_count": 1, "artifacts": [wrong_pr_evidence["artifact"]]}
-                            )
-                        )
-                    ),
+                    api_get=lambda p: self._fixture_api(p, shas["merge_commit_sha"], wrong_pr_evidence),
                     api_get_list=lambda _p: [base_pr],
                     api_bytes=lambda _u: wrong_pr_evidence["archive"],
                     repo_root=root,
@@ -913,19 +818,7 @@ class PrTransportReuseTests(unittest.TestCase):
                     repo="owner/repo",
                     repo_id=7,
                     sha=shas["merge_commit_sha"],
-                    api_get=lambda p: (
-                        {"total_count": 0, "workflow_runs": []}
-                        if f"head_sha={shas['merge_commit_sha']}" in p
-                        else (
-                            {"total_count": 1, "workflow_runs": [bundle["run"]]}
-                            if "workflows/" in p
-                            else (
-                                {"total_count": 1, "jobs": [bundle["job"]]}
-                                if "/jobs" in p
-                                else {"total_count": 1, "artifacts": [bundle["artifact"]]}
-                            )
-                        )
-                    ),
+                    api_get=lambda p: self._fixture_api(p, shas["merge_commit_sha"], bundle),
                     api_get_list=lambda _p: [base_pr],
                     api_bytes=lambda _u: bundle["archive"] + b"tamper",
                     repo_root=root,
@@ -935,40 +828,18 @@ class PrTransportReuseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             shas = self._init_repo_with_merge_and_ff(root)
-            base_pr = {
-                "number": 77,
-                "merged_at": "2026-12-06T02:00:00Z",
-                "merge_commit_sha": shas["merge_commit_sha"],
-                "base": {"ref": "main", "sha": shas["merge_base_sha"], "repo": {"id": 7, "full_name": "owner/repo"}},
-                "head": {"sha": shas["pr_sha"], "repo": {"id": 7, "full_name": "owner/repo"}},
-            }
-            bundle = self._make_pr_bundle(
-                pr_number=77,
-                base_sha=shas["merge_base_sha"],
-                pr_sha=shas["pr_sha"],
-                tested_tree_sha=shas["merge_tree_sha"],
-                checked_out_sha=shas["merge_commit_sha"],
-                run_id=201,
-                artifact_id=9001,
-                pull_requests=[],
-            )
+            base_pr, bundle = self._merge_case(shas, pull_requests=[])
 
             # A) PR runs stream changes to a newer attempt mid-verification
             calls = {"pr_runs": 0}
 
             def api_get_new_attempt(path: str) -> dict[str, Any]:
-                if f"head_sha={shas['merge_commit_sha']}" in path:
-                    return {"total_count": 0, "workflow_runs": []}
                 if f"head_sha={shas['pr_sha']}" in path:
                     calls["pr_runs"] += 1
-                    if calls["pr_runs"] == 1:
-                        return {"total_count": 1, "workflow_runs": [bundle["run"]]}
-                    return {"total_count": 1, "workflow_runs": [{**bundle["run"], "run_attempt": 2}]}
-                if "runs/201/attempts/1/jobs" in path:
-                    return {"total_count": 1, "jobs": [bundle["job"]]}
-                if "runs/201/artifacts" in path:
-                    return {"total_count": 1, "artifacts": [bundle["artifact"]]}
-                raise AssertionError(f"Unexpected api path: {path}")
+                    if calls["pr_runs"] > 1:
+                        return self._fixture_api(path, shas["merge_commit_sha"], bundle,
+                                                 pr_runs=[{**bundle["run"], "run_attempt": 2}])
+                return self._fixture_api(path, shas["merge_commit_sha"], bundle)
 
             with self.assertRaises(ValueError):
                 verify_transport_ci(
@@ -985,18 +856,12 @@ class PrTransportReuseTests(unittest.TestCase):
             art_calls = {"count": 0}
 
             def api_get_changed_artifact(path: str) -> dict[str, Any]:
-                if f"head_sha={shas['merge_commit_sha']}" in path:
-                    return {"total_count": 0, "workflow_runs": []}
-                if f"head_sha={shas['pr_sha']}" in path:
-                    return {"total_count": 1, "workflow_runs": [bundle["run"]]}
-                if "runs/201/attempts/1/jobs" in path:
-                    return {"total_count": 1, "jobs": [bundle["job"]]}
                 if "runs/201/artifacts" in path:
                     art_calls["count"] += 1
-                    if art_calls["count"] == 1:
-                        return {"total_count": 1, "artifacts": [bundle["artifact"]]}
-                    return {"total_count": 1, "artifacts": [{**bundle["artifact"], "id": 9002}]}
-                raise AssertionError(f"Unexpected api path: {path}")
+                    if art_calls["count"] > 1:
+                        return self._fixture_api(path, shas["merge_commit_sha"], bundle,
+                                                 artifacts=[{**bundle["artifact"], "id": 9002}])
+                return self._fixture_api(path, shas["merge_commit_sha"], bundle)
 
             with self.assertRaises(ValueError):
                 verify_transport_ci(
@@ -1015,16 +880,10 @@ class PrTransportReuseTests(unittest.TestCase):
             def api_get_main_appears(path: str) -> dict[str, Any]:
                 if f"head_sha={shas['merge_commit_sha']}" in path:
                     main_calls["count"] += 1
-                    if main_calls["count"] == 1:
-                        return {"total_count": 0, "workflow_runs": []}
-                    return {"total_count": 1, "workflow_runs": [{"id": 555, "status": "in_progress"}]}
-                if f"head_sha={shas['pr_sha']}" in path:
-                    return {"total_count": 1, "workflow_runs": [bundle["run"]]}
-                if "runs/201/attempts/1/jobs" in path:
-                    return {"total_count": 1, "jobs": [bundle["job"]]}
-                if "runs/201/artifacts" in path:
-                    return {"total_count": 1, "artifacts": [bundle["artifact"]]}
-                raise AssertionError(f"Unexpected api path: {path}")
+                    if main_calls["count"] > 1:
+                        return self._fixture_api(path, shas["merge_commit_sha"], bundle,
+                                                 main_runs=[{"id": 555, "status": "in_progress"}])
+                return self._fixture_api(path, shas["merge_commit_sha"], bundle)
 
             with self.assertRaises(ValueError):
                 verify_transport_ci(
@@ -1047,15 +906,7 @@ class PrTransportReuseTests(unittest.TestCase):
                 return [{**base_pr, "number": 999}]
 
             def api_get_stable(path: str) -> dict[str, Any]:
-                if f"head_sha={shas['merge_commit_sha']}" in path:
-                    return {"total_count": 0, "workflow_runs": []}
-                if f"head_sha={shas['pr_sha']}" in path:
-                    return {"total_count": 1, "workflow_runs": [bundle["run"]]}
-                if "runs/201/attempts/1/jobs" in path:
-                    return {"total_count": 1, "jobs": [bundle["job"]]}
-                if "runs/201/artifacts" in path:
-                    return {"total_count": 1, "artifacts": [bundle["artifact"]]}
-                raise AssertionError(f"Unexpected api path: {path}")
+                return self._fixture_api(path, shas["merge_commit_sha"], bundle)
 
             with self.assertRaises(ValueError):
                 verify_transport_ci(

@@ -769,28 +769,23 @@ def build_evidence_payload(*, repo_root: Path | None = None) -> dict[str, Any]:
     }
 
 
-def write_evidence_file(output_path: Path, *, repo_root: Path | None = None) -> Path:
-    payload = build_evidence_payload(repo_root=repo_root)
-    raw = _canonical_json_bytes(payload)
+def encode_evidence(*, repo_root: Path | None = None) -> bytes:
+    raw = _canonical_json_bytes(build_evidence_payload(repo_root=repo_root))
     if len(raw) > MAX_EVIDENCE_BYTES:
         raise ValueError("Generated Transport CI evidence exceeds size limit")
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_bytes(raw)
-    return output_path
+    return raw
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Write or verify Transport CI evidence.")
     parser.add_argument(
         "--write-evidence",
-        type=Path,
-        default=None,
-        help="Write canonical transport-ci-evidence.json for the active GitHub Actions run.",
+        action="store_true",
+        help="Emit canonical Transport CI evidence to stdout for the active GitHub Actions run.",
     )
     args = parser.parse_args(argv)
-    if args.write_evidence is not None:
-        written = write_evidence_file(args.write_evidence)
-        print(f"Recorded Transport CI evidence: {written}")
+    if args.write_evidence:
+        print(encode_evidence().decode("utf-8"))
         return
 
     repo = os.environ["GITHUB_REPOSITORY"]

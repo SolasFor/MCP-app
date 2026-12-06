@@ -41,7 +41,7 @@ After v1.2.2 is installed, subsequent signed updates can be checked, downloaded 
 
 GitHub Actions Build creates and tests an unsigned candidate artifact named MCPApp-X.Y.Z. It does not publish a Release.
 
-1. Require successful MCP transport checks for the exact main commit (dispatch manually if a documentation-only push skipped CI), then manually dispatch the official Build workflow on main and wait for success for that exact commit.
+1. Manually dispatch MCP transport checks on the exact main commit, require full SUCCESS, then manually dispatch the official Build workflow on that same commit. Build verifies exact-revision CI evidence before packaging and running installer acceptance.
 2. On a clean local checkout of that same commit, run:
    tools/prepare_offline_release.ps1 -RunId RUN_ID -ArtifactId ARTIFACT_ID
 3. The helper downloads the exact GitHub Actions artifact. tools/download_ci_artifact.py verifies the server-provided archive SHA-256 digest, size, run ID and commit before saving the archive.

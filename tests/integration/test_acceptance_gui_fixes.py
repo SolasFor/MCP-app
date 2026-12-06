@@ -7,6 +7,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import ast
 import json
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -250,6 +252,33 @@ class AcceptanceGuiFixesTests(unittest.TestCase):
         self.assertEqual(Settings.load().theme_mode, theme.THEME_SYSTEM)
 
     def test_task5_fast_theme_switch_caching_lazy_pages_and_state(self) -> None:
+        # A shared QApplication can retain closed windows from earlier tests;
+        # palette changes and processEvents then include unrelated Qt work.
+        # Measure the unchanged single-window acceptance scenario in a fresh
+        # interpreter, with the same real settings I/O and 200 ms threshold.
+        # This timeout bounds the whole child process, not the measured switch.
+        result = subprocess.run(
+            [
+                sys.executable, "-c",
+                "import sys, unittest; "
+                "sys.path.insert(0, 'tests/integration'); "
+                "from test_acceptance_gui_fixes import AcceptanceGuiFixesTests; "
+                "suite = unittest.TestSuite([AcceptanceGuiFixesTests("
+                "'_assert_fast_theme_switch_caching_lazy_pages_and_state')]); "
+                "result = unittest.TextTestRunner(verbosity=2).run(suite); "
+                "sys.exit(0 if result.wasSuccessful() and result.testsRun == 1 else 1)",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def _assert_fast_theme_switch_caching_lazy_pages_and_state(self) -> None:
         self.assertIsNone(self.window.logs_page.property("_mcp_theme_version"))
         self.window.show_page("settings")
         area = self.window.settings_page.findChild(QScrollArea)

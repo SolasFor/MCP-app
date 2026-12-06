@@ -13,7 +13,7 @@
 
 1. Прочитай `AGENTS.md`, `ROADMAP.md`, `docs/DESIGN.md` и применимые документы. Для UI учитывай `docs/DESIGN.md`; для updater — `docs/auto-update.md` и `docs/offline-release.md`; для полного аудита — `docs/maintenance-audit.md` и `.agents/skills/mcp-app-audit/SKILL.md`.
 2. Проверь `git status`, текущую ветку, HEAD/upstream, worktrees и релевантные PR/CI. Сверь версию `pyproject.toml`, тег и последний опубликованный GitHub Release. Сохрани все пользовательские изменения.
-3. Не переключай ветку молча. Для изменений используй отдельную feature-ветку/worktree, если владелец явно не поручил ограниченную работу на текущей ветке. Не удаляй ветки/worktrees и не переписывай историю автоматически.
+3. Не переключай ветку молча. Разработка в `dev`, приёмка через PR `dev → main`; временная ветка/worktree только при необходимости и с разрешения владельца. Не удаляй ветки/worktrees и не переписывай историю автоматически.
 4. Определи scope, риски, минимальные проверки и критерии приёмки до реализации. Не начинай следующий этап ROADMAP до отдельной приёмки текущего.
 
 ## Выбор инструментов
@@ -41,7 +41,7 @@
 
 ## Текущий baseline и ограничения
 
-- Последний опубликованный релиз — **v1.2.2**; tag/commit `ecb4840b2bfaf5be8e92b343510723a6b4f3d250`. PR #51–#53 объединены. Build `46756156153`, transport checks `46756156242` и release verify/publish `46764564406` успешны. Подробности — `ROADMAP.md` и `docs/releases/v1.2.2-*.md`.
-- N00–N07D завершены. Текущая граница — Stage A post-release maintenance. N08–N11 — TODO и не начинаются без отдельного разрешения владельца; N12 CANCELLED; N13 — итоговая комплексная регрессия.
+- Последний опубликованный релиз — **v1.2.4** (commit `55c191c`). N09 объединён через PR #60, не опубликован. Актуальный baseline, CI и доказательства — `ROADMAP.md`, `docs/acceptance-criteria.md`, `docs/releases/v1.2.4-*.md`.
+- N08 RELEASED v1.2.4; N09 MERGED; Stage A3 — обслуживание. N10–N11 только после отдельного разрешения; N12 CANCELLED; N13 — итоговая комплексная регрессия. Build вручную, Transport на PR и значимые push main; перед релизом нужны успешные Build и Transport на точном main SHA (при пропуске CI — ручной Transport).
 - Updater использует owner-pinned Ed25519 schema-v2 trust, expiry/key validity/revocation, anti-downgrade, SHA-256/size и signed exact-source rollback. Проверка/загрузка выполняются только по явному действию; фонового polling/download нет. Первый переход с v1.2.1 на v1.2.2 — вручную. Authenticode не является корнем доверия updater.
 - Windows 10/11 — единственная поддерживаемая продуктовая платформа. Linux runner в offline release workflow используется только для криптографической публикации, не для заявления Linux support.

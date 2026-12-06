@@ -80,7 +80,7 @@ class ExecutionAudit:
             "command_sha256": hashlib.sha256(command.encode("utf-8")).hexdigest(),
         }
         if action_id is not None:
-            if not re.fullmatch(r"[0-9a-f]{16}", action_id):
+            if not re.fullmatch(r"(?:tsk_)?[0-9a-f]{16}", action_id):
                 raise ValueError("Invalid execution action id")
             payload["action_id"] = action_id
         if host:

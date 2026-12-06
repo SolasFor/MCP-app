@@ -218,6 +218,13 @@ class TaskErrorsAndPurgeTests(unittest.TestCase):
                         self.assertNotIsInstance(res, CallToolResult)
                         self.assertEqual(res["timeout_seconds"], 15)
                         tid = res["task_id"]
+                        records = [json.loads(line) for line in srv.EXEC_AUDIT.path.read_text(
+                            encoding="utf-8").splitlines()]
+                        task_records = [record for record in records if record.get("action_id") == tid]
+                        self.assertEqual(len(task_records), 1)
+                        self.assertEqual(task_records[0]["event"], "started")
+                        self.assertEqual(task_records[0]["profile"], "allowlist")
+                        self.assertNotIn("echo hello-task", json.dumps(task_records))
 
                         for _ in range(50):
                             st = await srv.task_status(tid)

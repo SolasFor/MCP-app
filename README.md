@@ -17,7 +17,7 @@
   · <a href="docs/tool-reference.md">Документация</a>
 </p>
 
-> Документация актуализирована для **v1.2.4** (последний опубликованный релиз, commit `55c191c`; в ветке `dev` реализуется этап **N09** — усиление безопасности и гранулярные права MCP Gateway). Стабильные сборки доступны в [Releases](https://github.com/SolasFor/MCP-app/releases). [Техническая проверка комплекта поставки v1.2.4](docs/releases/v1.2.4-compliance.md) · [Приёмка подписанного updater](docs/releases/v1.2.4-updater-acceptance.md).
+> Документация актуализирована для **v1.2.4** (последний опубликованный релиз, commit `55c191c`; этап **N09** — усиление безопасности и гранулярные права MCP Gateway — объединён, но ещё не опубликован; актуальное состояние в [ROADMAP](ROADMAP.md)). Стабильные сборки доступны в [Releases](https://github.com/SolasFor/MCP-app/releases). [Техническая проверка комплекта поставки v1.2.4](docs/releases/v1.2.4-compliance.md) · [Приёмка подписанного updater](docs/releases/v1.2.4-updater-acceptance.md).
 
 ![Главная — тёмная тема](docs/screenshots/n07cd-parity/01-home-dark-desktop.png)
 

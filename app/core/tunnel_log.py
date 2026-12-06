@@ -6,6 +6,7 @@ classification (SSE cancel, origin unreachable, network error, rate limit).
 """
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -19,6 +20,18 @@ _SECURITY_OR_HARD_MARKERS = (
     "token is invalid",
     "token has expired",
     "authentication",
+)
+
+
+# cloudflared emits one ingress diagnostic followed by a wrapper for the same EOF.
+# Match only this specific pair; do not aggregate origin errors by category.
+_ORIGIN_EOF_INGRESS = re.compile(
+    r'^(\S+) ERR error="(Unable to reach the origin service\.[^"]*: EOF)" '
+    r'connIndex=\d+ event=\d+ ingressRule=\d+ originService=\S+$'
+)
+_ORIGIN_EOF_WRAPPER = re.compile(
+    r'^(\S+) ERR failed to serve incoming request error="failed to proxy HTTP: '
+    r'(Unable to reach the origin service\.[^"]*: EOF)"$'
 )
 
 
@@ -178,17 +191,20 @@ class TunnelLogDisplayFilter:
         self._buckets: dict[str, list[Any]] = {}
         self._healthy_dns_seen = False
         self._health: bool | None = None
+        self._pending_origin_eof: tuple[str, str, float] | None = None
 
     def reset(self) -> None:
         self._buckets.clear()
         self._healthy_dns_seen = False
         self._health = None
+        self._pending_origin_eof = None
 
     def observe_health(self, healthy: bool) -> None:
         # Rearm only on an actual state transition, not each polling tick.
         if self._health != healthy:
             self._health = healthy
             self._healthy_dns_seen = False
+            self._pending_origin_eof = None
             self._buckets.pop("dns:down", None)
 
     def _evict_if_full(self, now: float) -> None:
@@ -228,6 +244,17 @@ class TunnelLogDisplayFilter:
         ts = time.monotonic() if now is None else float(now)
         self.observe_health(tunnel_healthy)
         event = classify_tunnel_event(line)
+        previous_eof = self._pending_origin_eof
+        self._pending_origin_eof = None
+        if event is not None and event.category == "origin_unreachable" and not _has_hard_security_marker(line.lower()):
+            ingress = _ORIGIN_EOF_INGRESS.fullmatch(line)
+            wrapper = _ORIGIN_EOF_WRAPPER.fullmatch(line)
+            if ingress is not None:
+                self._pending_origin_eof = (ingress.group(1), ingress.group(2), ts)
+            elif wrapper is not None and previous_eof is not None:
+                stamp, detail, seen_at = previous_eof
+                if wrapper.groups() == (stamp, detail) and 0 <= ts - seen_at <= 1.0:
+                    return DisplayDecision(persist_level="ERROR", display_line=None, suppress_raw=True)
         if event is None or event.category in ("origin_unreachable", "provision_failed", "rate_limited", "network_error"):
             return DisplayDecision(
                 persist_level=infer_level(line),

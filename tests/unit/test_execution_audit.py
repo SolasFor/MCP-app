@@ -47,6 +47,24 @@ class ExecutionAuditTests(unittest.TestCase):
                     hashlib.sha256(secret_command.encode()).hexdigest(),
                 )
 
+    def test_task_action_id_is_accepted_without_exposing_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "audit.jsonl"
+            with ExecutionAudit(path) as audit:
+                audit.record(client_id="fixture", kind="windows", profile="full",
+                             event="started", command="fixture-secret-command",
+                             action_id="tsk_1023ebaeafe3600c")
+                for invalid in ("tsk_bad-token", "tsk_1023ebaeafe3600c\n", "tsk_" + "a" * 17,
+                                "tsk_" + "A" * 16, "other_" + "a" * 16):
+                    with self.subTest(action=invalid), self.assertRaises(ValueError):
+                        audit.record(client_id="fixture", kind="windows", profile="full",
+                                     event="started", command="echo", action_id=invalid)
+            raw = path.read_text(encoding="utf-8")
+            self.assertNotIn("fixture-secret-command", raw)
+            records = [json.loads(line) for line in raw.splitlines()]
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["action_id"], "tsk_1023ebaeafe3600c")
+
     def test_result_classification_not_based_on_command_text(self):
         self.assertEqual(classify_command_output("Exit code: 0\nSTDOUT:\nhello"), ("completed", 0))
         self.assertEqual(classify_command_output("Exit code: 3\nSTDOUT:\n"), ("failed", 3))

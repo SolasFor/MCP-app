@@ -1,7 +1,8 @@
 # Changelog
 
-## [Unreleased] - dev (Stage N09)
-- **MCP Gateway security & onboarding (`N09`, local implementation in `dev`)**:
+## [Unreleased] - N09 / Stage A3
+- **Stage A3:** restore task submission audit for strict `tsk_` IDs; coalesce adjacent matching Cloudflare origin EOF wrapper lines only in GUI while preserving persistent ERROR logs. Manual official Build; Transport skips ordinary documentation-only main pushes, release verification and exact-revision evidence unchanged. Compact current roadmap and two-branch workflow.
+- **MCP Gateway security & onboarding (`N09`, merged via PR #60)**:
   - Audited existing Gateway stack (`D-01`..`D-08`) and added fail-closed fixes across `backend/gateway/*`, `backend/tool_permissions.py`, `backend/security_center.py`, `backend/server.py`, `app/ui/gateway_add_wizard.py`, `app/ui/pages/gateway_page.py`, and `app/ui/main_window.py`:
     - Blocked closed/revoked `UpstreamSessionHandle.call_tool()` auto-reconnect (`D-01`) and enforced namespaced-only matching for OAuth `client.allowed_tools_only` on Gateway tools (`D-02`).
     - Added canonical 4-state secret-free server deduplication (`exact_duplicate`, `id_conflict`, `potential_duplicate`, `distinct`) preserving case-sensitive HTTP paths/queries and distinguishing STDIO executable, args case, `cwd`, and environment differences without exposing secret values.

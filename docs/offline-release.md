@@ -12,7 +12,7 @@
 
 ## Owner procedure (for future releases v1.2.3+ after acceptance gates pass)
 
-1. Review and merge a verified release candidate into `main`; wait for the successful `Build` run for the exact `main` commit and note its `RunId` and `ArtifactId`.
+1. Review and merge a verified release candidate into `main`. Require a successful `MCP transport checks` run for the exact `main` commit (dispatch it manually if the documentation-only path filter skipped the automatic run). Manually dispatch `Build` on that exact `main` commit; wait for success and note its `RunId` and `ArtifactId`. Both workflow identities and all existing verification jobs remain required by Release Signer. No automatic candidate build on every push.
 2. On a clean checkout of that exact commit, run the interactive wrapper (keeps public approval files separate from `%LOCALAPPDATA%\MCPAppSigning`):
 
 ```powershell

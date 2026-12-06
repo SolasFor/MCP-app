@@ -5,6 +5,14 @@ on:
     branches: [main, "feat/**"]
   push:
     branches: [main]
+    paths-ignore:
+      - 'AGENTS.md'
+      - 'README.md'
+      - 'ROADMAP.md'
+      - 'CHANGELOG.md'
+      - 'docs/*.md'
+      - 'docs/archive/**'
+      - 'docs/screenshots/**'
   workflow_dispatch:
 
 permissions:

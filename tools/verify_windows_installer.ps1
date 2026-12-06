@@ -88,28 +88,19 @@ function Invoke-InstallerScenario([bool]$PreviousReleaseMigration) {
     # 2. Clean per-user silent installation (no admin rights required)
     $InitialSetup = $SetupExe
     $InitialVersion = $version
-    if ($PreviousReleaseMigration -and $version -eq "1.2.2") {
-      $InitialSetup = Join-Path $WorkDir "MCPApp-Setup-1.2.1.exe"
-      Invoke-WebRequest -Uri "https://github.com/SolasFor/MCP-app/releases/download/v1.2.1/MCPApp-Setup-1.2.1.exe" -OutFile $InitialSetup -UseBasicParsing
-      if ((Get-FileHash $InitialSetup -Algorithm SHA256).Hash.ToLowerInvariant() -ne "21eb015c519d109e5c1a0b192ce751e248613196bbf13fb82af783d21661de8d") { throw "Previous installer SHA256 mismatch" }
-      $InitialVersion = "1.2.1"
-    } elseif ($PreviousReleaseMigration -and $version -eq "1.2.3") {
-      $InitialSetup = Join-Path $WorkDir "MCPApp-Setup-1.2.2.exe"
-      Invoke-WebRequest -Uri "https://github.com/SolasFor/MCP-app/releases/download/v1.2.2/MCPApp-Setup-1.2.2.exe" -OutFile $InitialSetup -UseBasicParsing
-      if ((Get-FileHash $InitialSetup -Algorithm SHA256).Hash.ToLowerInvariant() -ne "137a4d57ea1b0eedf7a3a6ba82defac3bc4d09d61831b8deee32e6c1b1f54a58") { throw "Previous installer SHA256 mismatch" }
-      $InitialVersion = "1.2.2"
-    } elseif ($PreviousReleaseMigration -and $version -eq "1.2.4") {
-      $InitialSetup = Join-Path $WorkDir "MCPApp-Setup-1.2.3.exe"
-      Invoke-WebRequest -Uri "https://github.com/SolasFor/MCP-app/releases/download/v1.2.3/MCPApp-Setup-1.2.3.exe" -OutFile $InitialSetup -UseBasicParsing
-      if ((Get-FileHash $InitialSetup -Algorithm SHA256).Hash.ToLowerInvariant() -ne "71f84bf5c7a8d225a559490d9a149db4a2f3033a517db224181bc0198c0f505c") { throw "Previous installer SHA256 mismatch" }
-      $InitialVersion = "1.2.3"
-    } elseif ($PreviousReleaseMigration -and $version -eq "1.2.5") {
-      $InitialSetup = Join-Path $WorkDir "MCPApp-Setup-1.2.4.exe"
-      Invoke-WebRequest -Uri "https://github.com/SolasFor/MCP-app/releases/download/v1.2.4/MCPApp-Setup-1.2.4.exe" -OutFile $InitialSetup -UseBasicParsing
-      if ((Get-FileHash $InitialSetup -Algorithm SHA256).Hash.ToLowerInvariant() -ne "cb2211ae6951c2ab786c5823d6226cd91c9fd3f5be85e85335c2b7a2e8dd7299") { throw "Previous installer SHA256 mismatch" }
-      $InitialVersion = "1.2.4"
-    } elseif ($PreviousReleaseMigration) {
-      throw "No pinned previous release for $version; update migration pins before acceptance"
+    if ($PreviousReleaseMigration) {
+      $MigrationPins = @{
+        "1.2.2" = @{ Version = "1.2.1"; Sha256 = "21eb015c519d109e5c1a0b192ce751e248613196bbf13fb82af783d21661de8d"; Commit = "088849450be88a5b3ab75ec6f54dacb637823b83" }
+        "1.2.3" = @{ Version = "1.2.2"; Sha256 = "137a4d57ea1b0eedf7a3a6ba82defac3bc4d09d61831b8deee32e6c1b1f54a58"; Commit = "ecb4840b2bfaf5be8e92b343510723a6b4f3d250" }
+        "1.2.4" = @{ Version = "1.2.3"; Sha256 = "71f84bf5c7a8d225a559490d9a149db4a2f3033a517db224181bc0198c0f505c"; Commit = "99b30c98527b190491c5dd2a3769457bc7525fbf" }
+        "1.2.5" = @{ Version = "1.2.4"; Sha256 = "cb2211ae6951c2ab786c5823d6226cd91c9fd3f5be85e85335c2b7a2e8dd7299"; Commit = "55c191c69bb0f49157bbd33e12bd9eeaa5a8aac7" }
+      }
+      $pin = $MigrationPins[$version]
+      if (-not $pin) { throw "No pinned previous release for $version; update migration pins before acceptance" }
+      $InitialVersion = $pin.Version
+      $InitialSetup = Join-Path $WorkDir "MCPApp-Setup-$InitialVersion.exe"
+      Invoke-WebRequest -Uri "https://github.com/SolasFor/MCP-app/releases/download/v$InitialVersion/MCPApp-Setup-$InitialVersion.exe" -OutFile $InitialSetup -UseBasicParsing
+      if ((Get-FileHash $InitialSetup -Algorithm SHA256).Hash.ToLowerInvariant() -ne $pin.Sha256) { throw "Previous installer SHA256 mismatch" }
     }
     $p1 = Start-Process -FilePath $InitialSetup -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/LOG=`"$WorkDir\install1.log`"") -Wait -PassThru
     if ($p1.ExitCode -ne 0) { throw "Initial silent install failed with exit code $($p1.ExitCode)" }
@@ -135,13 +126,7 @@ function Invoke-InstallerScenario([bool]$PreviousReleaseMigration) {
     Set-Content -Path (Join-Path $DataDir "settings.json") -Value '{"port": 18971}' -Encoding UTF8
     if ($InitialVersion -ne $version) {
       $PreviousTag = "v$InitialVersion"
-      $CommitMap = @{
-        "1.2.1" = "088849450be88a5b3ab75ec6f54dacb637823b83"
-        "1.2.2" = "ecb4840b2bfaf5be8e92b343510723a6b4f3d250"
-        "1.2.3" = "99b30c98527b190491c5dd2a3769457bc7525fbf"
-        "1.2.4" = "55c191c69bb0f49157bbd33e12bd9eeaa5a8aac7"
-      }
-      $PreviousCommit = $CommitMap[$InitialVersion]
+      $PreviousCommit = $pin.Commit
       if (-not $PreviousCommit) { throw "No pinned release commit for $InitialVersion" }
       git fetch origin ("refs/tags/{0}:refs/tags/{0}" -f $PreviousTag)
       if ($LASTEXITCODE -ne 0 -or (git rev-parse ($PreviousTag + "^{commit}")).Trim() -ne $PreviousCommit) { throw "Previous release source pin mismatch" }

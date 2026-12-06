@@ -14,34 +14,44 @@
 1. Прочитай `AGENTS.md`, `ROADMAP.md`, `docs/DESIGN.md` и применимые документы. Для UI учитывай `docs/DESIGN.md`; для updater — `docs/auto-update.md` и `docs/offline-release.md`; для полного аудита — `docs/maintenance-audit.md` и `.agents/skills/mcp-app-audit/SKILL.md`.
 2. Проверь `git status`, текущую ветку, HEAD/upstream, worktrees и релевантные PR/CI. Сверь версию `pyproject.toml`, тег и последний опубликованный GitHub Release. Сохрани все пользовательские изменения.
 3. Не переключай ветку молча. Разработка в `dev`, приёмка через PR `dev → main`; временная ветка/worktree только при необходимости и с разрешения владельца. Не удаляй ветки/worktrees и не переписывай историю автоматически.
-4. Определи scope, риски, минимальные проверки и критерии приёмки до реализации. Не начинай следующий этап ROADMAP до отдельной приёмки текущего.
+4. Для текущего поручения N10 + N11 + N13 являются одним разрешённым финальным циклом: не останавливайся для отдельных stage acceptance и не создавай промежуточные PR. Проведи одну итоговую комплексную приёмку после всего объёма.
 
 ## Выбор инструментов
 
 | Инструмент / Skill | Использование | Ограничения |
 |---|---|---|
 | `mcp-app-audit` | Полный security/stability/release аудит | Сначала доказательства и воспроизведение; не выполнять полный аудит для маленькой правки |
-| Ponytail Lite | Небольшие локальные исправления | Не упрощать обработку ошибок и проверки безопасности |
-| Superpowers | Сложная отладка, TDD и архитектурные решения | Один системный подход, без дублирования оркестрации |
+| Ponytail | Минимальные безопасные изменения | Не упрощать обработку ошибок и проверки безопасности |
+| Break UI | Стресс-тест worst-case UI данных | Только для затронутых экранов; не добавлять demo mode в продукт без требования |
 | Graphify | Поиск связей и blast radius | Только локальный AST; индекс не заменяет чтение кода и тесты |
-| UI/UX Pro Max / Impeccable / Break UI | UX и граничные состояния интерфейса | `docs/DESIGN.md`, native PyQt6 и текущие theme tokens имеют приоритет |
+| UI/UX Pro Max | Проверка компактного PyQt6 UI и доступности | Не делать редизайн; docs/DESIGN.md и существующие theme tokens имеют приоритет |
 | Context7 | Неизвестные API/библиотеки | Документация read-only; не отправлять секреты |
 | SonarCloud | PR Quality Gate | Исправлять root cause; не ослаблять quality gate |
 | GitHub / `gh` | Ветки, PR, CI, релизы | Не обходить branch protection; не публиковать без разрешения |
 | Local MCP | Независимая проверка файлов/команд на Local | Не вызывать рекурсивно Antigravity через Antigravity |
 
-Не подключай все Skills/MCP одновременно. Проверяй фактическую доступность нужного инструмента в текущем клиенте; конфигурация или кэш не доказывают live connection. Не устанавливай неизвестные плагины/пакеты без проверки источника и необходимости.
+Не подключай все Skills/MCP одновременно. Проверяй фактическую доступность нужного инструмента в текущем клиенте; конфигурация или кэш не доказывают live connection. Не устанавливай неизвестные плагины/пакеты без проверки источника и необходимости. Не используй MCP App builtin skill mcp-app-development для нативного PyQt6 приложения: он предназначен для интерактивных MCP Apps UI resources.
 
+## Проверенная среда Antigravity на Local (2026-12-06)
+
+- Antigravity 2.35.1 установлен и запущен. В model picker доступен Claude Opus 4.5 Preview; рекомендуемая модель для интегрированного цикла — Claude Opus 4.5 Preview с High/Deep Mode. Fallback — сильнейшая доступная Gemini Pro Preview. Доступность и квоты перепроверять в UI непосредственно перед запуском.
+- Профиль Review / QA существует и настроен с planFirst=strict, deepMode=true, autoVerify=true. Для одного большого цикла использовать его либо Development с включённым Deep Mode; не запускать вложенную оркестрацию.
+- Глобально установлены break-ui, emil-design-eng, graphify, impeccable, learn-taste, ponytail, ui-ux-pro-max. Для этого цикла подключать только проектный mcp-app-audit и по необходимости graphify, ponytail, ui-ux-pro-max, break-ui. Superpowers не установлен. Не загружать impeccable/learn-taste/emil-design-eng без конкретной UI-задачи.
+- Antigravity MCP config содержит sonarqube-cloud (read-only), context7, deft, supabase_media_atlas_dev, kompas_3d, solidworks и mathcad_prime; settings.json также содержит solidcraft. Для MCP App нужны только SonarCloud и Context7; Deft опционален. Supabase относится к Media Atlas, CAD MCP — к инженерным проектам; не вызывать и не перенастраивать их. Наличие записи в конфиге не подтверждает live connection.
+- GitHub MCP в Antigravity config не обнаружен; GitHub CLI gh установлен. Перед операциями записи проверить gh auth status. Не выводить MCP headers, tokens, env values или secrets.
+- Не менять глобальные настройки Antigravity, MCP config, инженерные MCP и другие проекты ради этой задачи.
 ## Выполнение и приёмка
 
 - Реализуй минимальный согласованный scope. Сохраняй публичные MCP API, OAuth issuer isolation, токены, разрешения, пользовательские данные и Safe / Allowlist / Full Access. Не добавляй новые функции резервного копирования и не ослабляй security checks ради зелёных тестов.
-- Сначала targeted tests, затем обязательные unit/integration/static/license/SBOM/dependency/Windows build gates в соответствии с изменением. Для реальных Windows, SSH, tunnel и GUI сценариев не подменяй live проверки моками; непроведённое отмечай `NOT_RUN`, недоступное — `BLOCKED`.
+- Сначала targeted checks (`powershell -NoProfile -ExecutionPolicy Bypass -File tools/verify_local.ps1 -Mode Targeted`), затем перед PR полный локальный gate (`tools/verify_local.ps1 -Mode Full`, и `-Mode Packaging`/`-Mode Updater` по scope) и релевантные Windows PR workflows в соответствии с изменением. Для реальных Windows, SSH, tunnel и GUI сценариев не подменяй live проверки моками; непроведённое отмечай `NOT_RUN`, недоступное — `BLOCKED`.
 - Проверяй diff, ссылки, миграции и сохранность пользовательских данных. Обновляй `ROADMAP.md` и соответствующие документы только фактическими результатами. Не заявляй VERIFIED без доказательств.
-- Никаких commit, push, merge, tag, release, внешних DNS/ACL/SSH изменений, новых публичных маршрутов, платных сервисов или изменений глобальных настроек без явного разрешения владельца.
+- Для PR на `main` (`tools/require_transport_ci.py`) успешный full PR `Transport CI` безопасно переиспользуется при строгом совпадении дерева (`git merge-tree --write-tree`), если на `main` нет отдельного ручного прогона. Для текущего разрешённого цикла commit/push допускаются только в dev и только после интегрированной приёмки; создать ровно один итоговый PR dev → main. Merge, tag, official Build на main и release не разрешены без дополнительного поручения владельца.
 
 ## Текущий baseline и ограничения
 
-- Последний опубликованный релиз — **v1.2.4** (commit `55c191c`). N09 объединён через PR #60, не опубликован. Актуальный baseline, CI и доказательства — `ROADMAP.md`, `docs/acceptance-criteria.md`, `docs/releases/v1.2.4-*.md`.
-- N08 RELEASED v1.2.4; N09 MERGED; Stage A3 MERGED (PR #61, #62), не опубликован. N10–N11 только после отдельного разрешения; N12 CANCELLED; N13 — итоговая комплексная регрессия. Transport на PR (полная регрессия для кода, облегчённая проверка для строго doc-only) и вручную; после merge повторного CI нет. RC по изменениям упаковки/миграций/зависимостей, Updater по соответствующим изменениям. Перед релизом вручную Transport на точном main SHA, затем Build с проверкой полного CI evidence. Подпись и публикация по прежним правилам.
-- Updater использует owner-pinned Ed25519 schema-v2 trust, expiry/key validity/revocation, anti-downgrade, SHA-256/size и signed exact-source rollback. Проверка/загрузка выполняются только по явному действию; фонового polling/download нет. Первый переход с v1.2.1 на v1.2.2 — вручную. Authenticode не является корнем доверия updater.
-- Windows 10/11 — единственная поддерживаемая продуктовая платформа. Linux runner в offline release workflow используется только для криптографической публикации, не для заявления Linux support.
+- Последний опубликованный релиз — v1.2.4. N09 и Stage A3 MERGED (PR #60–#62), но не опубликованы. GitHub main/dev и Local dev на baseline 41e15dfe5a6611f14fe114055df6ca4abc2b8e14; открытых PR нет, branch protection отключён.
+- N10 + N11 + N13 разрешены как один интегрированный финальный цикл без промежуточных PR/приёмок. N12 visual automation CANCELLED; его остатки удаляются без удаления TaskManager, Backup/Updater, Security Admin API, N08 Telemetry/MetricsRegistry, Audit/logs, Browser Automation/System Monitor extensions и исторических schedule data.
+- PR #62 Transport 47660240337, RC 47660240258, Signed Updater 47660240260 и SonarCloud PASS. Main push run 47657714242 упал только на N04 queued task completion timeout; baseline 41e15df собственного CI run не имеет. Официальный Build после A3.4 NOT_RUN.
+- Windows 10/11 — единственная продуктовая платформа и CI runner. Linux поддерживается как возможная удалённая SSH-цель N10, но Ubuntu product-test CI не добавлять. Ubuntu в offline release workflow — только криптографическая публикация.
+- Updater: owner-pinned Ed25519 schema-v2 trust, expiry/key validity/revocation, anti-downgrade, SHA-256/size и signed exact-source rollback. Проверка/загрузка только по явному действию пользователя; фонового polling/download нет. Неподписанные обновления запрещены.
+- В Local root D:\Coding\MCP App имеются предшествующие незакоммиченные изменения документации; сохранять их. Сначала убедиться, что открытый workspace Antigravity — именно D:\Coding\MCP App и ветка dev, а не detached worktree. Не использовать и не удалять другие worktrees.

@@ -14,7 +14,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from mcp.shared.auth import OAuthClientInformationFull
 from PyQt6.QtWidgets import QApplication
 
 from app.core.diagnostics import export_diagnostic_report
@@ -22,18 +21,14 @@ from app.platform import get_platform
 from app.ui.i18n import LANG_EN, LANG_RU, _STRINGS, i18n
 from app.ui.main_window import MainWindow
 from app.ui.pages.gateway_page import GatewayPage
-from backend.automation.backup_updater import BackupManager
-from backend.automation.monitoring import prune_audit_file
-from backend.automation.scheduler import AutomationScheduler, ScheduleSpec
+from backend.backup import BackupManager
+from backend.monitoring import prune_audit_file
 from backend.extensions.runtime import ExtensionProcessHost
 from backend.gateway.models import TRANSPORT_STDIO, UpstreamServerProfile
-from backend.oauth_execution import PROFILE_ALLOWLIST, ExecutionApprovals
 from backend.oauth_store import OAuthStore
 from backend.remote.models import DeviceProfile
 from backend.remote.ssh_client import SSHConnectionManager
 from backend.remote.store import DeviceStore
-from backend.tool_registry import EXEC_SSH, EXEC_WINDOWS
-from tests.fixtures.n07a_environment import isolated_server
 from backend.workspaces.history import WorkspaceHistory
 
 
@@ -110,128 +105,7 @@ class I18nGatewayRegressionTests(unittest.TestCase):
                 page.deleteLater()
 
 
-class SchedulerAndSftpSecurityTests(unittest.TestCase):
-    def test_scheduler_permission_check_enforces_allowlist_and_gateway(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            store = OAuthStore(root / "oauth.sqlite3", "https://sched.example", "https://sched.example/mcp")
-            store.save_client(
-                OAuthClientInformationFull(
-                    client_id="client-allow",
-                    client_name="Allowlist Client",
-                    redirect_uris=["http://127.0.0.1:43123/cb"],
-                )
-            )
-            store.mark_approved("client-allow")
-            approvals = ExecutionApprovals(store, default_profile=PROFILE_ALLOWLIST)
-            approvals.set_client_profile("client-allow", PROFILE_ALLOWLIST)
-            approvals.set_client_allowlist(
-                "client-allow",
-                windows="whoami",
-                hosts="prod.example",
-                ssh_commands="uptime",
-            )
-            provider_stub = MagicMock()
-            provider_stub.store = store
-            gateway_stub = MagicMock()
-            gw_tool = MagicMock()
-            gw_tool.name = "gw_demo__ping"
-            gateway_stub.list_authorized_tools.return_value = [gw_tool]
-
-            with (
-                isolated_server(
-                    root / "srv_iso",
-                    MCP_SECRET_TOKEN="sched-test-secret-0123456789abcdef",
-                    MCP_PUBLIC_URL="https://sched-test.example.com/mcp",
-                ) as srv,
-                patch.object(srv, "oauth_provider", provider_stub),
-                patch.object(srv, "oauth_execution", approvals),
-                patch.object(srv, "GATEWAY_ROUTER", gateway_stub),
-            ):
-                ok_win = srv._scheduler_permission_check(
-                    ScheduleSpec(
-                        schedule_id="win-ok",
-                        name="win-ok",
-                        trigger_type="interval",
-                        tool_name=EXEC_WINDOWS,
-                        arguments={"command": "whoami"},
-                        client_id="client-allow",
-                    )
-                )
-                self.assertEqual(ok_win, (True, ""))
-
-                bad_win = srv._scheduler_permission_check(
-                    ScheduleSpec(
-                        schedule_id="win-bad",
-                        name="win-bad",
-                        trigger_type="interval",
-                        tool_name=EXEC_WINDOWS,
-                        arguments={"command": "calc.exe"},
-                        client_id="client-allow",
-                    )
-                )
-                self.assertFalse(bad_win[0], f"Unlisted Windows command should be denied: {bad_win}")
-
-                bad_ssh_host = srv._scheduler_permission_check(
-                    ScheduleSpec(
-                        schedule_id="ssh-bad-host",
-                        name="ssh-bad-host",
-                        trigger_type="interval",
-                        tool_name=EXEC_SSH,
-                        arguments={"host": "evil.example", "command": "uptime"},
-                        client_id="client-allow",
-                    )
-                )
-                self.assertFalse(bad_ssh_host[0], f"Unlisted SSH host should be denied: {bad_ssh_host}")
-
-                bad_ssh_cmd = srv._scheduler_permission_check(
-                    ScheduleSpec(
-                        schedule_id="ssh-bad-cmd",
-                        name="ssh-bad-cmd",
-                        trigger_type="interval",
-                        tool_name=EXEC_SSH,
-                        arguments={"host": "prod.example", "command": "id"},
-                        client_id="client-allow",
-                    )
-                )
-                self.assertFalse(bad_ssh_cmd[0], f"Unlisted SSH command should be denied: {bad_ssh_cmd}")
-
-                ok_ssh = srv._scheduler_permission_check(
-                    ScheduleSpec(
-                        schedule_id="ssh-ok",
-                        name="ssh-ok",
-                        trigger_type="interval",
-                        tool_name=EXEC_SSH,
-                        arguments={"host": "prod.example", "command": "uptime"},
-                        client_id="client-allow",
-                    )
-                )
-                self.assertEqual(ok_ssh, (True, ""))
-
-                ok_gw = srv._scheduler_permission_check(
-                    ScheduleSpec(
-                        schedule_id="gw-ok",
-                        name="gw-ok",
-                        trigger_type="interval",
-                        tool_name="gw_demo__ping",
-                        arguments={},
-                        client_id="client-allow",
-                    )
-                )
-                self.assertEqual(ok_gw, (True, ""))
-
-                bad_gw = srv._scheduler_permission_check(
-                    ScheduleSpec(
-                        schedule_id="gw-bad",
-                        name="gw-bad",
-                        trigger_type="interval",
-                        tool_name="gw_demo__secret_tool",
-                        arguments={},
-                        client_id="client-allow",
-                    )
-                )
-                self.assertFalse(bad_gw[0])
-
+class SftpSecurityTests(unittest.TestCase):
     def test_sftp_canonical_rejects_ancestor_symlink_when_parent_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             mgr = SSHConnectionManager(DeviceStore(Path(tmp) / "devices.json"))
@@ -297,22 +171,9 @@ class AtomicIoAndAclRegressionTests(unittest.TestCase):
             leftovers = [p.name for p in root.rglob("*.tmp")]
             self.assertEqual(leftovers, [], f"Leftover temp files after ENOSPC: {leftovers}")
 
-    def test_scheduler_and_history_clean_tmp_on_write_failure(self) -> None:
+    def test_workspace_history_cleans_tmp_on_write_failure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            sched_dir = root / "sched"
-            sched = AutomationScheduler(sched_dir)
-            sched.upsert_schedule(
-                ScheduleSpec(schedule_id="s1", name="s1", trigger_type="interval", tool_name="server_info")
-            )
-            with patch("os.replace", side_effect=OSError(errno.ENOSPC, "No space left")):
-                with self.assertRaises(OSError):
-                    sched.upsert_schedule(
-                        ScheduleSpec(schedule_id="s2", name="s2", trigger_type="interval", tool_name="server_info")
-                    )
-            self.assertEqual([s["schedule_id"] for s in sched.list_schedules()], ["s1"])
-            self.assertEqual([p.name for p in sched_dir.rglob("*.tmp")], [])
-
             hist_dir = root / "hist"
             hist = WorkspaceHistory(hist_dir)
             hist.record_snapshot(

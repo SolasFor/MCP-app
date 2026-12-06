@@ -281,13 +281,6 @@ def close_server(srv, *, raise_on_error: bool = True) -> ServerCleanupResult:
     closed_steps: list[str] = []
     errors: list[tuple[str, BaseException]] = []
 
-    if hasattr(srv, "AUTOMATION_SCHEDULER"):
-        try:
-            asyncio.run(srv.AUTOMATION_SCHEDULER.stop_background_loop(timeout=1.0))
-            closed_steps.append("AUTOMATION_SCHEDULER")
-        except Exception as exc:  # noqa: BLE001
-            errors.append(("AUTOMATION_SCHEDULER", exc))
-
     for step_name, factory in (
         ("TASK_MANAGER", lambda: srv.TASK_MANAGER.close()),
         ("GATEWAY_ROUTER", lambda: srv.GATEWAY_ROUTER.close_all()),
@@ -425,7 +418,6 @@ def assert_server_isolated(srv, root: Path) -> None:
         "REMOTE_STORE": Path(srv.REMOTE_STORE.path),
         "REMOTE_STORE.managed_known_hosts_path": Path(srv.REMOTE_STORE.managed_known_hosts_path),
         "AUTOMATION_DIR": Path(srv.AUTOMATION_DIR),
-        "AUTOMATION_SCHEDULER.base_dir": Path(srv.AUTOMATION_SCHEDULER.base_dir),
         "SECRET_STORE": Path(srv._SERVER_SECRET_STORE.vault_dir),
         "default_store_path": Path(srv.default_store_path()),
         "SecurityCenter.oauth_store_path": Path(sec_svc.oauth_store_path),

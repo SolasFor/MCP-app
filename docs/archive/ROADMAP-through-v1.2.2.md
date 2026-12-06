@@ -22,11 +22,10 @@
 | N09 | Gateway: удобство и права инструментов | N06, N07D | TODO |
 | N10 | Windows/Linux-устройства, метрики, службы, SFTP-проводник | N05, N06, N07D | TODO |
 | N11 | Каталог и обновления расширений | N06, N07D | TODO |
-| N12 | Визуальный редактор автоматизации | — | CANCELLED (исключён по запросу владельца) |
 | N13 | Полная регрессия, документация, релизная приёмка | N02–N11, N06A, N06B, N07A–N07D | TODO |
 
 ## Порядок следующих этапов
-N06B–N07D завершены и объединены (N07A PR #45, N07B #46, N07C #47, N07D #48; pixel-perfect parity не заявляется). Последний релиз — **v1.2.2** (2026-12-01): PR #51–#53 объединены; Build `46756156153`, transport `46756156242` и release verify/publish `46764564406` — SUCCESS. Root license — `GPL-3.0-only`. Текущий шаг: Stage A — синхронизация инструкций/статусов и исправление только подтверждённых UX/startup дефектов. N08–N11 остаются TODO и MUST NOT start без отдельного разрешения владельца; N12 CANCELLED. N08–N11 выполняются feature-first с независимой приёмкой и CI/security gates. Некритичные P2/P3 фиксируй в [deferred-review.md](docs/deferred-review.md); подтверждённые security/data/permission/core-functionality блокеры исправляй до merge. N13 — финальная комплексная регрессия после согласованных этапов.
+N06B–N07D завершены и объединены (N07A PR #45, N07B #46, N07C #47, N07D #48; pixel-perfect parity не заявляется). Последний релиз — **v1.2.2** (2026-12-01): PR #51–#53 объединены; Build `46756156153`, transport `46756156242` и release verify/publish `46764564406` — SUCCESS. Root license — `GPL-3.0-only`. Текущий шаг: Stage A — синхронизация инструкций/статусов и исправление только подтверждённых UX/startup дефектов. N08–N11 остаются TODO и MUST NOT start без отдельного разрешения владельца; N08–N11 выполняются feature-first с независимой приёмкой и CI/security gates. Некритичные P2/P3 фиксируй в [deferred-review.md](docs/deferred-review.md); подтверждённые security/data/permission/core-functionality блокеры исправляй до merge. N13 — финальная комплексная регрессия после согласованных этапов.
 
 ## Содержание этапов
 
@@ -57,7 +56,7 @@ N07A-N07D are implemented and merged (PR #45-#48). The criteria above remain the
 Метрики CPU/RAM, запросов, latency, ошибок, клиентов и активных задач с ограниченными буферами и минимизацией данных; главная — компактный status overview с навигацией, без ложных live-значений. Gateway: существующий мастер улучшать, импорт/дедупликация, проверка совместимости/protocol, права на отдельные tools и client scopes, live revoke; не автоматически запускать импортированный STDIO или передавать secrets. Не дублировать существующие функции.
 
 ### N10–N11. Устройства и расширения
-Windows/Linux: capability-based OS detection, реальные метрики/службы для соответствующей ОС, read/write SFTP с canonical path, symlink/root/quota проверками и fail-closed для неизвестных платформ, безопасное подтверждение mutating операций через права. Не обещать удалённый GUI Computer Use. Расширения: версии/категории/метаданные, trusted provenance, проверка подписей или pin, права, update/rollback; отдельный процесс не OS sandbox. N12 исключён; визуальный редактор автоматизации не реализуется.
+Windows/Linux: capability-based OS detection, реальные метрики/службы для соответствующей ОС, read/write SFTP с canonical path, symlink/root/quota проверками и fail-closed для неизвестных платформ, безопасное подтверждение mutating операций через права. Не обещать удалённый GUI Computer Use. Расширения: версии/категории/метаданные, trusted provenance, проверка подписей или pin, права, update/rollback; отдельный процесс не OS sandbox.
 
 ### N13. Выпуск
 Полная CI-матрица, security audit, UI RU/EN Dark/Light/System и DPI, реальные smoke tests с отдельными тестовыми профилями, Windows setup upgrade/uninstall, signed updater positive/negative/rollback tests, SBOM + SHA256SUMS, проверка GPL/LGPL compliance и согласованной с владельцем корневой лицензии (`PyQt6` GPL-3.0-only, `PyQt6-Qt6` LGPL v3, `paramiko` LGPL-2.1), README/changelog/release notes. Не менять gate или подделывать результаты. Релиз только с отдельного разрешения.
@@ -77,4 +76,4 @@ Windows/Linux: capability-based OS detection, реальные метрики/с
 - Synchronize current instructions and acceptance records with the published v1.2.2 baseline; archived prompts are historical only. Keep `AGENTS.md`, `PROGRESS.md`, `README.md`, `CHANGELOG.md`, `DESIGN.md` and this roadmap mutually consistent.
 - Audit toolbar/filter actions page by page. Preserve working filters, callbacks, context menus and secondary actions. The shared sidebar collapse control remains in the TopBar with stable geometry and accessibility.
 - A transient startup window/process has not yet been conclusively identified. Trace its process/parent/launch path and reproduce before changing startup behavior; do not hide output or suppress errors.
-- N08–N11 remain TODO and require separate explicit owner authorization. N12 is CANCELLED. N13 remains the comprehensive final hardening stage after the approved feature stages; it does not authorize new backup features or unsigned updater behavior.
+- N08–N11 remain TODO and require separate explicit owner authorization. N13 remains the comprehensive final hardening stage after the approved feature stages; it does not authorize new backup features or unsigned updater behavior.

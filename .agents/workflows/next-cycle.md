@@ -1,11 +1,14 @@
 ---
-description: Execute one approved MCP App roadmap stage with evidence and review
+description: Execute the single authorized MCP App final cycle N10 + N11 + N13
 ---
 
-1. Read AGENTS.md, ROADMAP.md, relevant criteria and scope.
-2. Verify Git/worktree, stage prerequisites, baseline and owner authorization. Stop after preparation if implementation not explicitly authorized.
-3. Select minimal necessary skills/MCP from docs/antigravity-workflow.md. Use read-only discovery and official docs.
-4. Plan stage, threat model and negative tests; use dev, with only main and dev permanent. Use a temporary branch/worktree only when necessary and authorized. Preserve unrelated files.
-5. Implement only approved stage, tests, migrations and docs. Run focused checks, full CI at gate. N08-N11 feature-first (only after owner authorization; N12 cancelled): defer noncritical P2/P3 to docs/deferred-review.md; do not defer blockers or bypass gates.
-6. Record evidence and risks in ROADMAP.md; review diff; create a scoped commit/PR only with explicit owner authorization. Never bypass failed checks.
-7. Stop at acceptance/release boundary for independent review. No automatic merge/release without explicit authorization.
+1. Verify the active workspace is exactly D:\Coding\MCP App, branch dev, expected baseline 41e15df. If the active Antigravity window is in a detached worktree or another project, do not edit there. Preserve all existing dirty changes; never reset, clean, stash, delete worktrees or switch branches silently.
+2. Read AGENTS.md, ROADMAP.md, README.md, CHANGELOG.md, docs/DESIGN.md, docs/acceptance-criteria.md, docs/deferred-review.md, docs/antigravity-workflow.md and relevant N10/N11/N13 documents/source/tests. Treat docs/archive as history only.
+3. Build one requirements-to-code-to-test gap matrix for N10, N11, N12 cleanup and N13. Reuse existing implementations; do not reimplement working SSH host-key, SFTP, package-signature, update/rollback, permissions, telemetry, backup or updater mechanisms.
+4. N12 cleanup is completed: visual automation/scheduler/editor/Playground (`backend/automation/`, `app/ui/automation_tools.py`, `StagedUpdater`, `AutomationScheduler`, `ScheduleDialog`, `invoke_playground_tool`) are deleted while preserving TaskManager, BackupManager (`backend/backup.py`), Updater (`app/updater/`), Security Admin API (`backend/admin_api.py`), N08 Telemetry (`backend/monitoring.py`), audit/logs, Browser Automation/System Monitor extensions, legacy HTTP 410 tombstones, historical schedule data, and updater compatibility guards. Do not reintroduce N12.
+5. Implement all confirmed N10 gaps, then N11 gaps, then N13 hardening in one continuous cycle. Do not stop for owner acceptance between them and do not create intermediate PRs. Preserve MCP schemas, IDs, OAuth, tokens, user data, permissions and Safe/Allowlist/Full Access.
+6. Use only necessary Skills/MCP. Project mcp-app-audit; Graphify for local AST impact; Ponytail for minimal patches; UI/UX Pro Max and Break UI only for affected UI. Context7 for unfamiliar APIs; SonarCloud read-only. Do not use Media Atlas Supabase or engineering MCP servers.
+7. Run focused tests (`tools/verify_local.ps1 -Mode Targeted`) after relevant code changes. At the final dev SHA run one full local Windows CI-equivalent regression (`tools/verify_local.ps1 -Mode Full`, plus `-Mode Packaging`/`-Mode Updater` when relevant) and the necessary Windows PR workflows once. Do not repeat identical heavy suites for each internal stage. If code changes after the final gate, rerun only affected tests and the necessary final gate.
+8. Close every actionable deferred item or record a precise NOT_RUN/BLOCKED reason. Do not fake live SSH/Windows/Linux probes, physical DPI/power-loss checks, SolidWorks smoke or official Build. Never increase timeouts/thresholds or weaken security checks to obtain PASS.
+9. Update ROADMAP.md, acceptance-criteria.md, deferred-review.md, README.md, CHANGELOG.md and relevant docs with actual evidence. Review the complete diff and verify no secrets/user data were exposed.
+10. After the integrated final gate, commit/push only to dev and create exactly one final PR dev → main. Do not merge, tag, sign a production release, run official main Build or publish without further owner permission.

@@ -454,7 +454,6 @@ def collect_system_snapshot(
     clients: list[dict[str, Any]] | None = None,
     tunnel_status: dict[str, Any] | None = None,
     gateway_status: dict[str, Any] | None = None,
-    scheduler_stats: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble live host CPU/RAM/disk, MCP request telemetry, clients, tunnel & gateway health."""
     sys_sample = _DEFAULT_SAMPLER.sample()
@@ -473,7 +472,6 @@ def collect_system_snapshot(
         "clients": list(clients or []),
         "tunnel": dict(tunnel_status or {}),
         "gateway": dict(gateway_status or {}),
-        "scheduler": dict(scheduler_stats or {}),
     }
 
 

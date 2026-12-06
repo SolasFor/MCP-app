@@ -44,7 +44,7 @@ from app.ui.pages.base import PageScaffold
 from app.ui.update_controller import UpdateUiController
 from app.updater.manager import UpdateCheckSnapshot, UpdateManager
 from app.updater.models import OFFICIAL_REPO, UpdateBlockReason, UpdateError, UpdateState, parse_semver
-from backend.automation.backup_updater import BackupManager
+from backend.backup import BackupManager
 
 
 class SettingsPage(PageScaffold):

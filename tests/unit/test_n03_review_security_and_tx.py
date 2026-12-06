@@ -14,10 +14,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from app.core.atomic_io import cross_process_lock
+from app.core.atomic_io import atomic_write_json, cross_process_lock
 from app.core.redaction import SecretRedactor
 from app.core.secret_store import SecretStore, SecretStoreError
-from backend.automation.scheduler import AutomationScheduler, ScheduleSpec
 from backend.process_runner import ProcessRunner
 from backend.servers.manager import ServerManager
 from backend.servers.models import (
@@ -85,7 +84,7 @@ def _make_server(
 
 class N03ReviewSecurityAndTxTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self.tmp.name)
         self.secret_store = SecretStore(self.root / "secrets")
         self.ws_dir = self.root / "ws_alpha"
@@ -287,16 +286,24 @@ class N03ReviewSecurityAndTxTests(unittest.TestCase):
                 permissions=WorkspacePermissions(read=True, execute=True),
             )
         )
-        sched = AutomationScheduler(self.automation_dir)
-        sched.upsert_schedule(
-            ScheduleSpec(
-                schedule_id="srv_job",
-                name="Restart API",
-                trigger_type="interval",
-                interval_seconds=60,
-                tool_name="server_start",
-                arguments={"name": "api_old"},
-            )
+        sched_file = self.automation_dir / "schedules.json"
+        atomic_write_json(
+            sched_file,
+            {
+                "version": 1,
+                "schedules": {
+                    "srv_job": {
+                        "schedule_id": "srv_job",
+                        "name": "Restart API",
+                        "trigger_type": "interval",
+                        "interval_seconds": 60,
+                        "tool_name": "server_start",
+                        "arguments": {"name": "api_old"},
+                        "client_id": "owner",
+                    }
+                },
+            },
+            restrict_acl=True,
         )
 
         # 1) Fault inside SecretStore.set_secret -> nothing changed, old secret still intact
@@ -335,7 +342,10 @@ class N03ReviewSecurityAndTxTests(unittest.TestCase):
             assert ws is not None
             self.assertEqual(ws.linked_servers, ("api_old",))
             self.assertEqual(ws.linked_tasks, ("task-1", "task-2"))
-            self.assertEqual(sched.list_schedules()[0]["arguments"]["name"], "api_old")
+            self.assertEqual(
+                json.loads(sched_file.read_text(encoding="utf-8"))["schedules"]["srv_job"]["arguments"]["name"],
+                "api_old",
+            )
 
         # 3) Clean full rename MUST update secret refs, depends_on, linked_servers, linked_tasks preserved, and schedules!
         renamed = self.coordinator.rename_server("api_old", "api_new")
@@ -346,7 +356,10 @@ class N03ReviewSecurityAndTxTests(unittest.TestCase):
         assert ws_after is not None
         self.assertEqual(ws_after.linked_servers, ("api_new",))
         self.assertEqual(ws_after.linked_tasks, ("task-1", "task-2"))
-        self.assertEqual(sched.list_schedules()[0]["arguments"]["name"], "api_new")
+        self.assertEqual(
+            json.loads(sched_file.read_text(encoding="utf-8"))["schedules"]["srv_job"]["arguments"]["name"],
+            "api_new",
+        )
         merged_env, _ = self.srv_store.resolve_profile_env(renamed)
         self.assertEqual(merged_env["TOKEN"], "top-secret-token-xyz")
 
@@ -952,16 +965,23 @@ class N03ReviewSecurityAndTxTests(unittest.TestCase):
     # ------------------------------------------------------------- N03-FINAL-02
     def test_n03_final_02_tx_journal_allowlist_schema_types_symlinks_and_secrets_fail_closed(self) -> None:
         auto_dir = self.root / "automation"
-        sched = AutomationScheduler(auto_dir)
-        sched.upsert_schedule(
-            ScheduleSpec(
-                schedule_id="sch_tx",
-                name="Start Srv",
-                trigger_type="interval",
-                interval_seconds=60,
-                tool_name="server_start",
-                arguments={"name": "srv_tx"},
-            )
+        atomic_write_json(
+            auto_dir / "schedules.json",
+            {
+                "version": 1,
+                "schedules": {
+                    "sch_tx": {
+                        "schedule_id": "sch_tx",
+                        "name": "Start Srv",
+                        "trigger_type": "interval",
+                        "interval_seconds": 60,
+                        "tool_name": "server_start",
+                        "arguments": {"name": "srv_tx"},
+                        "client_id": "owner",
+                    }
+                },
+            },
+            restrict_acl=True,
         )
         coord = WorkspaceServerCoordinator(self.ws_store, self.srv_store, automation_dir=auto_dir)
         self.secret_store.set_secret("owner", "owner_tok", "OWNER-KEEP")

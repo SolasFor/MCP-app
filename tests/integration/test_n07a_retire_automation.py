@@ -1,6 +1,7 @@
 """N07A regressions: retire automation UI/API without touching stored data."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import tempfile
@@ -66,12 +67,15 @@ class N07ARetireAutomationTests(unittest.TestCase):
             self.assertEqual(archive_bytes(root), before)
 
     def test_startup_does_not_migrate_legacy_archive_or_start_scheduler(self) -> None:
+        self.assertIsNone(importlib.util.find_spec("backend.automation"))
+        self.assertIsNone(importlib.util.find_spec("app.ui.automation_tools"))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             before = archive_schedules(root, version=1)
             with isolated_server(root) as srv:
                 with TestClient(srv.build_app()):
-                    self.assertFalse(srv.AUTOMATION_SCHEDULER.is_running)
+                    self.assertFalse(hasattr(srv, "AUTOMATION_SCHEDULER"))
+                    self.assertFalse(hasattr(srv, "invoke_playground_tool"))
             self.assertEqual(archive_bytes(root), before)
             raw = json.loads((root / "automation" / "schedules.json").read_text(encoding="utf-8"))
             self.assertEqual(raw["version"], 1)

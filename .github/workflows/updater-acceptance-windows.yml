@@ -8,6 +8,16 @@ on:
       - '.github/workflows/updater-acceptance-windows.yml'
       - 'app/updater/**'
       - 'packaging/**'
+      - 'requirements/**'
+      - 'tools/release_upgrade_fixture.py'
+      - 'tools/release_manifest.py'
+      - 'app/core/atomic_io.py'
+      - 'app/platform/**'
+      - 'app/__init__.py'
+      - 'app/migrate.py'
+      - 'app/config.py'
+      - 'app/paths.py'
+      - 'main.py'
   workflow_dispatch:
 
 permissions:
@@ -24,6 +34,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements/release.lock
       - name: Install pinned acceptance dependencies
         run: |
           python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements/release.lock

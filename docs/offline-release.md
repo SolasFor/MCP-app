@@ -2,7 +2,7 @@
 
 ## Design
 
-- `Build` (`.github/workflows/build.yml`) is a read-only candidate workflow: unit/integration checks, packaging, installer migration and uninstall acceptance. Neither a version tag nor a `Build` dispatch publishes anything.
+- `Build` (`.github/workflows/build.yml`) is a read-only manual candidate workflow: verifies complete successful Transport CI on the exact main SHA, then packages, verifies and exercises clean installation, pinned previous-release migration and uninstall. Neither a version tag nor a `Build` dispatch publishes anything.
 - Owner signs an exact official `main` `Build` artifact (`MCPApp-X.Y.Z`). The artifact ID, run ID, repository, commit, version, SHA-256 digest and size are checked against GitHub Actions metadata. The archive is copied to ACL-restricted private staging before hashing and extraction. Only the expected files (`MCPApp-Setup-X.Y.Z.exe`, `MCPApp-X.Y.Z-portable.zip`, `SBOM.cdx.json`, `SHA256SUMS.txt`, `update-manifest.json`, `build/selftest.txt`) are extracted, never executed; CycloneDX SBOM component version is verified.
 - Active policy in `app/updater/trust.py` pins owner root `mcpapp-ed25519-c5b9470032d03c5dab38889a` (`docs/releases/ed25519-public-key.json`), sets `PRODUCTION_REQUIRE_AUTHENTICODE = False`, and enforces `PRODUCTION_REQUIRE_MANIFEST_EXPIRY = True` (90-day default, 180-day maximum).
 - The Ed25519 key signs both the canonical schema-v2 update manifest and a domain-separated approval of the complete artifact receipt (`tools/offline_release.py`). The release workflow (`.github/workflows/release-offline.yml`, `mode=release`) downloads the exact artifact independently, verifies the owner's approval, signed manifest, hashes, sizes and portable ZIP structure, and regenerates `SHA256SUMS.txt`. No private key is placed in GitHub.
@@ -12,7 +12,7 @@
 
 ## Owner procedure (for future releases v1.2.3+ after acceptance gates pass)
 
-1. Review and merge a verified release candidate into `main`. Require a successful `MCP transport checks` run for the exact `main` commit (dispatch it manually if the documentation-only path filter skipped the automatic run). Manually dispatch `Build` on that exact `main` commit; wait for success and note its `RunId` and `ArtifactId`. Both workflow identities and all existing verification jobs remain required by Release Signer. No automatic candidate build on every push.
+1. Review and merge a verified release candidate into `main`. Manually dispatch `MCP transport checks` on the exact `main` commit; require SUCCESS. Then manually dispatch `Build` on that same commit. Build checks the newest exact-SHA manual Transport run, its repository, branch, attempt and every required source check; missing, skipped, failed or pending evidence fails closed. Wait for Build SUCCESS and note its `RunId` and `ArtifactId`. Both workflow identities remain required by Release Signer. The shared installer acceptance script tests clean candidate install and pinned previous-release migration on disposable GitHub-hosted Windows runners. Update the previous installer SHA-256 and source commit pin before preparing versions beyond 1.2.5. Neither workflow publishes.
 2. On a clean checkout of that exact commit, run the interactive wrapper (keeps public approval files separate from `%LOCALAPPDATA%\MCPAppSigning`):
 
 ```powershell

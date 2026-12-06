@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from PyQt6.QtTest import QSignalSpy
 from PyQt6.QtWidgets import QApplication
 
 from app.ui import theme
@@ -65,6 +66,15 @@ class N04ReviewReapprovalE2ETests(unittest.TestCase):
         self.app.processEvents()
         self.assertTrue(predicate(), "Timed out waiting for wizard or UI operation")
 
+    def _assert_op_completed(self, spy: QSignalSpy, kind: str, target: str) -> None:
+        # _pending_threads is cleared just before the queued result is emitted.
+        # Observe both completion and the actual result, not merely thread exit.
+        self._pump_until(lambda: len(spy) == 1 and not self.page._pending_threads)
+        actual_kind, result, error, actual_target = spy[0]
+        self.assertEqual((actual_kind, actual_target), (kind, target))
+        self.assertEqual(error, "")
+        self.assertIsInstance(result, dict)
+
     def test_full_wizard_server_drift_reapproval_cancel_and_relaunch(self) -> None:
         proj = self.root / "py_srv_app"
         proj.mkdir()
@@ -98,7 +108,10 @@ class N04ReviewReapprovalE2ETests(unittest.TestCase):
         wiz.deleteLater()
         self.app.processEvents()
 
-        # Point wizard server to a benign sleep script so start_server actually runs cleanly in E2E
+        # Keep the benign test server alive until explicit stop. A 1.5 s
+        # process lifetime raced the real UI completion and status observation
+        # on slower CI runners. The 60 s bound is a fixture safety cap, not
+        # an operation timeout; the original 5 s/2 s waits remain enforced.
         srv_prof = self.page.server_store.get_profile(srv_name)
         assert srv_prof is not None
         from dataclasses import replace
@@ -106,7 +119,7 @@ class N04ReviewReapprovalE2ETests(unittest.TestCase):
         self.page.server_store.upsert_profile(
             replace(
                 srv_prof,
-                argv=(sys.executable, "-c", "import time; time.sleep(1.5)"),
+                argv=(sys.executable, "-c", "import threading; threading.Event().wait(60)"),
                 readiness=replace(srv_prof.readiness, kind="none"),
             )
         )
@@ -118,8 +131,9 @@ class N04ReviewReapprovalE2ETests(unittest.TestCase):
         self.assertGreaterEqual(idx, 0)
         self.page.cmd_combo.setCurrentIndex(idx)
         with patch.object(SilentMessageBox, "question", return_value=SilentMessageBox.StandardButton.Yes):
+            spy = QSignalSpy(self.page._op_finished)
             self.page.run_selected_task()
-            self.page.wait_for_pending_ops(timeout=5.0)
+            self._assert_op_completed(spy, "task", f"{wid}:ping")
         self.assertIn("E2E_PING_OK", self.page.details_view.toPlainText())
 
         # 2) Modify manifest & add significant lockfile/npm config on disk
@@ -142,9 +156,9 @@ class N04ReviewReapprovalE2ETests(unittest.TestCase):
         srv_before = self.page.server_store.path.read_text(encoding="utf-8")
         with patch.object(ManifestReapprovalDialog, "exec", return_value=int(ManifestReapprovalDialog.DialogCode.Rejected)):
             self.page.run_selected_task()
-            self.page.wait_for_pending_ops(timeout=2.0)
+            self.assertTrue(self.page.wait_for_pending_ops(timeout=2.0), "Cancelled UI operation did not finish")
             self.page._run_server_op("start", srv_name)
-            self.page.wait_for_pending_ops(timeout=2.0)
+            self.assertTrue(self.page.wait_for_pending_ops(timeout=2.0), "Cancelled UI operation did not finish")
         self.assertEqual(self.page.store.path.read_text(encoding="utf-8"), ws_before)
         self.assertEqual(self.page.server_store.path.read_text(encoding="utf-8"), srv_before)
         self.assertFalse(self.page.server_manager.status_server(srv_name, workspace_id=wid)["running"])
@@ -179,14 +193,19 @@ class N04ReviewReapprovalE2ETests(unittest.TestCase):
         idx = self.page.cmd_combo.findData("ping")
         self.page.cmd_combo.setCurrentIndex(idx)
         with patch.object(SilentMessageBox, "question", side_effect=AssertionError("Unexpected prompt after approval")):
+            spy = QSignalSpy(self.page._op_finished)
             self.page.run_selected_task()
-            self.page.wait_for_pending_ops(timeout=5.0)
+            self._assert_op_completed(spy, "task", f"{wid}:ping")
         self.assertIn("E2E_PING_OK", self.page.details_view.toPlainText())
 
+        spy = QSignalSpy(self.page._op_finished)
         self.page._run_server_op("start", srv_name)
-        self.page.wait_for_pending_ops(timeout=5.0)
+        self._assert_op_completed(spy, "start", srv_name)
+        self.assertTrue(spy[0][1]["running"])
         self.assertTrue(self.page.server_manager.status_server(srv_name, workspace_id=wid)["running"])
-        self.page.server_manager.stop_server(srv_name, client_id="owner", workspace_id=wid)
+        stopped = self.page.server_manager.stop_server(srv_name, client_id="owner", workspace_id=wid)
+        self.assertTrue(stopped["stopped"])
+        self.assertFalse(self.page.server_manager.status_server(srv_name, workspace_id=wid)["running"])
 
     def test_wizard_rejects_unseen_venv_drift_between_step4_and_commit(self) -> None:
         py_rel = Path("Scripts/python.exe") if os.name == "nt" else Path("bin/python")

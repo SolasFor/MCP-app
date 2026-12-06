@@ -43,6 +43,10 @@ def _origin_tuple(url: str) -> tuple[str, str, int]:
     return (scheme, host, port)
 
 
+MAX_TOOL_PAGES = 50
+MAX_UPSTREAM_TOOLS = 1024
+
+
 class UpstreamSessionHandle:
     """Maintains an isolated live MCP ClientSession for one upstream server (+ client context)."""
 
@@ -57,6 +61,8 @@ class UpstreamSessionHandle:
         redactor: SecretRedactor | None = None,
         client_id: str | None = None,
         on_tools_changed: Callable[[str, str | None], None] | None = None,
+        connection_fingerprint: str = "",
+        had_persisted_token: bool = False,
     ) -> None:
         self.profile = profile
         self._env = dict(env)
@@ -66,10 +72,18 @@ class UpstreamSessionHandle:
         self._redactor = redactor or SecretRedactor()
         self._client_id = client_id
         self._on_tools_changed = on_tools_changed
+        self.connection_fingerprint = connection_fingerprint
+        self.had_persisted_token = bool(had_persisted_token)
         self._lifecycle_task: asyncio.Task[None] | None = None
         self._stop_event: asyncio.Event | None = None
+        self._closed = False
         self.session: ClientSession | None = None
         self.capabilities: ServerCapabilities | None = None
+        self.protocol_version: str = ""
+        self.server_name: str = ""
+        self.server_version: str = ""
+        self.tools_supported: bool = True
+        self.list_changed_supported: bool = False
         self.health = "stopped"
         self.last_error = ""
         self._logs: deque[str] = deque(maxlen=150)
@@ -103,6 +117,8 @@ class UpstreamSessionHandle:
             )
 
     async def connect(self) -> ServerCapabilities | None:
+        if self._closed:
+            raise ConnectionError(f"Upstream {self.profile.server_id} session handle is closed.")
         if self.session is not None:
             return self.capabilities
         loop = asyncio.get_running_loop()
@@ -213,9 +229,26 @@ class UpstreamSessionHandle:
             )
             self.session = session
             self.capabilities = init_result.capabilities
-            self.health = "healthy"
-            self.last_error = ""
-            self._log(f"Initialized upstream {self.profile.server_id} ({self.profile.transport})")
+            srv_info = getattr(init_result, "server_info", None) or getattr(init_result, "serverInfo", None)
+            self.server_name = str(getattr(srv_info, "name", "") or "")
+            self.server_version = str(getattr(srv_info, "version", "") or "")
+            self.protocol_version = str(
+                getattr(init_result, "protocol_version", None)
+                or getattr(init_result, "protocolVersion", "")
+                or ""
+            )
+            tools_cap = getattr(self.capabilities, "tools", None) if self.capabilities is not None else None
+            self.tools_supported = tools_cap is not None
+            self.list_changed_supported = bool(
+                tools_cap is not None
+                and (getattr(tools_cap, "list_changed", None) or getattr(tools_cap, "listChanged", False))
+            )
+            self.health = "healthy" if self.tools_supported else "degraded"
+            self.last_error = "" if self.tools_supported else "Upstream server does not advertise MCP tools capability"
+            self._log(
+                f"Initialized upstream {self.profile.server_id} ({self.profile.transport}, "
+                f"protocol={self.protocol_version or 'unknown'}, tools_supported={self.tools_supported})"
+            )
             if not ready.done():
                 ready.set_result(self.capabilities)
             await stop_event.wait()
@@ -247,28 +280,43 @@ class UpstreamSessionHandle:
                 )
 
     async def list_tools(self) -> list[Tool]:
+        if self._closed:
+            raise ConnectionError(f"Upstream {self.profile.server_id} session handle is closed.")
         if self.session is None:
             await self.connect()
+        if not self.tools_supported:
+            self._log(f"Skipping tools/list on {self.profile.server_id}: server does not advertise tools capability")
+            return []
         assert self.session is not None
         tools: list[Tool] = []
         cursor: str | None = None
-        for _ in range(25):  # bounded pagination guard
+        seen_cursors: set[str] = set()
+        for _ in range(MAX_TOOL_PAGES):  # bounded pagination guard
             page_params = PaginatedRequestParams(cursor=cursor) if cursor else None
             res = await asyncio.wait_for(
                 self.session.list_tools(params=page_params),
                 timeout=self.profile.timeout_seconds,
             )
-            tools.extend(res.tools)
-            cursor = getattr(res, "next_cursor", None)
-            if not cursor:
-                break
-        return tools
+            page_tools = list(getattr(res, "tools", None) or ())
+            tools.extend(page_tools)
+            if len(tools) > MAX_UPSTREAM_TOOLS:
+                raise ValueError(f"Upstream {self.profile.server_id} exceeded max tool count ({MAX_UPSTREAM_TOOLS}).")
+            next_c = getattr(res, "next_cursor", None) or getattr(res, "nextCursor", None)
+            if not next_c:
+                return tools
+            cursor_str = str(next_c)
+            if cursor_str in seen_cursors:
+                raise ValueError(f"Upstream {self.profile.server_id} returned a cyclic pagination cursor.")
+            seen_cursors.add(cursor_str)
+            cursor = cursor_str
+        raise ValueError(f"Upstream {self.profile.server_id} exceeded max pagination pages ({MAX_TOOL_PAGES}).")
 
     async def call_tool(self, raw_name: str, arguments: dict[str, Any] | None) -> CallToolResult:
-        """Execute a tool call with strict deadline and NO automatic retry on non-idempotent failures."""
-        if self.session is None:
-            await self.connect()
-        assert self.session is not None
+        """Execute a tool call with strict deadline and NO automatic reconnect/retry on close or failure."""
+        if self._closed or self.session is None:
+            raise ConnectionError(f"Upstream {self.profile.server_id} session is closed or disconnected.")
+        if not self.tools_supported:
+            raise RuntimeError(f"Upstream {self.profile.server_id} does not support MCP tools.")
         try:
             result = await asyncio.wait_for(
                 self.session.call_tool(raw_name, arguments or {}),
@@ -284,24 +332,23 @@ class UpstreamSessionHandle:
             raise
 
     async def list_resources(self) -> list[Any]:
-        if self.session is None:
-            await self.connect()
+        if self._closed or self.session is None:
+            raise ConnectionError(f"Upstream {self.profile.server_id} session is closed.")
         if self.capabilities is None or self.capabilities.resources is None:
             return []
-        assert self.session is not None
         res = await asyncio.wait_for(self.session.list_resources(), timeout=self.profile.timeout_seconds)
         return list(res.resources)
 
     async def list_prompts(self) -> list[Any]:
-        if self.session is None:
-            await self.connect()
+        if self._closed or self.session is None:
+            raise ConnectionError(f"Upstream {self.profile.server_id} session is closed.")
         if self.capabilities is None or self.capabilities.prompts is None:
             return []
-        assert self.session is not None
         res = await asyncio.wait_for(self.session.list_prompts(), timeout=self.profile.timeout_seconds)
         return list(res.prompts)
 
     async def close(self) -> None:
+        self._closed = True
         stop_event = self._stop_event
         task = self._lifecycle_task
         self._stop_event = None

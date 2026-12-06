@@ -209,6 +209,8 @@ class MainWindow(QMainWindow):
             config_root=data_root,
             redactor=manager._redactor,
             metrics_registry=self.metrics_registry,
+            oauth_store_path_fn=self._oauth_store_path,
+            oauth_url_provider=self._effective_oauth_url,
         )
         self.tasks_page = TasksPage(
             db_path=manager.tasks_db_path(),

@@ -1,26 +1,31 @@
 """Shared minimalist modal primitives matching the Stage A2.3 visual references."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
-from PyQt6.QtCore import QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QAction, QDragEnterEvent, QDragLeaveEvent, QDropEvent
+from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QAction, QDragEnterEvent, QDragLeaveEvent, QDropEvent, QGuiApplication, QWheelEvent
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from app.ui import icons, theme
-from app.ui.components.cards import Divider
+from app.ui.components.cards import Badge, Divider
+from app.ui.components.silent_dialog import SilentDialog
 from app.ui.i18n import tr
 from app.ui.widgets import repolish
 
@@ -81,6 +86,10 @@ class ModalSegmentBar(QWidget):
     def button(self, key: str) -> QPushButton | None:
         return self._buttons.get(key)
 
+    def wheelEvent(self, event: QWheelEvent | None) -> None:  # noqa: N802
+        if event is not None:
+            event.ignore()
+
 
 class CollapsibleSection(QWidget):
     """Expandable disclosure section (`> Дополнительные параметры`) without card bloat."""
@@ -121,8 +130,9 @@ class CollapsibleSection(QWidget):
         self.content.setVisible(self._expanded)
         self._sync_icon()
         self.toggled.emit(self._expanded)
+        self.updateGeometry()
         top = self.window()
-        if top is not None:
+        if isinstance(top, QDialog):
             top.adjustSize()
 
     def is_expanded(self) -> bool:
@@ -499,3 +509,348 @@ class ModalFooter(QWidget):
         row.addWidget(self.cancel_btn)
         row.addWidget(self.primary_btn)
         outer.addLayout(row)
+
+
+class ModalHeaderBar(QWidget):
+    """Compact entity header inside dialogs (icon tile + title + subtitle + status badge)."""
+
+    def __init__(
+        self,
+        *,
+        icon_name: str = "info",
+        title: str = "",
+        subtitle: str = "",
+        badge_text: str = "",
+        badge_variant: str = "neutral",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._icon_name = icon_name
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(12)
+
+        self.icon_tile = QLabel(self)
+        self.icon_tile.setObjectName("ModalIconTile")
+        self.icon_tile.setFixedSize(40, 40)
+        self.icon_tile.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        row.addWidget(self.icon_tile, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(2)
+        self.title_label = QLabel(title, self)
+        self.title_label.setObjectName("ModalItemTitle")
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.title_label.setWordWrap(True)
+        self.subtitle_label = QLabel(subtitle, self)
+        self.subtitle_label.setObjectName("ModalMutedNote")
+        self.subtitle_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.subtitle_label.setWordWrap(True)
+        self.subtitle_label.setVisible(bool(subtitle))
+        text_col.addWidget(self.title_label)
+        text_col.addWidget(self.subtitle_label)
+        row.addLayout(text_col, 1)
+
+        self.badge = Badge(badge_text, variant=badge_variant)
+        self.badge.setVisible(bool(badge_text))
+        row.addWidget(self.badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.apply_theme()
+
+    def set_content(
+        self,
+        *,
+        icon_name: str | None = None,
+        title: str | None = None,
+        subtitle: str | None = None,
+        badge_text: str | None = None,
+        badge_variant: str | None = None,
+    ) -> None:
+        if icon_name is not None:
+            self._icon_name = icon_name
+            self.apply_theme()
+        if title is not None:
+            self.title_label.setText(title)
+        if subtitle is not None:
+            self.subtitle_label.setText(subtitle)
+            self.subtitle_label.setVisible(bool(subtitle))
+        if badge_text is not None:
+            self.badge.setText(badge_text)
+            self.badge.setVisible(bool(badge_text))
+        if badge_variant is not None:
+            self.badge.set_variant(badge_variant)
+
+    def apply_theme(self) -> None:
+        self.icon_tile.setPixmap(icons.vector_icon(self._icon_name, theme.TEXT_STRONG, 20).pixmap(20, 20))
+
+
+class ParameterValueRow(QFrame):
+    """Structured parameter/value row with smart wrapping and optional inline copy action."""
+
+    copied = pyqtSignal(str)
+
+    def __init__(
+        self,
+        label: str,
+        value: str,
+        *,
+        copyable: bool = False,
+        monospace: bool = False,
+        multiline_card: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._value = value
+        self._copy_reset_timer = QTimer(self)
+        self._copy_reset_timer.setSingleShot(True)
+        self._copy_reset_timer.timeout.connect(self._reset_copy_icon)
+
+        if multiline_card:
+            self.setObjectName("ModalInfoCard")
+            outer = QVBoxLayout(self)
+            outer.setContentsMargins(12, 9, 10, 9)
+            outer.setSpacing(6)
+            top = QHBoxLayout()
+            top.setContentsMargins(0, 0, 0, 0)
+            top.setSpacing(8)
+            self.key_label = QLabel(label, self)
+            self.key_label.setObjectName("ModalFieldLabel")
+            self.key_label.setTextFormat(Qt.TextFormat.PlainText)
+            top.addWidget(self.key_label, 1)
+            self.copy_btn: QPushButton | None = None
+            if copyable:
+                self.copy_btn = self._make_copy_btn()
+                top.addWidget(self.copy_btn, 0)
+            outer.addLayout(top)
+            self.value_label = QLabel(value or "—", self)
+            self.value_label.setObjectName("ModalMonoCode" if monospace else "ReferenceValue")
+            self.value_label.setTextFormat(Qt.TextFormat.PlainText)
+            self.value_label.setWordWrap(True)
+            self.value_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            outer.addWidget(self.value_label)
+        else:
+            self.setObjectName("ReferenceKV")
+            self.setMinimumHeight(34)
+            row = QHBoxLayout(self)
+            row.setContentsMargins(2, 6, 2, 6)
+            row.setSpacing(10)
+            self.key_label = QLabel(label, self)
+            self.key_label.setObjectName("Hint")
+            self.key_label.setTextFormat(Qt.TextFormat.PlainText)
+            self.key_label.setWordWrap(True)
+            self.value_label = QLabel(value or "—", self)
+            self.value_label.setObjectName("ModalMonoCode" if monospace else "ReferenceValue")
+            self.value_label.setTextFormat(Qt.TextFormat.PlainText)
+            self.value_label.setWordWrap(True)
+            self.value_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.value_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            row.addWidget(self.key_label, 2)
+            row.addWidget(self.value_label, 3)
+            self.copy_btn = None
+            if copyable:
+                self.copy_btn = self._make_copy_btn()
+                row.addWidget(self.copy_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def _make_copy_btn(self) -> QPushButton:
+        btn = QPushButton("", self)
+        btn.setObjectName("IconBtn")
+        btn.setAutoDefault(False)
+        btn.setFixedSize(26, 26)
+        btn.setIconSize(QSize(13, 13))
+        btn.setIcon(icons.vector_icon("copy", theme.TEXT_MUTED, 13))
+        btn.setToolTip(tr("common.copy"))
+        btn.setAccessibleName(tr("common.copy"))
+        btn.clicked.connect(self._copy_value)
+        return btn
+
+    def _copy_value(self) -> None:
+        if not self._value:
+            return
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._value)
+        if self.copy_btn is not None:
+            self.copy_btn.setIcon(icons.vector_icon("check", theme.OK, 13))
+            self._copy_reset_timer.start(1400)
+        self.copied.emit(self._value)
+
+    def _reset_copy_icon(self) -> None:
+        if self.copy_btn is not None:
+            self.copy_btn.setIcon(icons.vector_icon("copy", theme.TEXT_MUTED, 13))
+
+
+class StructuredParameterList(QWidget):
+    """Vertical list of ParameterValueRow items separating technical values cleanly."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._lay = QVBoxLayout(self)
+        self._lay.setContentsMargins(0, 0, 0, 0)
+        self._lay.setSpacing(4)
+        self._rows: list[ParameterValueRow] = []
+
+    def clear(self) -> None:
+        for row in self._rows:
+            self._lay.removeWidget(row)
+            row.hide()
+            row.deleteLater()
+        self._rows.clear()
+
+    def add_row(
+        self,
+        label: str,
+        value: str,
+        *,
+        copyable: bool = False,
+        monospace: bool = False,
+        multiline_card: bool = False,
+    ) -> ParameterValueRow:
+        row = ParameterValueRow(
+            label,
+            value,
+            copyable=copyable,
+            monospace=monospace,
+            multiline_card=multiline_card,
+            parent=self,
+        )
+        self._rows.append(row)
+        self._lay.addWidget(row)
+        return row
+
+
+class StructuredInfoDialog(SilentDialog):
+    """Shared structured modal for entity details, diagnostics summaries, and confirmations."""
+
+    def __init__(
+        self,
+        *,
+        title: str,
+        header_title: str = "",
+        header_subtitle: str = "",
+        icon_name: str = "info",
+        badge_text: str = "",
+        badge_variant: str = "neutral",
+        rows: Sequence[tuple[str, str, bool]] = (),
+        card_rows: Sequence[tuple[str, str, bool]] = (),
+        callout_text: str = "",
+        callout_variant: str = "warn",
+        details_title: str = "",
+        details_text: str = "",
+        primary_text: str = "",
+        cancel_text: str | None = None,
+        show_cancel: bool = False,
+        danger_primary: bool = False,
+        copy_report_text: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setMinimumWidth(460)
+        self.setMaximumWidth(640)
+        screen = self.screen()
+        max_h = screen.availableGeometry().height() - 80 if screen is not None else 680
+        self.resize(520, min(620, max(320, max_h)))
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(18, 16, 18, 14)
+        outer.setSpacing(12)
+
+        self.header_bar = ModalHeaderBar(
+            icon_name=icon_name,
+            title=header_title or title,
+            subtitle=header_subtitle,
+            badge_text=badge_text,
+            badge_variant=badge_variant,
+            parent=self,
+        )
+        outer.addWidget(self.header_bar)
+        outer.addWidget(Divider(self))
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        body_w = QWidget(scroll)
+        body = QVBoxLayout(body_w)
+        body.setContentsMargins(0, 0, 4, 0)
+        body.setSpacing(10)
+
+        self.param_list = StructuredParameterList(body_w)
+        for label, value, copyable in rows:
+            self.param_list.add_row(
+                label,
+                value,
+                copyable=copyable,
+                monospace=copyable and len(value) > 12 and " " not in value,
+            )
+        if rows:
+            body.addWidget(self.param_list)
+
+        self.card_list = StructuredParameterList(body_w)
+        for label, value, copyable in card_rows:
+            self.card_list.add_row(
+                label,
+                value,
+                copyable=copyable,
+                monospace=True,
+                multiline_card=True,
+            )
+        if card_rows:
+            body.addWidget(self.card_list)
+
+        self.callout_label: QLabel | None = None
+        if callout_text:
+            lbl = QLabel(callout_text, body_w)
+            lbl.setObjectName("ModalBannerErr" if callout_variant == "err" else "ModalBannerWarn")
+            lbl.setTextFormat(Qt.TextFormat.PlainText)
+            lbl.setWordWrap(True)
+            body.addWidget(lbl)
+            self.callout_label = lbl
+
+        self.details_section: CollapsibleSection | None = None
+        self.details_edit: QPlainTextEdit | None = None
+        if details_text:
+            sec = CollapsibleSection(details_title or tr("modal.details.toggle"), expanded=False, parent=body_w)
+            edit = QPlainTextEdit(details_text, sec)
+            edit.setObjectName("ConsoleLog")
+            edit.setReadOnly(True)
+            edit.setMaximumHeight(160)
+            sec.content_layout.addWidget(edit)
+            body.addWidget(sec)
+            self.details_section = sec
+            self.details_edit = edit
+
+        body.addStretch(1)
+        scroll.setWidget(body_w)
+        outer.addWidget(scroll, 1)
+
+        self.footer = ModalFooter(
+            cancel_text=cancel_text or tr("common.cancel"),
+            primary_text=primary_text or tr("modal.ok"),
+            parent=self,
+        )
+        if copy_report_text:
+            copy_btn = QPushButton(tr("modal.copy_report"), self.footer)
+            copy_btn.setObjectName("ModalSecondary")
+            copy_btn.setAutoDefault(False)
+            copy_btn.setMinimumHeight(34)
+
+            def _copy_report() -> None:
+                cb = QGuiApplication.clipboard()
+                if cb is not None:
+                    cb.setText(copy_report_text)
+
+            copy_btn.clicked.connect(_copy_report)
+            self.footer.left_slot.addWidget(copy_btn)
+        self.footer.cancel_btn.setVisible(show_cancel)
+        if danger_primary:
+            self.footer.primary_btn.setObjectName("Danger")
+            self.footer.primary_btn.setDefault(False)
+            self.footer.primary_btn.setAutoDefault(False)
+            if show_cancel:
+                self.footer.cancel_btn.setDefault(True)
+                self.footer.cancel_btn.setFocus()
+        self.footer.cancel_btn.clicked.connect(self.reject)
+        self.footer.primary_btn.clicked.connect(self.accept)
+        outer.addWidget(self.footer)
+        theme.apply_to_widget(self)

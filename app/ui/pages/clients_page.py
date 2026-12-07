@@ -2,17 +2,21 @@
 from __future__ import annotations
 
 from datetime import datetime
+import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QGuiApplication, QResizeEvent
 from PyQt6.QtWidgets import (
+    QFrame,
     QHeaderView,
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QTableWidgetItem,
     QVBoxLayout,
@@ -21,15 +25,25 @@ from PyQt6.QtWidgets import (
 
 from app.ui.components.cards import EmptyState
 from app.ui.components.context_menu import MenuActionSpec
-from app.ui.components.management_layout import SelectionSummary, ManagementTabs, ReferenceFilterStrip, management_toolbar, management_list, collection_with_toolbar, management_split, selection_inspector
+from app.ui.components.management_layout import (
+    ReferenceFilterStrip,
+    SelectionSummary,
+    collection_with_toolbar,
+    management_list,
+    management_split,
+    management_toolbar,
+    selection_inspector,
+)
+from app.ui.components.modal_shell import ParameterValueRow, StructuredInfoDialog
 from app.ui.components.silent_dialog import SilentMessageBox
 from app.ui.components.table import DataTable, TableCellCombo
 from app.ui.i18n import tr
 from app.ui.oauth_execution_dialogs import ClientPermissionsDialog
 from app.ui.pages.base import PageScaffold
-from backend.desktop.models import DesktopPolicyStore
+from backend.desktop.models import DesktopPolicyStore, effective_desktop_access
 from backend.oauth_execution import ExecutionApprovals
 from backend.oauth_store import OAuthStore, canonical_oauth_urls, default_store_path
+from backend.tool_registry import DEFAULT_REGISTRY
 
 
 class ClientsPage(PageScaffold):
@@ -90,42 +104,135 @@ class ClientsPage(PageScaffold):
         self.empty_state = EmptyState("clients")
         self.selection_summary = SelectionSummary(self.table, 0, (1, 2, 3), (0, 1, 4), icon="clients")
         self.selection_summary.set_reference_fields(self._reference_client_fields)
-        self.selection_summary.set_overview_extra("management.reference.client", "management.reference.client_desc", "management.reference.client_note", None)
-        self.detail_tabs = ManagementTabs()
-        client_actions = QWidget()
-        action_layout = QVBoxLayout(client_actions)
-        action_layout.setContentsMargins(4, 4, 4, 4)
-        self.selected_details_btn = QPushButton()
-        self.selected_details_btn.clicked.connect(self._show_selected_details)
-        self.selected_permissions_btn = QPushButton()
-        self.selected_permissions_btn.clicked.connect(self._edit_selected_permissions)
-        action_layout.addWidget(self.selected_details_btn)
-        action_layout.addWidget(self.selected_permissions_btn)
+        self.selection_summary.field_panel.hide()
+
+        self.inspector_scroll = QScrollArea()
+        self.inspector_scroll.setObjectName("ReferenceOverview")
+        self.inspector_scroll.setWidgetResizable(True)
+        self.inspector_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.inspector_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        insp_body = QWidget(self.inspector_scroll)
+        insp_lay = QVBoxLayout(insp_body)
+        insp_lay.setContentsMargins(0, 4, 2, 4)
+        insp_lay.setSpacing(10)
+
+        self._status_card, self._status_heading, self._status_rows = self._make_inspector_group()
+        self._perms_card, self._perms_heading, self._perms_rows = self._make_inspector_group()
+        self._activity_card, self._activity_heading, self._activity_rows = self._make_inspector_group()
+        insp_lay.addWidget(self._status_card)
+        insp_lay.addWidget(self._perms_card)
+        insp_lay.addWidget(self._activity_card)
+
+        self.activity_label = QLabel()
+        self.activity_label.setObjectName("Hint")
+        self.activity_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.activity_label.setWordWrap(True)
+        self._activity_card.layout().addWidget(self.activity_label)  # type: ignore[union-attr]
+
         self.refresh_hint = QLabel()
         self.refresh_hint.setObjectName("Hint")
         self.refresh_hint.setWordWrap(True)
-        action_layout.addWidget(self.refresh_hint)
-        action_layout.addStretch(1)
-        self.detail_tabs.add_section(client_actions, "management.reference.permissions")
-        activity = QWidget()
-        activity_layout = QVBoxLayout(activity)
-        self.activity_label = QLabel()
-        self.activity_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.activity_label.setWordWrap(True)
-        activity_layout.addWidget(self.activity_label)
-        activity_layout.addStretch(1)
-        self.detail_tabs.add_section(activity, "management.reference.activity")
+        self.refresh_hint.hide()
+
+        self.selected_details_btn = QPushButton()
+        self.selected_details_btn.setObjectName("ManagementAction")
+        self.selected_details_btn.clicked.connect(self._show_selected_details)
+        self.selected_permissions_btn = QPushButton()
+        self.selected_permissions_btn.clicked.connect(self._edit_selected_permissions)
+        self.selected_permissions_btn.hide()
+
+        insp_lay.addStretch(1)
+        self.inspector_scroll.setWidget(insp_body)
+
+        inspector_host = selection_inspector(
+            self.selection_summary,
+            self.inspector_scroll,
+            overview_index=None,
+            actions=("permissions", "revoke"),
+        )
+        self.selection_summary.action_row.addWidget(self.selected_details_btn)
+        if isinstance(inspector_host.layout(), QVBoxLayout):
+            self.selection_summary.field_layout.removeWidget(self.selection_summary.action_host)
+            inspector_host.layout().addWidget(self.selection_summary.action_host)
+
         self.table.itemSelectionChanged.connect(self._sync_selected_actions)
         self.table.rows_filtered.connect(self._sync_selected_actions)
         self.clients_updated.connect(lambda _rows: self._sync_selected_actions())
         self.content.addWidget(management_split(
             collection_with_toolbar(self.collection_toolbar, management_list(self.table_card, self.empty_state)),
-            selection_inspector(self.selection_summary, self.detail_tabs, overview_index=0, actions=("permissions", "revoke")),
+            inspector_host,
         ), 1)
         self._sync_selected_actions()
 
         self.retranslate()
         self.reload()
+
+    def _make_inspector_group(self) -> tuple[QFrame, QLabel, QVBoxLayout]:
+        card = QFrame()
+        card.setObjectName("InspectorGroupCard")
+        card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(4)
+        heading = QLabel(card)
+        heading.setObjectName("InspectorSectionHeading")
+        lay.addWidget(heading)
+        rows_box = QVBoxLayout()
+        rows_box.setContentsMargins(0, 2, 0, 0)
+        rows_box.setSpacing(0)
+        lay.addLayout(rows_box)
+        return card, heading, rows_box
+
+    @staticmethod
+    def _populate_kv_rows(box: QVBoxLayout, pairs: list[tuple[str, str]]) -> None:
+        while box.count():
+            item = box.takeAt(0)
+            w = item.widget() if item is not None else None
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+        for label, value in pairs:
+            box.addWidget(ParameterValueRow(label, value, copyable=False))
+
+    def _read_session_activity(self, client_id: str) -> dict[str, Any] | None:
+        adm = self._admin_client_provider() if self._admin_client_provider is not None else None
+        if adm is None:
+            return None
+        try:
+            snap = adm.telemetry_snapshot()
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(snap, dict):
+            return None
+        mcp = snap.get("mcp") or {}
+        clients = mcp.get("clients") or []
+        for item in clients:
+            if isinstance(item, dict) and str(item.get("client_id") or "") == client_id:
+                return {"online": True, "item": item}
+        return {"online": True, "item": None}
+
+    def _compute_client_tools_summary(self, client_id: str, approved: bool) -> str:
+        if not approved or self._execution is None:
+            return tr("clients.no_access")
+        try:
+            principal = SimpleNamespace(client_id=client_id, scopes=["mcp:read"])
+            allowed = DEFAULT_REGISTRY.allowed_tools(
+                self._store,
+                principal,
+                self._execution,
+                desktop_policy_store=self._desktop_store,
+            )
+            denied_policy = set(self._execution.client_tool_policy(client_id).get("denied_tools", ()))
+            total_reg = len(DEFAULT_REGISTRY.registered_names())
+            blocked = len(denied_policy) if "*" not in denied_policy else total_reg
+            base = tr("clients.inspector.tools_counts", allowed=len(allowed), blocked=blocked)
+            custom = self._execution.client_allowlist(client_id)
+            if custom is not None and not custom.get("corrupt"):
+                n_rules = len(custom["windows"]) + len(custom["hosts"]) + len(custom["ssh_commands"])
+                base += "\n" + tr("clients.inspector.custom_allowlist_count", count=n_rules)
+            return base
+        except Exception:  # noqa: BLE001
+            return "—"
 
     def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -167,9 +274,7 @@ class ClientsPage(PageScaffold):
             public_host = "—"
         return [(tr("reference.access_mode"), mode),
                 (tr("reference.authorization"), tr("clients.status.approved" if approved else "clients.status.registered")),
-                (tr("reference.public_address"), public_host),
-                (tr("reference.last_activity"), "—"),
-                ("Computer Use", "—")]
+                (tr("reference.public_address"), public_host)]
 
     def _entry_at_row(self, row: int) -> dict | None:
         if 0 <= row < len(self._entries):
@@ -193,13 +298,94 @@ class ClientsPage(PageScaffold):
 
     def _sync_selected_actions(self) -> None:
         entry = self._selected_entry()
-        self.selected_details_btn.setEnabled(entry is not None)
+        has_sel = entry is not None
+        self.selected_details_btn.setEnabled(has_sel)
         self.selected_permissions_btn.setEnabled(bool(entry and entry.get("approved_at")))
-        if entry is not None:
-            registered = entry.get("registered_at")
-            self.activity_label.setText(tr("management.reference.registered") + ": " + (datetime.fromtimestamp(registered).strftime("%d.%m.%Y %H:%M") if registered else "—"))
-        else:
+        self.inspector_scroll.setVisible(has_sel)
+        if entry is None:
             self.activity_label.setText(tr("management.select_item"))
+            return
+
+        cid = str(entry.get("client_id") or "")
+        approved_ts = entry.get("approved_at")
+        approved = bool(approved_ts)
+        reg_ts = entry.get("registered_at")
+        approved_str = datetime.fromtimestamp(approved_ts).strftime("%d.%m.%Y %H:%M") if approved_ts else "—"
+        reg_str = datetime.fromtimestamp(reg_ts).strftime("%d.%m.%Y %H:%M") if reg_ts else "—"
+        try:
+            public_host = urlsplit(self._public_url).hostname or "—"
+        except ValueError:
+            public_host = "—"
+
+        self._populate_kv_rows(
+            self._status_rows,
+            [
+                (tr("reference.authorization"), tr("clients.status.approved" if approved else "clients.status.registered")),
+                (tr("clients.details.approved_at"), approved_str),
+                (tr("management.reference.registered"), reg_str),
+                (tr("reference.public_address"), public_host),
+            ],
+        )
+
+        # Effective policy + Computer Use + tools summary
+        if approved and self._execution is not None:
+            details = self._execution.client_profile_details(cid)
+            role_txt = tr(f"clients.role.{details['effective_profile']}")
+            source_txt = tr(f"security.source.{details['source']}")
+        else:
+            role_txt = tr("clients.no_access")
+            source_txt = tr("security.source.unapproved")
+
+        desktop_txt = tr("clients.perms.desktop.inherit")
+        if self._desktop_store is not None and approved and self._execution is not None:
+            try:
+                d_pol = self._desktop_store.load()
+                override = d_pol.client_overrides.get(cid, "inherit")
+                eff_dt = effective_desktop_access(
+                    d_pol,
+                    cid,
+                    self._execution.profile_for(cid),
+                    emergency_stopped=self._execution.emergency_stopped(),
+                )
+                desktop_txt = (
+                    tr(f"clients.perms.desktop.{override}")
+                    if override != "inherit"
+                    else f"{tr('clients.perms.desktop.inherit')} ({tr(f'clients.perms.desktop.{eff_dt}')})"
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        self._populate_kv_rows(
+            self._perms_rows,
+            [
+                (tr("reference.access_mode"), role_txt),
+                (tr("clients.details.policy_source"), source_txt),
+                (tr("clients.perms.desktop_short"), desktop_txt),
+                (tr("clients.inspector.tools_summary"), self._compute_client_tools_summary(cid, approved)),
+            ],
+        )
+
+        # Honest runtime activity (only real collected counters; shown only when active data exists)
+        act = self._read_session_activity(cid)
+        if act is None or act["item"] is None:
+            self._populate_kv_rows(self._activity_rows, [])
+            self._activity_card.hide()
+        else:
+            item = act["item"]
+            reqs = int(item.get("requests", 0) or 0)
+            errs = int(item.get("errors", 0) or 0)
+            last_ts = item.get("last_seen_at")
+            last_str = datetime.fromtimestamp(last_ts).strftime("%d.%m.%Y %H:%M:%S") if last_ts else "—"
+            self._populate_kv_rows(
+                self._activity_rows,
+                [
+                    (tr("clients.inspector.session_requests"), str(reqs)),
+                    (tr("clients.inspector.session_errors"), str(errs)),
+                    (tr("clients.inspector.last_request"), last_str),
+                ],
+            )
+            self.activity_label.hide()
+            self._activity_card.show()
 
     def _show_selected_details(self) -> None:
         entry = self._selected_entry()
@@ -490,30 +676,63 @@ class ClientsPage(PageScaffold):
         cid = str(entry.get("client_id") or "")
         cname = str(entry.get("client_name") or cid)
         approved = entry.get("approved_at")
+        reg = entry.get("registered_at")
         when = datetime.fromtimestamp(approved).strftime("%d.%m.%Y %H:%M") if approved else "—"
+        reg_when = datetime.fromtimestamp(reg).strftime("%d.%m.%Y %H:%M") if reg else "—"
         role_txt = tr("clients.no_access")
+        source_txt = tr("security.source.unapproved")
         if approved and self._execution is not None:
-            role_txt = tr(f"clients.role.{self._execution.profile_for(cid)}")
-        extra_uris = ""
+            details = self._execution.client_profile_details(cid)
+            role_txt = tr(f"clients.role.{details['effective_profile']}")
+            source_txt = tr(f"security.source.{details['source']}")
+        redirect_uris: list[str] = []
         if self._store is not None:
             try:
                 info = self._store.get_client(cid)
                 if info is not None and info.redirect_uris:
-                    extra_uris = "\n" + tr(
-                        "clients.details.redirects",
-                        uris=", ".join(str(u) for u in info.redirect_uris),
-                    )
+                    redirect_uris = [str(u) for u in info.redirect_uris if str(u).strip()]
             except Exception:
                 pass
-        body = tr(
-            "clients.details.body",
-            name=cname,
-            client_id=cid,
-            status=tr("clients.status.approved" if approved else "clients.status.registered"),
-            role=role_txt,
-            approved_at=when,
-        ) + extra_uris
-        SilentMessageBox.information(self, tr("clients.menu.details"), body)
+        dlg = StructuredInfoDialog(
+            title=tr("clients.menu.details"),
+            header_title=cname,
+            header_subtitle=f"{tr('management.reference.client')} · {tr('clients.details.auth_oauth')}",
+            icon_name="clients",
+            badge_text=tr("clients.status.approved" if approved else "clients.status.registered"),
+            badge_variant="ok" if approved else "neutral",
+            rows=(
+                (tr("reference.access_mode"), role_txt, False),
+                (tr("clients.details.policy_source"), source_txt, False),
+                (tr("clients.details.auth_method"), tr("clients.details.auth_oauth"), False),
+                (tr("clients.details.approved_at"), when, False),
+                (tr("clients.details.registered_at"), reg_when, False),
+                (tr("clients.col.id"), cid, True),
+            ),
+            card_rows=(
+                (
+                    tr("clients.details.redirect_uris"),
+                    "\n".join(redirect_uris) if redirect_uris else tr("clients.details.no_redirects"),
+                    bool(redirect_uris),
+                ),
+            ),
+            copy_report_text=self._redactor.redact_text(
+                json.dumps(
+                    {
+                        "client_id": cid,
+                        "client_name": cname,
+                        "approved": bool(approved),
+                        "effective_profile": role_txt,
+                        "policy_source": source_txt,
+                        "redirect_uris": redirect_uris,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            ),
+            primary_text=tr("modal.ok"),
+            parent=self,
+        )
+        dlg.exec()
 
     def _open_client_permissions(self, entry: dict) -> None:
         if self._execution is None or not entry.get("approved_at"):
@@ -651,8 +870,10 @@ class ClientsPage(PageScaffold):
         self.set_header(tr("clients.title"), tr("clients.lead"))
         self.connect_button.setText(tr("management.reference.connect_client"))
         self.filter_strip.retranslate()
-        self.detail_tabs.retranslate()
-        self.selected_details_btn.setText(tr("clients.menu.details"))
+        self._status_heading.setText(tr("clients.inspector.status_group"))
+        self._perms_heading.setText(tr("clients.inspector.perms_group"))
+        self._activity_heading.setText(tr("clients.inspector.activity_group"))
+        self.selected_details_btn.setText(tr("clients.inspector.btn_details"))
         self.selected_permissions_btn.setText(tr("clients.menu.permissions"))
         self.selection_summary.refresh()
         self.search_edit.setPlaceholderText(tr("clients.search"))

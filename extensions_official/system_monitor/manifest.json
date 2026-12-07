@@ -1,16 +1,16 @@
 {
   "id": "system_monitor",
   "name": "System Monitor",
-  "version": "1.0.0",
-  "api_version": "1.0",
+  "version": "1.2.0",
+  "api_version": "1.5",
   "entrypoint": "main.py",
-  "description": "CPU, RAM, disk usage, and top processes telemetry via psutil.",
+  "description": "CPU, per-core, RAM, partitions, network, optional GPU, and top processes telemetry via psutil.",
   "descriptions": {
-    "en": "CPU, RAM, disk usage, and top processes telemetry via psutil.",
-    "ru": "Телеметрия CPU, RAM, дисков и топ-процессов системы через psutil."
+    "en": "CPU, per-core, RAM, partitions, network, optional GPU, and top processes telemetry via psutil.",
+    "ru": "Телеметрия CPU (включая ядра), RAM, дисков, сети, GPU (при наличии) и топ-процессов через psutil."
   },
   "author": "MCP-app",
-  "category": "monitoring",
+  "category": "diagnostics",
   "publisher": "MCP App Official",
   "official": true,
   "permissions": ["read_metrics", "process_info"],
@@ -18,10 +18,10 @@
   "tools": [
     {
       "name": "system_metrics",
-      "description": "Read current CPU, RAM, disk, and uptime telemetry.",
+      "description": "Read current CPU, per-core load, RAM, disks, network, GPU, and uptime telemetry.",
       "descriptions": {
-        "en": "Read current CPU, RAM, disk, and uptime telemetry.",
-        "ru": "Чтение текущих показателей CPU, RAM, диска и времени работы системы."
+        "en": "Read current CPU, per-core load, RAM, disks, network, GPU, and uptime telemetry.",
+        "ru": "Чтение текущих показателей CPU, ядер, RAM, дисков, сети, GPU и времени работы системы."
       },
       "permission": "read_metrics",
       "read_only": true,
@@ -29,10 +29,10 @@
     },
     {
       "name": "top_processes",
-      "description": "List top running processes sorted by memory usage.",
+      "description": "List top running processes sorted by memory usage with CPU and I/O counters.",
       "descriptions": {
-        "en": "List top running processes sorted by memory usage.",
-        "ru": "Список самых ресурсоёмких запущенных процессов с сортировкой по памяти."
+        "en": "List top running processes sorted by memory usage with CPU and I/O counters.",
+        "ru": "Список самых ресурсоёмких запущенных процессов с памятью, CPU и I/O."
       },
       "permission": "process_info",
       "read_only": true,
@@ -42,5 +42,70 @@
   "ui_components": [
     {"id": "status", "type": "status_card", "title": "System Monitor", "description": "Live host telemetry"},
     {"id": "cpu_ram", "type": "metric", "title": "Read System Metrics", "tool": "system_metrics"}
+  ],
+  "ui_pages": [
+    {
+      "id": "monitor",
+      "title": "System Monitor",
+      "title_ru": "Системный монитор",
+      "title_en": "System Monitor",
+      "icon": "monitor",
+      "description": "Live CPU, memory, partitions, network, GPU, and top process telemetry.",
+      "description_ru": "Телеметрия CPU, памяти, дисков, сети, GPU и топ-процессов в реальном времени.",
+      "description_en": "Live CPU, memory, partitions, network, GPU, and top process telemetry.",
+      "refresh_interval_ms": 5000,
+      "required_permissions": ["read_metrics"]
+    }
+  ],
+  "dashboard_widget": {
+    "id": "sys_summary",
+    "title": "System Monitor",
+    "title_ru": "Системный монитор",
+    "title_en": "System Monitor",
+    "max_metrics": 3,
+    "refresh_interval_ms": 10000,
+    "required_permissions": ["read_metrics"]
+  },
+  "contributions": [
+    {
+      "id": "monitor_page",
+      "type": "standalone_page",
+      "target": "extensions.host_page",
+      "page_id": "monitor",
+      "title": "System Monitor",
+      "title_ru": "Системный монитор",
+      "title_en": "System Monitor",
+      "icon": "monitor",
+      "required_permissions": ["read_metrics"],
+      "default_enabled": true
+    },
+    {
+      "id": "widget_sys_summary",
+      "type": "home_widget",
+      "target": "home.extensions_strip",
+      "page_id": "sys_summary",
+      "title": "System Monitor",
+      "title_ru": "Системный монитор",
+      "title_en": "System Monitor",
+      "icon": "monitor",
+      "required_permissions": ["read_metrics"],
+      "default_enabled": false
+    }
+  ],
+  "service_providers": [
+    {
+      "contract": "metrics_provider",
+      "title": "System Metrics Provider",
+      "title_ru": "Провайдер системных метрик",
+      "title_en": "System Metrics Provider",
+      "required_permissions": ["read_metrics"]
+    },
+    {
+      "contract": "diagnostics_provider",
+      "title": "Host Diagnostics Provider",
+      "title_ru": "Диагностика узла",
+      "title_en": "Host Diagnostics Provider",
+      "required_permissions": ["read_metrics", "process_info"]
+    }
   ]
 }

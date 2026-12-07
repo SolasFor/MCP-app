@@ -270,6 +270,19 @@ def _draw_vector_glyph(p: QPainter, name: str, s: float, pen: QPen, fill: QColor
             QPointF(s * 0.28, s * 0.80),
         ])
         p.drawPolygon(poly)
+    elif name == "pause":
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(fill)
+        p.drawRoundedRect(QRectF(s * 0.28, s * 0.22, s * 0.16, s * 0.56), 1.5, 1.5)
+        p.drawRoundedRect(QRectF(s * 0.56, s * 0.22, s * 0.16, s * 0.56), 1.5, 1.5)
+    elif name == "send":
+        path = QPainterPath(QPointF(s * 0.16, s * 0.48))
+        path.lineTo(QPointF(s * 0.84, s * 0.18))
+        path.lineTo(QPointF(s * 0.56, s * 0.84))
+        path.lineTo(QPointF(s * 0.46, s * 0.54))
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawLine(QPointF(s * 0.84, s * 0.18), QPointF(s * 0.46, s * 0.54))
     elif name == "stop":
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(fill)

@@ -14,7 +14,6 @@ from PyQt6.QtWidgets import (
     QMenu,
     QPushButton,
     QSizePolicy,
-    QPlainTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -27,9 +26,8 @@ from app.config import (
     PROVIDER_TAILSCALE,
 )
 from app.ui import icons, theme
-from app.ui.components.cards import Badge, Divider, ErrorBanner, FlowLayout, Section, SettingRow
-from app.ui.components.toggle_switch import ToggleSwitch
-from app.ui.i18n import tr
+from app.ui.components.cards import Badge, Divider, ErrorBanner, FlowLayout, Section
+from app.ui.i18n import LANG_EN, i18n, tr
 from app.ui.pages.base import PageScaffold
 from app.ui.proxy_page import ProxyPage
 
@@ -49,6 +47,73 @@ _PROVIDER_SPEC = (
     (PROVIDER_NGROK, "ngrok"),
     (PROVIDER_TAILSCALE, "tailscale"),
 )
+
+
+_PROVIDER_LABELS = {
+    PROVIDER_CF_QUICK: "Cloudflare Quick Tunnel",
+    PROVIDER_CF_NAMED: "Cloudflare Named Tunnel",
+    PROVIDER_NGROK: "ngrok",
+    PROVIDER_TAILSCALE: "Tailscale Funnel",
+    PROVIDER_LOCAL: "Localhost",
+}
+
+
+def _known_reason_text(reason: str) -> str:
+    from app.ui.i18n import _STRINGS
+
+    clean = str(reason or "").strip()
+    if not clean:
+        return ""
+    key = f"conn.recovery.reason.{clean}"
+    if key in _STRINGS.get(i18n.language, {}):
+        return tr(key)
+    return clean
+
+
+def friendly_connection_summary(state: str, reason: str) -> str:
+    """Return concise localized human-readable summary for the current connection state."""
+    reason_txt = _known_reason_text(reason)
+    if state == "healthy":
+        return tr("conn.status.friendly.healthy")
+    if state == "stopped":
+        return tr("conn.status.friendly.stopped")
+    if state == "backoff":
+        base = tr("conn.status.friendly.backoff")
+        return f"{base} ({reason_txt})" if reason_txt else base
+    if state == "degraded":
+        return tr("conn.status.friendly.degraded", reason=reason_txt or tr("conn.recovery.state.degraded"))
+    if state == "blocked":
+        return tr("conn.status.friendly.blocked", reason=reason_txt or tr("conn.recovery.state.blocked"))
+    if state == "exhausted":
+        return tr("conn.status.friendly.exhausted", reason=reason_txt or tr("conn.recovery.state.exhausted"))
+    return tr("conn.status.friendly.unknown")
+
+
+def format_connection_history_entry(row: dict) -> tuple[str, str]:
+    """Return `(localized_line, raw_diagnostic)` for one ConnectionHistory row."""
+    ts = float(row.get("ts") or 0.0)
+    stamp = datetime.fromtimestamp(ts).strftime("%d.%m %H:%M:%S") if ts > 0 else "—"
+    provider_id = str(row.get("provider") or "")
+    provider_lbl = _PROVIDER_LABELS.get(provider_id, provider_id or "—")
+    event = str(row.get("event") or "")
+    result = str(row.get("result") or "")
+    reason = str(row.get("reason") or "")
+
+    from app.ui.i18n import _STRINGS
+
+    state_key = f"conn.recovery.state.{event}"
+    ev_txt = tr(state_key) if state_key in _STRINGS.get(i18n.language, {}) else event
+    reason_txt = _known_reason_text(reason)
+    marker = "✓" if result == "ok" else ("⚠" if result == "warn" else "✖")
+    en = i18n.language == LANG_EN
+    sep = " — " if reason_txt else ""
+    summary = f"{stamp} {marker} {provider_lbl}: {ev_txt}{sep}{reason_txt}".strip()
+    raw = " · ".join(p for p in (provider_id, event, result, reason) if p)
+    if raw and not reason_txt:
+        summary = f"{stamp} {marker} {provider_lbl}: {ev_txt or ('event' if en else 'событие')}"
+    if raw:
+        summary += f"  [{raw}]"
+    return summary, raw
 
 
 class ProviderChoiceRow(QFrame):
@@ -98,7 +163,6 @@ class ConnectionsPage(PageScaffold):
     token_save_requested = pyqtSignal()
     token_generate_requested = pyqtSignal()
     copy_requested = pyqtSignal(str, object)
-    recovery_toggled = pyqtSignal(bool)
     retry_requested = pyqtSignal()
     stop_requested = pyqtSignal()
     diagnostics_requested = pyqtSignal()
@@ -135,6 +199,11 @@ class ConnectionsPage(PageScaffold):
         self.active_title = self.active_section.header
         self.connection_state = Badge()
         self.active_title.right_box.addWidget(self.connection_state)
+        self.friendly_status_lbl = QLabel()
+        self.friendly_status_lbl.setObjectName("Hint")
+        self.friendly_status_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.friendly_status_lbl.setWordWrap(True)
+        self.active_section.body.addWidget(self.friendly_status_lbl)
         endpoint_row = QHBoxLayout()
         self.endpoint = QLineEdit()
         self.endpoint.setReadOnly(True)
@@ -175,6 +244,12 @@ class ConnectionsPage(PageScaffold):
         self.url_warning.setWordWrap(True)
         self.url_warning.hide()
         self.active_section.body.addWidget(self.url_warning)
+        self.recovery_inline_lbl = QLabel()
+        self.recovery_inline_lbl.setObjectName("Hint")
+        self.recovery_inline_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.recovery_inline_lbl.setWordWrap(True)
+        self.recovery_inline_lbl.hide()
+        self.active_section.body.addWidget(self.recovery_inline_lbl)
 
 
         # --- Section 1: Compact, aligned transport rows
@@ -263,71 +338,36 @@ class ConnectionsPage(PageScaffold):
         list_col.insertWidget(0, self._provider_widgets[PROVIDER_CF_NAMED])
         self.providers_section.body.addLayout(list_col)
         self.provider_note = QLabel()
-        self.provider_note.setObjectName("ReferenceCallout")
+        self.provider_note.setObjectName("Hint")
         self.provider_note.setWordWrap(True)
         self.providers_section.body.addWidget(self.provider_note)
 
-        self.recovery_section = Section(spacing=8)
         recovery_actions = FlowLayout(spacing=8)
-        self.recovery_toggle = ToggleSwitch()
-        self.recovery_toggle.toggled.connect(self.recovery_toggled.emit)
         self.retry_button = _button()
         self.retry_button.clicked.connect(self.retry_requested.emit)
         self.stop_button = _button()
         self.stop_button.clicked.connect(self.stop_requested.emit)
-        self.recovery_row = SettingRow("", self.recovery_toggle)
-        self.recovery_row.setMinimumHeight(68)
-        self.recovery_section.body.addWidget(self.recovery_row)
         for button in (self.retry_button, self.stop_button):
             recovery_actions.addWidget(button)
         self.active_section.body.addLayout(recovery_actions)
-        self.recovery_fields: dict[str, tuple[QLabel, QLabel]] = {}
-        for field in ("state", "attempt", "next"):
-            row = QWidget()
-            row.setObjectName("ReferenceKV")
-            row.setMinimumHeight(38)
-            layout = QHBoxLayout(row)
-            layout.setContentsMargins(0, 7, 0, 7)
-            key, val = QLabel(), QLabel()
-            key.setObjectName("Hint")
-            val.setObjectName("ReferenceValue")
-            val.setTextFormat(Qt.TextFormat.PlainText)
-            layout.addWidget(key, 1)
-            layout.addWidget(val)
-            self.recovery_section.body.addWidget(row)
-            self.recovery_fields[field] = key, val
-        self.recovery_detail = QLabel()
-        self.recovery_detail.setObjectName("Hint")
-        self.recovery_detail.setWordWrap(True)
-        self.recovery_section.body.addWidget(self.recovery_detail)
-        self.history_section = Section(spacing=6)
-        self.history = QPlainTextEdit()
-        self.history.setReadOnly(True)
-        self.history.setObjectName("Log")
-        self.history.setMaximumBlockCount(200)
-        self.history.setFixedHeight(130)
-        self.history_section.body.addWidget(self.history)
+
         self.connection_columns = QBoxLayout(QBoxLayout.Direction.TopToBottom)
         self.connection_columns.setSpacing(18)
         status_column = QVBoxLayout()
         status_column.setSpacing(16)
         status_column.addWidget(self.active_section)
-        status_column.addWidget(self.recovery_section)
         status_column.addStretch(1)
         provider_column = QVBoxLayout()
         provider_column.setSpacing(16)
         provider_column.addWidget(self.providers_section)
-        provider_column.addWidget(self.history_section)
         provider_column.addStretch(1)
         self.connection_columns.addLayout(status_column, 140)
         self.connection_columns.addLayout(provider_column, 100)
-        for panel in (self.active_section, self.providers_section, self.recovery_section, self.history_section):
+        for panel in (self.active_section, self.providers_section):
             panel.setObjectName("ReferenceSection")
             panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-            panel.body.setContentsMargins(16, 16, 16, 16)
+            panel.body.setContentsMargins(16, 14, 16, 14)
             panel.body.setSpacing(0)
-        self.active_section.setMinimumHeight(380)
-        self.providers_section.setMinimumHeight(380)
         self.content.addLayout(self.connection_columns)
         self.content.addWidget(Divider())
 
@@ -395,6 +435,9 @@ class ConnectionsPage(PageScaffold):
 
         # --- Section 3: Proxy
         self.proxy_section = Section(spacing=8)
+        self.proxy_section.setObjectName("ReferenceSection")
+        self.proxy_section.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.proxy_section.body.setContentsMargins(16, 14, 16, 14)
         self.proxy_title = self.proxy_section.header.title_label
         self.proxy_page = ProxyPage()
         self.proxy_section.body.addWidget(self.proxy_page)
@@ -474,21 +517,39 @@ class ConnectionsPage(PageScaffold):
         self.endpoint.setText(url)
         self.endpoint.setToolTip(url)
         self.copy_endpoint.setEnabled(bool(url))
-        self.recovery_toggle.blockSignals(True)
-        self.recovery_toggle.setChecked(bool(snapshot.get("enabled")))
-        self.recovery_toggle.blockSignals(False)
         self.retry_button.setVisible(state in ("blocked", "exhausted", "degraded", "offline", "unknown", "backoff"))
         self.stop_button.setVisible(True)
         self.stop_button.setEnabled(bool(snapshot.get("wanted")))
         self.header_stop.setEnabled(bool(snapshot.get("wanted")))
-        self.retry_button.setVisible(True)
         self.retry_button.setEnabled(state in ("blocked", "exhausted", "degraded", "offline", "unknown", "backoff"))
         delay = snapshot.get("next_delay")
-        reason = snapshot.get("reason")
-        reason_text = tr(f"conn.recovery.reason.{reason}") if reason else tr("conn.recovery.no_error")
-        self.recovery_detail.setText(tr("conn.recovery.detail", attempt=snapshot.get("attempt", 0),
-                                         maximum=snapshot.get("max_attempts", 5), reason=reason_text)
-                                     + (tr("conn.recovery.next", seconds=f"{delay:.1f}") if delay is not None else ""))
+        reason = str(snapshot.get("reason") or "")
+        attempt = int(snapshot.get("attempt", 0) or 0)
+        max_attempts = int(snapshot.get("max_attempts", 5) or 5)
+
+        self.friendly_status_lbl.setText(friendly_connection_summary(state, reason))
+        if state == "healthy":
+            self.friendly_status_lbl.setStyleSheet(f"color: {theme.OK}; font-weight: 500;")
+        elif state in ("blocked", "exhausted"):
+            self.friendly_status_lbl.setStyleSheet(f"color: {theme.ERR}; font-weight: 500;")
+        elif state in ("degraded", "backoff", "offline", "unknown"):
+            self.friendly_status_lbl.setStyleSheet(f"color: {theme.WARN}; font-weight: 500;")
+        else:
+            self.friendly_status_lbl.setStyleSheet("")
+
+        reason_text = _known_reason_text(reason) if reason else tr("conn.recovery.no_error")
+        recovery_active = (
+            state not in ("stopped", "healthy")
+            or attempt > 0
+            or delay is not None
+            or bool(reason)
+        )
+        inline_text = (
+            tr("conn.recovery.detail", attempt=attempt, maximum=max_attempts, reason=reason_text)
+            + (tr("conn.recovery.next", seconds=f"{delay:.1f}") if delay is not None else "")
+        )
+        self.recovery_inline_lbl.setText(inline_text)
+        self.recovery_inline_lbl.setVisible(recovery_active and (bool(reason) or delay is not None or attempt > 0))
         unknown = tr("conn.recovery.unmeasured")
         uptime, latency, failures = (snapshot.get(key) for key in ("uptime", "latency_ms", "failures"))
         self.measurements.setText(tr("conn.recovery.measurements",
@@ -496,6 +557,7 @@ class ConnectionsPage(PageScaffold):
                                     latency=f"{latency:.0f} ms" if latency is not None else unknown,
                                     failures=str(failures) if failures is not None else unknown)
                                   + (" · " + tr("conn.recovery.stale") if snapshot.get("stale") else ""))
+        self.measurements.setVisible(bool(snapshot.get("stale") or (failures and int(failures) > 0)))
         observations = snapshot.get("observations") or {}
         def observed(target: str) -> str:
             result = observations.get(target)
@@ -511,26 +573,13 @@ class ConnectionsPage(PageScaffold):
         for field, (key, val) in self.connection_fields.items():
             key.setText(tr(f"conn.reference.{field}"))
             val.setText(values[field])
-        for field, (key, val) in self.recovery_fields.items():
-            key.setText(tr(f"conn.reference.{field}"))
-            val.setText({"state": tr(f"conn.recovery.state.{state}"), "attempt": f"{snapshot.get('attempt', 0)} / {snapshot.get('max_attempts', 5)}", "next": f"{delay:.1f} s" if delay is not None else "—"}[field])
+
         self.url_warning.setVisible(bool(snapshot.get("url_changed")))
         self.url_warning.setText(tr("conn.recovery.url_changed"))
         self.url_warning.setStyleSheet(f"color: {theme.WARN};")
-        self.recovery_section.header.set_texts(tr("conn.recovery.title"))
-        self.recovery_row.set_texts(tr("conn.recovery.enabled"), tr("conn.reference.recovery_hint"))
         self.retry_button.setText(tr("conn.recovery.retry"))
         self.stop_button.setText(tr("home.btn.stop"))
         self.copy_endpoint.setText(tr("conn.recovery.copy"))
-        self.history_section.header.set_texts(tr("conn.recovery.history"))
-        lines = []
-        for row in reversed(snapshot.get("history", [])):
-            stamp = datetime.fromtimestamp(row["ts"]).strftime("%m-%d %H:%M:%S")
-            lines.append(f"{stamp} · {row['provider']} · {row['event']} · {row['result']} · {row['reason']}")
-        text = "\n".join(lines) or tr("conn.recovery.empty_history")
-        if self.history.toPlainText() != text:
-            self.history.setPlainText(text)
-        self.history.setToolTip(tr("conn.recovery.history_unavailable") if snapshot.get("history_error") else "")
 
     def refresh_transport_status(self, *, is_quick: bool, has_domain: bool) -> None:
         self.refresh_providers(
@@ -607,5 +656,4 @@ class ConnectionsPage(PageScaffold):
             menu_btn.setIcon(icons.vector_icon("more", theme.TEXT_MUTED, 15))
         self.token_copy.setIcon(icons.vector_icon("copy", theme.TEXT_MUTED, 15))
         self.set_token_visible(self.token_edit.echoMode() == QLineEdit.EchoMode.Normal)
-        self.recovery_toggle.apply_theme()
         self.refresh_recovery(self._snapshot)

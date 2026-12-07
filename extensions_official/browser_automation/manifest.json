@@ -1,21 +1,66 @@
 {
   "id": "browser_automation",
   "name": "Browser Automation",
-  "version": "1.0.0",
-  "api_version": "1.0",
+  "version": "1.2.0",
+  "api_version": "1.5",
   "entrypoint": "main.py",
-  "description": "Strict http/https URL validation, isolated browser profiles, and explicit local browser launch.",
+  "description": "Isolated Chromium (Edge/Chrome) CDP sessions, http/https navigation, DOM reading, screenshots, and opt-in interaction.",
   "descriptions": {
-    "en": "Strict http/https URL validation, isolated browser profiles, and explicit local browser launch.",
-    "ru": "Строгая проверка http/https URL, изолированные профили браузера и явный локальный запуск браузера."
+    "en": "Isolated Chromium (Edge/Chrome) CDP sessions, http/https navigation, DOM reading, screenshots, and opt-in interaction.",
+    "ru": "Изолированные сессии Chromium (Edge/Chrome) по CDP, http/https навигация, чтение DOM, скриншоты и опциональное взаимодействие."
   },
   "author": "MCP-app",
   "category": "browser",
   "publisher": "MCP App Official",
   "official": true,
-  "permissions": ["browser_control"],
+  "permissions": ["browser_control", "browser_read", "browser_navigate", "browser_interact"],
+  "default_permissions": ["browser_control", "browser_read", "browser_navigate"],
   "min_profile": "full",
+  "owner_settings": [
+    {
+      "key": "headless_default",
+      "config_file": "owner-config.json",
+      "json_path": "headless_default",
+      "type": "boolean",
+      "default": true,
+      "title": "Headless CDP mode by default",
+      "description": "Launch isolated Edge/Chrome CDP sessions in headless mode without showing browser windows."
+    },
+    {
+      "key": "navigation_timeout_s",
+      "config_file": "owner-config.json",
+      "json_path": "navigation_timeout_s",
+      "type": "integer",
+      "default": 15,
+      "min_value": 5,
+      "max_value": 60,
+      "title": "Navigation timeout (seconds)",
+      "description": "Maximum wait duration for isolated page load and CDP calls."
+    },
+    {
+      "key": "max_sessions",
+      "config_file": "owner-config.json",
+      "json_path": "max_sessions",
+      "type": "integer",
+      "default": 2,
+      "min_value": 1,
+      "max_value": 3,
+      "title": "Max concurrent isolated sessions",
+      "description": "Maximum number of parallel isolated browser processes."
+    }
+  ],
   "tools": [
+    {
+      "name": "browser_status",
+      "description": "Detect local Edge/Chrome binary, isolated profiles, and active CDP sessions.",
+      "descriptions": {
+        "en": "Detect local Edge/Chrome binary, isolated profiles, and active CDP sessions.",
+        "ru": "Проверка доступности Edge/Chrome, изолированных профилей и активных CDP-сессий."
+      },
+      "permission": "browser_read",
+      "read_only": true,
+      "input_schema": {"type": "object", "properties": {}}
+    },
     {
       "name": "browser_profiles",
       "description": "Detect installed browsers and list isolated extension profile directories.",
@@ -23,27 +68,210 @@
         "en": "Detect installed browsers and list isolated extension profile directories.",
         "ru": "Определение установленных браузеров и список изолированных каталогов профилей расширения."
       },
-      "permission": "browser_control",
+      "permission": "browser_read",
       "read_only": true,
       "input_schema": {"type": "object", "properties": {}}
     },
     {
-      "name": "browser_open_url",
-      "description": "Validate an http(s) URL and open it inside an isolated extension browser profile.",
+      "name": "browser_session_start",
+      "description": "Start a dedicated isolated Chromium CDP session with an extension-owned profile.",
       "descriptions": {
-        "en": "Validate an http(s) URL and open it inside an isolated extension browser profile.",
-        "ru": "Проверка http(s) URL и открытие страницы в изолированном профиле браузера расширения."
+        "en": "Start a dedicated isolated Chromium CDP session with an extension-owned profile.",
+        "ru": "Запуск изолированной CDP-сессии Edge/Chrome с отдельным каталогом профиля."
       },
-      "permission": "browser_control",
+      "permission": "browser_navigate",
       "read_only": false,
       "input_schema": {
         "type": "object",
-        "properties": {"url": {"type": "string"}, "profile": {"type": "string", "default": "default"}},
+        "properties": {
+          "profile": {"type": "string", "default": "default"},
+          "headless": {"type": "boolean"}
+        }
+      }
+    },
+    {
+      "name": "browser_session_close",
+      "description": "Close an active isolated Chromium CDP session.",
+      "descriptions": {
+        "en": "Close an active isolated Chromium CDP session.",
+        "ru": "Закрытие активной изолированной CDP-сессии браузера."
+      },
+      "permission": "browser_navigate",
+      "read_only": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {"session_id": {"type": "string"}},
+        "required": ["session_id"]
+      }
+    },
+    {
+      "name": "browser_open_url",
+      "description": "Validate an http(s) URL and navigate inside an isolated CDP session.",
+      "descriptions": {
+        "en": "Validate an http(s) URL and navigate inside an isolated CDP session.",
+        "ru": "Проверка http(s) URL и переход в изолированной CDP-сессии браузера."
+      },
+      "permission": "browser_navigate",
+      "read_only": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "url": {"type": "string"},
+          "profile": {"type": "string", "default": "default"},
+          "session_id": {"type": "string"},
+          "headless": {"type": "boolean"}
+        },
         "required": ["url"]
+      }
+    },
+    {
+      "name": "browser_extract_text",
+      "description": "Extract bounded visible text from the active isolated browser page.",
+      "descriptions": {
+        "en": "Extract bounded visible text from the active isolated browser page.",
+        "ru": "Извлечение видимого текста текущей страницы в изолированной сессии."
+      },
+      "permission": "browser_read",
+      "read_only": true,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {"type": "string"},
+          "max_chars": {"type": "integer", "default": 8000}
+        }
+      }
+    },
+    {
+      "name": "browser_extract_links",
+      "description": "Extract bounded http/https links from the active isolated browser page.",
+      "descriptions": {
+        "en": "Extract bounded http/https links from the active isolated browser page.",
+        "ru": "Извлечение http/https ссылок с текущей страницы в изолированной сессии."
+      },
+      "permission": "browser_read",
+      "read_only": true,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {"type": "string"},
+          "limit": {"type": "integer", "default": 50}
+        }
+      }
+    },
+    {
+      "name": "browser_dom_summary",
+      "description": "Summarize headings, forms, inputs, buttons, and links on the current page.",
+      "descriptions": {
+        "en": "Summarize headings, forms, inputs, buttons, and links on the current page.",
+        "ru": "Краткая сводка заголовков, форм, полей, кнопок и ссылок на странице."
+      },
+      "permission": "browser_read",
+      "read_only": true,
+      "input_schema": {
+        "type": "object",
+        "properties": {"session_id": {"type": "string"}}
+      }
+    },
+    {
+      "name": "browser_screenshot",
+      "description": "Capture a bounded PNG screenshot of the isolated browser page into extension storage.",
+      "descriptions": {
+        "en": "Capture a bounded PNG screenshot of the isolated browser page into extension storage.",
+        "ru": "Сохранение PNG-снимка страницы из изолированной сессии в каталог расширения."
+      },
+      "permission": "browser_read",
+      "read_only": true,
+      "input_schema": {
+        "type": "object",
+        "properties": {"session_id": {"type": "string"}}
+      }
+    },
+    {
+      "name": "browser_click",
+      "description": "Click an element matching a CSS selector in an active isolated CDP session.",
+      "descriptions": {
+        "en": "Click an element matching a CSS selector in an active isolated CDP session.",
+        "ru": "Клик по элементу (CSS-селектору) в изолированной сессии браузера."
+      },
+      "permission": "browser_interact",
+      "read_only": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "selector": {"type": "string"},
+          "session_id": {"type": "string"}
+        },
+        "required": ["selector"]
+      }
+    },
+    {
+      "name": "browser_fill",
+      "description": "Fill a non-password input matching a CSS selector in an active isolated CDP session.",
+      "descriptions": {
+        "en": "Fill a non-password input matching a CSS selector in an active isolated CDP session.",
+        "ru": "Заполнение поля ввода (кроме password) по CSS-селектору."
+      },
+      "permission": "browser_interact",
+      "read_only": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "selector": {"type": "string"},
+          "value": {"type": "string"},
+          "session_id": {"type": "string"}
+        },
+        "required": ["selector", "value"]
+      }
+    },
+    {
+      "name": "browser_wait_for",
+      "description": "Wait for a CSS selector to appear on the active isolated browser page.",
+      "descriptions": {
+        "en": "Wait for a CSS selector to appear on the active isolated browser page.",
+        "ru": "Ожидание появления элемента по CSS-селектору на странице."
+      },
+      "permission": "browser_interact",
+      "read_only": true,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "selector": {"type": "string"},
+          "session_id": {"type": "string"},
+          "timeout_s": {"type": "number", "default": 8.0}
+        },
+        "required": ["selector"]
       }
     }
   ],
   "ui_components": [
-    {"id": "browser_notice", "type": "notice", "title": "Isolated Profile Only", "description": "Only http/https URLs are accepted; owner cookies are not reused by default."}
+    {"id": "browser_notice", "type": "notice", "title": "Isolated CDP Browser", "description": "Isolated Chromium profiles over loopback CDP; owner cookies are never reused."}
+  ],
+  "ui_pages": [
+    {
+      "id": "browser",
+      "title": "Browser Automation",
+      "title_ru": "Браузерная автоматизация",
+      "title_en": "Browser Automation",
+      "icon": "connections",
+      "description": "Isolated Chromium CDP sessions, http(s) navigation, DOM inspector, and diagnostics.",
+      "description_ru": "Изолированные сессии Chromium CDP, http(s) навигация, DOM-инспектор и диагностика.",
+      "description_en": "Isolated Chromium CDP sessions, http(s) navigation, DOM inspector, and diagnostics.",
+      "refresh_interval_ms": 0,
+      "required_permissions": ["browser_control"]
+    }
+  ],
+  "contributions": [
+    {
+      "id": "browser_page",
+      "type": "standalone_page",
+      "target": "extensions.host_page",
+      "page_id": "browser",
+      "title": "Browser Automation",
+      "title_ru": "Браузерная автоматизация",
+      "title_en": "Browser Automation",
+      "icon": "connections",
+      "required_permissions": ["browser_control"],
+      "default_enabled": true
+    }
   ]
 }

@@ -170,7 +170,10 @@ class ExtensionsIntegrationTests(unittest.TestCase):
 
     def test_official_extensions_and_oauth_tools_roundtrip(self) -> None:
         cat = {c["id"] for c in self.mgr.list_catalog()}
-        self.assertTrue({"system_monitor", "git_manager", "docker_manager", "browser_automation"} <= cat)
+        self.assertTrue({"system_monitor", "docker_manager", "browser_automation"} <= cat)
+        self.assertNotIn("git_manager", cat)
+        legacy_cat = {c["id"] for c in self.mgr.list_catalog(include_legacy=True)}
+        self.assertIn("git_manager", legacy_cat)
 
         official_info = self.mgr.install_official("system_monitor", enable_after_install=True)
         self.assertEqual(official_info["policy_version"], 3)
@@ -362,7 +365,9 @@ class ExtensionsIntegrationTests(unittest.TestCase):
             redactor=self.redactor,
         )
         try:
-            self.assertGreaterEqual(page.catalog_table.rowCount(), 4)
+            self.assertGreaterEqual(page.catalog_table.rowCount(), 3)
+            cat_ids = {page.catalog_table.item(r, 0).text() for r in range(page.catalog_table.rowCount())}
+            self.assertNotIn("git_manager", cat_ids)
             page.catalog_table.selectRow(0)
             self.assertFalse(hasattr(page, "install_official_btn"))
             install_action = next(
@@ -598,7 +603,7 @@ class ExtensionsIntegrationTests(unittest.TestCase):
             fields = dict(page._reference_extension_fields(0))
             self.assertEqual(fields["Category"], "utilities")
             self.assertIn("unverified", fields["Publisher"].lower())
-            self.assertEqual(fields["Source"], "signed_zip")
+            self.assertEqual(fields["Source"], "Signed ZIP package")
             self.assertIn("not an OS sandbox", fields["Execution"])
 
             # Stale permissions dialog refuses to overwrite concurrent client grant change

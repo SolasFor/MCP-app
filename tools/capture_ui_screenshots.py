@@ -21,6 +21,7 @@ from app.config import Settings  # noqa: E402
 from app.core.service_manager import ServiceManager  # noqa: E402
 from app.ui import theme  # noqa: E402
 from app.ui.i18n import LANG_EN, LANG_RU, i18n  # noqa: E402
+from app.ui.components.extension_ui_renderer import HomeExtensionWidgetCard  # noqa: E402
 from app.ui.main_window import PAGE_IDS, MainWindow  # noqa: E402
 
 
@@ -68,7 +69,7 @@ def capture_screenshots(out_dir: Path) -> list[Path]:
     )
     app = QApplication.instance() or QApplication([])
     saved: list[Path] = []
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         data_dir = Path(tmp)
         with patch("app.paths.user_data_dir", return_value=data_dir), patch(
             "app.core.service_manager.user_data_dir", return_value=data_dir
@@ -569,6 +570,7 @@ def capture_screenshots(out_dir: Path) -> list[Path]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dpi-worker", default="", help="Internal worker scale factor")
+    parser.add_argument("--e-cycle", action="store_true", help="Capture E01-E08 screenshots in docs/screenshots/e_cycle")
     parser.add_argument("--out", default=str(ROOT / "docs" / "screenshots"))
     args = parser.parse_args()
 
@@ -586,10 +588,177 @@ def main() -> int:
             env=env,
         )
 
-    files = capture_screenshots(Path(args.out))
+    files: list[Path]
+    if args.e_cycle:
+        files = capture_e_cycle_screenshots(Path(args.out) if args.out != str(ROOT / "docs" / "screenshots") else ROOT / "docs" / "screenshots" / "e_cycle")
+    else:
+        files = capture_screenshots(Path(args.out))
     for path in files:
         print(f"Saved {path} ({path.stat().st_size} bytes)")
     return 0
+
+
+def _spin_until(app: QApplication, predicate, *, timeout: float = 12.0) -> None:
+    import time
+
+    from PyQt6.QtCore import QEventLoop
+
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        app.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 25)
+        if predicate():
+            return
+        time.sleep(0.03)
+
+
+def capture_e_cycle_screenshots(out_dir: Path) -> list[Path]:
+    """Capture E01–E06 native Qt screenshots (RU/EN, Dark/Light, compact, Sidebar popup & SDK 1.4 pages)."""
+    import time
+    from PyQt6.QtCore import QEventLoop
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
+    app = QApplication.instance() or QApplication([])
+    saved: list[Path] = []
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        data_dir = Path(tmp)
+        with patch("app.paths.user_data_dir", return_value=data_dir), patch(
+            "app.core.service_manager.user_data_dir", return_value=data_dir
+        ), patch("app.core.domain_state.user_data_dir", return_value=data_dir), patch(
+            "app.config.user_data_dir", return_value=data_dir
+        ), patch("app.ui.main_window.default_store_path", return_value=data_dir / "oauth" / "state.sqlite3"), patch(
+            "backend.oauth_store.default_store_path", return_value=data_dir / "oauth" / "state.sqlite3"
+        ), patch(
+            "app.ui.pages.clients_page.default_store_path", return_value=data_dir / "oauth" / "state.sqlite3"
+        ), patch(
+            "app.ui.pages.extensions_page.user_data_dir", return_value=data_dir
+        ):
+            i18n.set_language(LANG_RU)
+            settings = Settings()
+            theme.apply(app, theme.THEME_DARK)
+            mgr = ServiceManager(settings)
+            mgr._quick_url = "https://mcp-preview.trycloudflare.com/mcp"
+            win = MainWindow(mgr, settings, tray_available=False)
+            ext_mgr = win.extensions_page.manager
+
+            # Install official SDK 1.4 extensions + ACP Connector 0.3.0-dev package if present
+            ext_mgr.install_official("system_monitor", enable_after_install=True)
+            ext_mgr.install_official("browser_automation", enable_after_install=True)
+            ext_mgr.install_official("docker_manager", enable_after_install=True)
+            acp_root = ROOT.parent / "ACP Connector" / "dist"
+            acp_zips = sorted(acp_root.glob("acp_connector-*.zip"))
+            if acp_zips:
+                from backend.extensions.packaging import file_sha256
+
+                acp_zip = acp_zips[-1]
+                ext_mgr.install_zip(
+                    acp_zip,
+                    expected_sha256=file_sha256(acp_zip),
+                    owner_confirmed=True,
+                    enable_after_install=True,
+                )
+            win.extensions_page.refresh_all()
+            win.sync_extension_pages()
+
+            win.resize(960, 640)
+            win.show()
+            app.processEvents()
+
+            # Sample telemetry on HomePage so N08 is clearly shown
+            buckets = [1.0 + (i % 5) * 0.4 for i in range(36)]
+            error_buckets = [0.0] * 34 + [1.0, 0.0]
+            win.home_page.apply_telemetry_state({
+                "state": "ready",
+                "metrics": {
+                    "cpu_percent": 18.4,
+                    "ram_percent": 52.1,
+                    "uptime_seconds": 3725,
+                    "requests_total": 148,
+                    "errors_total": 2,
+                    "latency_p95_ms": 14.2,
+                },
+                "buckets": buckets,
+                "error_buckets": error_buckets,
+                "subsystems": {
+                    "mcp_server": {"state": "running", "detail": "Loopback :8000"},
+                    "tunnel": {"state": "running", "detail": "Cloudflare Quick"},
+                    "gateway": {"state": "running", "detail": "3 servers · 12 tools"},
+                    "clients": {"state": "running", "detail": "2 approved · 1 active"},
+                    "oauth": {"state": "ok", "detail": "RS256 · active"},
+                    "tasks": {"state": "running", "detail": "14 done · 0 failed"},
+                },
+            })
+
+            def snap(page_id: str, fname: str, *, w: int = 960, h: int = 640, wait_host: bool = False) -> None:
+                win.resize(w, h)
+                win.show_page(page_id)
+                if wait_host and page_id in win._ext_host_pages:
+                    hp = win._ext_host_pages[page_id]
+                    _spin_until(app, lambda: hp._loaded_once and not hp._busy, timeout=12.0)
+                app.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 50)
+                out_p = out_dir / fname
+                win.grab().save(str(out_p))
+                saved.append(out_p)
+
+            # Dark RU core pages + compact + extensions
+            snap("home", "home-dark-ru.png")
+            snap("home", "home-compact-800x540-dark-ru.png", w=800, h=540)
+            snap("connections", "connections-dark-ru.png")
+            snap("clients", "clients-dark-ru.png")
+            snap("gateway", "gateway-dark-ru.png")
+            snap("security", "security-dark-ru.png")
+            snap("settings", "settings-dark-ru.png")
+            win.extensions_page.collection_tabs.setCurrentIndex(0)
+            snap("extensions", "extensions-installed-dark-ru.png")
+            win.extensions_page.collection_tabs.setCurrentIndex(1)
+            snap("extensions", "extensions-catalog-dark-ru.png")
+
+            # SDK 1.4 Native Extension Pages
+            for ext_nav, fn in (
+                ("ext:system_monitor:monitor", "ext-system-monitor-dark-ru.png"),
+                ("ext:browser_automation:browser", "ext-browser-automation-dark-ru.png"),
+                ("ext:docker_manager:docker", "ext-docker-manager-dark-ru.png"),
+                ("ext:acp_connector:acp_hub", "ext-acp-connector-dark-ru.png"),
+            ):
+                if ext_nav in win._ext_host_pages:
+                    snap(ext_nav, fn, wait_host=True)
+
+            # Opt-in Home dashboard widget card
+            ext_mgr.set_dashboard_widget_enabled("system_monitor", True)
+            win.sync_extension_pages()
+            _spin_until(
+                app,
+                lambda: any("CPU" in c._status_badge.text() for c in win.home_page.findChildren(HomeExtensionWidgetCard)),
+                timeout=10.0,
+            )
+            snap("home", "home-with-optin-widget-dark-ru.png")
+
+            # Collapsed 52px Sidebar
+            win.sidebar.set_collapsed(True, emit=False)
+            snap("extensions", "sidebar-collapsed-52px-dark-ru.png")
+            win.sidebar.set_collapsed(False, emit=False)
+
+            # Light EN captures
+            win.set_language(LANG_EN)
+            win.set_theme_mode(theme.THEME_LIGHT)
+            app.processEvents()
+            snap("home", "home-light-en.png")
+            snap("security", "security-light-en.png")
+            if "ext:acp_connector:acp_hub" in win._ext_host_pages:
+                snap("ext:acp_connector:acp_hub", "ext-acp-connector-light-en.png", wait_host=True)
+
+            try:
+                ext_mgr.shutdown_all()
+            except Exception:  # noqa: BLE001
+                pass
+            win.allow_close()
+            win.close()
+            win.shutdown_subsystems()
+            app.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 50)
+            time.sleep(0.1)
+    return saved
 
 
 if __name__ == "__main__":

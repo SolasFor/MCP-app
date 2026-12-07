@@ -7,7 +7,7 @@ from typing import Any
 
 from PyQt6.QtCore import QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QIcon, QResizeEvent
-from PyQt6.QtWidgets import QBoxLayout, QGridLayout, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QBoxLayout, QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from app.ui import icons, theme
 from app.ui.components.cards import Card, CopyField, Divider, ErrorBanner, Section
@@ -48,6 +48,7 @@ class HomePage(PageScaffold):
     domain_wizard_requested = pyqtSignal()
     connection_diagnostics_requested = pyqtSignal()
     copy_requested = pyqtSignal(str, object)
+    chart_range_changed = pyqtSignal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(scroll=True, parent=parent)
@@ -76,9 +77,9 @@ class HomePage(PageScaffold):
         self.hero_icon.setObjectName("ReferenceHeroIcon")
         self.hero_icon.setFixedSize(34, 34)
         self.hero_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.hero_icon.hide()
         self._hero_color = theme.IDLE
         self._hero_healthy = False
-        hero_row.addWidget(self.hero_icon)
         self.status_title_lbl = QLabel()
         self.status_title_lbl.setObjectName("HeroStatusTitle")
         status_line.addWidget(self.status_title_lbl, 1)
@@ -133,20 +134,22 @@ class HomePage(PageScaffold):
         self.metrics_tag.setObjectName("Hint")
         metrics_header.addWidget(self.metrics_tag)
         self.content.addLayout(metrics_header)
-        self.metrics_grid = QGridLayout()
-        self.metrics_grid.setSpacing(12)
-        self.metrics_grid.setContentsMargins(0, 0, 0, 0)
+        self.metrics_strip = QFrame()
+        self.metrics_strip.setObjectName("HomeKpiRow")
+        self.metrics_grid = QGridLayout(self.metrics_strip)
+        self.metrics_grid.setSpacing(6)
+        self.metrics_grid.setContentsMargins(6, 4, 6, 4)
         self.metric_panels: list[Section] = []
         self.metric_values: dict[str, QLabel] = {}
         self.metric_hints: dict[str, QLabel] = {}
         self.metric_bars: dict[str, MetricLoadBar] = {}
         for index, key in enumerate(("cpu", "ram", "uptime", "requests")):
-            panel = Section(spacing=5)
+            panel = Section(spacing=4)
             panel.setObjectName("ReferenceSection")
-            panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-            panel.body.setContentsMargins(14, 12, 14, 12)
-            panel.setMinimumHeight(100)
-            panel.header.title_label.setObjectName("Hint")
+            panel.setProperty("flatPanel", True)
+            panel.body.setContentsMargins(10, 8, 10, 8)
+            panel.setMinimumHeight(92)
+            panel.header.title_label.setObjectName("HomeMetricLabel")
             value = QLabel("—")
             value.setObjectName("ReferenceMetricValue")
             panel.body.addWidget(value)
@@ -162,7 +165,7 @@ class HomePage(PageScaffold):
             self.metric_panels.append(panel)
             self.metric_values[key] = value
             self.metric_hints[key] = hint
-        self.content.addLayout(self.metrics_grid)
+        self.content.addWidget(self.metrics_strip)
 
         # --- Connection URL section (flat, cardless)
         url_block = QVBoxLayout()
@@ -241,6 +244,27 @@ class HomePage(PageScaffold):
         self.activity_panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.activity_panel.body.setContentsMargins(16, 12, 16, 12)
         self.activity_panel.setMinimumHeight(230)
+
+        self._chart_range = "3m"
+        self.range_group = QFrame()
+        self.range_group.setObjectName("RangeGroup")
+        rg_lay = QHBoxLayout(self.range_group)
+        rg_lay.setContentsMargins(2, 2, 2, 2)
+        rg_lay.setSpacing(2)
+        self._range_btn_group = QButtonGroup(self)
+        self._range_btn_group.setExclusive(True)
+        self.range_buttons: dict[str, QPushButton] = {}
+        for rk in ("3m", "15m", "1h", "6h"):
+            chip = QPushButton(tr(f"home.chart.range.{rk}"))
+            chip.setObjectName("RangeChip")
+            chip.setCheckable(True)
+            chip.clicked.connect(lambda _c=False, key=rk: self.set_chart_range(key, emit=True))
+            self._range_btn_group.addButton(chip)
+            self.range_buttons[rk] = chip
+            rg_lay.addWidget(chip)
+        self.range_buttons["3m"].setChecked(True)
+        self.activity_panel.header.right_box.addWidget(self.range_group)
+
         self.activity_hint = QLabel()
         self.activity_hint.setObjectName("Hint")
         self.activity_hint.setWordWrap(True)
@@ -251,15 +275,15 @@ class HomePage(PageScaffold):
         self.activity_empty.setObjectName("ReferenceEmptyChart")
         self.activity_empty.setParent(self)
         self.activity_empty.hide()
-        self.recent_panel = Section(spacing=6)
+        self.recent_panel = Section(spacing=4)
         self.recent_panel.setObjectName("ReferenceSection")
         self.recent_panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.recent_panel.body.setContentsMargins(16, 16, 16, 16)
+        self.recent_panel.body.setContentsMargins(14, 10, 14, 10)
         self.recent_rows: list[tuple[QLabel, QLabel, QLabel]] = []
         for _ in range(3):
             row = QWidget()
             row.setObjectName("ReferenceKV")
-            row.setMinimumHeight(42)
+            row.setMinimumHeight(34)
             layout = QHBoxLayout(row)
             layout.setContentsMargins(0, 0, 0, 0)
             glyph, message, stamp = QLabel(), QLabel(), QLabel()
@@ -273,11 +297,28 @@ class HomePage(PageScaffold):
             self.recent_panel.body.addWidget(row)
             self.recent_rows.append((glyph, message, stamp))
         self.dashboard_columns = QBoxLayout(QBoxLayout.Direction.LeftToRight)
-        self.dashboard_columns.setSpacing(18)
+        self.dashboard_columns.setSpacing(14)
         self.dashboard_columns.addWidget(self.activity_panel, 115)
         self.dashboard_columns.addWidget(self.component_panel, 100)
         self.content.addLayout(self.dashboard_columns)
         self.content.addWidget(self.recent_panel)
+
+        # Optional owner opt-in extension widget slot (disabled by default; never displaces N08).
+        self.extension_widgets_host = QFrame()
+        self.extension_widgets_host.setObjectName("HomeExtWidgetStrip")
+        ext_host_lay = QVBoxLayout(self.extension_widgets_host)
+        ext_host_lay.setContentsMargins(14, 10, 14, 10)
+        ext_host_lay.setSpacing(8)
+        self.extension_widgets_title = QLabel()
+        self.extension_widgets_title.setObjectName("SectionTitle")
+        ext_host_lay.addWidget(self.extension_widgets_title)
+        self.extension_widgets_grid = QHBoxLayout()
+        self.extension_widgets_grid.setContentsMargins(0, 0, 0, 0)
+        self.extension_widgets_grid.setSpacing(12)
+        ext_host_lay.addLayout(self.extension_widgets_grid)
+        self.extension_widgets_host.hide()
+        self.content.addWidget(self.extension_widgets_host)
+
         # Keep legacy copy-field state for shortcuts; never show a duplicate endpoint card.
         self.url_panel.setParent(self)
         self.url_panel.hide()
@@ -429,22 +470,43 @@ class HomePage(PageScaffold):
                 tr("home.telemetry.requests_hint", rpm=f"{rpm:.1f}", err=err_req)
             )
 
-            self.activity_hint.setText(
-                tr(
-                    "home.telemetry.kpi_live",
-                    rpm=f"{rpm:.1f}",
-                    avg=f"{avg_ms:.1f}",
-                    p95=f"{p95_ms:.1f}",
-                    err=err_req,
-                    pct=f"{err_pct:.1f}",
+            req_win = mcp_d.get("window_requests")
+            err_win = mcp_d.get("window_errors")
+            win_p95 = mcp_d.get("window_p95_latency_ms")
+            rk = str(mcp_d.get("range") or self._chart_range or "3m")
+            cov = mcp_d.get("coverage_ratio")
+            if isinstance(req_win, int) and isinstance(err_win, int):
+                cov_note = ""
+                if isinstance(cov, (int, float)) and float(cov) < 0.99:
+                    cov_note = tr("home.chart.coverage_partial", pct=int(round(float(cov) * 100.0)))
+                self.activity_hint.setText(
+                    tr(
+                        "home.chart.summary_window",
+                        range=tr(f"home.chart.range.{rk}"),
+                        requests=req_win,
+                        errors=err_win,
+                        p95=f"{float(win_p95 if win_p95 is not None else p95_ms):.1f} ms",
+                        coverage=cov_note,
+                    )
                 )
-            )
+            else:
+                self.activity_hint.setText(
+                    tr(
+                        "home.telemetry.kpi_live",
+                        rpm=f"{rpm:.1f}",
+                        avg=f"{avg_ms:.1f}",
+                        p95=f"{p95_ms:.1f}",
+                        err=err_req,
+                        pct=f"{err_pct:.1f}",
+                    )
+                )
             c_msg = tr("home.telemetry.chart_idle")
             self.activity_empty.setText(c_msg)
             self.activity_chart.set_data(
                 mode="live",
                 buckets=list(mcp_d.get("series") or ()),
                 empty_message=c_msg,
+                range_key=rk,
             )
 
             # Gateway row
@@ -546,6 +608,7 @@ class HomePage(PageScaffold):
             mode="starting" if is_starting else "stopped",
             buckets=[],
             empty_message=c_msg,
+            range_key=self._chart_range,
         )
 
         # Offline read-only counts for Gateway / AI Clients / Tasks
@@ -655,11 +718,25 @@ class HomePage(PageScaffold):
     def _refresh_toggle_icon(self) -> None:
         self.toggle_btn.setIcon(QIcon())
 
+    def set_chart_range(self, range_key: str, *, emit: bool = False) -> None:
+        clean = str(range_key or "3m").strip().lower()
+        if clean not in self.range_buttons:
+            clean = "3m"
+        self._chart_range = clean
+        btn = self.range_buttons[clean]
+        btn.blockSignals(True)
+        btn.setChecked(True)
+        btn.blockSignals(False)
+        if emit:
+            self.chart_range_changed.emit(clean)
+
     def retranslate(self) -> None:
         self.set_header(tr("home.title"), tr("home.lead"))
         self.open_connection_btn.setText(tr("home.reference.connection"))
         self.metrics_title.setText(tr("home.reference.system"))
         self.activity_panel.set_texts(tr("home.reference.activity"))
+        for rk, btn in self.range_buttons.items():
+            btn.setText(tr(f"home.chart.range.{rk}"))
         self.recent_panel.set_texts(tr("home.reference.recent"))
         self._render_recent()
         for panel, key in zip(self.metric_panels, self.metric_values, strict=True):
@@ -682,7 +759,23 @@ class HomePage(PageScaffold):
         self.err_logs_btn.setText(tr("home.err.logs"))
         self.err_proxy_btn.setText(tr("home.err.proxy"))
         self.err_domain_btn.setText(tr("home.err.domain"))
+        self.extension_widgets_title.setText(tr("home.ext_widgets.title"))
         self.apply_theme()
+
+    def set_extension_widget_cards(self, widgets: list[QWidget]) -> None:
+        """Render optional owner-enabled bounded extension widgets without displacing N08."""
+        while self.extension_widgets_grid.count():
+            item = self.extension_widgets_grid.takeAt(0)
+            w = item.widget() if item is not None else None
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+        if not widgets:
+            self.extension_widgets_host.hide()
+            return
+        for widget in widgets[:4]:
+            self.extension_widgets_grid.addWidget(widget, 1)
+        self.extension_widgets_host.show()
 
     def apply_theme(self) -> None:
         self.error_banner.apply_theme()
@@ -690,7 +783,6 @@ class HomePage(PageScaffold):
         self._refresh_hero_icon()
         self._render_recent()
         self._render_telemetry()
-        self._update_responsive_layout()
         for bar in self.metric_bars.values():
             bar.update()
         self.activity_chart.update()

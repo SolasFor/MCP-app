@@ -4,7 +4,7 @@
 
 ## Роли и оркестрация
 
-- Используй встроенный Orchestrator Antigravity как единственный уровень оркестрации. Не подключай параллельно внешний оркестратор, Croli, Swarm или вложенные команды агентов без отдельного решения владельца.
+- Use a single Antigravity agent for E01-E08. If orchestration is explicitly authorized, use only the built-in orchestrator; no nested teams.
 - Если доступна согласованная схема ролей: **Sol** — основной оркестратор и принятие решений; **Luna** — поиск, чтение исходников/документации и независимое исследование; **Terra** — реализация, расчёты и тестирование. Подключай только роли, необходимые для текущей задачи; не допускай одновременного редактирования одних файлов.
 - Перед каждым шагом сообщай владельцу рекомендуемую модель и reasoning effort. Для архитектуры, безопасности, updater и release acceptance выбирай сильнейшую доступную модель с High/Extra High; для ограниченных документационных и локальных задач достаточно Medium/High. Не выдумывай доступность модели в конкретном клиенте.
 - Если оркестратор не нужен, используй одну обычную модель. Не дублируй работу ChatGPT: ChatGPT отвечает за постановку задач, архитектуру и независимую приёмку; владелец самостоятельно передаёт подготовленные промты выбранному агенту.
@@ -34,9 +34,9 @@
 
 ## Проверенная среда Antigravity на Local (2026-12-06)
 
-- Antigravity 2.35.1 установлен и запущен. В model picker доступен Claude Opus 4.5 Preview; рекомендуемая модель для интегрированного цикла — Claude Opus 4.5 Preview с High/Deep Mode. Fallback — сильнейшая доступная Gemini Pro Preview. Доступность и квоты перепроверять в UI непосредственно перед запуском.
-- Профиль Review / QA существует и настроен с planFirst=strict, deepMode=true, autoVerify=true. Для одного большого цикла использовать его либо Development с включённым Deep Mode; не запускать вложенную оркестрацию.
-- Глобально установлены break-ui, emil-design-eng, graphify, impeccable, learn-taste, ponytail, ui-ux-pro-max. Для этого цикла подключать только проектный mcp-app-audit и по необходимости graphify, ponytail, ui-ux-pro-max, break-ui. Superpowers не установлен. Не загружать impeccable/learn-taste/emil-design-eng без конкретной UI-задачи.
+- Verified CLI model: Orchestrator (Neon) (`gemini-pro-orchestrator-neon`; XHigh for complex delegated tasks). Desktop model availability and quota must be checked before launch.
+- Verify the session execution mode and available tools before launch. Never bypass permission requests; no nested orchestration.
+- Installed global skills: break-ui, emil-design-eng, graphify, impeccable, learn-taste, ponytail, ui-ux-pro-max, juice. Select only relevant skills and project mcp-app-audit. Note: `juice` should only be used during visual design sessions when authorized and attached; in current Desktop runtime Juice MCP is unattached (`BLOCKED`).
 - Antigravity MCP config содержит sonarqube-cloud (read-only), context7, deft, supabase_media_atlas_dev, kompas_3d, solidworks и mathcad_prime; settings.json также содержит solidcraft. Для MCP App нужны только SonarCloud и Context7; Deft опционален. Supabase относится к Media Atlas, CAD MCP — к инженерным проектам; не вызывать и не перенастраивать их. Наличие записи в конфиге не подтверждает live connection.
 - GitHub MCP в Antigravity config не обнаружен; GitHub CLI gh установлен. Перед операциями записи проверить gh auth status. Не выводить MCP headers, tokens, env values или secrets.
 - Не менять глобальные настройки Antigravity, MCP config, инженерные MCP и другие проекты ради этой задачи.
@@ -47,14 +47,11 @@
 - Проверяй diff, ссылки, миграции и сохранность пользовательских данных. Обновляй `ROADMAP.md` и соответствующие документы только фактическими результатами. Не заявляй VERIFIED без доказательств.
 - Для `Build` на `main` (`tools/require_transport_ci.py`) полный успешный same-repo PR `Transport CI` переиспользуется только при подтверждении run-bound артефактом `transport-ci-evidence`, совпадении номера PR, исторического `base_sha` и дерева (`git merge-tree --write-tree`), если на `main` нет отдельного ручного прогона; в остальных случаях требуется ручной `Transport` на точном SHA `main`. Release Signer `2d24f770` запускает verifier из точного main checkout; manual main CI обязателен только если допустимое эквивалентное PR evidence не доказано. Для текущего разрешённого цикла commit/push допускаются только в dev и только после интегрированной приёмки; создать ровно один итоговый PR dev → main. Merge, tag, official Build на main и release не разрешены без дополнительного поручения владельца.
 
-## Текущий baseline и ограничения
 
-- Последний опубликованный релиз v1.2.4; PR #60–#63 merged. GitHub main/dev и Local dev: b9cc5ef2284f104b00377551166c8d12e94a09ae. До подготовки worktree clean; открытых PR нет; branch protection/rulesets отсутствуют.
-- N10 + N11 + N13 разрешены как один интегрированный финальный цикл без промежуточных PR/приёмок. N12 visual automation CANCELLED; его остатки удаляются без удаления TaskManager, Backup/Updater, Security Admin API, N08 Telemetry/MetricsRegistry, Audit/logs, Browser Automation/System Monitor extensions и исторических schedule data.
-- PR #63 Transport 47678660791, RC 47678660787, Signed Updater 47678660715, SonarCloud PASS. Исторический N04 timeout run 47657714242 остаётся на диагностике; official Build post-#63 NOT_RUN.
-- Windows 10/11 — единственная продуктовая платформа и CI runner. Linux поддерживается как возможная удалённая SSH-цель N10, но Ubuntu product-test CI не добавлять. Ubuntu в offline release workflow — только криптографическая публикация.
-- Updater: owner-pinned Ed25519 schema-v2 trust, expiry/key validity/revocation, anti-downgrade, SHA-256/size и signed exact-source rollback. Проверка/загрузка только по явному действию пользователя; фонового polling/download нет. Неподписанные обновления запрещены.
-- Local root D:\Coding\MCP App: до подготовки clean; сохранить текущие правки документации. Работать только в dev, не в detached worktree; не удалять старые worktrees.
+## Current baseline and E-cycle
 
-## Финальный цикл — актуальное задание
-Читать [единый промт](final-cycle-antigravity.md) целиком. N10 → N11 → N13 без промежуточных PR/релизов. CI consolidation 5→3 с проверкой совместимости Signer; не запускать official Build до разрешённого merge. Локальные промежуточные commit допустимы, финальный push/PR только после независимой приёмки. Не менять глобальные настройки/старые worktrees. Skills mcp-app-audit, graphify, ponytail, UI/UX Pro Max, Break UI выборочно. CLI configured model Gemini 4 Hydrogen (High); desktop availability проверять в selector.
+2026-12-07: PR #64 MERGED, main/dev baseline 0d673cee78eadcaf60c45a9dfe4524cf9b6b5242. Final PR head a6463f4fdae553411fc8e6537f5332e70dd99ac4, CI 47706191926 (all 3 Windows jobs PASS), SonarCloud PASS. N10/N11/N13 completed; N12 CANCELLED. Latest published v1.2.4; intermediate v1.3.0 publication skipped. Separate local portable built from merged commit, selftest and SHA256 PASS; local installer SKIP (ISCC absent). Official Build, production signing/publication and deferred live/physical checks NOT_RUN. E01-E08 PREPARED, implementation NOT_STARTED.
+Read [canonical E-cycle](e-cycle-antigravity.md). Orchestrator (Neon) (`gemini-pro-orchestrator-neon`; XHigh for complex delegated tasks), single built-in orchestration layer, CLI only when authorized; no permission bypass. Juice MCP registered, OAuth/runtime and budget unverified. Use only relevant tools and synthetic briefs. Preserve CI evidence, security and release requirements. No changes to unrelated projects or global configs.
+
+## Owner-approved Desktop session override (2026-12-07)
+For E01-E08 only, the owner explicitly selects the existing MCP App project in Antigravity Desktop, native Orchestrator Gemini 4 Neon XHigh and Turbo (automatic command approvals). Desktop supports XHigh; the CLI orchestrator rejects --effort xhigh. This session permission choice supersedes earlier CLI approval/effort instructions, not the product security requirements. Restrict work to MCP App and ACP Connector dev trees. No unrelated project edits, secrets disclosure, paid Juice generation without consent, Git writes, production configuration, install, signing or release. ACP Connector security policy and MCP App access controls remain unchanged. Native Turbo is not an OS sandbox.

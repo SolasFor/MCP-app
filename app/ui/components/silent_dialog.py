@@ -16,7 +16,8 @@ from PyQt6.QtWidgets import (
 )
 
 from app.ui import icons, theme
-from app.ui.i18n import LANG_EN, i18n
+from app.ui.components.wheel_guard import install_tab_wheel_guard
+from app.ui.i18n import LANG_EN, i18n, tr
 
 StandardButton = QMessageBox.StandardButton
 
@@ -46,6 +47,7 @@ class SilentDialog(QDialog):
         super().__init__(parent)
         self.setObjectName("ReferenceModal")
         self.setWindowIcon(icons.app_icon())
+        install_tab_wheel_guard(self)
         theme.apply_to_widget(self)
         theme.apply_window_titlebar(self)
 
@@ -60,6 +62,7 @@ class SilentDialog(QDialog):
                                       min(margins.right(), 16), min(margins.bottom(), 14))
             if layout.spacing() > 10:
                 layout.setSpacing(10)
+        install_tab_wheel_guard(self)
         super().showEvent(event)
 
 
@@ -134,12 +137,19 @@ class SilentMessageBox(SilentDialog):
         body.addLayout(text_col, 1)
         root.addLayout(body)
 
+        self.details_edit: QPlainTextEdit | None = None
         if detailed_text:
+            from app.ui.components.modal_shell import CollapsibleSection
+
+            sec = CollapsibleSection(tr("modal.details.toggle"), expanded=False, parent=self)
             details = QPlainTextEdit()
+            details.setObjectName("ConsoleLog")
             details.setReadOnly(True)
             details.setPlainText(detailed_text)
             details.setMaximumHeight(160)
-            root.addWidget(details)
+            sec.content_layout.addWidget(details)
+            root.addWidget(sec)
+            self.details_edit = details
 
         from app.ui.components.cards import Divider
         root.addWidget(Divider())

@@ -1,19 +1,20 @@
 {
   "id": "docker_manager",
   "name": "Docker Manager",
-  "version": "1.0.0",
-  "api_version": "1.0",
+  "version": "1.2.0",
+  "api_version": "1.5",
   "entrypoint": "main.py",
-  "description": "Local Docker daemon status, containers, and image listing when Docker is installed.",
+  "description": "Local Docker inventory, container diagnostics, and opt-in lifecycle & resource actions.",
   "descriptions": {
-    "en": "Local Docker daemon status, containers, and image listing when Docker is installed.",
-    "ru": "Состояние локального демона Docker, список контейнеров и образов при установленном Docker."
+    "en": "Local Docker inventory, container diagnostics, and opt-in lifecycle & resource actions.",
+    "ru": "Инвентарь локального Docker, диагностика контейнеров и опциональное управление жизненным циклом и ресурсами."
   },
   "author": "MCP-app",
-  "category": "containers",
+  "category": "devops",
   "publisher": "MCP App Official",
   "official": true,
-  "permissions": ["docker_read"],
+  "permissions": ["docker_read", "docker_diagnostics", "docker_control", "docker_resources"],
+  "default_permissions": ["docker_read", "docker_diagnostics"],
   "min_profile": "allowlist",
   "tools": [
     {
@@ -37,9 +38,179 @@
       "permission": "docker_read",
       "read_only": true,
       "input_schema": {"type": "object", "properties": {"all_containers": {"type": "boolean", "default": true}}}
+    },
+    {
+      "name": "docker_images",
+      "description": "List local Docker images.",
+      "descriptions": {
+        "en": "List local Docker images.",
+        "ru": "Список локальных Docker-образов."
+      },
+      "permission": "docker_read",
+      "read_only": true,
+      "input_schema": {"type": "object", "properties": {}}
+    },
+    {
+      "name": "docker_networks",
+      "description": "List local Docker networks.",
+      "descriptions": {
+        "en": "List local Docker networks.",
+        "ru": "Список локальных сетей Docker."
+      },
+      "permission": "docker_read",
+      "read_only": true,
+      "input_schema": {"type": "object", "properties": {}}
+    },
+    {
+      "name": "docker_volumes",
+      "description": "List local Docker volumes.",
+      "descriptions": {
+        "en": "List local Docker volumes.",
+        "ru": "Список локальных томов (volumes) Docker."
+      },
+      "permission": "docker_read",
+      "read_only": true,
+      "input_schema": {"type": "object", "properties": {}}
+    },
+    {
+      "name": "docker_inspect",
+      "description": "Inspect metadata of a validated container, image, network, or volume target.",
+      "descriptions": {
+        "en": "Inspect metadata of a validated container, image, network, or volume target.",
+        "ru": "Чтение inspect-сведений указанного контейнера, образа, сети или тома Docker."
+      },
+      "permission": "docker_diagnostics",
+      "read_only": true,
+      "input_schema": {"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]}
+    },
+    {
+      "name": "docker_logs",
+      "description": "Fetch bounded tail logs from a container.",
+      "descriptions": {
+        "en": "Fetch bounded tail logs from a container.",
+        "ru": "Чтение последних строк журнала контейнера Docker."
+      },
+      "permission": "docker_diagnostics",
+      "read_only": true,
+      "input_schema": {
+        "type": "object",
+        "properties": {"container": {"type": "string"}, "tail": {"type": "integer", "default": 80}},
+        "required": ["container"]
+      }
+    },
+    {
+      "name": "docker_stats",
+      "description": "Read one-shot CPU, memory, and I/O stats for running containers.",
+      "descriptions": {
+        "en": "Read one-shot CPU, memory, and I/O stats for running containers.",
+        "ru": "Текущая статистика CPU, памяти и I/O запущенных контейнеров Docker."
+      },
+      "permission": "docker_diagnostics",
+      "read_only": true,
+      "input_schema": {"type": "object", "properties": {}}
+    },
+    {
+      "name": "docker_start",
+      "description": "Start an existing Docker container.",
+      "descriptions": {
+        "en": "Start an existing Docker container.",
+        "ru": "Запуск существующего контейнера Docker."
+      },
+      "permission": "docker_control",
+      "read_only": false,
+      "input_schema": {"type": "object", "properties": {"container": {"type": "string"}}, "required": ["container"]}
+    },
+    {
+      "name": "docker_stop",
+      "description": "Stop a running Docker container.",
+      "descriptions": {
+        "en": "Stop a running Docker container.",
+        "ru": "Остановка запущенного контейнера Docker."
+      },
+      "permission": "docker_control",
+      "read_only": false,
+      "input_schema": {"type": "object", "properties": {"container": {"type": "string"}}, "required": ["container"]}
+    },
+    {
+      "name": "docker_restart",
+      "description": "Restart a Docker container.",
+      "descriptions": {
+        "en": "Restart a Docker container.",
+        "ru": "Перезапуск контейнера Docker."
+      },
+      "permission": "docker_control",
+      "read_only": false,
+      "input_schema": {"type": "object", "properties": {"container": {"type": "string"}}, "required": ["container"]}
+    },
+    {
+      "name": "docker_pull",
+      "description": "Pull a validated image reference via Docker CLI.",
+      "descriptions": {
+        "en": "Pull a validated image reference via Docker CLI.",
+        "ru": "Загрузка указанного Docker-образа через Docker CLI."
+      },
+      "permission": "docker_resources",
+      "read_only": false,
+      "input_schema": {"type": "object", "properties": {"image": {"type": "string"}}, "required": ["image"]}
+    },
+    {
+      "name": "docker_remove_container",
+      "description": "Remove a stopped Docker container (with optional force flag).",
+      "descriptions": {
+        "en": "Remove a stopped Docker container (with optional force flag).",
+        "ru": "Удаление контейнера Docker (опционально с принудительной остановкой)."
+      },
+      "permission": "docker_resources",
+      "read_only": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "container": {"type": "string"},
+          "force": {"type": "boolean", "default": false},
+          "confirmed": {"type": "boolean", "default": false}
+        },
+        "required": ["container"]
+      }
     }
   ],
   "ui_components": [
     {"id": "docker_card", "type": "status_card", "title": "Docker Engine", "tool": "docker_status"}
+  ],
+  "ui_pages": [
+    {
+      "id": "docker",
+      "title": "Docker Manager",
+      "title_ru": "Docker-менеджер",
+      "title_en": "Docker Manager",
+      "icon": "gateway",
+      "description": "Local Docker daemon status, containers, images, volumes, diagnostics, and lifecycle controls.",
+      "description_ru": "Состояние локального Docker, контейнеры, образы, тома, диагностика и управление жизненным циклом.",
+      "description_en": "Local Docker daemon status, containers, images, volumes, diagnostics, and lifecycle controls.",
+      "refresh_interval_ms": 0,
+      "required_permissions": ["docker_read"]
+    }
+  ],
+  "contributions": [
+    {
+      "id": "docker_page",
+      "type": "standalone_page",
+      "target": "extensions.host_page",
+      "page_id": "docker",
+      "title": "Docker Manager",
+      "title_ru": "Docker-менеджер",
+      "title_en": "Docker Manager",
+      "icon": "gateway",
+      "required_permissions": ["docker_read"],
+      "default_enabled": true
+    }
+  ],
+  "service_providers": [
+    {
+      "contract": "diagnostics_provider",
+      "title": "Docker Diagnostics Provider",
+      "title_ru": "Диагностика Docker",
+      "title_en": "Docker Diagnostics Provider",
+      "required_permissions": ["docker_read", "docker_diagnostics"]
+    }
   ]
 }

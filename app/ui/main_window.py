@@ -40,10 +40,12 @@ from app.core.service_manager import APP, Overall, ServiceManager
 from app.paths import user_data_dir
 from app.ui import icons, theme, tokens
 from app.ui.components.command_palette import CommandPaletteDialog, PaletteAction
+from app.ui.components.extension_ui_renderer import HomeExtensionWidgetCard
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.sidebar import NavItemSpec, Sidebar
 from app.ui.components.silent_dialog import SilentMessageBox
 from app.ui.components.toast import TOAST_ERROR, ToastManager, normalize_toast_variant
+from app.ui.components.wheel_guard import install_tab_wheel_guard
 from app.ui.connection_diagnostics_dialog import ConnectionDiagnosticsDialog
 from app.ui.domain_guide import DomainGuideDialog
 from app.ui.domain_wizard import DomainWizard
@@ -65,6 +67,7 @@ from app.ui.pages import (
     TasksPage,
     WorkspacesPage,
 )
+from app.ui.pages.extension_host_page import ExtensionHostPage, _AsyncExtCallWorker
 from app.ui.update_controller import UpdateUiController
 from app.ui.widgets import StatusRow, repolish
 from app.updater.manager import UpdateManager
@@ -131,6 +134,7 @@ class MainWindow(QMainWindow):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         self.manager = manager
         self.settings = settings
         self._tray_available = tray_available
@@ -140,6 +144,7 @@ class MainWindow(QMainWindow):
         self._domain_wizard: DomainWizard | None = None
         self._current_page_id = "home"
         self._subsystems_shut_down = False
+        install_tab_wheel_guard(self)
         data_root = user_data_dir()
         self.metrics_registry = MetricsRegistry()
         self.update_controller = UpdateUiController(
@@ -332,6 +337,9 @@ class MainWindow(QMainWindow):
             parent=self,
         )
         self.home_telemetry.telemetry_updated.connect(self.home_page.apply_telemetry_state)
+        self.home_page.set_chart_range(settings.activity_chart_range, emit=False)
+        self.home_telemetry.set_range(settings.activity_chart_range, trigger_now=False)
+        self.home_page.chart_range_changed.connect(self._on_home_chart_range_changed)
 
         self.sidebar.set_collapsed(settings.sidebar_collapsed, emit=False)
         self._sync_topbar_alignment(self.sidebar.is_collapsed)
@@ -349,6 +357,11 @@ class MainWindow(QMainWindow):
         theme.stylesheet(tokens.LIGHT_TOKENS)
         theme.stylesheet(tokens.DARK_TOKENS)
         self._page_theme_hooks: dict[str, tuple[list[Any], list[Any]]] = {}
+        self._ext_host_pages: dict[str, ExtensionHostPage] = {}
+        self._ext_page_meta: dict[str, dict[str, Any]] = {}
+        self._home_widget_workers: list[_AsyncExtCallWorker] = []
+        self._home_widget_gen: int = 0
+        self.sync_extension_pages()
         self.show_page("home")
         self._apply_theme()
         self.sidebar.button("home").setFocus()
@@ -423,7 +436,6 @@ class MainWindow(QMainWindow):
         c.copy_requested.connect(self._handle_copy_request)
         c.purge_openai_secret_requested.connect(self._on_purge_legacy_openai_secret)
         c.proxy_page.saved.connect(self._on_proxy_saved)
-        c.recovery_toggled.connect(self._on_auto_restart)
         c.retry_requested.connect(self.manager.retry_connection)
         c.stop_requested.connect(self.manager.stop_all)
 
@@ -458,6 +470,14 @@ class MainWindow(QMainWindow):
         self.extensions_page.toast_requested.connect(lambda msg: self._show_page_toast(msg, "success"))
         if hasattr(self.extensions_page, "status_message"):
             self.extensions_page.status_message.connect(self._show_page_toast)
+        if hasattr(self.extensions_page, "extensions_changed"):
+            self.extensions_page.extensions_changed.connect(self.sync_extension_pages)
+        if hasattr(self.extensions_page, "open_extension_page_requested"):
+            self.extensions_page.open_extension_page_requested.connect(self.show_page)
+        self.workspaces_page.open_extension_page_requested.connect(self.show_page)
+        self.tasks_page.open_extension_page_requested.connect(self.show_page)
+        self.settings_page.open_extension_page_requested.connect(self.show_page)
+        self.settings_page.open_extension_manager_requested.connect(self._open_extension_in_manager)
         self.devices_page.toast_requested.connect(lambda msg: self._show_page_toast(msg, "success"))
 
         self.logs_page.viewer.copy_requested.connect(self._copy)
@@ -472,6 +492,7 @@ class MainWindow(QMainWindow):
         st.minimize_toggled.connect(self._on_minimize_toggled)
         st.auto_restart_toggled.connect(self._on_auto_restart)
         st.logging_settings_changed.connect(self._on_logging_settings_changed)
+        st.diagnostics_provider_selected.connect(self._on_diagnostics_provider_selected)
         st.status_message.connect(self._show_page_toast)
         st.rich_toast_requested.connect(self._on_rich_toast_requested)
         st.backup_restored.connect(self._on_backup_restored)
@@ -509,19 +530,184 @@ class MainWindow(QMainWindow):
     def current_page_id(self) -> str:
         return self._current_page_id
 
+    def _page_display_title(self, page_id: str) -> str:
+        if page_id in _PAGE_NAV_KEY:
+            return tr(_PAGE_NAV_KEY[page_id])
+        meta = self._ext_page_meta.get(page_id)
+        if meta:
+            key = "title_en" if i18n.language == LANG_EN else "title_ru"
+            return str(meta.get(key) or meta.get("title") or meta.get("extension_name") or page_id)
+        return tr("nav.extensions")
+
+    def _open_extension_in_manager(self, ext_id: str) -> None:
+        self.show_page("extensions")
+        if hasattr(self.extensions_page, "select_extension"):
+            self.extensions_page.select_extension(ext_id)
+
+    def sync_extension_pages(self) -> None:
+        """Synchronize dynamic SDK 1.4 ExtensionHostPages, Sidebar nested nav, and opt-in Home widgets."""
+        try:
+            active_pages = self.extensions_page.manager.list_navigable_ui_pages()
+        except Exception:  # noqa: BLE001
+            active_pages = []
+        active_by_id = {str(p["nav_page_id"]): dict(p) for p in active_pages if p.get("nav_page_id")}
+
+        removed = [pid for pid in list(self._ext_host_pages) if pid not in active_by_id]
+        was_on_removed = self._current_page_id in removed
+        for pid in removed:
+            host_page = self._ext_host_pages.pop(pid)
+            self._ext_page_meta.pop(pid, None)
+            self._pages_by_id.pop(pid, None)
+            self._page_theme_hooks.pop(pid, None)
+            host_page.shutdown()
+            self._stack.removeWidget(host_page)
+            host_page.deleteLater()
+
+        for nav_id, meta in active_by_id.items():
+            self._ext_page_meta[nav_id] = dict(meta)
+            page_spec = {
+                "id": meta["page_id"],
+                "title": meta.get("title") or "",
+                "title_ru": meta.get("title_ru") or "",
+                "title_en": meta.get("title_en") or "",
+                "icon": meta.get("icon") or "extensions",
+                "description": meta.get("description") or "",
+                "description_ru": meta.get("description_ru") or "",
+                "description_en": meta.get("description_en") or "",
+                "api_version": meta.get("api_version") or "1.4",
+                "refresh_interval_ms": int(meta.get("refresh_interval_ms") or 0),
+            }
+            existing = self._ext_host_pages.get(nav_id)
+            if existing is not None:
+                existing.ext_name = str(meta.get("extension_name") or existing.ext_name)
+                existing.page_spec = page_spec
+                existing.retranslate()
+            else:
+                host_page = ExtensionHostPage(
+                    ext_id=str(meta["extension_id"]),
+                    ext_name=str(meta.get("extension_name") or meta["extension_id"]),
+                    page_spec=page_spec,
+                    manager=self.extensions_page.manager,
+                    parent=self,
+                )
+                host_page.toast_requested.connect(lambda msg: self._show_page_toast(msg, "success"))
+                host_page.status_message.connect(self._show_page_toast)
+                host_page.open_manager_requested.connect(self._open_extension_in_manager)
+                host_page.navigate_page_requested.connect(self.show_page)
+                self._ext_host_pages[nav_id] = host_page
+                self._pages_by_id[nav_id] = host_page
+                self._stack.addWidget(host_page)
+
+        if was_on_removed:
+            self.show_page("extensions")
+            self._show_page_toast(tr("ext.host.fallback_notice"), "warn")
+        elif self._current_page_id.startswith("ext:"):
+            self._topbar_title.setText(self._page_display_title(self._current_page_id))
+            self.sidebar.set_current(self._current_page_id)
+        self._sync_extension_integrations()
+        self._refresh_home_extension_widgets()
+
+    def _sync_extension_integrations(self) -> None:
+        ext_mgr = self.extensions_page.manager
+        try:
+            ext_mgr.sync_integrations()
+        except Exception:  # noqa: BLE001
+            return
+        for page in (
+            getattr(self, "workspaces_page", None),
+            getattr(self, "tasks_page", None),
+            getattr(self, "devices_page", None),
+            getattr(self, "logs_page", None),
+            getattr(self, "settings_page", None),
+        ):
+            sync_fn = getattr(page, "sync_extension_integrations", None)
+            if callable(sync_fn):
+                try:
+                    sync_fn(ext_mgr)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _refresh_home_extension_widgets(self) -> None:
+        self._home_widget_gen += 1
+        gen = self._home_widget_gen
+        try:
+            widgets = self.extensions_page.manager.list_enabled_dashboard_widgets()
+        except Exception:  # noqa: BLE001
+            widgets = []
+        if not widgets:
+            self.home_page.set_extension_widget_cards([])
+            return
+        cards: list[tuple[HomeExtensionWidgetCard, dict[str, Any]]] = []
+        locale = i18n.language
+        title_key = "title_en" if locale == LANG_EN else "title_ru"
+        for spec in widgets:
+            local_spec = dict(spec)
+            local_spec["title"] = str(spec.get(title_key) or spec.get("title") or spec.get("extension_name") or "")
+            card = HomeExtensionWidgetCard(local_spec, parent=self.home_page.extension_widgets_host)
+            card.open_requested.connect(self.show_page)
+            cards.append((card, local_spec))
+        self.home_page.set_extension_widget_cards([c for c, _ in cards])
+
+        mgr = self.extensions_page.manager
+        theme_mode = theme.manager().resolved
+        for card, spec in cards:
+            ext_id = str(spec["extension_id"])
+            wid = str(spec["widget_id"])
+            worker = _AsyncExtCallWorker(
+                gen,
+                lambda eid=ext_id, w=wid, loc=locale, tm=theme_mode: mgr.render_dashboard_widget(
+                    eid, w, locale=loc, theme_mode=tm, timeout_seconds=5.0
+                ),
+                self,
+            )
+            self._home_widget_workers.append(worker)
+
+            def _on_ok(g: int, payload: dict[str, Any], target_card: HomeExtensionWidgetCard = card) -> None:
+                if g != self._home_widget_gen or self._subsystems_shut_down:
+                    return
+                try:
+                    target_card.apply_payload(payload)
+                except RuntimeError:
+                    pass
+
+            def _on_err(g: int, err: str, target_card: HomeExtensionWidgetCard = card) -> None:
+                if g != self._home_widget_gen or self._subsystems_shut_down:
+                    return
+                try:
+                    target_card.apply_error(err)
+                except RuntimeError:
+                    pass
+
+            def _cleanup(w_ref: _AsyncExtCallWorker = worker) -> None:
+                if w_ref in self._home_widget_workers:
+                    self._home_widget_workers.remove(w_ref)
+                w_ref.deleteLater()
+
+            worker.finished_ok.connect(_on_ok)
+            worker.finished_err.connect(_on_err)
+            worker.finished.connect(_cleanup)
+            worker.start()
+
     def show_page(self, target: int | str) -> None:
+        fallback_notice = False
         if isinstance(target, int):
             page_id = PAGE_IDS[target] if 0 <= target < len(PAGE_IDS) else "home"
         else:
             mapped = _LEGACY_PAGE_REDIRECTS.get(target, target)
-            page_id = mapped if mapped in self._pages_by_id else "home"
-        index = PAGE_IDS.index(page_id)
+            if mapped.startswith("ext:") and mapped not in self._pages_by_id:
+                page_id = "extensions"
+                fallback_notice = True
+            else:
+                page_id = mapped if mapped in self._pages_by_id else "home"
+        widget = self._pages_by_id[page_id]
         self._current_page_id = page_id
         self._ensure_page_themed(page_id)
-        self._stack.setCurrentIndex(index)
+        self._stack.setCurrentWidget(widget)
         self.sidebar.set_current(page_id)
-        self._topbar_title.setText(tr(_PAGE_NAV_KEY[page_id]))
+        self._topbar_title.setText(self._page_display_title(page_id))
         self._on_page_entered(page_id)
+        if fallback_notice:
+            self._show_page_toast(tr("ext.host.fallback_notice"), "warn")
 
     def _on_page_entered(self, page_id: str) -> None:
         self._sync_home_telemetry(trigger_now=(page_id == "home"))
@@ -583,6 +769,18 @@ class MainWindow(QMainWindow):
                     shortcut=spec.shortcut,
                     keywords=keywords,
                     callback=lambda pid=spec.page_id: self.show_page(pid),
+                )
+            )
+        for nav_id, meta in self._ext_page_meta.items():
+            title = self._page_display_title(nav_id)
+            ext_name = str(meta.get("extension_name") or meta.get("extension_id") or "")
+            actions.append(
+                PaletteAction(
+                    action_id=f"nav.{nav_id}",
+                    title=f"{ext_name} — {title}" if ext_name and ext_name != title else title,
+                    category=tr("nav.extensions"),
+                    keywords=f"{ext_name} {title} {meta.get('extension_id', '')} {meta.get('page_id', '')}",
+                    callback=lambda pid=nav_id: self.show_page(pid),
                 )
             )
         actions.extend(
@@ -778,7 +976,7 @@ class MainWindow(QMainWindow):
 
     def _retranslate_all(self) -> None:
         self.sidebar.retranslate()
-        self._topbar_title.setText(tr(_PAGE_NAV_KEY[self._current_page_id]))
+        self._topbar_title.setText(self._page_display_title(self._current_page_id))
         self._palette_top_btn.setToolTip(tr("topbar.palette"))
         self._palette_top_btn.setAccessibleName(tr("topbar.palette"))
         self._sync_theme_controls()
@@ -788,6 +986,7 @@ class MainWindow(QMainWindow):
             from app.ui.components.management_layout import ReferenceToolbar
             for toolbar in page.findChildren(ReferenceToolbar):
                 toolbar.retranslate()
+        self._refresh_home_extension_widgets()
         self._refresh_mode()
         self._refresh_desktop_indicator()
         self._on_overall(self.manager.overall)
@@ -851,6 +1050,17 @@ class MainWindow(QMainWindow):
         self._toggle.setEnabled(active or state != Overall.STOPPING)
         self._emergency_btn.setVisible(active)
         self._sync_home_telemetry()
+        if hasattr(self, "extensions_page"):
+            sig = (self.manager.active_provider, state.value, str(getattr(self.manager, "last_error", "") or ""))
+            if sig != getattr(self, "_last_hook_conn_sig", None):
+                self._last_hook_conn_sig = sig
+                try:
+                    self.extensions_page.manager.dispatch_hook(
+                        "connection.state_changed",
+                        {"provider": sig[0], "state": sig[1], "reason": sig[2]},
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
 
     def _on_manager_service_changed(self, *_args: object) -> None:
         self._refresh_services()
@@ -866,6 +1076,17 @@ class MainWindow(QMainWindow):
             tasks_db_path=self.manager.tasks_db_path(),
             gateway_config_path=self.manager.gateway_config_path(),
         )
+
+    def _on_home_chart_range_changed(self, range_key: str) -> None:
+        clean = str(range_key or "3m").strip().lower()
+        if clean not in ("3m", "15m", "1h", "6h"):
+            clean = "3m"
+        self.settings.activity_chart_range = clean
+        try:
+            self.settings.save()
+        except OSError:
+            pass
+        self.home_telemetry.set_range(clean, trigger_now=True)
 
     def _sync_home_telemetry(self, *, trigger_now: bool = False) -> None:
         if not hasattr(self, "home_telemetry"):
@@ -1153,6 +1374,30 @@ class MainWindow(QMainWindow):
             toast_id="legacy_openai_purge",
         )
 
+    def _on_diagnostics_provider_selected(self, ext_id: str) -> None:
+        ext_mgr = self.extensions_page.manager
+        target = (ext_id or "").strip()
+        try:
+            if target:
+                ext_mgr.set_service_provider_approved(target, "diagnostics_provider", True)
+            else:
+                active = ext_mgr.providers.active_provider_id("diagnostics_provider")
+                if active:
+                    ext_mgr.set_service_provider_approved(active, "diagnostics_provider", False)
+        except Exception as exc:  # noqa: BLE001
+            self._show_page_toast(str(exc) or type(exc).__name__, "error")
+        self._sync_extension_integrations()
+
+    def _run_diagnostics_provider_supplement(self) -> dict[str, Any]:
+        loc = i18n.language if i18n.language in (LANG_RU, LANG_EN) else "ru"
+        return self.extensions_page.manager.call_service_provider(
+            "diagnostics_provider",
+            "connection_supplement",
+            {"locale": loc},
+            locale=loc,
+            theme_mode=theme.manager().resolved,
+        )
+
     def _open_connection_diagnostics(self) -> None:
         url = (
             self.manager.public_url
@@ -1170,6 +1415,7 @@ class MainWindow(QMainWindow):
             tunnel_mode=self.manager.active_provider,
             tunnel_protocol=self.manager.tunnel_protocol,
             recent_logs=recent,
+            provider_probe_fn=self._run_diagnostics_provider_supplement,
         )
         dlg.exec()
 
@@ -1664,6 +1910,7 @@ class MainWindow(QMainWindow):
         self.tasks_page.reload()
         self.workspaces_page.reload()
         self.extensions_page.refresh_all()
+        self.sync_extension_pages()
         self.devices_page.refresh_all()
         self.security_page.reload_desktop_policy()
         self.logs_page.refresh_audit()
@@ -1673,6 +1920,7 @@ class MainWindow(QMainWindow):
         if self._subsystems_shut_down:
             return
         self._subsystems_shut_down = True
+        self._home_widget_gen += 1
         self._desktop_poll.stop()
         self.toasts.shutdown()
         self.home_telemetry.shutdown()
@@ -1681,6 +1929,12 @@ class MainWindow(QMainWindow):
         self.tasks_page.shutdown()
         self.workspaces_page.shutdown()
         self.extensions_page.shutdown()
+        for host_page in list(self._ext_host_pages.values()):
+            host_page.shutdown()
+        for worker in list(self._home_widget_workers):
+            if worker.isRunning():
+                worker.wait(1500)
+        self._home_widget_workers.clear()
         self.devices_page.shutdown()
         self.security_page.shutdown()
 
@@ -1708,6 +1962,7 @@ class MainWindow(QMainWindow):
                 except (TypeError, RuntimeError):
                     pass
             self.shutdown_subsystems()
+            self.deleteLater()
             event.accept()
             return
         event.ignore()

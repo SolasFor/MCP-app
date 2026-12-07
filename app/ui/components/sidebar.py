@@ -153,6 +153,10 @@ class Sidebar(QFrame):
         if page_id in self._buttons:
             self._current_id = page_id
             self._buttons[page_id].setChecked(True)
+            return
+        if page_id.startswith("ext:") and "extensions" in self._buttons:
+            self._current_id = page_id
+            self._buttons["extensions"].setChecked(True)
 
     def set_collapsed(self, collapsed: bool, *, emit: bool = False) -> None:
         self._collapsed = collapsed
@@ -172,6 +176,7 @@ class Sidebar(QFrame):
             btn.set_collapsed(collapsed)
         if collapsed:
             self._scroll.verticalScrollBar().setValue(0)
+        self.set_current(self._current_id)
         self._nav_host.updateGeometry()
         self._scroll.updateGeometry()
         self.collapsed_state_changed.emit(collapsed)

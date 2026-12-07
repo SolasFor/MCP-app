@@ -1,11 +1,27 @@
 # MCP App — состояние и дорожная карта
 
-## Release candidate v1.3.0 ? local acceptance
-- Functional tree `8b02d155160907eaa6f2a29e20e5ae08c3a75afa`: Full QA PASS (483 unit PASS + 1 expected IPv6 skip; 204 integration PASS), Packaging PASS (local portable; ISCC and CI-only installer skipped), Updater 75 PASS (CI-only signed acceptance skipped). Independent critical regression 3/3 PASS; historical trust-store migration verified.
-- Candidate version metadata and acceptance fixtures advanced to 1.3.0; previous published v1.2.4 installer SHA-256 and source commit checked against GitHub. Version consistency test and targeted Ruff PASS. New exact-tree remote CI, SonarCloud, official Build, release records, offline signing and publication remain pending. No claim of verification for untested artifact bytes. D11/D12 and live environment scenarios retain their deferred statuses.
-- E01?E08 extensible UI / minimalism / ACP Connector cycle remains separate and is not started on this release candidate.
+## Current cycle E01-E08
 
-## Current baseline (2026-12-06)
+2026-12-07: PR #64 MERGED, main/dev baseline 0d673cee78eadcaf60c45a9dfe4524cf9b6b5242. Final PR head a6463f4fdae553411fc8e6537f5332e70dd99ac4, CI 47706191926 (all 3 Windows jobs PASS), SonarCloud PASS. N10/N11/N13 completed; N12 CANCELLED. Latest published v1.2.4; intermediate v1.3.0 publication skipped. Separate local portable built from merged commit, selftest and SHA256 PASS; local installer SKIP (ISCC absent). Official Build, production signing/publication and deferred live/physical checks NOT_RUN. E01-E08 PREPARED, implementation NOT_STARTED.
+
+Canonical task: [E01-E08](docs/e-cycle-antigravity.md). One integrated cycle, no intermediate PRs.
+
+| Stage | Scope | Status |
+|---|---|---|
+| E01 | Unified native design system and feature inventory | IMPLEMENTED (Juice BLOCKED) |
+| E02 | Minimalist redesign of all pages; preserve N08 | IMPLEMENTED |
+| E03 | SDK 1.4 versioned native declarative UI | IMPLEMENTED |
+| E04 | Extension manager and nested navigation | IMPLEMENTED |
+| E05 | ACP Connector UI and enforceable native policy | IMPLEMENTED (non-Plan tiers BLOCKED) |
+| E06 | Official catalog and extension UI | IMPLEMENTED |
+| E07 | SDK examples and developer documentation | IMPLEMENTED |
+| E08 | Integrated regression and independent acceptance | LOCAL_QA_PASS (awaiting ChatGPT & owner acceptance; see R01–R08 final remediation below) |
+| R01–R04 | Dialog redesign (`ClientPermissionsDialog`, `StructuredInfoDialog` with Copy Report, `ConnectionDiagnosticsDialog` with Core+extension probes), `TabWheelGuard`, calm `ClientsPage` inspector, `ConnectionsPage` clean inline recovery banner + structured tunnel logs, Home `3m/15m/1h/6h` telemetry | LOCAL_QA_PASS (verified in `qa-r-final-full.json` & `docs/screenshots/r_cycle/14..19.png`) |
+| R05–R06 | Extension Architecture v1.5 (`contributions`, aligned 7 `hooks` + `telemetry.aggregated` unsupported, `service_providers` validated schema + fallback, `@app.status_provider`, `@app.on_shutdown`, `default_permissions`), flat Sidebar + `ExtensionHostPage` back button, strict `browser_automation` caller/UI scope isolation & teardown, `docker_manager` `<15s` subprocess timeout + single-use 180s owner delete approvals | LOCAL_QA_PASS (`docker` CLI absent on host -> mocked/`NOT_RUN`; live headless Edge CDP verified) |
+| R07–R08 | Multi-surface `ACP Connector` integration (`0.3.0-dev`, Plan-only `deny_all` fail-closed, `OWNER_UI_SCOPE` isolated, `diagnostics_provider:connection_supplement`), SDK 1.5 docs/tests, 19 native screenshots (`docs/screenshots/r_cycle/01..19`), unified empty/overview inspector polish, Full/Packaging/Updater QA & isolated preview (`D:\Coding\MCP App E-cycle Preview\profile-r01-r08`, port `18765`) | LOCAL_QA_PASS (`build/qa-r-final-{full,packaging,updater}.json`: `Full` 493u [1 WinError 10013 IPv6 skip] + 215i OK, `Packaging` OK [`ISCC`/`CI_ONLY` skip], `Updater` 75 OK [`CI_ONLY` skip]; `ACP Connector/build/qa-acp-r-final.json` 95t [`8` live CLI skips] OK; awaiting ChatGPT & owner acceptance) |
+| R09 | **ACP Interaction & Execution + Final Stabilization**: universal Extension UI Schema `v1.5` (`compact_header`, `list`, `output_block` turn viewer, 2-col cascading `form` + draft preservation, `ExtensionDeclarativeDialog`, `copy_text`, `navigate_page`, `ContributionSpec.meta` routing without hardcoded `acp_*` in Core, inline `SettingsPage` declarative section + `QSignalBlocker` disable fallback, explicit `Workspaces` vs ACP folder approval separation); single-page `ACP Connector` gateway (`0.3.0-dev`, ZIP SHA-256 `224da076c3f88c598c916310bcc85a226f393c74573a6393e9c26af2451584db`) + `@app.on_shutdown()` + 18 backward-compatible MCP tools (`agent="auto"`, `model`, `execution_mode`, `reuse_existing`), `OWNER_UI_SCOPE` + redacted `obs_*` remote metadata, empirical `plan_only`/`deny_all` READY & non-Plan `BLOCKED`; `docker_manager` 64-hex container-ID delete approvals & cross-process lock; `extension_ui_renderer.py` EOF clean; persistent preview (`D:\Coding\MCP App E-cycle Preview\preview.py`, `profile-r01-r09`, `--reset`, pinned ACP SHA-256, isolated demo workspaces) & `docs/screenshots/r09/01..11.png` | TARGETED_QA_PASS (targeted tests, `ruff`, `mypy`, `git diff --cached --check`, preview `--reset`/`--verify-open` PASS; live Docker CLI `NOT_RUN`; repeat `Full`/`Packaging`/`Updater` deferred `NOT_RUN` on stabilized tree pending independent review & UI acceptance) |
+
+## Historical baseline before PR #64 (2026-12-06)
 - Windows 10/11; Python/PyQt6/MCP SDK/SQLite/PyInstaller/Inno Setup; GPL-3.0-only.
 - Latest published: [v1.2.4](https://github.com/SolasFor/MCP-app/releases/tag/v1.2.4), 2026-12-06T02:40:47Z, commit `55c191c69bb0f49157bbd33e12bd9eeaa5a8aac7` (`651` passed, `2` expected skips; Build `47595876462` / MCP transport `47595876484` / signed offline release `47598178038`, `47599112447` & SonarCloud PASS; [compliance](docs/releases/v1.2.4-compliance.md), [updater acceptance](docs/releases/v1.2.4-updater-acceptance.md)).
 - N09 и Stage A3 приняты (PR #60–#62), зачистка N12 и Local-first QA объединены через PR #63. Последний опубликованный релиз v1.2.4. Baseline main/dev/Local dev: `b9cc5ef2284f104b00377551166c8d12e94a09ae`; до подготовки worktree clean; открытых PR нет; branch protection main/dev и rulesets отсутствуют. PR #63 Transport 47678660791, RC 47678660787, Signed Updater 47678660715, SonarCloud PASS. N10/N11/N13 разрешены единым циклом, реализация не начата. PROGRESS.md отсутствует, история в docs/archive. План: [единое задание](docs/final-cycle-antigravity.md).
@@ -22,10 +38,10 @@
 | Stage B | Production Ed25519 updater | RELEASED v1.2.2 |
 | N08 | Monitoring, requests, clients, tasks and Home | RELEASED v1.2.4 |
 | N09 | Gateway: мастер, дедупликация, granular rights, live revoke | MERGED (PR #60; Windows CI, RC installer, SonarCloud PASS; не опубликован) |
-| N10 | Устройства: capability-based Windows/Linux, метрики, службы, ограниченный SFTP | IMPLEMENTED LOCAL (`dev`); Targeted PASS (`35` SFTP + N10 tests, fail-closed без `"wb"` fallback); live SSH `D02` NOT_RUN |
-| N11 | Расширения: metadata, provenance, версии, права, update/rollback | IMPLEMENTED LOCAL (`dev`); межпроцессный compare-and-write `.registry.lock`/`.trusted_keys.lock`, полный блок `revoked_keys`/rollback без автоудаления данных; Targeted PASS |
+| N10 | Устройства: capability-based Windows/Linux, метрики, службы, ограниченный SFTP | MERGED PR #64; final CI PASS; see deferred-review for remaining checks |
+| N11 | Расширения: metadata, provenance, версии, права, update/rollback | MERGED PR #64; final CI PASS; see deferred-review for remaining checks |
 | N12 | Визуальная автоматизация, scheduler, Playground | CANCELLED & CLEANED UP (`backend/automation/` и `automation_tools.py` удалены; активные `monitoring.py`/`backup.py`/`admin_api.py` вынесены, `tools/verify_local.ps1` и PR `Transport CI` reuse добавлены) |
-| N13 | Комплексная регрессия, аудит и 3-workflow CI | IMPLEMENTED LOCAL (`dev`); `5 -> 3` workflows, fail-closed `ci_scope.py` (dotfile-safe), закрыты `D01`/`D07`/`D08`/`D09`/`D10` (локально), `D11`/`D12` остаются `OPEN`; ожидает финальный Full QA gate и повторную приёмку |
+| N13 | Комплексная регрессия, аудит и 3-workflow CI | MERGED PR #64; final CI PASS; see deferred-review for remaining checks |
 
 ## Зачистка устаревшей автоматизации и Local-first QA (`dev` после `41e15df`)
 - **Удалены legacy-компоненты N12:** `backend/automation/` (`scheduler.py`, `StagedUpdater`, `UpdateCandidate`), `app/ui/automation_tools.py` (`ScheduleDialog`, `run_local_playground_call`), `invoke_playground_tool` и `AUTOMATION_SCHEDULER` в `backend/server.py`, 50 мёртвых ключей `automation.*` в `app/ui/i18n.py` (RU/EN), устаревший `tests/integration/test_n01_scheduler_lifecycle.py` и зависимые тестовые ветки.
@@ -48,7 +64,7 @@
 - Остаточные прежние задачи: диагностировать transient startup window до изменений, сохранить рабочие фильтры/callbacks и accessibility. Внешний MCP E2E NOT_RUN; SolidWorks smoke BLOCKED/NOT_RUN; физическая Windows/DPI/power-loss проверка NOT_RUN. Не ослаблять тесты безопасности.
 - История и доказательства: [ROADMAP through N09](docs/archive/ROADMAP-through-N09.md), [acceptance criteria](docs/acceptance-criteria.md), [Gateway](docs/mcp-gateway.md). Исторические pending-записи не являются текущими задачами.
 
-## Единый финальный цикл N10 + N11 + N13 (реализовано локально на `dev`, подготовлено к финальному QA)
+## Historical N10/N11/N13 implementation (MERGED PR #64)
 
 Рабочая стратегия: один непрерывный цикл реализации и комплексной приёмки. Не создавать промежуточные релизы, отдельные PR для N10/N11/N13 или остановки для приёмки каждого этапа. Внутренние задачи можно выполнять последовательно по зависимостям, но owner-facing acceptance проводится один раз после полного объёма.
 

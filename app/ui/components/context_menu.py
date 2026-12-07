@@ -48,6 +48,7 @@ class AppContextMenu(QMenu):
         self.apply_theme()
 
     def apply_theme(self) -> None:
+        menu_font_px = max(11, theme.manager().ui_font_size - 1)
         self.setStyleSheet(
             f"""
             QMenu {{
@@ -60,7 +61,7 @@ class AppContextMenu(QMenu):
             QMenu::item {{
                 padding: 6px 20px 6px 10px;
                 border-radius: 5px;
-                font-size: 12px;
+                font-size: {menu_font_px}px;
                 color: {theme.TEXT_STRONG};
             }}
             QMenu::item:selected {{

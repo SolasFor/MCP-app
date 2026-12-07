@@ -213,6 +213,7 @@ def build_diagnostic_report(
     probe_results: list[ProbeResult],
     recent_logs: Iterable[str] = (),
     secrets_to_redact: Iterable[str] = (),
+    extension_diagnostics: dict | None = None,
 ) -> dict:
     """Assemble a redacted diagnostic report safe to share with support."""
     redactor = SecretRedactor(secrets_to_redact)
@@ -247,6 +248,8 @@ def build_diagnostic_report(
         ],
         "recent_logs": [redactor.redact_text(str(line)) for line in list(recent_logs)[-200:]],
     }
+    if isinstance(extension_diagnostics, dict) and extension_diagnostics:
+        report["extension_diagnostics"] = extension_diagnostics
     return redactor.redact_mapping(report)
 
 

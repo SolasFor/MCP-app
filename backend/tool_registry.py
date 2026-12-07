@@ -405,6 +405,10 @@ class ToolRegistry:
     def registered_names(self) -> frozenset[str]:
         return frozenset(self._specs)
 
+    def all_specs(self) -> tuple[ToolSpec, ...]:
+        """Return all registered tool specifications."""
+        return tuple(self._specs.values())
+
     def allowed_tools(
         self,
         store: OAuthStore | None,

@@ -2064,6 +2064,20 @@ class ServiceManager(QObject):
 
     def _record_connection(self, event: str, result: str, reason: str = "") -> None:
         self._history.record(self.active_provider, event, result, reason)
+        sig = (self.active_provider, event, result, reason)
+        if sig != getattr(self, "_last_conn_log_sig", None):
+            self._last_conn_log_sig = sig
+            level = "ERROR" if result == "error" else ("WARNING" if result == "warn" else "INFO")
+            detail = f" ({reason})" if reason else ""
+            try:
+                self._logging.log(
+                    "tunnel",
+                    level,
+                    f"Connection {event} [{self.active_provider or 'none'}]: {result}{detail}",
+                    event_code=f"conn_{event}",
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
     def _fresh_ok(self, target: str, now: float) -> bool:
         observation = self._observations.get(target)

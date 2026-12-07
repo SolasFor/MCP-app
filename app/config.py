@@ -47,6 +47,7 @@ ACTIVE_PROVIDERS = (
 )
 LOG_LEVEL_NAMES = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 ACCESS_PROFILES = ("safe", "allowlist", "full")
+CHART_RANGES = ("3m", "15m", "1h", "6h")
 DEFAULT_ACCESS_PROFILE = "allowlist"
 DEFAULT_UI_FONT_FAMILY = ""
 DEFAULT_MONO_FONT_FAMILY = ""
@@ -187,6 +188,7 @@ class Settings:
     mono_font_family: str = DEFAULT_MONO_FONT_FAMILY
     mono_font_style: str = DEFAULT_FONT_STYLE
     ui_font_size: int = DEFAULT_UI_FONT_SIZE
+    activity_chart_range: str = "3m"
     sidebar_collapsed: bool = False
     window_width: int = 1120
     window_height: int = 760
@@ -367,6 +369,8 @@ class Settings:
             self.ui_font_size = DEFAULT_UI_FONT_SIZE
         if not isinstance(self.sidebar_collapsed, bool):
             self.sidebar_collapsed = False
+        if not isinstance(self.activity_chart_range, str) or self.activity_chart_range not in CHART_RANGES:
+            self.activity_chart_range = "3m"
         if not isinstance(self.window_maximized, bool):
             self.window_maximized = False
         for attr, default, minimum, maximum in (

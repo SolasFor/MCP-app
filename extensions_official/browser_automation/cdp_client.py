@@ -111,7 +111,7 @@ class CdpWebSocketClient:
         key_bytes = os.urandom(16)
         sec_key = base64.b64encode(key_bytes).decode("ascii")
         expected_accept = base64.b64encode(
-            hashlib.sha1((sec_key + _WS_GUID).encode("ascii")).digest()
+            hashlib.sha1((sec_key + _WS_GUID).encode("ascii"), usedforsecurity=False).digest()
         ).decode("ascii")
         req = (
             f"GET {path} HTTP/1.1\r\n"

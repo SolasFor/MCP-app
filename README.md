@@ -17,7 +17,7 @@
   · <a href="docs/tool-reference.md">Документация</a>
 </p>
 
-> Документация актуализирована для **v1.2.4** (последний опубликованный релиз, commit `55c191c`; этапы **N09** и локально реализованный финальный цикл **N10 / N11 / N13** — capability-based устройства Windows/Linux, provenance/rollback/revocation расширений, аудит и консолидация CI `5 → 3` — находятся на ветке `dev` до независимой приёмки и публикации; актуальное состояние в [ROADMAP](ROADMAP.md)). Стабильные сборки доступны в [Releases](https://github.com/SolasFor/MCP-app/releases). [Техническая проверка комплекта поставки v1.2.4](docs/releases/v1.2.4-compliance.md) · [Приёмка подписанного updater](docs/releases/v1.2.4-updater-acceptance.md).
+> Документация актуализирована для **v1.2.4** (последний опубликованный релиз, commit `55c191c`; этапы **N09**, финальный цикл **N10 / N11 / N13** [PR #64] и цикл **E01–E08 / R01–R09** — нативный интерфейс, Extension SDK 1.5 и универсальный шлюз **ACP Connector** `0.3.0-dev` — находятся на ветке `dev` до независимой приёмки и публикации; актуальное состояние в [ROADMAP](ROADMAP.md)). Стабильные сборки доступны в [Releases](https://github.com/SolasFor/MCP-app/releases). [Техническая проверка комплекта поставки v1.2.4](docs/releases/v1.2.4-compliance.md) · [Приёмка подписанного updater](docs/releases/v1.2.4-updater-acceptance.md).
 
 ![Главная — тёмная тема](docs/screenshots/n07cd-parity/01-home-dark-desktop.png)
 

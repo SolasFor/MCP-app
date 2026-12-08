@@ -177,12 +177,9 @@ class ProxyPage(QWidget):
         self.password_eye.setText(tr("conn.token.hide" if vis else "conn.token.show"))
 
     def retranslate(self) -> None:
+        self._hint_label.setText(tr("proxy.hint_short"))
         is_en = i18n.language == LANG_EN
         if is_en:
-            self._hint_label.setText(
-                "Proxy defaults to Off (direct). Auto mode scans system WinINET/WinHTTP/ENV/PAC and verified local VPN ports "
-                "without silent direct fallback. Manual mode supports SOCKS5H, SOCKS5, and HTTP CONNECT with DPAPI credentials."
-            )
             modes = {
                 px.PROXY_MODE_NONE: "Off (direct connection)",
                 px.PROXY_MODE_AUTO: "Auto-detect system / local proxy",
@@ -202,10 +199,6 @@ class ProxyPage(QWidget):
             self.reset_btn.setText("Default Hosts")
             self.table.setHorizontalHeaderLabels(["Host", "Direct", "Via Proxy", "Latency", "Details"])
         else:
-            self._hint_label.setText(
-                "По умолчанию прокси выключен (прямое соединение). В режиме «Автопоиск» проверяются ENV/WinINET/WinHTTP/PAC "
-                "и локальные VPN-порты с реальным handshake (без молчаливого отката на direct). Ручной режим поддерживает SOCKS5H, SOCKS5 и HTTP CONNECT."
-            )
             modes = {
                 px.PROXY_MODE_NONE: "Выключен (прямое соединение)",
                 px.PROXY_MODE_AUTO: "Автопоиск системного / локального прокси",

@@ -395,7 +395,12 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         ext.collection_tabs.setCurrentIndex(0)
         self.app.processEvents()
         self.assertTrue(ext.selection_summary.isVisible())
-        self.assertTrue(ext.detail_tabs.isVisible())
+        if ext.selection_summary.table.rowCount() > 0:
+            ext.selection_summary.table.selectRow(0)
+            self.app.processEvents()
+            self.assertTrue(ext.detail_tabs.isVisible())
+        else:
+            self.assertFalse(ext.detail_tabs.isVisible())
         ws = w.workspaces_page
         w.show_page("workspaces")
         ws.collection_tabs.setCurrentIndex(1)
@@ -655,7 +660,11 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
                     self.assertEqual(w._sidebar_toggle_btn.size(), toggle_size)
         w.resize(800, 540)
         w.show_page("clients")
-        bar = w.clients_page.detail_tabs.tabBar()
+        self.assertFalse(hasattr(w.clients_page, "detail_tabs"))
+        w.show_page("devices")
+        had_device_selection = w.devices_page.selection_summary.has_selection()
+        w.devices_page.detail_tabs.setVisible(True)
+        bar = w.devices_page.detail_tabs.tabBar()
         bar.setStyleSheet("QTabBar::tab { font-size: 22px; padding: 8px 12px; }")
         self.app.processEvents()
         for index in range(bar.count()):
@@ -664,6 +673,7 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
             QTest.mouseClick(bar, Qt.MouseButton.LeftButton, pos=rect.center())
             self.assertEqual(bar.currentIndex(), index)
         bar.setStyleSheet("")
+        w.devices_page.detail_tabs.setVisible(had_device_selection)
         w.show_page("connections")
         page = w.connections_page
         # Isolate the UI signal from the production provider-switch handler.

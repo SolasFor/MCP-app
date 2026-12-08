@@ -538,7 +538,7 @@ class GatewayPage(PageScaffold):
         self.selection_summary = SelectionSummary(self.server_table, 0, (1, 2, 3, 4), (0, 2, 6), icon="gateway")
         self.selection_summary.set_reference_fields(self._reference_gateway_fields)
         self.content.addWidget(management_split(
-            collection_with_toolbar(self.collection_toolbar, list_panel), selection_inspector(self.selection_summary, self.detail_tabs, overview_index=1, actions=("edit", "discover")),
+            collection_with_toolbar(self.collection_toolbar, list_panel), selection_inspector(self.selection_summary, self.detail_tabs, overview_index=0, actions=("edit", "discover")),
         ), 1)
 
         self.retranslate()
@@ -1279,10 +1279,13 @@ class GatewayPage(PageScaffold):
             self.tools_table.setRowCount(0)
             self.schema_view.setPlainText(tr("gateway.details.schema_placeholder"))
             self.logs_view.setPlainText(tr("gateway.details.no_logs"))
+            self.detail_tabs.set_section_available(1, False)
+            self.detail_tabs.set_section_available(2, False)
             return
 
         entries = self._catalog_by_server.get(sid, [])
         self.tools_table.setRowCount(len(entries))
+        self.detail_tabs.set_section_available(1, bool(entries))
         for idx, entry in enumerate(entries):
             item = QTableWidgetItem(entry.namespaced_name)
             item.setData(Qt.ItemDataRole.UserRole, entry.input_schema)
@@ -1312,6 +1315,7 @@ class GatewayPage(PageScaffold):
                 lines.append(f"error: {st.last_error}")
             lines.extend(st.logs)
         self.logs_view.setPlainText("\n".join(lines) if lines else tr("gateway.details.no_logs"))
+        self.detail_tabs.set_section_available(2, bool(lines))
 
     def _on_tool_selected(self) -> None:
         row = self.tools_table.currentRow()

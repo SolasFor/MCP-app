@@ -277,6 +277,7 @@ class DevicesPage(PageScaffold):
         self._devices: list[dict[str, Any]] = []
         self._workers: list[_DeviceActionWorker] = []
         self._last_results: dict[str, str] = {}
+        self._ext_manager: Any = None
         self._closing = False
 
         self.set_header(tr("devices.title"), tr("devices.lead"))
@@ -331,6 +332,8 @@ class DevicesPage(PageScaffold):
         top_lay.addWidget(self.empty_state)
         top_lay.addStretch(1)
         bottom_pane = ManagementPanel()
+        bottom_pane.setProperty("flatPanel", True)
+        bottom_pane.body.setContentsMargins(0, 4, 0, 0)
         bottom_lay = bottom_pane.body
         self._output_hdr = SectionHeader(tr("devices.details.output"))
         bottom_lay.addWidget(self._output_hdr)
@@ -536,6 +539,12 @@ class DevicesPage(PageScaffold):
         res = wiz.exec()
         if res == SilentDialog.DialogCode.Accepted and wiz.committed_profile is not None:
             self.manager._register_secrets()
+            self._dispatch_device_hook(
+                device_id=wiz.committed_profile.device_id,
+                name=wiz.committed_profile.name,
+                os_type=wiz.committed_profile.os_type,
+                state="added",
+            )
             self.toast_requested.emit(tr("devices.toast.saved", name=wiz.committed_profile.name))
             self.refresh_all()
             return
@@ -547,6 +556,12 @@ class DevicesPage(PageScaffold):
         if dlg.exec() == SilentDialog.DialogCode.Accepted and dlg.saved_profile is not None:
             self.store.upsert(dlg.saved_profile)
             self.manager._register_secrets()
+            self._dispatch_device_hook(
+                device_id=dlg.saved_profile.device_id,
+                name=dlg.saved_profile.name,
+                os_type=dlg.saved_profile.os_type,
+                state="added",
+            )
             self.toast_requested.emit(tr("devices.toast.saved", name=dlg.saved_profile.name))
             self.refresh_all()
 
@@ -570,6 +585,12 @@ class DevicesPage(PageScaffold):
         if dlg.exec() == SilentDialog.DialogCode.Accepted and dlg.saved_profile is not None:
             self.store.upsert(dlg.saved_profile)
             self.manager._register_secrets()
+            self._dispatch_device_hook(
+                device_id=dlg.saved_profile.device_id,
+                name=dlg.saved_profile.name,
+                os_type=dlg.saved_profile.os_type,
+                state="updated",
+            )
             self.toast_requested.emit(tr("devices.toast.saved", name=dlg.saved_profile.name))
             self.refresh_all()
 
@@ -602,10 +623,22 @@ class DevicesPage(PageScaffold):
             text = self._redactor.redact_text(json.dumps(result, indent=2, ensure_ascii=False))
         self._last_results[dev_id] = text
         if action == "probe" and not error and isinstance(result, dict):
+            self._dispatch_device_hook(
+                device_id=dev_id,
+                os_type=str(result.get("detected_os") or ""),
+                state="probed",
+            )
             self.toast_requested.emit(
                 tr("devices.toast.probed", name=dev_id, os=str(result.get("detected_os") or "unknown"))
             )
             self.refresh_all()
+        elif action == "health":
+            self._dispatch_device_hook(
+                device_id=dev_id,
+                state="error" if error else "online",
+            )
+            if self._selected_id() == dev_id:
+                self._refresh_details()
         elif self._selected_id() == dev_id:
             self._refresh_details()
         if self._selected_id() == dev_id:
@@ -644,10 +677,44 @@ class DevicesPage(PageScaffold):
             self._fetch_device_services(dev_id)
 
     def _delete_device(self, dev_id: str) -> None:
+        prof = self.store.get(dev_id)
         self.store.remove(dev_id)
         self._last_results.pop(dev_id, None)
+        self._dispatch_device_hook(
+            device_id=dev_id,
+            name=prof.name if prof is not None else "",
+            os_type=prof.os_type if prof is not None else "",
+            state="removed",
+        )
         self.toast_requested.emit(tr("devices.toast.deleted", name=dev_id))
         self.refresh_all()
+
+    def sync_extension_integrations(self, ext_manager: Any) -> None:
+        self._ext_manager = ext_manager
+
+    def _dispatch_device_hook(
+        self,
+        *,
+        device_id: str,
+        name: str = "",
+        os_type: str = "",
+        state: str = "",
+    ) -> None:
+        if self._ext_manager is None:
+            return
+        prof = self.store.get(device_id) if (not name or not os_type) else None
+        try:
+            self._ext_manager.dispatch_hook(
+                "device.state_changed",
+                {
+                    "device_id": device_id,
+                    "name": name or (prof.name if prof is not None else device_id),
+                    "os_type": os_type or (prof.os_type if prof is not None else ""),
+                    "state": state,
+                },
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     def delete_selected(self) -> None:
         dev_id = self._selected_id()

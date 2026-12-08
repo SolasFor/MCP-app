@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import (
@@ -21,7 +21,7 @@ from app.ui import theme
 from app.ui.components.cards import Section
 from app.ui.components.log_viewer import LogViewerWidget
 from app.ui.components.management_layout import ManagementTabs
-from app.ui.i18n import tr
+from app.ui.i18n import LANG_EN, i18n, tr
 from app.ui.pages.base import PageScaffold
 from backend.monitoring import (
     MetricsRegistry,
@@ -52,6 +52,7 @@ class LogsPage(PageScaffold):
         self._config_root = Path(config_root) if config_root else user_data_dir()
         self._logs_dir = Path(logs_dir) if logs_dir is not None else self._config_root / "logs"
         self._redactor = redactor or SecretRedactor()
+        self._ext_manager: Any = None
         self.tabs = ManagementTabs()
         self.tabs.setObjectName("ReferenceLogTabs")
         self.viewer = LogViewerWidget()
@@ -147,6 +148,32 @@ class LogsPage(PageScaffold):
         self.audit_filter_input.setPlaceholderText(tr("automation.mon.audit_filter"))
         self.mon_refresh_btn.setText(tr("automation.mon.refresh"))
         self._audit_hdr.set_texts(tr("automation.mon.audit_title"))
+        if self._ext_manager is not None:
+            self.sync_extension_integrations(self._ext_manager)
+
+    def sync_extension_integrations(self, ext_manager: Any) -> None:
+        self._ext_manager = ext_manager
+        try:
+            specs = ext_manager.contributions.for_slot("log_source", "logs.sources")
+        except Exception:  # noqa: BLE001
+            specs = []
+        sources: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for spec in specs:
+            eid = spec.extension_id
+            if eid in seen:
+                continue
+            seen.add(eid)
+            label = (
+                spec.title_en
+                if i18n.language == LANG_EN and spec.title_en
+                else (spec.title_ru or spec.title or spec.extension_name or eid)
+            )
+            sources.append((eid, label))
+        self.viewer.set_dynamic_sources(
+            sources,
+            fetcher=lambda eid: ext_manager.get_logs(eid, tail=200),
+        )
 
     def apply_theme(self) -> None:
         self.viewer.apply_theme()

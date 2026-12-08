@@ -1,6 +1,7 @@
 """Security Center page: unified overview, client rights/tools, Computer Use, and security events."""
 from __future__ import annotations
 
+import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -29,6 +30,7 @@ from app.core.logging_manager import get_logging_manager
 from app.paths import user_data_dir
 from app.ui.components.cards import Badge, Divider, FlowLayout, Section
 from app.ui.components.context_menu import MenuActionSpec
+from app.ui.components.modal_shell import StructuredInfoDialog
 from app.ui.components.management_layout import (
     ManagementPanel,
     ManagementTabs,
@@ -143,6 +145,7 @@ class SecurityPage(PageScaffold):
         bar.setSpacing(8)
         self.reference_center_title = QLabel()
         self.reference_center_title.setObjectName("SectionTitle")
+        self.reference_center_title.hide()
         bar.addWidget(self.reference_center_title)
         bar.addStretch(1)
         self.posture_badge = Badge("", variant="neutral")
@@ -168,6 +171,9 @@ class SecurityPage(PageScaffold):
 
     def _make_kpi_card(self) -> tuple[ManagementPanel, QLabel, QLabel]:
         card = ManagementPanel()
+        card.setProperty("flatPanel", True)
+        card.body.setContentsMargins(10, 6, 10, 6)
+        card.body.setSpacing(2)
         val = QLabel("0")
         val.setObjectName("PageTitle")
         lbl = QLabel()
@@ -186,7 +192,10 @@ class SecurityPage(PageScaffold):
         lay.setContentsMargins(0, 0, 0, 6)
         lay.setSpacing(10)
 
-        kpi_row = QHBoxLayout()
+        kpi_strip = QFrame()
+        kpi_strip.setObjectName("HomeKpiRow")
+        kpi_row = QHBoxLayout(kpi_strip)
+        kpi_row.setContentsMargins(8, 6, 8, 6)
         kpi_row.setSpacing(8)
         self._kpi_clients_card, self.kpi_clients_val, self.kpi_clients_lbl = self._make_kpi_card()
         self._kpi_full_card, self.kpi_full_val, self.kpi_full_lbl = self._make_kpi_card()
@@ -241,7 +250,6 @@ class SecurityPage(PageScaffold):
         self.access_profile_hint = QLabel()
         self.access_profile_hint.setObjectName("Hint")
         self.access_profile_hint.setWordWrap(True)
-        self.access_profile_hint.setObjectName("ReferenceCallout")
         self.policy_section.body.addWidget(self.access_profile_hint)
 
         self.allowlist_rules_lbl = QLabel()
@@ -289,7 +297,7 @@ class SecurityPage(PageScaffold):
         self.reference_access_table.verticalHeader().setDefaultSectionSize(37)
         self.reference_right.body.addWidget(self.reference_access_table)
         self.reference_policy_note = QLabel()
-        self.reference_policy_note.setObjectName("ReferenceCallout")
+        self.reference_policy_note.setObjectName("Hint")
         self.reference_policy_note.setWordWrap(True)
         self.reference_right.body.addWidget(self.reference_policy_note)
         self.reference_client_btn = _button("", "Secondary")
@@ -306,7 +314,7 @@ class SecurityPage(PageScaffold):
         self.reference_policy_columns.addLayout(left, 140)
         self.reference_policy_columns.addLayout(right, 100)
         lay.addLayout(self.reference_policy_columns)
-        lay.addLayout(kpi_row)
+        lay.addWidget(kpi_strip)
         lay.addWidget(self.warnings_section)
         lay.addWidget(self.secret_section)
         lay.addStretch(1)
@@ -913,9 +921,56 @@ class SecurityPage(PageScaffold):
         return [
             MenuActionSpec("temp_grant", tr("security.clients.btn.grant_temp"), callback=self._issue_temp_grant_dialog, enabled=approved),
             MenuActionSpec("perms", tr("security.clients.btn.perms"), callback=self._edit_selected_client_permissions, enabled=approved),
+            MenuActionSpec("details", tr("security.clients.menu.details"), callback=lambda c=cli: self._show_client_diagnostics_dialog(c)),
             MenuActionSpec("reset", tr("security.clients.btn.reset"), callback=self._reset_selected_client_overrides, enabled=approved),
             MenuActionSpec("revoke", tr("security.clients.btn.revoke"), callback=self._revoke_selected_client, danger=True, separator_before=True),
         ]
+
+    def _show_client_diagnostics_dialog(self, cli: dict[str, Any]) -> None:
+        cid = str(cli.get("client_id") or "")
+        cname = str(cli.get("client_name") or cid)
+        toks = cli.get("tokens") or {}
+        act = cli.get("activity") or {}
+        src = tr(f"security.source.{cli.get('profile_source', 'inherited_default')}")
+        exp = format_timestamp(toks.get("access_expires_at"))
+        res_sum = format_resource_summary(cli.get("resource_access") or {})
+        report = json.dumps(
+            {
+                "client_id": cid,
+                "client_name": cname,
+                "approved": bool(cli.get("approved")),
+                "effective_profile": cli.get("effective_profile"),
+                "profile_source": cli.get("profile_source"),
+                "active_access_tokens": int(toks.get("active_access_count") or 0),
+                "access_expires_at": exp,
+                "last_token_issued_at": format_timestamp(act.get("last_token_issued_at")),
+                "last_authenticated_request_at": format_timestamp(act.get("last_authenticated_request_at")),
+                "resource_access": res_sum,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+        dlg = StructuredInfoDialog(
+            title=tr("security.clients.menu.details"),
+            header_title=cname,
+            header_subtitle=tr(f"clients.role.{cli.get('effective_profile', 'safe')}"),
+            icon_name="security",
+            badge_text=tr("clients.status.approved" if cli.get("approved") else "clients.status.registered"),
+            badge_variant="ok" if cli.get("approved") else "neutral",
+            rows=(
+                (tr("clients.col.id"), cid, True),
+                (tr("clients.details.policy_source"), src, False),
+                ("Active tokens", str(int(toks.get("active_access_count") or 0)), False),
+                ("Expires", exp, False),
+                ("Last token", format_timestamp(act.get("last_token_issued_at")), False),
+                ("Last request", format_timestamp(act.get("last_authenticated_request_at")), False),
+                (tr("security.client_section.resources"), res_sum, False),
+            ),
+            copy_report_text=report,
+            primary_text=tr("modal.ok"),
+            parent=self,
+        )
+        dlg.exec()
 
     def _populate_client_inspector(self, cli: dict[str, Any] | None) -> None:
         self._render_reference_permissions(cli)
@@ -930,6 +985,8 @@ class SecurityPage(PageScaffold):
             self.client_activity_lbl.setText("")
             self.client_resources_lbl.setText("")
             self.tools_table.setRowCount(0)
+            self.client_detail_tabs.set_section_available(1, False)
+            self.client_detail_tabs.set_section_available(2, False)
             return
 
         src = tr(f"security.source.{cli.get('profile_source', 'inherited_default')}")
@@ -946,18 +1003,33 @@ class SecurityPage(PageScaffold):
             )
         )
         act = cli.get("activity") or {}
+        has_act = bool(act.get("last_token_issued_at") or act.get("last_authenticated_request_at"))
+        if len(self.client_section_labels) >= 2:
+            self.client_section_labels[1][0].setVisible(has_act)
+        self.client_activity_lbl.setVisible(has_act)
         self.client_activity_lbl.setText(
             tr(
                 "security.clients.meta.activity",
                 token_at=format_timestamp(act.get("last_token_issued_at")),
                 req_at=format_timestamp(act.get("last_authenticated_request_at")),
             )
+            if has_act
+            else ""
         )
+        res_summary = format_resource_summary(cli.get("resource_access") or {})
+        has_res = bool(res_summary and res_summary != "—")
+        if len(self.client_section_labels) >= 3:
+            self.client_section_labels[2][0].setVisible(has_res)
+        self.client_resources_lbl.setVisible(has_res)
         self.client_resources_lbl.setText(
-            tr("security.clients.meta.resources", summary=format_resource_summary(cli.get("resource_access") or {}))
+            tr("security.clients.meta.resources", summary=res_summary) if has_res else ""
         )
-        self._render_client_temp_grants(cli.get("temporary_grants") or [])
-        self._render_tools_table(cli.get("tools") or [])
+        grants = list(cli.get("temporary_grants") or [])
+        tools = list(cli.get("tools") or [])
+        self._render_client_temp_grants(grants)
+        self._render_tools_table(tools)
+        self.client_detail_tabs.set_section_available(1, bool(tools))
+        self.client_detail_tabs.set_section_available(2, bool(grants))
 
     def _render_client_temp_grants(self, grants: list[dict[str, Any]]) -> None:
         if not grants:

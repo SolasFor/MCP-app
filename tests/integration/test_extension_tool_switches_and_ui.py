@@ -592,22 +592,22 @@ class ExtensionToolSwitchesTests(unittest.TestCase):
         self._select_ext_in_page(page, "system_monitor")
         i18n.set_language(LANG_RU)
         self._app.processEvents()
-        self.assertIn("CPU, RAM", _row_desc("system_metrics"))
+        self.assertIn("CPU, ядер, RAM", _row_desc("system_metrics"))
         self.assertIn("Доступ клиентов", _perms_action_label())
 
         i18n.set_language(LANG_EN)
         self._app.processEvents()
-        self.assertIn("Read current CPU, RAM", _row_desc("system_metrics"))
+        self.assertIn("Read current CPU, per-core load, RAM", _row_desc("system_metrics"))
         self.assertIn("Client Access", _perms_action_label())
 
         with patch("app.ui.i18n.detect_os_language", return_value=LANG_RU):
             i18n.set_language(LANG_SYSTEM)
             self._app.processEvents()
-            self.assertIn("CPU, RAM", _row_desc("system_metrics"))
+            self.assertIn("CPU, ядер, RAM", _row_desc("system_metrics"))
         with patch("app.ui.i18n.detect_os_language", return_value=LANG_EN):
             i18n.set_language(LANG_SYSTEM)
             self._app.processEvents()
-            self.assertIn("Read current CPU, RAM", _row_desc("system_metrics"))
+            self.assertIn("Read current CPU, per-core load, RAM", _row_desc("system_metrics"))
 
         self._select_ext_in_page(page, "ext_one")
         i18n.set_language(LANG_RU)

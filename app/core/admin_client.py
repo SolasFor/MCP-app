@@ -119,8 +119,9 @@ class LocalAdminClient:
     def get_monitoring(self, *, timeout: float = 5.0) -> dict[str, Any]:
         return self._request_json("GET", "/api/v1/monitoring", timeout=timeout)
 
-    def telemetry_snapshot(self, *, timeout: float = 2.5) -> dict[str, Any]:
-        return self._request_json("GET", "/api/v1/telemetry/snapshot", timeout=timeout)
+    def telemetry_snapshot(self, *, range_key: str = "3m", timeout: float = 2.5) -> dict[str, Any]:
+        clean = urllib.parse.quote(str(range_key or "3m").strip().lower(), safe="")
+        return self._request_json("GET", f"/api/v1/telemetry/snapshot?range={clean}", timeout=timeout)
 
     def list_schedules_and_history(self, *, timeout: float = 5.0) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         data = self._request_json("GET", "/api/v1/schedules", timeout=timeout)

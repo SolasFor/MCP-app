@@ -1,9 +1,11 @@
 """Session-only terminal viewer; persisted logs and security audit remain separate."""
 from __future__ import annotations
 
+from typing import Callable
+
 from PyQt6.QtCore import Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QAction, QDesktopServices
-from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLineEdit, QMenu, QPushButton, QSizePolicy, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLineEdit, QMenu, QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from app.core.logging_manager import LOG_COMPONENTS, get_logging_manager
 from app.ui import icons, theme
@@ -46,7 +48,9 @@ class LogViewerWidget(QWidget):
         self.component_combo.addItem("", "all")
         for comp in LOG_COMPONENTS:
             self.component_combo.addItem(comp, comp)
-        self.component_combo.currentIndexChanged.connect(lambda _i: self.log_view.set_filters(source=str(self.component_combo.currentData() or "all")))
+        self.component_combo.currentIndexChanged.connect(self._on_component_changed)
+        self._ext_log_fetcher: Callable[[str], list[str]] | None = None
+        self._ext_sources: list[tuple[str, str]] = []
         top.addWidget(self.component_combo)
         self.level_combo = SafeComboBox()
         self.level_combo.setObjectName("LogFilterCombo")
@@ -68,6 +72,11 @@ class LogViewerWidget(QWidget):
         panel.setContentsMargins(1, 1, 1, 1)
         panel.setSpacing(0)
         panel.addWidget(self.log_view, 1)
+        self.ext_logs_view = QPlainTextEdit()
+        self.ext_logs_view.setObjectName("ConsoleLog")
+        self.ext_logs_view.setReadOnly(True)
+        self.ext_logs_view.hide()
+        panel.addWidget(self.ext_logs_view, 1)
         footer = QWidget()
         footer.setObjectName("ReferenceLogFooter")
         footer.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -89,6 +98,45 @@ class LogViewerWidget(QWidget):
         self.log_view.counts_changed.connect(self._update_count)
         self.retranslate()
         self.apply_theme()
+
+    def _on_component_changed(self, _index: int) -> None:
+        src = str(self.component_combo.currentData() or "all")
+        if src.startswith("ext:"):
+            ext_id = src[4:]
+            lines: list[str] = []
+            if self._ext_log_fetcher is not None:
+                try:
+                    lines = self._ext_log_fetcher(ext_id)
+                except Exception as exc:  # noqa: BLE001
+                    lines = [str(exc)]
+            self.ext_logs_view.setPlainText("\n".join(lines))
+            self.log_view.hide()
+            self.ext_logs_view.show()
+            return
+        self.ext_logs_view.hide()
+        self.log_view.show()
+        self.log_view.set_filters(source=src)
+
+    def set_dynamic_sources(
+        self,
+        sources: list[tuple[str, str]],
+        fetcher: Callable[[str], list[str]] | None = None,
+    ) -> None:
+        self._ext_log_fetcher = fetcher
+        self._ext_sources = list(sources)
+        cur = str(self.component_combo.currentData() or "all")
+        self.component_combo.blockSignals(True)
+        try:
+            base_count = 1 + len(LOG_COMPONENTS)
+            while self.component_combo.count() > base_count:
+                self.component_combo.removeItem(self.component_combo.count() - 1)
+            for ext_id, label in self._ext_sources:
+                self.component_combo.addItem(label, f"ext:{ext_id}")
+            idx = self.component_combo.findData(cur)
+            self.component_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            self.component_combo.blockSignals(False)
+        self._on_component_changed(self.component_combo.currentIndex())
 
     def _open_menu(self) -> None:
         menu = QMenu(self.more_sources)
@@ -127,5 +175,6 @@ class LogViewerWidget(QWidget):
 
     def apply_theme(self) -> None:
         self._search_icon.setIcon(icons.vector_icon("search", theme.TEXT_MUTED, 15))
+        self.ext_logs_view.setStyleSheet(theme.mono_font_css_rule(-2))
         self.log_view.re_render()
         self._update_count(*self.log_view.records_count())

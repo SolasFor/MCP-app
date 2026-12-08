@@ -216,7 +216,9 @@ class N07LifecycleTests(unittest.TestCase):
         before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
         page = ConnectionsPage()
         calls = []
-        page.recovery_toggled.connect(calls.append)
+        page.retry_requested.connect(lambda: calls.append("retry"))
+        page.stop_requested.connect(lambda: calls.append("stop"))
+        page.provider_selected.connect(calls.append)
         for lang in (LANG_EN, LANG_RU):
             i18n.set_language(lang)
             page.refresh_recovery(m.recovery_snapshot)

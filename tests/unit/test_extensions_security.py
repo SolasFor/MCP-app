@@ -279,7 +279,9 @@ class ExtensionsSecurityUnitTests(unittest.TestCase):
             return legacy.caller_context is None
         self.assertTrue(legacy._handle_request("call_tool", {"name": "context_test"}))
         self.assertTrue(check_api_compatibility("1.3")[0])
-        self.assertFalse(check_api_compatibility("1.4")[0])
+        self.assertTrue(check_api_compatibility("1.4")[0])
+        self.assertTrue(check_api_compatibility("1.5")[0])
+        self.assertFalse(check_api_compatibility("1.6")[0])
 
     def test_contextual_worker_requires_matching_sdk_handshake(self) -> None:
         priv, pub = generate_signing_keypair()
@@ -1123,6 +1125,7 @@ if __name__ == "__main__":
     def test_n11_update_provenance_isolation_downgrade_corrupt_rollback_and_registry_guards(self) -> None:
         # Install bundled official system_monitor
         off = self.mgr.install_official("system_monitor", enable_after_install=False)
+        orig_ver = off["version"]
         self.assertTrue(off["official"])
         self.assertEqual(off["source"], "bundled_official")
         self.assertEqual(off["verification_method"], "bundled_official")
@@ -1136,7 +1139,7 @@ if __name__ == "__main__":
         create_extension_zip(downgrade_src, downgrade_zip, private_key_b64=priv, key_id="upd-n11")
         with self.assertRaises(ValueError):
             self.mgr.update_zip("system_monitor", downgrade_zip)
-        self.assertEqual(self.mgr.info("system_monitor")["version"], "1.0.0")
+        self.assertEqual(self.mgr.info("system_monitor")["version"], orig_ver)
 
         # Update bundled official -> signed ZIP v2.0.0 MUST clear official trust!
         upd_src = _write_ext_dir(self.root / "sm_v2", ext_id="system_monitor", version="2.0.0", api_version="1.0")
@@ -1148,11 +1151,11 @@ if __name__ == "__main__":
         upd_zip = self.root / "sm_200.zip"
         create_extension_zip(upd_src, upd_zip, private_key_b64=priv, key_id="upd-n11")
 
-        # Simulated interrupted upsert leaves v1.0.0 intact and cleans up extracted v2.0.0 dir
+        # Simulated interrupted upsert leaves original version intact and cleans up extracted v2.0.0 dir
         with patch.object(self.store, "upsert", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
                 self.mgr.update_zip("system_monitor", upd_zip)
-        self.assertEqual(self.mgr.info("system_monitor")["version"], "1.0.0")
+        self.assertEqual(self.mgr.info("system_monitor")["version"], orig_ver)
         self.assertFalse(self.store.version_dir("system_monitor", "2.0.0").exists())
 
         updated = self.mgr.update_zip("system_monitor", upd_zip)
@@ -1160,21 +1163,21 @@ if __name__ == "__main__":
         self.assertFalse(updated["official"])
         self.assertEqual(updated["source"], "signed_zip")
         self.assertFalse(updated["publisher_verified"])
-        self.assertEqual(updated["previous_version"], "1.0.0")
+        self.assertEqual(updated["previous_version"], orig_ver)
         self.assertEqual(updated["previous_provenance"]["source"], "bundled_official")
 
         # Tampering with backup blocks rollback while leaving v2.0.0 active & intact
-        backup_main = self.store.backup_dir("system_monitor", "1.0.0") / "main.py"
+        backup_main = self.store.backup_dir("system_monitor", orig_ver) / "main.py"
         orig_main_bytes = backup_main.read_bytes()
         backup_main.write_bytes(orig_main_bytes + b"\n# tampered\n")
         with self.assertRaises(RuntimeError):
             self.mgr.rollback("system_monitor")
         self.assertEqual(self.mgr.info("system_monitor")["version"], "2.0.0")
 
-        # Restore untampered backup -> rollback restores v1.0.0 AND bundled_official provenance!
+        # Restore untampered backup -> rollback restores original version AND bundled_official provenance!
         backup_main.write_bytes(orig_main_bytes)
         rolled = self.mgr.rollback("system_monitor")
-        self.assertEqual(rolled["version"], "1.0.0")
+        self.assertEqual(rolled["version"], orig_ver)
         self.assertTrue(rolled["official"])
         self.assertEqual(rolled["source"], "bundled_official")
         self.assertTrue(rolled["publisher_verified"])
@@ -1395,7 +1398,7 @@ if __name__ == "__main__":
 
         # Contrast case: bundled official v1 -> updated to v2 (key-b), then key-b is revoked -> rollback to official v1 works
         # and NEVER restores client access / tool disables revoked on v2.
-        self.mgr.install_official("system_monitor", enable_after_install=False)
+        sm_off = self.mgr.install_official("system_monitor", enable_after_install=False)
         sm_v2_src = _write_ext_dir(self.root / "sm_rev_v2", ext_id="system_monitor", version="2.0.0", api_version="1.0")
         sm_v2_zip = self.root / "sm_rev_v2.zip"
         create_extension_zip(sm_v2_src, sm_v2_zip, private_key_b64=priv_b, key_id="key-b")
@@ -1407,7 +1410,7 @@ if __name__ == "__main__":
         with self.assertRaises(PermissionError):
             self.mgr.enable("system_monitor")
         rolled_off = self.mgr.rollback("system_monitor")
-        self.assertEqual(rolled_off["version"], "1.0.0")
+        self.assertEqual(rolled_off["version"], sm_off["version"])
         self.assertTrue(rolled_off["official"])
         self.assertEqual(rolled_off["allowed_clients"], [])
         self.assertFalse(rolled_off["signing_key_revoked"])

@@ -22,6 +22,42 @@ _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,80}$")
 _SAFE_CLIENT_RE = re.compile(r"^[\x21-\x7E]{1,128}$")
 _IGNORED_CLIENT_IDS = frozenset({"mcp-app-user", "owner"})
 
+CHART_RANGES: dict[str, tuple[int, int, int]] = {
+    # range_key -> (window_seconds, step_seconds, bucket_count)
+    "3m": (180, 5, 36),
+    "15m": (900, 15, 60),
+    "1h": (3600, 60, 60),
+    "6h": (21600, 300, 72),
+}
+_LATENCY_BIN_EDGES_MS: tuple[float, ...] = (
+    1.0, 2.0, 4.0, 8.0, 12.0, 16.0, 24.0, 32.0,
+    48.0, 64.0, 96.0, 128.0, 192.0, 256.0, 384.0, 512.0,
+    768.0, 1024.0, 1536.0, 2048.0, 3072.0, 4096.0, 6144.0, 8192.0,
+    12288.0, 16384.0, 24576.0, 32768.0, 45000.0, 60000.0, 120000.0,
+)
+
+
+def _hist_bin_index(ms: float) -> int:
+    for idx, edge in enumerate(_LATENCY_BIN_EDGES_MS):
+        if ms <= edge:
+            return idx
+    return len(_LATENCY_BIN_EDGES_MS)
+
+
+def _percentile_95_from_hist(hist: list[int]) -> float:
+    total = sum(hist)
+    if total <= 0:
+        return 0.0
+    target = max(1, math.ceil(0.95 * total))
+    cum = 0
+    for idx, cnt in enumerate(hist):
+        cum += cnt
+        if cum >= target:
+            if idx < len(_LATENCY_BIN_EDGES_MS):
+                return round(_LATENCY_BIN_EDGES_MS[idx], 2)
+            return round(_LATENCY_BIN_EDGES_MS[-1], 2)
+    return 0.0
+
 
 def _clamp_ms(value: object) -> float:
     try:
@@ -63,6 +99,14 @@ class _TimeBucket:
     requests: int = 0
     errors: int = 0
     latency_sum_ms: float = 0.0
+    hist: list[int] = field(default_factory=lambda: [0] * (len(_LATENCY_BIN_EDGES_MS) + 1))
+
+    def record(self, ms: float, *, error: bool) -> None:
+        self.requests += 1
+        if error:
+            self.errors += 1
+        self.latency_sum_ms += ms
+        self.hist[_hist_bin_index(ms)] += 1
 
 
 @dataclass
@@ -84,7 +128,7 @@ class MetricsRegistry:
         max_clients: int = 128,
         max_latency_samples: int = 512,
         bucket_seconds: int = 5,
-        max_buckets: int = 60,
+        max_buckets: int = 185,
         active_client_window_s: float = 300.0,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
@@ -97,6 +141,8 @@ class MetricsRegistry:
         self._max_clients = max(1, int(max_clients))
         self._bucket_seconds = max(1, int(bucket_seconds))
         self._max_buckets = max(1, int(max_buckets))
+        self._minute_seconds = 60
+        self._max_minute_buckets = 365
         self._active_client_window_s = max(1.0, float(active_client_window_s))
 
         self.instance_id = secrets.token_hex(6)
@@ -107,30 +153,44 @@ class MetricsRegistry:
         self._tool_calls = 0
         self._errors = 0
         self._latencies_ms: deque[float] = deque(maxlen=max(16, int(max_latency_samples)))
+        self._timed_latencies: deque[tuple[float, float]] = deque(maxlen=4096)
         self._by_tool: dict[str, _ToolStat] = {}
         self._by_method: dict[str, _ToolStat] = {}
         self._buckets: OrderedDict[int, _TimeBucket] = OrderedDict()
+        self._minute_buckets: OrderedDict[int, _TimeBucket] = OrderedDict()
         self._by_client: OrderedDict[str, _ClientActivity] = OrderedDict()
 
-    def _prune_buckets_locked(self, current_idx: int) -> None:
+    def _prune_buckets_locked(self, current_idx: int, current_min_idx: int | None = None) -> None:
         min_idx = current_idx - self._max_buckets + 1
         stale = [k for k in self._buckets if k < min_idx]
         for k in stale:
             self._buckets.pop(k, None)
+        if current_min_idx is not None:
+            min_m = current_min_idx - self._max_minute_buckets + 1
+            stale_m = [k for k in self._minute_buckets if k < min_m]
+            for k in stale_m:
+                self._minute_buckets.pop(k, None)
 
     def _record_bucket_locked(self, mono_now: float, ms: float, *, error: bool) -> int:
         idx = int(mono_now // self._bucket_seconds)
-        self._prune_buckets_locked(idx)
+        m_idx = int(mono_now // self._minute_seconds)
+        self._prune_buckets_locked(idx, m_idx)
         bucket = self._buckets.get(idx)
         if bucket is None:
             bucket = _TimeBucket()
             self._buckets[idx] = bucket
         else:
             self._buckets.move_to_end(idx)
-        bucket.requests += 1
-        if error:
-            bucket.errors += 1
-        bucket.latency_sum_ms += ms
+        bucket.record(ms, error=error)
+
+        mbucket = self._minute_buckets.get(m_idx)
+        if mbucket is None:
+            mbucket = _TimeBucket()
+            self._minute_buckets[m_idx] = mbucket
+        else:
+            self._minute_buckets.move_to_end(m_idx)
+        mbucket.record(ms, error=error)
+        self._timed_latencies.append((mono_now, ms))
         return idx
 
     def _record_client_locked(
@@ -258,12 +318,23 @@ class MetricsRegistry:
                     active.add(cid)
             return active, latest_wall
 
-    def snapshot(self, *, series_buckets: int = 36, include_tools: bool = True) -> dict[str, Any]:
+    def snapshot(
+        self,
+        *,
+        series_buckets: int | None = None,
+        range_key: str = "3m",
+        include_tools: bool = True,
+    ) -> dict[str, Any]:
+        clean_range = str(range_key or "3m").strip().lower()
+        if clean_range not in CHART_RANGES:
+            clean_range = "3m"
+
         with self._lock:
             mono_now = float(self._clock())
             wall_now = float(self._wall_clock())
             current_idx = int(mono_now // self._bucket_seconds)
-            self._prune_buckets_locked(current_idx)
+            current_min_idx = int(mono_now // self._minute_seconds)
+            self._prune_buckets_locked(current_idx, current_min_idx)
 
             vals = sorted(self._latencies_ms)
             avg_ms = round(sum(vals) / len(vals), 2) if vals else 0.0
@@ -281,30 +352,98 @@ class MetricsRegistry:
             window_secs = window_buckets * self._bucket_seconds
             rpm = round(req_60 * (60.0 / float(window_secs)), 2)
 
-            n = max(1, min(int(series_buckets), self._max_buckets))
-            start_idx = current_idx - n + 1
+            if series_buckets is not None and clean_range == "3m":
+                step_secs = self._bucket_seconds
+                count = max(1, min(int(series_buckets), self._max_buckets))
+                range_window_secs = step_secs * count
+            else:
+                range_window_secs, step_secs, count = CHART_RANGES[clean_range]
+
             series: list[dict[str, Any]] = []
-            for idx in range(start_idx, current_idx + 1):
-                b = self._buckets.get(idx)
-                ts = int(wall_now - (current_idx - idx) * self._bucket_seconds)
-                if b is None:
-                    series.append({"ts": ts, "requests": 0, "errors": 0, "avg_ms": 0.0})
+            merged_hist = [0] * (len(_LATENCY_BIN_EDGES_MS) + 1)
+            win_reqs = 0
+            win_errs = 0
+            win_lat_sum = 0.0
+
+            cur_step_idx = int(mono_now // step_secs)
+            start_step_idx = cur_step_idx - count + 1
+            # Earliest timestamp still covered by raw _timed_latencies buffer
+            win_start_mono = float(start_step_idx * step_secs)
+            raw_samples = [ms for tm, ms in self._timed_latencies if tm >= win_start_mono]
+            earliest_raw_mono = self._timed_latencies[0][0] if self._timed_latencies else float("inf")
+            maxlen = self._timed_latencies.maxlen
+            raw_covers_window = (maxlen is None or len(self._timed_latencies) < maxlen) or (earliest_raw_mono <= win_start_mono)
+
+            for step_i in range(start_step_idx, cur_step_idx + 1):
+                b_start_mono = float(step_i * step_secs)
+                b_end_mono = float((step_i + 1) * step_secs)
+                ts = int(wall_now - max(0.0, mono_now - b_start_mono))
+                collected = b_end_mono > self._started_mono
+
+                b_reqs = 0
+                b_errs = 0
+                b_lat_sum = 0.0
+                if step_secs % self._minute_seconds == 0:
+                    factor = step_secs // self._minute_seconds
+                    for sub in range(step_i * factor, (step_i + 1) * factor):
+                        sb = self._minute_buckets.get(sub)
+                        if sb is not None:
+                            b_reqs += sb.requests
+                            b_errs += sb.errors
+                            b_lat_sum += sb.latency_sum_ms
+                            for h_i, h_c in enumerate(sb.hist):
+                                merged_hist[h_i] += h_c
                 else:
-                    b_avg = round(b.latency_sum_ms / b.requests, 2) if b.requests else 0.0
-                    series.append(
-                        {
-                            "ts": ts,
-                            "requests": b.requests,
-                            "errors": b.errors,
-                            "avg_ms": b_avg,
-                        }
-                    )
+                    factor = max(1, step_secs // self._bucket_seconds)
+                    for sub in range(step_i * factor, (step_i + 1) * factor):
+                        sb = self._buckets.get(sub)
+                        if sb is not None:
+                            b_reqs += sb.requests
+                            b_errs += sb.errors
+                            b_lat_sum += sb.latency_sum_ms
+                            for h_i, h_c in enumerate(sb.hist):
+                                merged_hist[h_i] += h_c
+
+                win_reqs += b_reqs
+                win_errs += b_errs
+                win_lat_sum += b_lat_sum
+                b_avg = round(b_lat_sum / b_reqs, 2) if b_reqs else 0.0
+                series.append(
+                    {
+                        "ts": ts,
+                        "requests": b_reqs,
+                        "errors": b_errs,
+                        "avg_ms": b_avg,
+                        "collected": collected,
+                    }
+                )
+
+            if win_reqs <= 0:
+                win_p95 = 0.0
+            elif raw_covers_window and len(raw_samples) >= win_reqs:
+                win_p95 = _percentile_95(sorted(raw_samples))
+            else:
+                win_p95 = _percentile_95_from_hist(merged_hist)
+
+            uptime_s = max(0, int(mono_now - self._started_mono))
+            collected_buckets = sum(1 for item in series if item["collected"])
+            coverage_ratio = round(collected_buckets / float(len(series)), 3) if series else 0.0
+
+            clients_list = [
+                {
+                    "client_id": cid,
+                    "requests": st.requests,
+                    "errors": st.errors,
+                    "last_seen_at": st.last_wall,
+                }
+                for cid, st in reversed(self._by_client.items())
+            ]
 
             out: dict[str, Any] = {
                 "instance_id": self.instance_id,
                 "pid": self._pid,
                 "started_at": self._started_wall,
-                "uptime_seconds": max(0, int(mono_now - self._started_mono)),
+                "uptime_seconds": uptime_s,
                 "total_requests": self._total,
                 "tool_calls": self._tool_calls,
                 "error_requests": self._errors,
@@ -313,8 +452,15 @@ class MetricsRegistry:
                 "requests_per_minute": rpm,
                 "avg_latency_ms": avg_ms,
                 "p95_latency_ms": p95_ms,
-                "bucket_seconds": self._bucket_seconds,
+                "range": clean_range,
+                "window_seconds": range_window_secs,
+                "bucket_seconds": step_secs,
+                "window_requests": win_reqs,
+                "window_errors": win_errs,
+                "window_p95_latency_ms": win_p95,
+                "coverage_ratio": coverage_ratio,
                 "series": series,
+                "clients": clients_list,
             }
             if include_tools:
                 out["tools"] = {k: v.to_dict() for k, v in sorted(self._by_tool.items())}

@@ -9,7 +9,7 @@ from typing import Any
 
 SDK_API_VERSION = "1.0"
 SUPPORTED_API_MAJOR = 1
-SUPPORTED_API_MINOR = 3
+SUPPORTED_API_MINOR = 5
 
 EXTENSION_ACCESS_MODES = ("allowlist", "full")
 EXTENSION_POLICY_LEGACY = 1
@@ -149,8 +149,13 @@ ALLOWED_EXTENSION_PERMISSIONS = frozenset({
     "git_read",
     "git_write",
     "docker_read",
+    "docker_diagnostics",
     "docker_control",
+    "docker_resources",
     "browser_control",
+    "browser_read",
+    "browser_navigate",
+    "browser_interact",
     "process_info",
     "secrets_read",
     "workspace_read",
@@ -285,9 +290,21 @@ def check_api_compatibility(api_version: str) -> tuple[bool, str]:
 
 
 def supports_caller_context(api_version: str) -> bool:
-    """API 1.3 opt-in; legacy workers receive exactly their original IPC shape."""
+    """API 1.3+ opt-in; legacy workers receive exactly their original IPC shape."""
     ok, _ = check_api_compatibility(api_version)
     return ok and int(api_version.strip().split(".")[1]) >= 3
+
+
+def supports_declarative_ui_v14(api_version: str) -> bool:
+    """API 1.4+ opt-in for native declarative UI pages and Home dashboard widgets."""
+    ok, _ = check_api_compatibility(api_version)
+    return ok and int(api_version.strip().split(".")[1]) >= 4
+
+
+def supports_contributions_v15(api_version: str) -> bool:
+    """API 1.5+ opt-in for UI Contributions, Hooks, Service Providers, and Status Provider."""
+    ok, _ = check_api_compatibility(api_version)
+    return ok and int(api_version.strip().split(".")[1]) >= 5
 
 
 def validate_entrypoint(entrypoint: str) -> str:
@@ -382,18 +399,175 @@ class DeclarativeUIComponent:
         )
 
 
+_OWNER_SETTING_TYPES = ("choice", "boolean", "string", "integer", "string_list")
+
+
+@dataclass(frozen=True)
+class ExtensionUiPageSpec:
+    """SDK 1.4 manifest declaration of a native desktop UI page."""
+
+    id: str
+    title: str
+    title_ru: str = ""
+    title_en: str = ""
+    icon: str = "extensions"
+    description: str = ""
+    description_ru: str = ""
+    description_en: str = ""
+    refresh_interval_ms: int = 0
+    required_permissions: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        from backend.extensions.ui_schema import MAX_REFRESH_INTERVAL_MS, MIN_REFRESH_INTERVAL_MS, validate_ui_icon, validate_ui_id
+
+        clean_id = validate_ui_id(self.id, field_name="ui_pages.id")
+        object.__setattr__(self, "id", clean_id)
+        if not self.title.strip() or len(self.title.strip()) > 120:
+            raise ValueError("UI page title is required and <= 120 chars")
+        object.__setattr__(self, "icon", validate_ui_icon(self.icon, default="extensions"))
+        ms = int(self.refresh_interval_ms)
+        if ms != 0 and not (MIN_REFRESH_INTERVAL_MS <= ms <= MAX_REFRESH_INTERVAL_MS):
+            raise ValueError(f"UI page refresh_interval_ms must be 0 or {MIN_REFRESH_INTERVAL_MS}..{MAX_REFRESH_INTERVAL_MS}")
+        object.__setattr__(self, "refresh_interval_ms", ms)
+        for perm in self.required_permissions:
+            if perm not in ALLOWED_EXTENSION_PERMISSIONS:
+                raise ValueError(f"Unsupported permission in ui_pages: {perm!r}")
+
+    def localized_title(self, lang: str) -> str:
+        if lang == "en" and self.title_en:
+            return self.title_en
+        if lang == "ru" and self.title_ru:
+            return self.title_ru
+        return self.title
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "id": self.id,
+            "title": self.title,
+            "icon": self.icon,
+            "refresh_interval_ms": self.refresh_interval_ms,
+            "required_permissions": list(self.required_permissions),
+        }
+        if self.title_ru:
+            out["title_ru"] = self.title_ru
+        if self.title_en:
+            out["title_en"] = self.title_en
+        if self.description:
+            out["description"] = self.description
+        if self.description_ru:
+            out["description_ru"] = self.description_ru
+        if self.description_en:
+            out["description_en"] = self.description_en
+        return out
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ExtensionUiPageSpec:
+        raw_perms = data.get("required_permissions") or []
+        if not isinstance(raw_perms, list):
+            raise ValueError("ui_pages.required_permissions must be a list")
+        raw_ms = data.get("refresh_interval_ms", 0)
+        if isinstance(raw_ms, bool) or not isinstance(raw_ms, int):
+            raise ValueError("ui_pages.refresh_interval_ms must be an integer")
+        return cls(
+            id=str(data.get("id") or "").strip(),
+            title=str(data.get("title") or "").strip(),
+            title_ru=str(data.get("title_ru") or "").strip(),
+            title_en=str(data.get("title_en") or "").strip(),
+            icon=str(data.get("icon") or "extensions").strip(),
+            description=str(data.get("description") or "").strip(),
+            description_ru=str(data.get("description_ru") or "").strip(),
+            description_en=str(data.get("description_en") or "").strip(),
+            refresh_interval_ms=raw_ms,
+            required_permissions=tuple(str(p).strip() for p in raw_perms if str(p).strip()),
+        )
+
+
+@dataclass(frozen=True)
+class ExtensionDashboardWidgetSpec:
+    """Optional SDK 1.4 bounded Home dashboard widget declaration (disabled by default)."""
+
+    id: str
+    title: str
+    title_ru: str = ""
+    title_en: str = ""
+    max_metrics: int = 2
+    refresh_interval_ms: int = 0
+    required_permissions: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        from backend.extensions.ui_schema import MAX_REFRESH_INTERVAL_MS, validate_ui_id
+
+        object.__setattr__(self, "id", validate_ui_id(self.id, field_name="dashboard_widget.id"))
+        if not self.title.strip() or len(self.title.strip()) > 120:
+            raise ValueError("Dashboard widget title is required and <= 120 chars")
+        if not (1 <= int(self.max_metrics) <= 4):
+            raise ValueError("dashboard_widget.max_metrics must be 1..4")
+        ms = int(self.refresh_interval_ms)
+        if ms != 0 and not (5000 <= ms <= MAX_REFRESH_INTERVAL_MS):
+            raise ValueError(f"dashboard_widget.refresh_interval_ms must be 0 or 5000..{MAX_REFRESH_INTERVAL_MS}")
+        for perm in self.required_permissions:
+            if perm not in ALLOWED_EXTENSION_PERMISSIONS:
+                raise ValueError(f"Unsupported permission in dashboard_widget: {perm!r}")
+
+    def localized_title(self, lang: str) -> str:
+        if lang == "en" and self.title_en:
+            return self.title_en
+        if lang == "ru" and self.title_ru:
+            return self.title_ru
+        return self.title
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "id": self.id,
+            "title": self.title,
+            "max_metrics": self.max_metrics,
+            "refresh_interval_ms": self.refresh_interval_ms,
+            "required_permissions": list(self.required_permissions),
+        }
+        if self.title_ru:
+            out["title_ru"] = self.title_ru
+        if self.title_en:
+            out["title_en"] = self.title_en
+        return out
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ExtensionDashboardWidgetSpec:
+        raw_perms = data.get("required_permissions") or []
+        if not isinstance(raw_perms, list):
+            raise ValueError("dashboard_widget.required_permissions must be a list")
+        raw_mm = data.get("max_metrics", 2)
+        raw_ms = data.get("refresh_interval_ms", 0)
+        if isinstance(raw_mm, bool) or not isinstance(raw_mm, int):
+            raise ValueError("dashboard_widget.max_metrics must be an integer")
+        if isinstance(raw_ms, bool) or not isinstance(raw_ms, int):
+            raise ValueError("dashboard_widget.refresh_interval_ms must be an integer")
+        return cls(
+            id=str(data.get("id") or "").strip(),
+            title=str(data.get("title") or "").strip(),
+            title_ru=str(data.get("title_ru") or "").strip(),
+            title_en=str(data.get("title_en") or "").strip(),
+            max_metrics=raw_mm,
+            refresh_interval_ms=raw_ms,
+            required_permissions=tuple(str(p).strip() for p in raw_perms if str(p).strip()),
+        )
+
+
 @dataclass(frozen=True)
 class OwnerSettingSpec:
-    """Owner-local configuration choice rendered strictly inside the local desktop UI."""
+    """Owner-local typed configuration setting rendered strictly inside the local desktop UI."""
 
     key: str
     config_file: str = "owner-config.json"
     json_path: str = ""
     type: str = "choice"
     choices: tuple[str, ...] = ()
-    default: str = ""
+    default: Any = ""
     title: str = ""
     description: str = ""
+    min_value: int | None = None
+    max_value: int | None = None
+    max_length: int = 512
+    max_items: int = 32
 
     def __post_init__(self) -> None:
         if not _OWNER_SETTING_KEY_RE.match(self.key):
@@ -402,44 +576,89 @@ class OwnerSettingSpec:
             raise ValueError(f"Unsupported owner setting config_file: {self.config_file!r}")
         if not _OWNER_JSON_PATH_RE.match(self.json_path):
             raise ValueError(f"Invalid owner setting json_path: {self.json_path!r}")
-        if self.type != "choice":
+        if self.type not in _OWNER_SETTING_TYPES:
             raise ValueError(f"Unsupported owner setting type: {self.type!r}")
-        if not (1 <= len(self.choices) <= 16):
-            raise ValueError("Owner setting must declare 1..16 choices")
-        for choice in self.choices:
-            if not _OWNER_CHOICE_RE.match(choice):
-                raise ValueError(f"Invalid owner setting choice: {choice!r}")
-        if len(set(self.choices)) != len(self.choices):
-            raise ValueError("Duplicate owner setting choice")
-        if self.default not in self.choices:
-            raise ValueError(f"Default choice {self.default!r} must be listed in choices")
+        if self.type == "choice":
+            if not (1 <= len(self.choices) <= 16):
+                raise ValueError("Owner setting must declare 1..16 choices")
+            for choice in self.choices:
+                if not _OWNER_CHOICE_RE.match(choice):
+                    raise ValueError(f"Invalid owner setting choice: {choice!r}")
+            if len(set(self.choices)) != len(self.choices):
+                raise ValueError("Duplicate owner setting choice")
+            if self.default not in self.choices:
+                raise ValueError(f"Default choice {self.default!r} must be listed in choices")
+        elif self.type == "boolean":
+            if not isinstance(self.default, bool):
+                raise ValueError(f"Boolean owner setting {self.key!r} requires boolean default")
+        elif self.type == "integer":
+            if isinstance(self.default, bool) or not isinstance(self.default, int):
+                raise ValueError(f"Integer owner setting {self.key!r} requires integer default")
+            if self.min_value is not None and self.default < self.min_value:
+                raise ValueError(f"Default for {self.key!r} below min_value")
+            if self.max_value is not None and self.default > self.max_value:
+                raise ValueError(f"Default for {self.key!r} above max_value")
+        elif self.type == "string":
+            if not isinstance(self.default, str) or len(self.default) > self.max_length:
+                raise ValueError(f"String owner setting {self.key!r} default invalid")
+        elif self.type == "string_list":
+            if not isinstance(self.default, (tuple, list)) or len(self.default) > self.max_items:
+                raise ValueError(f"List owner setting {self.key!r} default invalid")
+            object.__setattr__(self, "default", tuple(str(x) for x in self.default))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "key": self.key,
             "config_file": self.config_file,
             "json_path": self.json_path,
             "type": self.type,
-            "choices": list(self.choices),
-            "default": self.default,
+            "default": list(self.default) if self.type == "string_list" else self.default,
             "title": self.title,
             "description": self.description,
         }
+        if self.type == "choice":
+            out["choices"] = list(self.choices)
+        if self.type == "integer":
+            if self.min_value is not None:
+                out["min_value"] = self.min_value
+            if self.max_value is not None:
+                out["max_value"] = self.max_value
+        if self.type == "string":
+            out["max_length"] = self.max_length
+        if self.type == "string_list":
+            out["max_items"] = self.max_items
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> OwnerSettingSpec:
+        stype = str(data.get("type") or "choice").strip()
         raw_choices = data.get("choices") or []
         if not isinstance(raw_choices, list):
             raise ValueError("Owner setting 'choices' must be an array")
+        raw_default = data.get("default")
+        if stype == "choice":
+            default_val: Any = str(raw_default or "").strip()
+        elif stype == "boolean":
+            default_val = bool(raw_default) if isinstance(raw_default, bool) else raw_default
+        elif stype == "integer":
+            default_val = raw_default
+        elif stype == "string_list":
+            default_val = tuple(raw_default) if isinstance(raw_default, list) else raw_default
+        else:
+            default_val = "" if raw_default is None else raw_default
         return cls(
             key=str(data.get("key") or "").strip(),
             config_file=str(data.get("config_file") or "owner-config.json").strip(),
             json_path=str(data.get("json_path") or "").strip(),
-            type=str(data.get("type") or "choice").strip(),
+            type=stype,
             choices=tuple(str(c).strip() for c in raw_choices if str(c).strip()),
-            default=str(data.get("default") or "").strip(),
+            default=default_val,
             title=str(data.get("title") or "").strip(),
             description=str(data.get("description") or "").strip(),
+            min_value=data.get("min_value"),
+            max_value=data.get("max_value"),
+            max_length=int(data.get("max_length", 512)),
+            max_items=int(data.get("max_items", 32)),
         )
 
 
@@ -464,6 +683,12 @@ class ExtensionManifest:
     owner_settings: tuple[OwnerSettingSpec, ...] = ()
     min_profile: str = "allowlist"
     descriptions: dict[str, str] = field(default_factory=dict)
+    ui_pages: tuple[ExtensionUiPageSpec, ...] = ()
+    dashboard_widget: ExtensionDashboardWidgetSpec | None = None
+    contributions: tuple[dict[str, Any], ...] = ()
+    hooks: tuple[str, ...] = ()
+    service_providers: tuple[dict[str, Any], ...] = ()
+    default_permissions: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         validate_extension_id(self.id)
@@ -479,6 +704,12 @@ class ExtensionManifest:
         for perm in self.permissions:
             if perm not in ALLOWED_EXTENSION_PERMISSIONS:
                 raise ValueError(f"Unsupported extension permission: {perm!r}")
+        if self.default_permissions is not None:
+            for perm in self.default_permissions:
+                if perm not in ALLOWED_EXTENSION_PERMISSIONS or perm not in self.permissions:
+                    raise ValueError(
+                        f"Manifest 'default_permissions' entry {perm!r} must be declared in 'permissions'"
+                    )
         for tool in self.tools:
             if tool.permission and tool.permission not in self.permissions:
                 raise ValueError(
@@ -493,7 +724,46 @@ class ExtensionManifest:
         for setting in self.owner_settings:
             if setting.key in seen_setting_keys:
                 raise ValueError(f"Duplicate owner setting key: {setting.key!r}")
+            if setting.type != "choice" and not supports_declarative_ui_v14(self.api_version):
+                raise ValueError(f"Typed owner setting {setting.key!r} ({setting.type}) requires SDK api_version 1.4+")
             seen_setting_keys.add(setting.key)
+        if (self.ui_pages or self.dashboard_widget is not None) and not supports_declarative_ui_v14(self.api_version):
+            raise ValueError("Manifest 'ui_pages' and 'dashboard_widget' require SDK api_version 1.4+")
+        if len(self.ui_pages) > 8:
+            raise ValueError("Extension may declare at most 8 ui_pages")
+        seen_pages: set[str] = set()
+        for page in self.ui_pages:
+            if page.id in seen_pages:
+                raise ValueError(f"Duplicate ui_pages id: {page.id!r}")
+            seen_pages.add(page.id)
+            for req in page.required_permissions:
+                if req not in self.permissions:
+                    raise ValueError(f"UI page {page.id!r} requires undeclared permission {req!r}")
+        if self.dashboard_widget is not None:
+            for req in self.dashboard_widget.required_permissions:
+                if req not in self.permissions:
+                    raise ValueError(f"Dashboard widget requires undeclared permission {req!r}")
+        if (self.contributions or self.hooks or self.service_providers) and not supports_contributions_v15(self.api_version):
+            raise ValueError(
+                "Manifest 'contributions', 'hooks', and 'service_providers' require SDK api_version 1.5+"
+            )
+        if self.contributions:
+            from backend.extensions.contributions import parse_manifest_contributions
+
+            parse_manifest_contributions(self)
+        if self.hooks:
+            for h in self.hooks:
+                if not isinstance(h, str) or not h.strip() or len(h.strip()) > 64:
+                    raise ValueError(f"Invalid manifest hook name: {h!r}")
+        if self.service_providers:
+            from backend.extensions.providers import parse_manifest_service_providers
+
+            parse_manifest_service_providers(
+                self.service_providers,
+                declared_permissions=self.permissions,
+                extension_id=self.id,
+                extension_name=self.name,
+            )
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -517,6 +787,18 @@ class ExtensionManifest:
             out["owner_settings"] = [s.to_dict() for s in self.owner_settings]
         if self.descriptions:
             out["descriptions"] = dict(self.descriptions)
+        if self.ui_pages:
+            out["ui_pages"] = [p.to_dict() for p in self.ui_pages]
+        if self.dashboard_widget is not None:
+            out["dashboard_widget"] = self.dashboard_widget.to_dict()
+        if self.contributions:
+            out["contributions"] = [dict(c) for c in self.contributions]
+        if self.hooks:
+            out["hooks"] = list(self.hooks)
+        if self.service_providers:
+            out["service_providers"] = [dict(sp) for sp in self.service_providers]
+        if self.default_permissions is not None:
+            out["default_permissions"] = list(self.default_permissions)
         return out
 
     @classmethod
@@ -540,9 +822,26 @@ class ExtensionManifest:
         raw_owner_settings = data.get("owner_settings")
         if raw_owner_settings is None:
             raw_owner_settings = []
+        raw_ui_pages = data.get("ui_pages")
+        if raw_ui_pages is None:
+            raw_ui_pages = []
+        raw_widget = data.get("dashboard_widget")
+        raw_contributions = data.get("contributions")
+        if raw_contributions is None:
+            raw_contributions = []
+        raw_hooks = data.get("hooks")
+        if raw_hooks is None:
+            raw_hooks = []
+        raw_providers = data.get("service_providers")
+        if raw_providers is None:
+            raw_providers = []
         raw_perms = data.get("permissions")
         if raw_perms is None:
             raw_perms = []
+        raw_def_perms = data.get("default_permissions")
+        if raw_def_perms is not None:
+            if not isinstance(raw_def_perms, list) or any(not isinstance(p, str) for p in raw_def_perms):
+                raise ValueError("Manifest 'default_permissions' must be a list of strings")
         raw_secrets = data.get("secret_keys")
         if raw_secrets is None:
             raw_secrets = []
@@ -550,6 +849,10 @@ class ExtensionManifest:
             not isinstance(raw_tools, list)
             or not isinstance(raw_ui, list)
             or not isinstance(raw_owner_settings, list)
+            or not isinstance(raw_ui_pages, list)
+            or not isinstance(raw_contributions, list)
+            or not isinstance(raw_hooks, list)
+            or not isinstance(raw_providers, list)
             or not isinstance(raw_perms, list)
             or not isinstance(raw_secrets, list)
         ):
@@ -560,6 +863,16 @@ class ExtensionManifest:
             raise ValueError("Manifest 'ui_components' entries must be JSON objects")
         if any(not isinstance(item, dict) for item in raw_owner_settings):
             raise ValueError("Manifest 'owner_settings' entries must be JSON objects")
+        if any(not isinstance(item, dict) for item in raw_ui_pages):
+            raise ValueError("Manifest 'ui_pages' entries must be JSON objects")
+        if any(not isinstance(item, dict) for item in raw_contributions):
+            raise ValueError("Manifest 'contributions' entries must be JSON objects")
+        if any(not isinstance(h, str) for h in raw_hooks):
+            raise ValueError("Manifest 'hooks' entries must be strings")
+        if any(not isinstance(item, dict) for item in raw_providers):
+            raise ValueError("Manifest 'service_providers' entries must be JSON objects")
+        if raw_widget is not None and not isinstance(raw_widget, dict):
+            raise ValueError("Manifest 'dashboard_widget' must be a JSON object")
         if any(not isinstance(p, str) for p in raw_perms) or any(not isinstance(k, str) for k in raw_secrets):
             raise ValueError("Manifest 'permissions' and 'secret_keys' entries must be strings")
         category = validate_category(data.get("category"))
@@ -583,6 +896,20 @@ class ExtensionManifest:
             owner_settings=tuple(OwnerSettingSpec.from_dict(item) for item in raw_owner_settings),
             min_profile=str(data.get("min_profile") or "allowlist").strip(),
             descriptions=parse_localized_descriptions(data),
+            ui_pages=tuple(ExtensionUiPageSpec.from_dict(item) for item in raw_ui_pages),
+            dashboard_widget=(
+                ExtensionDashboardWidgetSpec.from_dict(raw_widget)
+                if raw_widget is not None
+                else None
+            ),
+            contributions=tuple(dict(item) for item in raw_contributions),
+            hooks=tuple(str(h).strip() for h in raw_hooks if str(h).strip()),
+            service_providers=tuple(dict(item) for item in raw_providers),
+            default_permissions=(
+                tuple(p.strip() for p in raw_def_perms if p.strip())
+                if raw_def_perms is not None
+                else None
+            ),
         )
 
 
@@ -723,6 +1050,9 @@ class InstalledExtension:
     updated_at: float = 0.0
     provenance: ExtensionVersionProvenance | None = None
     previous_provenance: ExtensionVersionProvenance | None = None
+    dashboard_widget_enabled: bool = False
+    disabled_contributions: tuple[str, ...] = ()
+    approved_service_providers: tuple[str, ...] = ()
     migrated_from_legacy: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -771,6 +1101,12 @@ class InstalledExtension:
             payload["provenance"] = self.provenance.to_dict()
         if self.previous_provenance is not None:
             payload["previous_provenance"] = self.previous_provenance.to_dict()
+        if self.dashboard_widget_enabled:
+            payload["dashboard_widget_enabled"] = True
+        if self.disabled_contributions:
+            payload["disabled_contributions"] = list(self.disabled_contributions)
+        if self.approved_service_providers:
+            payload["approved_service_providers"] = list(self.approved_service_providers)
         if int(self.policy_version) < EXTENSION_POLICY_UNIFIED:
             payload["approved_tools"] = list(self.approved_tools)
             payload["access_mode"] = normalize_extension_access_mode(self.access_mode)
@@ -828,6 +1164,13 @@ class InstalledExtension:
             updated_at=float(data.get("updated_at") or 0.0),
             provenance=prov,
             previous_provenance=prev_prov,
+            dashboard_widget_enabled=bool(data.get("dashboard_widget_enabled", False)),
+            disabled_contributions=tuple(
+                dict.fromkeys(str(x).strip() for x in (data.get("disabled_contributions") or []) if str(x).strip())
+            ),
+            approved_service_providers=tuple(
+                dict.fromkeys(str(x).strip() for x in (data.get("approved_service_providers") or []) if str(x).strip())
+            ),
             migrated_from_legacy=migrated,
         )
 

@@ -32,7 +32,25 @@ from backend.extensions.models import (
     normalize_disabled_tools,
     normalize_extension_access_mode,
     supports_caller_context,
+    supports_contributions_v15,
+    supports_declarative_ui_v14,
     validate_extension_id,
+)
+from backend.extensions.contributions import (
+    ExtensionContributionRegistry,
+    parse_manifest_contributions,
+)
+from backend.extensions.hooks import ExtensionHookDispatcher
+from backend.extensions.providers import (
+    ExtensionServiceProviderRegistry,
+    parse_manifest_service_providers,
+    validate_diagnostics_supplement,
+)
+from backend.extensions.ui_schema import (
+    validate_action_payload,
+    validate_action_response,
+    validate_dashboard_widget_payload,
+    validate_ui_tree,
 )
 from backend.extensions.packaging import (
     MANIFEST_FILE,
@@ -191,6 +209,9 @@ def _redact_json_values(value: Any, redactor: SecretRedactor) -> Any:
     return value
 
 
+DEFAULT_HIDDEN_CATALOG_IDS = frozenset({"git_manager"})
+
+
 class ExtensionManager:
     """Orchestrates out-of-process extensions with fail-closed trust, permissions, and rollback."""
 
@@ -211,14 +232,22 @@ class ExtensionManager:
         self._contextual_policy: dict[str, tuple[Any, ...]] = {}
         self._contextual_profiles: dict[str, dict[str, str]] = {}
         self._contextual_remote: dict[str, set[tuple[str, str, tuple[str, str]]]] = {}
+        self.contributions = ExtensionContributionRegistry()
+        self.hooks = ExtensionHookDispatcher(
+            invoker=self._invoke_hook_worker,
+            redactor=self._redactor,
+            error_sink=self._record_hook_error,
+        )
+        self.providers = ExtensionServiceProviderRegistry()
         self._register_all_secrets()
+        self.sync_integrations()
 
     def _register_all_secrets(self) -> None:
         for secret in self.store.collect_secret_values():
             self._redactor.register(secret)
 
     # ------------------------------------------------------------------ Catalog
-    def list_catalog(self, query: str = "") -> list[dict[str, Any]]:
+    def list_catalog(self, query: str = "", *, include_legacy: bool = False) -> list[dict[str, Any]]:
         """List official bundled extensions matching optional text query."""
         q = (query or "").strip().lower()
         installed = self.store.load_all()
@@ -235,6 +264,8 @@ class ExtensionManager:
             except (OSError, ValueError, json.JSONDecodeError):
                 continue
             if manifest.id == "starter_template":
+                continue
+            if not include_legacy and manifest.id in DEFAULT_HIDDEN_CATALOG_IDS:
                 continue
             if (
                 q
@@ -257,7 +288,16 @@ class ExtensionManager:
                 "description": manifest.description,
                 "descriptions": dict(manifest.descriptions),
                 "permissions": list(manifest.permissions),
+                "default_permissions": (
+                    list(manifest.default_permissions)
+                    if manifest.default_permissions is not None
+                    else list(manifest.permissions)
+                ),
                 "tools": [t.name for t in manifest.tools],
+                "ui_pages": [p.to_dict() for p in manifest.ui_pages],
+                "has_dashboard_widget": manifest.dashboard_widget is not None,
+                "has_service_providers": bool(manifest.service_providers),
+                "contributions": [dict(c) for c in manifest.contributions],
                 "installed": rec is not None,
                 "installed_version": rec.manifest.version if rec is not None else "",
                 "enabled": rec.enabled if rec is not None else False,
@@ -456,6 +496,20 @@ class ExtensionManager:
                     )
                     if ext.manifest.owner_settings:
                         record["owner_settings"] = self.get_owner_settings(ext.manifest.id)
+                    record["ui_pages"] = [p.to_dict() for p in ext.manifest.ui_pages]
+                    record["dashboard_widget"] = (
+                        ext.manifest.dashboard_widget.to_dict()
+                        if ext.manifest.dashboard_widget is not None
+                        else None
+                    )
+                    record["dashboard_widget_enabled"] = bool(
+                        ext.dashboard_widget_enabled and ext.manifest.dashboard_widget is not None
+                    )
+                    record["disabled_contributions"] = list(ext.disabled_contributions)
+                    record["approved_service_providers"] = list(ext.approved_service_providers)
+                    record["contributions"] = [dict(c) for c in ext.manifest.contributions]
+                    record["hooks"] = list(ext.manifest.hooks)
+                    record["service_providers"] = [dict(sp) for sp in ext.manifest.service_providers]
                 items.append(record)
         return items
 
@@ -678,7 +732,18 @@ class ExtensionManager:
             )
             if enable_after_install:
                 self._enable_locked(ext_id)
-            return self.info(ext_id)
+            result = self.info(ext_id)
+        self._dispatch_lifecycle_hook(ext_id, "installed", str(result.get("version") or ""))
+        return result
+
+    def _dispatch_lifecycle_hook(self, ext_id: str, lifecycle_event: str, version: str = "") -> None:
+        try:
+            self.dispatch_hook(
+                "extension.lifecycle",
+                {"extension_id": ext_id, "event": lifecycle_event, "version": version},
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     def install_official(
         self,
@@ -695,7 +760,15 @@ class ExtensionManager:
         manifest_obj = ExtensionManifest.from_dict(
             json.loads((src_dir / MANIFEST_FILE).read_text(encoding="utf-8"))
         )
-        effective_perms = grant_permissions if grant_permissions is not None else tuple(manifest_obj.permissions)
+        effective_perms = (
+            grant_permissions
+            if grant_permissions is not None
+            else (
+                manifest_obj.default_permissions
+                if manifest_obj.default_permissions is not None
+                else tuple(manifest_obj.permissions)
+            )
+        )
         with self.store.lock(), self._lock:
             tmp_zip = self.store.base_dir / f".official_{clean}_{os.getpid()}_{secrets.token_hex(6)}.zip"
             try:
@@ -711,7 +784,9 @@ class ExtensionManager:
                 tmp_zip.unlink(missing_ok=True)
             if enable_after_install:
                 self._enable_locked(clean)
-            return self.info(clean)
+            result = self.info(clean)
+        self._dispatch_lifecycle_hook(clean, "installed", str(result.get("version") or ""))
+        return result
 
     def update_zip(
         self,
@@ -818,6 +893,24 @@ class ExtensionManager:
                     manifest_official_claimed=bool(ver.manifest.official),
                     installed_at=now,
                 )
+                kept_contrib_ids = {
+                    c.id for c in parse_manifest_contributions(ver.manifest)[0]
+                }
+                kept_disabled_contribs = tuple(
+                    cid for cid in existing.disabled_contributions if cid in kept_contrib_ids
+                )
+                kept_contracts = {
+                    sp.contract
+                    for sp in parse_manifest_service_providers(
+                        ver.manifest.service_providers,
+                        declared_permissions=ver.manifest.permissions,
+                        extension_id=ver.manifest.id,
+                        extension_name=ver.manifest.name,
+                    )[0]
+                }
+                kept_approved_providers = tuple(
+                    c for c in existing.approved_service_providers if c in kept_contracts
+                )
                 rec = InstalledExtension(
                     manifest=ver.manifest,
                     enabled=was_enabled,
@@ -837,6 +930,11 @@ class ExtensionManager:
                     updated_at=now,
                     provenance=new_prov,
                     previous_provenance=prev_prov,
+                    dashboard_widget_enabled=bool(
+                        existing.dashboard_widget_enabled and ver.manifest.dashboard_widget is not None
+                    ),
+                    disabled_contributions=kept_disabled_contribs,
+                    approved_service_providers=kept_approved_providers,
                 )
                 self._stop_host_locked(clean)
                 self._upsert_record(rec, locked_stamp)
@@ -854,7 +952,9 @@ class ExtensionManager:
             finally:
                 shutil.rmtree(staging, ignore_errors=True)
 
-            return self.info(clean)
+            result = self.info(clean)
+        self._dispatch_lifecycle_hook(clean, "updated", str(result.get("version") or ""))
+        return result
 
     def rollback(
         self,
@@ -935,6 +1035,9 @@ class ExtensionManager:
                     updated_at=time.time(),
                     provenance=restored_prov,
                     previous_provenance=None,
+                    dashboard_widget_enabled=bool(
+                        existing.dashboard_widget_enabled and restored_manifest.dashboard_widget is not None
+                    ),
                 )
                 self._stop_host_locked(clean)
                 self._upsert_record(rec, locked_stamp)
@@ -950,7 +1053,9 @@ class ExtensionManager:
                     shutil.rmtree(restored_dir, ignore_errors=True)
                 raise
 
-            return self.info(clean)
+            result = self.info(clean)
+        self._dispatch_lifecycle_hook(clean, "rolled_back", str(result.get("version") or ""))
+        return result
 
     def uninstall(
         self,
@@ -960,18 +1065,22 @@ class ExtensionManager:
         expected_stamp: str | None = None,
     ) -> dict[str, Any]:
         clean = validate_extension_id(ext_id)
+        removed_ver = ""
         with self.store.lock(), self._lock:
             self.store.assert_writable(expected_stamp=expected_stamp)
             locked_stamp = self.store.registry_stamp()
             removed = self._remove_record(clean, locked_stamp)
             if removed is None:
                 raise KeyError(f"Extension not installed: {clean}")
+            removed_ver = str(removed.manifest.version or "")
             self._stop_host_locked(clean)
             shutil.rmtree(self.store.installed_root / clean, ignore_errors=True)
             shutil.rmtree(self.store.backups_root / clean, ignore_errors=True)
             if not keep_data:
                 shutil.rmtree(self.store.data_root / clean, ignore_errors=True)
-            return {"id": clean, "uninstalled": True, "kept_data": keep_data}
+            res = {"id": clean, "uninstalled": True, "kept_data": keep_data}
+        self._dispatch_lifecycle_hook(clean, "uninstalled", removed_ver)
+        return res
 
     # ------------------------------------------------------------------ Permissions & Secrets
     @staticmethod
@@ -989,13 +1098,17 @@ class ExtensionManager:
             self.store.upsert(ext, expected_stamp=expected_stamp)
         else:
             self.store.upsert(ext)
+        self._sync_integrations_locked()
 
     def _remove_record(
         self, ext_id: str, expected_stamp: str | None = None
     ) -> InstalledExtension | None:
         if expected_stamp is not None and getattr(self.store.remove, "__func__", None) is ExtensionStore.remove:
-            return self.store.remove(ext_id, expected_stamp=expected_stamp)
-        return self.store.remove(ext_id)
+            removed = self.store.remove(ext_id, expected_stamp=expected_stamp)
+        else:
+            removed = self.store.remove(ext_id)
+        self._sync_integrations_locked()
+        return removed
 
     def set_client_access(
         self,
@@ -1306,11 +1419,64 @@ class ExtensionManager:
                 cur: Any = cfg
                 for part in spec.json_path.split("."):
                     cur = cur.get(part) if isinstance(cur, dict) else None
-                val = cur if isinstance(cur, str) and cur in spec.choices else spec.default
+                val: Any = spec.default
+                if spec.type == "choice":
+                    if isinstance(cur, str) and cur in spec.choices:
+                        val = cur
+                elif spec.type == "boolean":
+                    if isinstance(cur, bool):
+                        val = cur
+                elif spec.type == "integer":
+                    if isinstance(cur, int) and not isinstance(cur, bool):
+                        if (spec.min_value is None or cur >= spec.min_value) and (
+                            spec.max_value is None or cur <= spec.max_value
+                        ):
+                            val = cur
+                elif spec.type == "string":
+                    if isinstance(cur, str) and len(cur) <= spec.max_length:
+                        val = cur
+                elif spec.type == "string_list":
+                    if isinstance(cur, list) and all(isinstance(x, str) for x in cur) and len(cur) <= spec.max_items:
+                        val = list(cur)
                 out.append({**spec.to_dict(), "current_value": val})
             return out
 
-    def set_owner_setting(self, ext_id: str, key: str, value: str) -> dict[str, Any]:
+    @staticmethod
+    def _coerce_owner_setting_value(spec: Any, value: Any) -> Any:
+        if spec.type == "choice":
+            if not isinstance(value, str) or value not in spec.choices:
+                raise ValueError(f"Invalid value {value!r} for owner setting {spec.key!r}")
+            return value
+        if spec.type == "boolean":
+            if not isinstance(value, bool):
+                raise ValueError(f"Boolean value required for owner setting {spec.key!r}")
+            return value
+        if spec.type == "integer":
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"Integer value required for owner setting {spec.key!r}")
+            if spec.min_value is not None and value < spec.min_value:
+                raise ValueError(f"Value below minimum ({spec.min_value}) for {spec.key!r}")
+            if spec.max_value is not None and value > spec.max_value:
+                raise ValueError(f"Value above maximum ({spec.max_value}) for {spec.key!r}")
+            return value
+        if spec.type == "string":
+            if not isinstance(value, str) or len(value) > spec.max_length:
+                raise ValueError(f"Invalid string for owner setting {spec.key!r}")
+            if any(ord(ch) < 32 and ch not in ("\n", "\t") for ch in value):
+                raise ValueError(f"Control characters disallowed in owner setting {spec.key!r}")
+            return value
+        if spec.type == "string_list":
+            if not isinstance(value, (list, tuple)) or len(value) > spec.max_items:
+                raise ValueError(f"Invalid string list for owner setting {spec.key!r}")
+            clean_items: list[str] = []
+            for item in value:
+                if not isinstance(item, str) or len(item) > spec.max_length:
+                    raise ValueError(f"Invalid list item in owner setting {spec.key!r}")
+                clean_items.append(item)
+            return clean_items
+        raise ValueError(f"Unsupported owner setting type: {spec.type!r}")
+
+    def set_owner_setting(self, ext_id: str, key: str, value: Any) -> dict[str, Any]:
         """Atomically persist one owner-local extension setting and stop active workers."""
         clean = validate_extension_id(ext_id)
         with self.store.lock(), self._lock:
@@ -1320,8 +1486,7 @@ class ExtensionManager:
             spec = next((s for s in ext.manifest.owner_settings if s.key == key), None)
             if spec is None:
                 raise ValueError(f"Undeclared owner setting {key!r} for extension {clean!r}")
-            if value not in spec.choices:
-                raise ValueError(f"Invalid value {value!r} for owner setting {key!r}")
+            coerced = self._coerce_owner_setting_value(spec, value)
             data_dir = Path(ext.data_dir or self.store.data_dir(clean))
             data_dir.mkdir(parents=True, exist_ok=True)
             cfg_path = data_dir / spec.config_file
@@ -1337,21 +1502,21 @@ class ExtensionManager:
                     raise ValueError(f"Invalid container for {spec.json_path!r} in owner-config.json")
                 target = existing_node
             prev_raw = target.get(parts[-1])
-            target[parts[-1]] = value
-            if spec.json_path == "opencode.profile_mode":
+            target[parts[-1]] = coerced
+            if spec.json_path == "opencode.profile_mode" and isinstance(coerced, str):
                 oc_node = cfg.get("opencode")
                 if isinstance(oc_node, dict):
                     prev_mode = prev_raw if prev_raw in ("isolated", "existing") else "isolated"
-                    _switch_opencode_profile_mode(oc_node, value, prev_mode=prev_mode)
+                    _switch_opencode_profile_mode(oc_node, coerced, prev_mode=prev_mode)
             atomic_write_json(cfg_path, cfg, indent=2, restrict_acl=True)
             # Stop any active worker immediately so active sessions do not cross profile modes.
             self._stop_host_locked(clean)
             self.store.append_log(
                 clean,
-                f"Owner setting updated locally: {spec.key}={value}",
+                f"Owner setting updated locally: {spec.key}",
                 redactor=self._redactor,
             )
-            return {**spec.to_dict(), "current_value": value}
+            return {**spec.to_dict(), "current_value": coerced}
 
     # ------------------------------------------------------------------ Lifecycle & Execution
     def _host_for_locked(self, ext: InstalledExtension) -> ExtensionProcessHost:
@@ -1446,6 +1611,7 @@ class ExtensionManager:
         self._contextual_policy.pop(ext_id, None)
         self._contextual_profiles.pop(ext_id, None)
         self._contextual_remote.pop(ext_id, None)
+        self.hooks.unregister(ext_id)
 
     def _enable_locked(self, clean: str, *, expected_stamp: str | None = None) -> None:
         self.store.assert_writable(expected_stamp=expected_stamp)
@@ -1468,7 +1634,9 @@ class ExtensionManager:
         clean = validate_extension_id(ext_id)
         with self.store.lock(), self._lock:
             self._enable_locked(clean, expected_stamp=expected_stamp)
-            return self.info(clean)
+            result = self.info(clean)
+        self._dispatch_lifecycle_hook(clean, "enabled", str(result.get("version") or ""))
+        return result
 
     def disable(self, ext_id: str, *, expected_stamp: str | None = None) -> dict[str, Any]:
         clean = validate_extension_id(ext_id)
@@ -1483,7 +1651,9 @@ class ExtensionManager:
             self._upsert_record(ext, locked_stamp)
             self._stop_host_locked(clean)
             self.store.append_log(clean, "Extension disabled", redactor=self._redactor)
-            return self.info(clean)
+            result = self.info(clean)
+        self._dispatch_lifecycle_hook(clean, "disabled", str(result.get("version") or ""))
+        return result
 
     def _status_locked(self, ext: InstalledExtension | None, ext_id: str = "") -> ExtensionRuntimeStatus:
         clean = ext.manifest.id if ext is not None else ext_id
@@ -1521,6 +1691,289 @@ class ExtensionManager:
         with self.store.lock(), self._lock:
             ext = self.store.get(clean)
             return self._status_locked(ext, clean)
+
+    def set_dashboard_widget_enabled(
+        self,
+        ext_id: str,
+        enabled: bool,
+        *,
+        expected_stamp: str | None = None,
+    ) -> dict[str, Any]:
+        """Opt-in/out toggle for an extension's optional Home dashboard widget (owner-local only)."""
+        clean = validate_extension_id(ext_id)
+        with self.store.lock(), self._lock:
+            self.store.assert_writable(expected_stamp=expected_stamp)
+            ext = self.store.get(clean, strict=True)
+            if ext is None:
+                raise KeyError(f"Extension not installed: {clean}")
+            self._assert_extension_not_revoked_locked(ext)
+            if bool(enabled) and ext.manifest.dashboard_widget is None:
+                raise ValueError(f"Extension {clean!r} does not declare a dashboard_widget")
+            locked_stamp = self.store.registry_stamp()
+            ext.dashboard_widget_enabled = bool(enabled)
+            ext.updated_at = time.time()
+            self._upsert_record(ext, locked_stamp)
+            self.store.append_log(
+                clean,
+                f"Home dashboard widget {'enabled' if enabled else 'disabled'} by owner",
+                redactor=self._redactor,
+            )
+            return self.info(clean)
+
+    def list_navigable_ui_pages(self) -> list[dict[str, Any]]:
+        """Return active, trust-verified SDK 1.4 declarative UI pages for Sidebar/MainWindow navigation."""
+        pages: list[dict[str, Any]] = []
+        with self.store.lock(), self._lock:
+            try:
+                revoked_map = self.store.revoked_keys()
+            except ExtensionTrustStoreError:
+                return []
+            if self.store.last_load_error:
+                return []
+            all_installed = self.store.load_all()
+            for ext_id in sorted(all_installed):
+                ext = all_installed[ext_id]
+                if not ext.enabled or not supports_declarative_ui_v14(ext.manifest.api_version):
+                    continue
+                if self._extension_revoked_key_id(ext, revoked=revoked_map):
+                    continue
+                for spec in ext.manifest.ui_pages:
+                    missing = [p for p in spec.required_permissions if p not in ext.granted_permissions]
+                    pages.append({
+                        "nav_page_id": f"ext:{ext.manifest.id}:{spec.id}",
+                        "extension_id": ext.manifest.id,
+                        "extension_name": ext.manifest.name,
+                        "extension_version": ext.manifest.version,
+                        "api_version": ext.manifest.api_version,
+                        "page_id": spec.id,
+                        "title": spec.title,
+                        "title_ru": spec.title_ru or spec.title,
+                        "title_en": spec.title_en or spec.title,
+                        "icon": spec.icon,
+                        "description": spec.description,
+                        "description_ru": spec.description_ru or spec.description,
+                        "description_en": spec.description_en or spec.description,
+                        "refresh_interval_ms": spec.refresh_interval_ms,
+                        "required_permissions": list(spec.required_permissions),
+                        "missing_permissions": missing,
+                    })
+        return pages
+
+    def list_enabled_dashboard_widgets(self) -> list[dict[str, Any]]:
+        """Return owner-opted-in SDK 1.4 dashboard widgets for enabled, healthy extensions."""
+        widgets: list[dict[str, Any]] = []
+        with self.store.lock(), self._lock:
+            try:
+                revoked_map = self.store.revoked_keys()
+            except ExtensionTrustStoreError:
+                return []
+            all_installed = self.store.load_all()
+            for ext_id in sorted(all_installed):
+                ext = all_installed[ext_id]
+                w = ext.manifest.dashboard_widget
+                if (
+                    w is None
+                    or not ext.enabled
+                    or not ext.dashboard_widget_enabled
+                    or not supports_declarative_ui_v14(ext.manifest.api_version)
+                    or self._extension_revoked_key_id(ext, revoked=revoked_map)
+                ):
+                    continue
+                if any(p not in ext.granted_permissions for p in w.required_permissions):
+                    continue
+                widgets.append({
+                    "extension_id": ext.manifest.id,
+                    "extension_name": ext.manifest.name,
+                    "widget_id": w.id,
+                    "default_nav_page_id": (
+                        f"ext:{ext.manifest.id}:{ext.manifest.ui_pages[0].id}"
+                        if ext.manifest.ui_pages
+                        else "extensions"
+                    ),
+                    "title": w.title,
+                    "title_ru": w.title_ru or w.title,
+                    "title_en": w.title_en or w.title,
+                    "max_metrics": w.max_metrics,
+                    "refresh_interval_ms": w.refresh_interval_ms,
+                })
+        return widgets
+
+    def _prepare_ui_dispatch_locked(
+        self,
+        ext_id: str,
+        *,
+        page_id: str | None = None,
+        widget_id: str | None = None,
+    ) -> tuple[InstalledExtension, ExtensionProcessHost, str]:
+        clean = validate_extension_id(ext_id)
+        ext = self.store.get(clean, strict=True)
+        if ext is None:
+            raise KeyError(f"Extension not installed: {clean}")
+        try:
+            self._assert_extension_not_revoked_locked(ext)
+        except PermissionError:
+            self._stop_host_locked(clean)
+            raise
+        if not ext.enabled:
+            raise PermissionError(f"Extension {clean!r} is disabled")
+        if not supports_declarative_ui_v14(ext.manifest.api_version):
+            raise ValueError(f"Extension {clean!r} does not use SDK 1.4 declarative UI")
+
+        if page_id is not None:
+            page_spec = next((p for p in ext.manifest.ui_pages if p.id == page_id), None)
+            if page_spec is None:
+                raise KeyError(f"Undeclared UI page {page_id!r} for extension {clean!r}")
+            missing = [p for p in page_spec.required_permissions if p not in ext.granted_permissions]
+            if missing:
+                raise PermissionError(
+                    f"Extension {clean!r} lacks required permissions {missing} for UI page {page_id!r}"
+                )
+        if widget_id is not None:
+            w_spec = ext.manifest.dashboard_widget
+            if w_spec is None or w_spec.id != widget_id:
+                raise KeyError(f"Undeclared dashboard widget {widget_id!r} for extension {clean!r}")
+            if not ext.dashboard_widget_enabled:
+                raise PermissionError(f"Dashboard widget {widget_id!r} is disabled by owner")
+            missing_w = [p for p in w_spec.required_permissions if p not in ext.granted_permissions]
+            if missing_w:
+                raise PermissionError(
+                    f"Extension {clean!r} lacks permissions {missing_w} for widget {widget_id!r}"
+                )
+
+        host = self._ensure_host_started_locked(ext)
+        # Re-check freshness immediately after start before RPC dispatch
+        fresh = self.store.get(clean, strict=True)
+        if fresh is None:
+            self._stop_host_locked(clean)
+            raise KeyError(f"Extension not installed: {clean}")
+        try:
+            self._assert_extension_not_revoked_locked(fresh)
+        except PermissionError:
+            self._stop_host_locked(clean)
+            raise
+        if not fresh.enabled:
+            self._stop_host_locked(clean)
+            raise PermissionError(f"Extension {clean!r} is disabled")
+        if page_id is not None:
+            p2 = next((p for p in fresh.manifest.ui_pages if p.id == page_id), None)
+            if p2 is None or any(p not in fresh.granted_permissions for p in p2.required_permissions):
+                raise PermissionError(f"Permissions changed for UI page {page_id!r}")
+        if widget_id is not None:
+            w2 = fresh.manifest.dashboard_widget
+            if (
+                w2 is None
+                or w2.id != widget_id
+                or not fresh.dashboard_widget_enabled
+                or any(p not in fresh.granted_permissions for p in w2.required_permissions)
+            ):
+                raise PermissionError(f"Permissions or opt-in changed for widget {widget_id!r}")
+        owner_scope = hashlib.sha256(f"owner_local:{clean}".encode("utf-8")).hexdigest()
+        return fresh, host, owner_scope
+
+    def render_ui_page(
+        self,
+        ext_id: str,
+        page_id: str,
+        *,
+        locale: str = "ru",
+        theme_mode: str = "dark",
+        params: dict[str, Any] | None = None,
+        timeout_seconds: float = 10.0,
+    ) -> dict[str, Any]:
+        """Fetch, validate, and redact an SDK 1.4 declarative UI tree for an owner-local page."""
+        clean_params = validate_action_payload(params)
+        with self.store.lock(), self._lock:
+            _ext, host, owner_scope = self._prepare_ui_dispatch_locked(ext_id, page_id=page_id)
+        raw = host.request(
+            "ui.render",
+            {
+                "page_id": page_id,
+                "params": clean_params,
+                "ui_context": {
+                    "origin": "owner_local",
+                    "locale": locale,
+                    "theme": theme_mode,
+                    "page_id": page_id,
+                    "owner_scope": owner_scope,
+                },
+            },
+            timeout_seconds=timeout_seconds,
+        )
+        return validate_ui_tree(raw, redactor=self._redactor)
+
+    def invoke_ui_action(
+        self,
+        ext_id: str,
+        page_id: str,
+        action_id: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        locale: str = "ru",
+        theme_mode: str = "dark",
+        confirmed: bool = False,
+        timeout_seconds: float = 20.0,
+    ) -> dict[str, Any]:
+        """Validate payload, verify live owner trust/permissions, invoke ui.action, and validate reply."""
+        clean_payload = validate_action_payload(payload)
+        with self.store.lock(), self._lock:
+            _ext, host, owner_scope = self._prepare_ui_dispatch_locked(ext_id, page_id=page_id)
+        try:
+            raw = host.request(
+                "ui.action",
+                {
+                    "page_id": page_id,
+                    "action_id": action_id,
+                    "payload": clean_payload,
+                    "confirmed": bool(confirmed),
+                    "ui_context": {
+                        "origin": "owner_local",
+                        "locale": locale,
+                        "theme": theme_mode,
+                        "page_id": page_id,
+                        "owner_scope": owner_scope,
+                    },
+                },
+                timeout_seconds=timeout_seconds,
+            )
+        except Exception as exc:
+            detail = host.last_error or str(exc) or type(exc).__name__
+            with self.store.lock():
+                self.store.append_log(
+                    validate_extension_id(ext_id),
+                    f"UI action error in {page_id}/{action_id}: {detail}",
+                    redactor=self._redactor,
+                )
+            raise
+        return validate_action_response(raw, redactor=self._redactor)
+
+    def render_dashboard_widget(
+        self,
+        ext_id: str,
+        widget_id: str,
+        *,
+        locale: str = "ru",
+        theme_mode: str = "dark",
+        timeout_seconds: float = 5.0,
+    ) -> dict[str, Any]:
+        """Fetch and validate an opted-in Home dashboard widget payload."""
+        with self.store.lock(), self._lock:
+            ext, host, owner_scope = self._prepare_ui_dispatch_locked(ext_id, widget_id=widget_id)
+            max_metrics = ext.manifest.dashboard_widget.max_metrics if ext.manifest.dashboard_widget else 2
+        raw = host.request(
+            "ui.widget",
+            {
+                "widget_id": widget_id,
+                "ui_context": {
+                    "origin": "owner_local",
+                    "locale": locale,
+                    "theme": theme_mode,
+                    "page_id": widget_id,
+                    "owner_scope": owner_scope,
+                },
+            },
+            timeout_seconds=timeout_seconds,
+        )
+        return validate_dashboard_widget_payload(raw, max_metrics=max_metrics, redactor=self._redactor)
 
     def get_ui(self, ext_id: str) -> dict[str, Any]:
         clean = validate_extension_id(ext_id)
@@ -1725,7 +2178,424 @@ class ExtensionManager:
                 ):
                     self._stop_host_locked(ext_id)
                     count += 1
+            if count > 0 or trust_store_corrupt:
+                self._sync_integrations_locked()
             return count
+
+    # ------------------------------------------------------------------ SDK 1.5 Contributions, Hooks, Providers & Status
+    def sync_integrations(self) -> None:
+        """Synchronize contribution, hook, and service-provider registries with store/trust state."""
+        with self.store.lock(), self._lock:
+            self._sync_integrations_locked()
+
+    def _sync_integrations_locked(self) -> None:
+        try:
+            all_ext = list(self.store.load_all().values())
+        except Exception:  # noqa: BLE001
+            self.contributions.clear()
+            self.hooks.clear()
+            self.providers.sync([])
+            return
+        trust_err = bool(self.store.last_load_error)
+        try:
+            revoked_map = self.store.revoked_keys()
+        except ExtensionTrustStoreError:
+            revoked_map = {}
+            trust_err = True
+
+        def _is_revoked(ext: InstalledExtension) -> bool:
+            return bool(self._extension_revoked_key_id(ext, revoked=revoked_map))
+
+        def _has_trust_err(_ext: InstalledExtension) -> bool:
+            return trust_err
+
+        self.contributions.sync(
+            all_ext,
+            revoked_checker=_is_revoked,
+            trust_error_checker=_has_trust_err,
+        )
+        self.providers.sync(
+            all_ext,
+            revoked_checker=_is_revoked,
+            trust_error_checker=_has_trust_err,
+        )
+        seen_ids: set[str] = set()
+        for ext in all_ext:
+            eid = ext.manifest.id
+            seen_ids.add(eid)
+            if (
+                ext.enabled
+                and not trust_err
+                and not _is_revoked(ext)
+                and supports_contributions_v15(ext.manifest.api_version)
+                and ext.manifest.hooks
+            ):
+                self.hooks.set_subscriptions(eid, ext.manifest.hooks)
+            else:
+                self.hooks.unregister(eid)
+
+    def _record_hook_error(self, ext_id: str, message: str) -> None:
+        try:
+            self.store.append_log(ext_id, message, redactor=self._redactor)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _invoke_hook_worker(
+        self,
+        ext_id: str,
+        event: str,
+        payload: dict[str, Any],
+        timeout_s: float,
+    ) -> Any:
+        clean = validate_extension_id(ext_id)
+        with self.store.lock(), self._lock:
+            ext = self.store.get(clean, strict=True)
+            if ext is None or not ext.enabled or not supports_contributions_v15(ext.manifest.api_version):
+                return {"handled": False}
+            self._assert_extension_not_revoked_locked(ext)
+            if event not in ext.manifest.hooks:
+                return {"handled": False}
+            host = self._ensure_host_started_locked(ext)
+            owner_scope = hashlib.sha256(f"owner_local:{clean}".encode("utf-8")).hexdigest()
+        return host.request(
+            "hook.notify",
+            {
+                "event": event,
+                "payload": payload,
+                "ui_context": {
+                    "origin": "owner_local",
+                    "locale": "ru",
+                    "theme": "dark",
+                    "page_id": "",
+                    "owner_scope": owner_scope,
+                },
+            },
+            timeout_seconds=timeout_s,
+        )
+
+    def dispatch_hook(
+        self,
+        event: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        sync: bool = False,
+    ) -> int:
+        """Dispatch a sanitized event to enabled SDK 1.5 extensions subscribed to `event`."""
+        return self.hooks.dispatch(event, payload, sync=sync)
+
+    def set_contribution_enabled(
+        self,
+        ext_id: str,
+        contribution_id: str,
+        enabled: bool,
+        *,
+        expected_stamp: str | None = None,
+    ) -> dict[str, Any]:
+        """Toggle an SDK 1.5 contribution (or legacy dashboard_widget) for an extension."""
+        clean = validate_extension_id(ext_id)
+        cid = (contribution_id or "").strip()
+        if not cid:
+            raise ValueError("contribution_id is required")
+        with self.store.lock(), self._lock:
+            self.store.assert_writable(expected_stamp=expected_stamp)
+            ext = self.store.get(clean, strict=True)
+            if ext is None:
+                raise KeyError(f"Extension not installed: {clean}")
+            self._assert_extension_not_revoked_locked(ext)
+            specs, _unsup = parse_manifest_contributions(ext.manifest)
+            spec = next((s for s in specs if s.id == cid), None)
+            if spec is None:
+                raise KeyError(f"Unknown contribution {cid!r} for extension {clean!r}")
+            locked_stamp = self.store.registry_stamp()
+            disabled_list = [x for x in ext.disabled_contributions if x != cid]
+            if not enabled:
+                disabled_list.append(cid)
+            ext.disabled_contributions = tuple(disabled_list)
+            if spec.type == "home_widget":
+                ext.dashboard_widget_enabled = bool(enabled)
+            ext.updated_at = time.time()
+            self._upsert_record(ext, locked_stamp)
+            self.store.append_log(
+                clean,
+                f"Contribution {cid!r} {'enabled' if enabled else 'disabled'} by owner",
+                redactor=self._redactor,
+            )
+            return self.info(clean)
+
+    def set_service_provider_approved(
+        self,
+        ext_id: str,
+        contract: str,
+        approved: bool,
+        *,
+        expected_stamp: str | None = None,
+    ) -> dict[str, Any]:
+        """Approve or revoke an extension as active owner-selected Service Provider for `contract`."""
+        clean = validate_extension_id(ext_id)
+        clean_contract = (contract or "").strip().lower()
+        with self.store.lock(), self._lock:
+            self.store.assert_writable(expected_stamp=expected_stamp)
+            ext = self.store.get(clean, strict=True)
+            if ext is None:
+                raise KeyError(f"Extension not installed: {clean}")
+            self._assert_extension_not_revoked_locked(ext)
+            specs, _unsup = parse_manifest_service_providers(
+                ext.manifest.service_providers,
+                declared_permissions=ext.manifest.permissions,
+                extension_id=clean,
+                extension_name=ext.manifest.name,
+            )
+            spec = next((s for s in specs if s.contract == clean_contract), None)
+            if spec is None:
+                raise KeyError(f"Undeclared service provider contract {clean_contract!r} for {clean!r}")
+            if approved:
+                missing = [p for p in spec.required_permissions if p not in ext.granted_permissions]
+                if missing:
+                    raise PermissionError(
+                        f"Extension {clean!r} lacks required permissions {missing} for {clean_contract!r}"
+                    )
+            locked_stamp = self.store.registry_stamp()
+            if approved:
+                for other_id, other in list(self.store.load_all().items()):
+                    if other_id != clean and clean_contract in other.approved_service_providers:
+                        other.approved_service_providers = tuple(
+                            c for c in other.approved_service_providers if c != clean_contract
+                        )
+                        other.updated_at = time.time()
+                        self.store.upsert(other)
+                        locked_stamp = self.store.registry_stamp()
+                cur = list(ext.approved_service_providers)
+                if clean_contract not in cur:
+                    cur.append(clean_contract)
+                ext.approved_service_providers = tuple(cur)
+            else:
+                ext.approved_service_providers = tuple(
+                    c for c in ext.approved_service_providers if c != clean_contract
+                )
+            ext.updated_at = time.time()
+            self._upsert_record(ext, locked_stamp)
+            self.store.append_log(
+                clean,
+                f"Service provider {clean_contract!r} {'approved' if approved else 'revoked'} by owner",
+                redactor=self._redactor,
+            )
+            return self.info(clean)
+
+    def call_service_provider(
+        self,
+        contract: str,
+        operation: str,
+        params: dict[str, Any] | None = None,
+        *,
+        locale: str = "ru",
+        theme_mode: str = "dark",
+        fallback: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None,
+        timeout_seconds: float = 8.0,
+    ) -> dict[str, Any]:
+        """Execute an owner-approved service provider contract with automatic Core fallback."""
+        def _invoke(ext_id: str, c_name: str, op_name: str, p: dict[str, Any]) -> dict[str, Any]:
+            clean = validate_extension_id(ext_id)
+            with self.store.lock(), self._lock:
+                ext = self.store.get(clean, strict=True)
+                if ext is None:
+                    raise KeyError(f"Extension not installed: {clean}")
+                self._assert_extension_not_revoked_locked(ext)
+                if not ext.enabled:
+                    raise PermissionError(f"Extension {clean!r} is disabled")
+                if not supports_contributions_v15(ext.manifest.api_version):
+                    raise ValueError(f"Extension {clean!r} requires SDK 1.5 for service providers")
+                specs, _ = parse_manifest_service_providers(
+                    ext.manifest.service_providers,
+                    declared_permissions=ext.manifest.permissions,
+                    extension_id=clean,
+                    extension_name=ext.manifest.name,
+                )
+                spec = next((s for s in specs if s.contract == c_name), None)
+                if spec is None or c_name not in ext.approved_service_providers:
+                    raise PermissionError(f"Service provider {c_name!r} is not approved for {clean!r}")
+                missing = [perm for perm in spec.required_permissions if perm not in ext.granted_permissions]
+                if missing:
+                    raise PermissionError(f"Extension {clean!r} lacks permissions {missing}")
+                host = self._ensure_host_started_locked(ext)
+                owner_scope = hashlib.sha256(f"owner_local:{clean}".encode("utf-8")).hexdigest()
+            raw = host.request(
+                "provider.call",
+                {
+                    "contract": c_name,
+                    "operation": op_name,
+                    "params": p,
+                    "ui_context": {
+                        "origin": "owner_local",
+                        "locale": locale,
+                        "theme": theme_mode,
+                        "page_id": "",
+                        "owner_scope": owner_scope,
+                    },
+                },
+                timeout_seconds=timeout_seconds,
+            )
+            redacted = _redact_json_values(raw, self._redactor)
+            out = redacted if isinstance(redacted, dict) else {"value": redacted}
+            if c_name == "diagnostics_provider" and op_name == "connection_supplement":
+                return validate_diagnostics_supplement(out)
+            return out
+
+        return self.providers.call_with_fallback(
+            contract,
+            operation,
+            params,
+            invoker=_invoke,
+            fallback=fallback,
+        )
+
+    def describe_extension_status(
+        self,
+        ext_id: str,
+        *,
+        locale: str = "ru",
+        theme_mode: str = "dark",
+        timeout_seconds: float = 4.0,
+    ) -> dict[str, Any]:
+        """Collect structured runtime, permission, dependency, and integration status for an extension."""
+        clean = validate_extension_id(ext_id)
+        with self.store.lock(), self._lock:
+            ext = self.store.get(clean, strict=True)
+            if ext is None:
+                raise KeyError(f"Extension not installed: {clean}")
+            runtime_st = self._status_locked(ext)
+            revoked = False
+            try:
+                revoked_map = self.store.revoked_keys()
+                revoked = bool(self._extension_revoked_key_id(ext, revoked=revoked_map))
+            except ExtensionTrustStoreError:
+                revoked = True
+            trust_err = bool(self.store.last_load_error or self.store.last_keys_error)
+            info_rec = self.info(clean)
+            can_probe = (
+                ext.enabled
+                and not revoked
+                and not trust_err
+                and (supports_contributions_v15(ext.manifest.api_version) or ext.manifest.ui_components)
+            )
+            host: ExtensionProcessHost | None = self._hosts.get(clean) if can_probe else None
+            if can_probe and host is None:
+                try:
+                    host = self._ensure_host_started_locked(ext)
+                    runtime_st = self._status_locked(ext)
+                except Exception as exc:  # noqa: BLE001
+                    host = None
+                    runtime_st = ExtensionRuntimeStatus(
+                        extension_id=clean,
+                        state="crashed",
+                        last_error=f"{type(exc).__name__}: {exc}",
+                    )
+            is_v15 = supports_contributions_v15(ext.manifest.api_version)
+            owner_scope = hashlib.sha256(f"owner_local:{clean}".encode("utf-8")).hexdigest()
+
+        probe: dict[str, Any] = {}
+        probe_error = ""
+        if host is not None:
+            try:
+                if is_v15:
+                    raw = host.request(
+                        "status.describe",
+                        {
+                            "ui_context": {
+                                "origin": "owner_local",
+                                "locale": locale,
+                                "theme": theme_mode,
+                                "page_id": "",
+                                "owner_scope": owner_scope,
+                            }
+                        },
+                        timeout_seconds=timeout_seconds,
+                    )
+                else:
+                    raw = host.request("ui.describe", {}, timeout_seconds=timeout_seconds)
+                cleaned = _redact_json_values(raw, self._redactor)
+                if isinstance(cleaned, dict):
+                    probe = cleaned
+            except Exception as exc:  # noqa: BLE001
+                probe_error = f"{type(exc).__name__}: {exc}"
+
+        contribs, unsup_contribs = parse_manifest_contributions(ext.manifest)
+        prov_specs, unsup_provs = parse_manifest_service_providers(
+            ext.manifest.service_providers,
+            declared_permissions=ext.manifest.permissions,
+            extension_id=clean,
+            extension_name=ext.manifest.name,
+        )
+        missing_perms = [p for p in ext.manifest.permissions if p not in ext.granted_permissions]
+        granted_set = set(ext.granted_permissions)
+
+        if revoked or trust_err:
+            readiness = "blocked"
+        elif not ext.enabled:
+            readiness = "disabled"
+        elif probe.get("state") in ("ready", "degraded", "missing_dependency", "blocked", "disabled"):
+            readiness = str(probe["state"])
+        elif runtime_st.state == "crashed" or probe_error:
+            readiness = "degraded"
+        elif runtime_st.state == "running":
+            readiness = "ready"
+        else:
+            readiness = "degraded" if missing_perms else "disabled"
+
+        return {
+            "extension_id": clean,
+            "name": ext.manifest.name,
+            "version": ext.manifest.version,
+            "api_version": ext.manifest.api_version,
+            "enabled": ext.enabled,
+            "readiness": readiness,
+            "runtime": runtime_st.to_dict(),
+            "revoked": revoked,
+            "trust_error": trust_err,
+            "requested_permissions": list(ext.manifest.permissions),
+            "granted_permissions": list(ext.granted_permissions),
+            "missing_permissions": missing_perms,
+            "summary": str(probe.get("summary") or info_rec.get("description") or ""),
+            "mode": str(probe.get("mode") or ""),
+            "dependencies": list(probe.get("dependencies") or []) if isinstance(probe.get("dependencies"), list) else [],
+            "metrics": list(probe.get("metrics") or []) if isinstance(probe.get("metrics"), list) else [],
+            "callout": dict(probe.get("callout") or {}) if isinstance(probe.get("callout"), dict) else None,
+            "action": dict(probe.get("action") or {}) if isinstance(probe.get("action"), dict) else None,
+            "probe_error": probe_error,
+            "contributions": [
+                {
+                    "id": c.id,
+                    "type": c.type,
+                    "target": c.target,
+                    "title": c.title,
+                    "title_ru": c.title_ru or c.title,
+                    "title_en": c.title_en or c.title,
+                    "enabled": (
+                        bool(ext.dashboard_widget_enabled)
+                        if c.type == "home_widget"
+                        else (c.id not in ext.disabled_contributions)
+                    )
+                    and set(c.required_permissions).issubset(granted_set),
+                    "has_permissions": set(c.required_permissions).issubset(granted_set),
+                    "missing_permissions": [p for p in c.required_permissions if p not in granted_set],
+                }
+                for c in contribs
+            ],
+            "service_providers": [
+                {
+                    "contract": sp.contract,
+                    "title": sp.title,
+                    "title_ru": sp.title_ru or sp.title,
+                    "title_en": sp.title_en or sp.title,
+                    "approved": sp.contract in ext.approved_service_providers,
+                    "active": self.providers.active_provider_id(sp.contract) == clean,
+                    "has_permissions": set(sp.required_permissions).issubset(granted_set),
+                    "missing_permissions": [p for p in sp.required_permissions if p not in granted_set],
+                    "last_error": self.providers.last_error(sp.contract),
+                }
+                for sp in prov_specs
+            ],
+            "unsupported": [*unsup_contribs, *unsup_provs],
+        }
 
     def stop_contextual_workers(self, client_id: str | None = None) -> int:
         """Stop opt-in workers associated with a revoked client, or all on emergency stop.
@@ -1755,3 +2625,6 @@ class ExtensionManager:
             self._contextual_policy.clear()
             self._contextual_profiles.clear()
             self._contextual_remote.clear()
+            self.contributions.clear()
+            self.providers.sync([])
+            self.hooks.shutdown(wait=False)

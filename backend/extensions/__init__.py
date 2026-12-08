@@ -12,14 +12,17 @@ from backend.extensions.models import (
     SUPPORTED_API_MAJOR,
     SUPPORTED_API_MINOR,
     DeclarativeUIComponent,
+    ExtensionDashboardWidgetSpec,
     ExtensionManifest,
     ExtensionRuntimeStatus,
     ExtensionToolSpec,
+    ExtensionUiPageSpec,
     InstalledExtension,
     check_api_compatibility,
     migrate_extension_policy,
     normalize_disabled_tools,
     normalize_extension_access_mode,
+    supports_declarative_ui_v14,
 )
 from backend.extensions.packaging import (
     PackageVerificationResult,
@@ -28,7 +31,7 @@ from backend.extensions.packaging import (
     sign_extension_directory,
     verify_extension_package,
 )
-from backend.extensions.sdk import ExtensionApp
+from backend.extensions.sdk import ExtensionApp, OwnerUiContext
 from backend.extensions.store import (
     ExtensionConfigConflictError,
     ExtensionStore,
@@ -45,13 +48,16 @@ __all__ = [
     "DeclarativeUIComponent",
     "ExtensionApp",
     "ExtensionConfigConflictError",
+    "ExtensionDashboardWidgetSpec",
     "ExtensionManager",
     "ExtensionManifest",
     "ExtensionRuntimeStatus",
     "ExtensionStore",
     "ExtensionToolSpec",
     "ExtensionTrustStoreError",
+    "ExtensionUiPageSpec",
     "InstalledExtension",
+    "OwnerUiContext",
     "PackageVerificationResult",
     "SDK_API_VERSION",
     "SUPPORTED_API_MAJOR",
@@ -64,5 +70,6 @@ __all__ = [
     "normalize_extension_access_mode",
     "official_extensions_dir",
     "sign_extension_directory",
+    "supports_declarative_ui_v14",
     "verify_extension_package",
 ]

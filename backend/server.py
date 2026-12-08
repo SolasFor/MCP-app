@@ -3288,6 +3288,7 @@ TASK_MANAGER = TaskManager(
     auth_rechecker=_task_auth_rechecker,
     command_executor=_task_command_executor,
     workspace_task_executor=WORKSPACE_MANAGER.execute_restarted_task,
+    hook_dispatcher=EXTENSION_MANAGER.dispatch_hook,
 )
 
 
@@ -4456,12 +4457,12 @@ def build_local_admin_app(*, read_only_token: str = ""):
         tokens[read_only_token.strip()] = frozenset({"admin:read"})
     sec_ctrl = _SecurityAdminController()
 
-    def _telemetry_snapshot() -> dict[str, Any]:
+    def _telemetry_snapshot(range_key: str = "3m") -> dict[str, Any]:
         data_root = (
             Path(os.environ.get("MCP_OAUTH_STORE_PATH") or default_store_path()).parent.parent
         )
         sys_sample = _SYSTEM_SAMPLER.sample(disk_path=data_root)
-        mcp_snap = METRICS_REGISTRY.snapshot(series_buckets=36, include_tools=False)
+        mcp_snap = METRICS_REGISTRY.snapshot(series_buckets=None, range_key=range_key, include_tools=False)
         emergency = bool(oauth_execution is not None and oauth_execution.emergency_stopped())
         registered = 0
         approved = 0

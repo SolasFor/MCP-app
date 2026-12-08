@@ -404,7 +404,13 @@ class _AdminEndpoints:
         if self._telemetry_snapshot is None:
             return JSONResponse({"error": "Telemetry snapshot not configured"}, status_code=501)
         try:
-            snap = await asyncio.to_thread(self._telemetry_snapshot)
+            range_key = str(request.query_params.get("range") or "3m").strip().lower()
+            params = inspect.signature(self._telemetry_snapshot).parameters
+            fn: Any = self._telemetry_snapshot
+            if "range_key" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                snap = await asyncio.to_thread(lambda: fn(range_key=range_key))
+            else:
+                snap = await asyncio.to_thread(fn)
             return JSONResponse(snap)
         except Exception as exc:  # noqa: BLE001
             return self._error_response(exc)

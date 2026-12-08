@@ -184,7 +184,7 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
                 (
                     (w.extensions_page.reference_tools, "reference.tab.tools"),
                     (w.extensions_page.reference_permissions, "management.reference.permissions"),
-                    (w.extensions_page.ui_preview, "extensions.details.ui"),
+                    (w.extensions_page._ui_tab_pane, "extensions.details.ui"),
                     (w.extensions_page.logs_view, "extensions.details.logs"),
                 ),
             ),
@@ -220,10 +220,13 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
                     index = next(i for i in range(tabs.count()) if tabs.tabToolTip(i) == tr(key))
                     self.assertEqual(tabs.tabText(index), tabs._tab_label(key))
                     self.assertTrue(tabs.widget(index) is widget or tabs.widget(index).isAncestorOf(widget))
-                    tabs.setCurrentIndex(index)
-                    self.app.processEvents()
-                    self.assertGreater(tabs.currentWidget().width(), 0)
-                    self.assertGreater(tabs.currentWidget().height(), 0)
+                    if page.selection_summary.has_selection() and tabs.isTabVisible(index):
+                        tabs.setCurrentIndex(index)
+                        self.app.processEvents()
+                        self.assertGreater(tabs.currentWidget().width(), 0)
+                        self.assertGreater(tabs.currentWidget().height(), 0)
+                    elif not page.selection_summary.has_selection():
+                        self.assertTrue(tabs.isHidden())
                 search = page.search_input if page is w.extensions_page else page.search_edit
                 self.assertTrue(search.isClearButtonEnabled())
             self.assertEqual(w.tasks_page.collection_tabs.count(), 1)

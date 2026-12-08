@@ -183,8 +183,10 @@ def format_resource_summary(res_access: dict[str, Any]) -> str:
             continue
         acc = int(item.get("accessible") or 0)
         tot = int(item.get("total") or 0)
+        if tot <= 0 and acc <= 0:
+            continue
         parts.append(f"{label}: {acc}/{tot}")
-    return " · ".join(parts)
+    return " · ".join(parts) or "—"
 
 
 def format_client_activity(activity: dict[str, Any], *, approved: bool) -> str:

@@ -17,3 +17,8 @@ All built-in MCP tools are centrally defined in `backend/tool_registry.py` (`DEF
 | **Extensions** | `extension_enable`, `extension_disable` | `full` | Enable or disable installed extensions via MCP. |
 | **Remote** | `device_list`, `device_info`, `device_health`, `ssh_execute`, `ssh_task_start`, `sftp_list`, `sftp_download`, `sftp_upload`, `remote_service_list`, `remote_service_start`, `remote_service_stop`, `remote_metrics` | `allowlist` | Strict `RejectPolicy` `known_hosts`, canonical SFTP root & symlink guards, scoped command/service allowlists, no auto-`sudo`. |
 | **Gateway** | `<upstream>_<tool>` *(dynamic)* | Configured per upstream (`safe`/`allowlist`/`full`) | Proxied upstream MCP tools (`stdio`, `Streamable HTTP`, `SSE`) with loop prevention and secret isolation. |
+
+## Extension SDK 1.4 UI Separation Note
+- Declarative extension UI surfaces (`ui.render`, `ui.action`, `ui.widget` for `api_version: "1.4"`) and `owner_settings` are strictly **owner-local** desktop operations (`ui_context.origin == "owner_local"`). They are not exposed as built-in or remote MCP tools.
+- Remote clients continue accessing enabled extension tools strictly through `extension_list`, `extension_info`, and `extension_call_tool` (preserving `v3` unified policy, `caller_context` scope isolation in `1.3+`, and `Safe` blocking).
+- Upgraded official extensions (`system_monitor`, `browser_automation`, `docker_manager`, `starter_template` v1.1.0 / SDK 1.4) preserve all original tool names and schemas; legacy `git_manager` tools remain fully functional for installed instances. See [extension-sdk-1.4.md](extension-sdk-1.4.md).

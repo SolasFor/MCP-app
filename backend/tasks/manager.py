@@ -43,6 +43,7 @@ class TaskManager:
         auth_rechecker: AuthRecheckFn | None = None,
         command_executor: CommandExecutorFn | None = None,
         workspace_task_executor: CommandExecutorFn | None = None,
+        hook_dispatcher: Callable[[str, dict[str, Any]], Any] | None = None,
         max_global_concurrent: int = 4,
         max_per_client_concurrent: int = 2,
         max_queued_per_client: int = 20,
@@ -61,6 +62,7 @@ class TaskManager:
         self._auth_rechecker = auth_rechecker
         self._command_executor = command_executor
         self._workspace_task_executor = workspace_task_executor
+        self._hook_dispatcher = hook_dispatcher
         self.max_global_concurrent = max(1, int(max_global_concurrent))
         self.max_per_client_concurrent = max(1, int(max_per_client_concurrent))
         self.max_queued_per_client = max(1, int(max_queued_per_client))
@@ -358,6 +360,32 @@ class TaskManager:
             spool_manager=self.spool,
             artifacts_dir=self.artifacts_dir,
         )
+        self._emit_task_hook("task.finished", rec, status=status, exit_code=exit_code)
+
+    def _emit_task_hook(
+        self,
+        event: str,
+        rec: TaskRecord,
+        *,
+        status: str | None = None,
+        exit_code: int | None = None,
+    ) -> None:
+        if self._hook_dispatcher is None:
+            return
+        try:
+            payload: dict[str, Any] = {
+                "task_id": rec.task_id,
+                "title": self.redactor.redact_text(rec.title),
+                "status": status if status is not None else rec.status,
+                "workspace_id": str(getattr(rec, "workspace_id", "") or ""),
+                "client_id": rec.owner_client_id,
+                "owner_scope": "owner_local",
+            }
+            if exit_code is not None:
+                payload["exit_code"] = exit_code
+            self._hook_dispatcher(event, payload)
+        except Exception:  # noqa: BLE001
+            pass
 
     async def submit(
         self,
@@ -387,6 +415,8 @@ class TaskManager:
         if self._auto_start:
             self.ensure_started()
         self._wake()
+        if not dedup:
+            self._emit_task_hook("task.created", rec)
         return rec, dedup
 
     def _require_owned_task(self, task_id: str, owner_client_id: str) -> TaskRecord:

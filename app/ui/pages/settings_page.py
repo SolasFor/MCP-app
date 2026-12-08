@@ -35,11 +35,16 @@ from app.core.redaction import SecretRedactor
 from app.paths import automation_dir_path, user_data_dir
 from app.ui import icons, theme
 from app.ui.components.cards import Divider, FlowLayout, Section, SettingRow
+from app.ui.components.extension_ui_renderer import (
+    ExtensionDeclarativeDialog,
+    ExtensionUiRenderer,
+    copy_text_to_clipboard,
+)
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.safe_spin import SafeSpinBox
 from app.ui.components.silent_dialog import SilentMessageBox
 from app.ui.components.toggle_switch import ToggleSwitch
-from app.ui.i18n import LANG_EN, LANG_RU, LANG_SYSTEM, tr
+from app.ui.i18n import LANG_EN, LANG_RU, LANG_SYSTEM, i18n, tr
 from app.ui.pages.base import PageScaffold
 from app.ui.update_controller import UpdateUiController
 from app.updater.manager import UpdateCheckSnapshot, UpdateManager
@@ -56,8 +61,11 @@ class SettingsPage(PageScaffold):
     minimize_toggled = pyqtSignal(bool)
     auto_restart_toggled = pyqtSignal(bool)
     logging_settings_changed = pyqtSignal(dict)
+    diagnostics_provider_selected = pyqtSignal(str)
     status_message = pyqtSignal(str, str)
     rich_toast_requested = pyqtSignal(dict)
+    open_extension_page_requested = pyqtSignal(str)
+    open_extension_manager_requested = pyqtSignal(str)
     backup_restored = pyqtSignal()
     restart_for_update_requested = pyqtSignal()
 
@@ -130,6 +138,10 @@ class SettingsPage(PageScaffold):
             forms.addWidget(section)
         nav.addStretch(1)
         forms.addStretch(1)
+        self._nav_layout = nav
+        self._forms_layout = forms
+        self._ext_categories: dict[str, tuple[Any, Section, QPushButton]] = {}
+        self._ext_manager: Any = None
         host = QHBoxLayout()
         host.setSpacing(24)
         host.addWidget(self.category_nav)
@@ -251,7 +263,7 @@ class SettingsPage(PageScaffold):
             self.ui_font_combo.addItem(fam, fam)
         self.ui_font_combo.currentIndexChanged.connect(self._on_ui_font_family_changed)
         self._ui_font_row = SettingRow("", self.ui_font_combo)
-        self._ui_font_row.setMinimumHeight(60)
+        self._ui_font_row.setMinimumHeight(52)
         app_sec.body.addWidget(self._ui_font_row)
         app_sec.body.addWidget(Divider())
 
@@ -260,7 +272,7 @@ class SettingsPage(PageScaffold):
         self.ui_font_style_combo.setMinimumWidth(220)
         self.ui_font_style_combo.currentIndexChanged.connect(lambda _idx: self._emit_font_settings())
         self._ui_font_style_row = SettingRow("", self.ui_font_style_combo)
-        self._ui_font_style_row.setMinimumHeight(60)
+        self._ui_font_style_row.setMinimumHeight(52)
         app_sec.body.addWidget(self._ui_font_style_row)
         app_sec.body.addWidget(Divider())
 
@@ -272,7 +284,7 @@ class SettingsPage(PageScaffold):
             self.mono_font_combo.addItem(fam, fam)
         self.mono_font_combo.currentIndexChanged.connect(self._on_mono_font_family_changed)
         self._mono_font_row = SettingRow("", self.mono_font_combo)
-        self._mono_font_row.setMinimumHeight(60)
+        self._mono_font_row.setMinimumHeight(52)
         app_sec.body.addWidget(self._mono_font_row)
         app_sec.body.addWidget(Divider())
 
@@ -281,7 +293,7 @@ class SettingsPage(PageScaffold):
         self.mono_font_style_combo.setMinimumWidth(220)
         self.mono_font_style_combo.currentIndexChanged.connect(lambda _idx: self._emit_font_settings())
         self._mono_font_style_row = SettingRow("", self.mono_font_style_combo)
-        self._mono_font_style_row.setMinimumHeight(60)
+        self._mono_font_style_row.setMinimumHeight(52)
         app_sec.body.addWidget(self._mono_font_style_row)
         app_sec.body.addWidget(Divider())
 
@@ -300,7 +312,7 @@ class SettingsPage(PageScaffold):
         s_box.addWidget(self.ui_font_size_spin)
         s_box.addWidget(self.font_reset_btn)
         self._font_size_row = SettingRow("", size_controls)
-        self._font_size_row.setMinimumHeight(60)
+        self._font_size_row.setMinimumHeight(52)
         app_sec.body.addWidget(self._font_size_row)
         app_sec.body.addWidget(Divider())
 
@@ -358,7 +370,7 @@ class SettingsPage(PageScaffold):
         )):
             if idx > 0:
                 start_sec.body.addWidget(Divider())
-            r.setMinimumHeight(68)
+            r.setMinimumHeight(54)
             start_sec.body.addWidget(r)
         return start_sec
 
@@ -539,6 +551,20 @@ class SettingsPage(PageScaffold):
         )
         data_row.addWidget(self.open_folder_btn)
         comp_sec.body.addLayout(data_row)
+
+        comp_sec.body.addWidget(Divider())
+        self.diag_provider_combo = SafeComboBox()
+        self.diag_provider_combo.setObjectName("DiagProviderCombo")
+        self.diag_provider_combo.setMinimumWidth(240)
+        self.diag_provider_combo.addItem("", "")
+        self.diag_provider_combo.currentIndexChanged.connect(
+            lambda _idx: self.diagnostics_provider_selected.emit(
+                str(self.diag_provider_combo.currentData() or "")
+            )
+        )
+        self._diag_provider_row = SettingRow("", self.diag_provider_combo)
+        self._diag_provider_row.setMinimumHeight(52)
+        comp_sec.body.addWidget(self._diag_provider_row)
 
         return comp_sec
 
@@ -997,7 +1023,16 @@ class SettingsPage(PageScaffold):
         self.set_header(tr("settings.title"), tr("settings.lead"))
         self.about_title.setText(tr("settings.category.about"))
         for key, (label_key, _) in self.categories.items():
-            label = tr(label_key)
+            if key in self._ext_categories:
+                spec, section, _btn = self._ext_categories[key]
+                label = (
+                    spec.title_en
+                    if i18n.language == LANG_EN and spec.title_en
+                    else (spec.title_ru or spec.title or spec.extension_name)
+                )
+                section.header.set_texts(label)
+            else:
+                label = tr(label_key)
             self.category_buttons[key].setText(label)
             self.category_buttons[key].setAccessibleName(label)
             self.category_combo.setItemText(self.category_combo.findData(key), label)
@@ -1042,7 +1077,7 @@ class SettingsPage(PageScaffold):
 
         self.startup_title.setText(tr("settings.category.general"))
         self.startup_subtitle.setText(tr("settings.startup.title"))
-        self.startup_subtitle.show()
+        self.startup_subtitle.hide()
         self._autostart_row.set_texts(tr("settings.autostart"), tr("settings.reference.autostart"))
         self._start_launch_row.set_texts(tr("settings.start_on_launch"), tr("settings.reference.start"))
         self._minimize_row.set_texts(tr("settings.minimize"), tr("settings.reference.minimize"))
@@ -1084,11 +1119,21 @@ class SettingsPage(PageScaffold):
         self._cf_val.setText(cf_display)
         self._cf_val.setToolTip(cf_display)
         self.open_folder_btn.setText(tr("settings.open_folder"))
+        self._diag_provider_row.set_texts(
+            tr("settings.components.diag_provider_label"),
+            tr("settings.components.diag_provider_hint"),
+        )
+        if self.diag_provider_combo.count() > 0:
+            self.diag_provider_combo.setItemText(0, tr("settings.components.diag_provider_core"))
+        if getattr(self, "_ext_manager", None) is not None:
+            self._sync_diag_provider_combo(self._ext_manager)
 
     def apply_theme(self) -> None:
         for key, glyph in (("general", "settings"), ("appearance", "sun"), ("components", "gateway"),
                            ("logging", "logs"), ("backups", "archive"), ("updates", "download"), ("about", "info")):
             self.category_buttons[key].setIcon(icons.vector_icon(glyph, theme.TEXT_MUTED, 17))
+        for _key, (spec, _section, btn) in self._ext_categories.items():
+            btn.setIcon(icons.vector_icon(spec.icon or "extensions", theme.TEXT_MUTED, 17))
         for sw in (
             self.autostart,
             self.start_on_launch,
@@ -1100,3 +1145,217 @@ class SettingsPage(PageScaffold):
         ):
             sw.apply_theme()
         self._refresh_font_preview()
+
+    def _sync_diag_provider_combo(self, ext_manager: Any) -> None:
+        try:
+            candidates = list(ext_manager.providers.candidates("diagnostics_provider"))
+            active_id = str(ext_manager.providers.active_provider_id("diagnostics_provider") or "")
+        except Exception:  # noqa: BLE001
+            candidates = []
+            active_id = ""
+        with QSignalBlocker(self.diag_provider_combo):
+            self.diag_provider_combo.clear()
+            self.diag_provider_combo.addItem(tr("settings.components.diag_provider_core"), "")
+            for spec in candidates:
+                label = (
+                    spec.title_en
+                    if i18n.language == LANG_EN and spec.title_en
+                    else (spec.title_ru or spec.title or spec.extension_name or spec.extension_id)
+                )
+                self.diag_provider_combo.addItem(f"{spec.extension_name} ({label})", spec.extension_id)
+            idx = self.diag_provider_combo.findData(active_id)
+            self.diag_provider_combo.setCurrentIndex(idx if idx >= 0 else 0)
+
+    def sync_extension_integrations(self, ext_manager: Any) -> None:
+        self._ext_manager = ext_manager
+        self._sync_diag_provider_combo(ext_manager)
+        try:
+            specs = ext_manager.contributions.for_slot("settings_group", "settings.categories")
+        except Exception:  # noqa: BLE001
+            specs = []
+        desired = {f"ext:{s.extension_id}:{s.id}": s for s in specs}
+
+        for key in list(self._ext_categories):
+            if key not in desired:
+                was_current = self.current_category == key
+                _spec, section, btn = self._ext_categories.pop(key)
+                self.categories.pop(key, None)
+                self.category_buttons.pop(key, None)
+                self._category_group.removeButton(btn)
+                self._nav_layout.removeWidget(btn)
+                self._forms_layout.removeWidget(section)
+                idx = self.category_combo.findData(key)
+                if idx >= 0:
+                    with QSignalBlocker(self.category_combo):
+                        self.category_combo.removeItem(idx)
+                btn.hide()
+                section.hide()
+                btn.deleteLater()
+                section.deleteLater()
+                if was_current:
+                    self.show_category("general")
+
+        for key, spec in desired.items():
+            title = (
+                spec.title_en
+                if i18n.language == LANG_EN and spec.title_en
+                else (spec.title_ru or spec.title or spec.extension_name)
+            )
+            if key in self._ext_categories:
+                self._ext_categories[key] = (spec, self._ext_categories[key][1], self._ext_categories[key][2])
+                self._refresh_ext_category_section(key)
+                continue
+
+            section = Section(spacing=10)
+            section.header.set_texts(title)
+            meta = dict(getattr(spec, "meta", None) or {})
+            inline_render = bool(meta.get("inline_render") and spec.page_id)
+
+            renderer: ExtensionUiRenderer | None = None
+            if inline_render:
+                renderer = ExtensionUiRenderer(extension_name=spec.extension_name, parent=section)
+                renderer.action_triggered.connect(
+                    lambda aid, payload, conf, k=key: self._on_ext_settings_action(k, aid, payload, conf)
+                )
+                renderer.copy_feedback.connect(lambda m, lvl: self.status_message.emit(m, lvl))
+                section.body.addWidget(renderer)
+            else:
+                section._ext_summary = QLabel("")  # type: ignore[attr-defined]
+                section._ext_summary.setObjectName("ServiceDetail")  # type: ignore[attr-defined]
+                section._ext_summary.setWordWrap(True)  # type: ignore[attr-defined]
+                section.body.addWidget(section._ext_summary)  # type: ignore[attr-defined]
+
+            btn_row = QHBoxLayout()
+            btn_row.setContentsMargins(0, 4, 0, 0)
+            btn_row.setSpacing(8)
+            hub_page_ref = str(meta.get("hub_page_id") or spec.page_id or spec.id).strip()
+            hub_btn = QPushButton(tr("settings.ext.open_hub"))
+            hub_btn.setObjectName("Accent" if not inline_render else "Ghost")
+            if hub_page_ref:
+                hub_btn.clicked.connect(
+                    lambda _c=False, nid=f"ext:{spec.extension_id}:{hub_page_ref}": self.open_extension_page_requested.emit(nid)
+                )
+            else:
+                hub_btn.setVisible(False)
+            mgr_btn = QPushButton(tr("settings.ext.open_owner_cfg"))
+            mgr_btn.setObjectName("Ghost")
+            mgr_btn.clicked.connect(
+                lambda _c=False, eid=spec.extension_id: self.open_extension_manager_requested.emit(eid)
+            )
+            btn_row.addWidget(hub_btn)
+            btn_row.addWidget(mgr_btn)
+            btn_row.addStretch(1)
+            section._ext_renderer = renderer  # type: ignore[attr-defined]
+            section._ext_hub_btn = hub_btn  # type: ignore[attr-defined]
+            section._ext_mgr_btn = mgr_btn  # type: ignore[attr-defined]
+            section.body.addLayout(btn_row)
+            section.setVisible(False)
+
+            btn = QPushButton(title)
+            btn.setObjectName("SettingsCategory")
+            btn.setCheckable(True)
+            btn.setFixedHeight(37)
+            btn.setIconSize(QSize(17, 17))
+            btn.setIcon(icons.vector_icon(spec.icon or "extensions", theme.TEXT_MUTED, 17))
+            btn.clicked.connect(lambda _c=False, k=key: self.show_category(k))
+            self._category_group.addButton(btn)
+
+            self.categories[key] = (key, section)
+            self.category_buttons[key] = btn
+            self.category_combo.addItem(title, key)
+            self._nav_layout.insertWidget(max(0, self._nav_layout.count() - 1), btn)
+            self._forms_layout.insertWidget(max(0, self._forms_layout.count() - 1), section)
+            self._ext_categories[key] = (spec, section, btn)
+            self._refresh_ext_category_section(key)
+
+    def _on_ext_settings_action(
+        self, key: str, action_id: str, payload: dict[str, Any], confirmed: bool
+    ) -> None:
+        entry = self._ext_categories.get(key)
+        if not entry or self._ext_manager is None:
+            return
+        spec, _section, _btn = entry
+        page_ref = str(spec.page_id or spec.id)
+        try:
+            res = self._ext_manager.invoke_ui_action(
+                spec.extension_id,
+                page_ref,
+                action_id,
+                payload,
+                locale=i18n.language,
+                theme_mode=theme.manager().resolved,
+                confirmed=confirmed,
+                timeout_seconds=15.0,
+            )
+            copy_text = str(res.get("copy_text") or "")
+            if copy_text:
+                copy_text_to_clipboard(copy_text)
+            msg = str(res.get("message") or "").strip()
+            if msg:
+                self.status_message.emit(msg, "ok" if res.get("ok", True) else "err")
+            nav_page = str(res.get("navigate_page") or "").strip()
+            if nav_page:
+                self.open_extension_page_requested.emit(nav_page)
+                return
+            dialog_spec = res.get("dialog")
+            if isinstance(dialog_spec, dict):
+                dlg = ExtensionDeclarativeDialog(
+                    dialog_spec,
+                    action_invoker=lambda aid, pl, cf=True: self._ext_manager.invoke_ui_action(  # type: ignore[union-attr]
+                        spec.extension_id,
+                        page_ref,
+                        aid,
+                        pl,
+                        locale=i18n.language,
+                        theme_mode=theme.manager().resolved,
+                        confirmed=cf,
+                        timeout_seconds=15.0,
+                    ),
+                    parent=self.window() or self,
+                )
+                dlg.navigate_requested.connect(self.open_extension_page_requested.emit)
+                dlg.copy_feedback.connect(self.status_message.emit)
+                dlg.exec()
+            self._refresh_ext_category_section(key)
+        except Exception as exc:  # noqa: BLE001
+            self.status_message.emit(str(exc), "err")
+
+    def _refresh_ext_category_section(self, key: str) -> None:
+        entry = self._ext_categories.get(key)
+        if not entry or self._ext_manager is None:
+            return
+        spec, section, _btn = entry
+        renderer = getattr(section, "_ext_renderer", None)
+        if isinstance(renderer, ExtensionUiRenderer) and spec.page_id:
+            try:
+                tree = self._ext_manager.render_ui_page(
+                    spec.extension_id,
+                    spec.page_id,
+                    locale=i18n.language,
+                    theme_mode=theme.manager().resolved,
+                    timeout_seconds=6.0,
+                )
+                renderer.render_tree(tree, extension_name=spec.extension_name)
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            try:
+                st = self._ext_manager.describe_extension_status(
+                    spec.extension_id,
+                    locale=i18n.language,
+                    theme_mode=theme.manager().resolved,
+                )
+                mode_txt = str(st.get("mode") or "")
+                summary = str(st.get("summary") or spec.description or "")
+                line = f"{summary} ({mode_txt})" if mode_txt else summary
+            except Exception as exc:  # noqa: BLE001
+                line = str(exc)
+            lbl = getattr(section, "_ext_summary", None)
+            if isinstance(lbl, QLabel):
+                lbl.setText(line)
+        hub_btn = getattr(section, "_ext_hub_btn", None)
+        if isinstance(hub_btn, QPushButton):
+            hub_btn.setText(tr("settings.ext.open_hub"))
+        mgr_btn = getattr(section, "_ext_mgr_btn", None)
+        if isinstance(mgr_btn, QPushButton):
+            mgr_btn.setText(tr("settings.ext.open_owner_cfg"))

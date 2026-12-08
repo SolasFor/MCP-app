@@ -4,8 +4,8 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from html import escape
 
-from PyQt6.QtCore import QModelIndex, QRect, QSize, Qt, QTimer
-from PyQt6.QtGui import QAction, QColor, QFont, QPainter, QResizeEvent
+from PyQt6.QtCore import QModelIndex, QRect, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QAction, QColor, QFont, QPainter, QResizeEvent, QWheelEvent
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -34,6 +34,7 @@ from app.ui.components.cards import FlowLayout, SectionHeader
 from app.ui.components.context_menu import AppContextMenu
 from app.ui.components.silent_dialog import SilentDialog
 from app.ui.components.table import DataTable, TableCellCombo
+from app.ui.components.wheel_guard import install_tab_wheel_guard
 from app.ui.i18n import tr
 
 
@@ -233,8 +234,12 @@ class ManagementGuideDialog(SilentDialog):
         )
         self.browser.setHtml(body)
         layout.addWidget(self.browser, 1)
+        from app.ui.components.cards import Divider
+        layout.addWidget(Divider(self))
         close = QPushButton(tr("management.guide.close"))
-        compact_management_button(close)
+        close.setObjectName("ModalSecondary")
+        close.setMinimumHeight(34)
+        close.setAutoDefault(False)
         close.clicked.connect(self.accept)
         layout.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
 
@@ -259,19 +264,32 @@ def management_list(table: QWidget, empty: QWidget) -> ManagementPanel:
 class AdaptiveTabBar(QTabBar):
     """Use complete labels when they fit; proportionally compress only on overflow."""
 
+    def _visible_indices(self) -> list[int]:
+        return [
+            i
+            for i in range(self.count())
+            if not hasattr(self, "isTabVisible") or self.isTabVisible(i)
+        ]
+
     def tabSizeHint(self, index: int) -> QSize:  # noqa: N802
         hint = super().tabSizeHint(index)
         parent = self.parentWidget()
-        if parent is None or self.count() < 2 or not 0 <= index < self.count():
+        visible = self._visible_indices()
+        if parent is None or len(visible) < 2 or not 0 <= index < self.count():
             return hint
-        widths = [super(AdaptiveTabBar, self).tabSizeHint(i).width() for i in range(self.count())]
+        widths = [super(AdaptiveTabBar, self).tabSizeHint(i).width() for i in visible]
         available = max(1, parent.contentsRect().width() - 4)
         if sum(widths) > available:
-            hint.setWidth(max(1, int(widths[index] * available / sum(widths))))
+            own_w = super(AdaptiveTabBar, self).tabSizeHint(index).width()
+            hint.setWidth(max(1, int(own_w * available / sum(widths))))
         return hint
 
     def minimumTabSizeHint(self, index: int) -> QSize:  # noqa: N802
         return self.tabSizeHint(index)
+
+    def wheelEvent(self, event: QWheelEvent | None) -> None:  # noqa: N802
+        if event is not None:
+            event.ignore()
 
     def fit_labels(self) -> None:
         parent = self.parentWidget()
@@ -282,7 +300,10 @@ class AdaptiveTabBar(QTabBar):
         previous = self.elideMode()
         if previous != Qt.TextElideMode.ElideNone:
             self.setElideMode(Qt.TextElideMode.ElideNone)
-        total = sum(super(AdaptiveTabBar, self).tabSizeHint(i).width() for i in range(self.count()))
+        total = sum(
+            super(AdaptiveTabBar, self).tabSizeHint(i).width()
+            for i in self._visible_indices()
+        )
         if total > parent.contentsRect().width() - 4:
             self.setElideMode(Qt.TextElideMode.ElideRight)
 
@@ -294,12 +315,14 @@ class ManagementTabs(QTabWidget):
         super().__init__(parent)
         self._translation_keys: list[str] = []
         self._section_headers: list[tuple[SectionHeader | None, bool]] = []
+        self._dynamic_labels: dict[str, tuple[str, str]] = {}
         self.setTabBar(AdaptiveTabBar(self))
         self.setUsesScrollButtons(False)
         self.setElideMode(Qt.TextElideMode.ElideNone)
         self.tabBar().setExpanding(False)
         self.tabBar().setDocumentMode(True)
         self.tabBar().setDrawBase(False)
+        install_tab_wheel_guard(self.tabBar())
 
     def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -326,10 +349,54 @@ class ManagementTabs(QTabWidget):
         self._hide_duplicate_header(header, controls)
         self._translation_keys.append(title_key)
         index = self.addTab(pane, self._tab_label(title_key))
-        self.setTabToolTip(index, tr(title_key))
+        self.setTabToolTip(index, self._tab_tooltip(title_key))
 
-    @staticmethod
-    def _tab_label(key: str) -> str:
+    def add_dynamic_section(self, pane: QWidget, key: str, title_ru: str, title_en: str) -> None:
+        self._dynamic_labels[key] = (title_ru or key, title_en or title_ru or key)
+        self.add_section(pane, key)
+
+    def remove_section(self, pane: QWidget) -> bool:
+        idx = self.indexOf(pane)
+        if idx < 0:
+            return False
+        key = self._translation_keys.pop(idx) if idx < len(self._translation_keys) else ""
+        if idx < len(self._section_headers):
+            self._section_headers.pop(idx)
+        self._dynamic_labels.pop(key, None)
+        self.removeTab(idx)
+        self._sync_tab_bar_visibility()
+        return True
+
+    def set_section_available(self, section: QWidget | int, available: bool) -> None:
+        idx = section if isinstance(section, int) else self.indexOf(section)
+        if idx < 0 or idx >= self.count():
+            return
+        if hasattr(self, "setTabVisible"):
+            self.setTabVisible(idx, bool(available))
+            if not available and self.currentIndex() == idx:
+                for cand in range(self.count()):
+                    if self.isTabVisible(cand):
+                        self.setCurrentIndex(cand)
+                        break
+        self._sync_tab_bar_visibility()
+
+    def _sync_tab_bar_visibility(self) -> None:
+        visible_count = sum(
+            1
+            for i in range(self.count())
+            if not hasattr(self, "isTabVisible") or self.isTabVisible(i)
+        )
+        bar = self.tabBar()
+        bar.setVisible(visible_count > 1)
+        if isinstance(bar, AdaptiveTabBar):
+            bar.fit_labels()
+
+    def _tab_label(self, key: str) -> str:
+        if key in self._dynamic_labels:
+            from app.ui.i18n import LANG_EN, i18n
+
+            ru_t, en_t = self._dynamic_labels[key]
+            return en_t if i18n.language == LANG_EN else ru_t
         short = {
             "extensions.installed.title": "reference.tab.installed",
             "extensions.catalog.title": "reference.tab.catalog",
@@ -339,6 +406,11 @@ class ManagementTabs(QTabWidget):
             "workspaces.details.server_info_title": "reference.tab.health",
         }
         return tr(short.get(key, key))
+
+    def _tab_tooltip(self, key: str) -> str:
+        if key in self._dynamic_labels:
+            return self._tab_label(key)
+        return tr(key)
 
     @staticmethod
     def _hide_duplicate_header(header: SectionHeader | None, controls: bool) -> None:
@@ -352,7 +424,7 @@ class ManagementTabs(QTabWidget):
     def retranslate(self) -> None:
         for index, key in enumerate(self._translation_keys):
             self.setTabText(index, self._tab_label(key))
-            self.setTabToolTip(index, tr(key))
+            self.setTabToolTip(index, self._tab_tooltip(key))
             self._hide_duplicate_header(*self._section_headers[index])
 
 
@@ -445,6 +517,8 @@ class ReferenceRowDelegate(QStyledItemDelegate):
 class SelectionSummary(QWidget):
     """Compact selected-row context from the displayed model, not raw stored records."""
 
+    selection_changed = pyqtSignal(bool)
+
     def __init__(self, table: DataTable, title_column: int, fields: tuple[int, ...],
                  compact_columns: tuple[int, ...], *, icon: str = "") -> None:
         super().__init__()
@@ -453,6 +527,7 @@ class SelectionSummary(QWidget):
         self.fields = fields
         self.compact_columns = compact_columns
         table.setProperty("referenceIcon", icon)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(8)
@@ -502,7 +577,7 @@ class SelectionSummary(QWidget):
             field = QWidget()
             field.setObjectName("ReferenceKV")
             line = QHBoxLayout(field)
-            line.setContentsMargins(0, 7, 0, 7)
+            line.setContentsMargins(0, 4, 0, 4)
             line.setSpacing(10)
             key = QLabel()
             key.setObjectName("Hint")
@@ -515,7 +590,7 @@ class SelectionSummary(QWidget):
             val.setWordWrap(True)
             val.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            field.setMinimumHeight(38)
+            field.setMinimumHeight(28)
             line.addWidget(key, 2)
             line.addWidget(val, 3)
             self.field_layout.addWidget(field)
@@ -549,6 +624,12 @@ class SelectionSummary(QWidget):
         self.action_row = FlowLayout(self.action_host, spacing=8)
         self.field_layout.addWidget(self.action_host)
         self.action_host.hide()
+        self.empty_hint = QLabel()
+        self.empty_hint.setObjectName("Hint")
+        self.empty_hint.setWordWrap(True)
+        self.empty_hint.setTextFormat(Qt.TextFormat.PlainText)
+        self.field_layout.addWidget(self.empty_hint)
+        self.empty_hint.hide()
         self.action_buttons: dict[str, QPushButton] = {}
         self.row_delegate = ReferenceRowDelegate(table, title_column, fields)
         for column in compact_columns:
@@ -686,6 +767,17 @@ class SelectionSummary(QWidget):
         item = self.table.item(row, col)
         return item.text() if item is not None else ""
 
+    def has_selection(self) -> bool:
+        row = self.table.currentRow()
+        selection = self.table.selectionModel()
+        return not (
+            row < 0
+            or row >= self.table.rowCount()
+            or self.table.isRowHidden(row)
+            or selection is None
+            or not selection.hasSelection()
+        )
+
     def refresh(self) -> None:
         self.all_columns.setText(tr("management.all_columns"))
         self.menu_button.setToolTip(tr("common.actions"))
@@ -724,15 +816,29 @@ class SelectionSummary(QWidget):
             self._list_spacer.setVisible(bool(shown) and bool(self.table.property("referenceCompact")) and not self.table.isHidden())
         row = self.table.currentRow()
         selection = self.table.selectionModel()
-        if (row < 0 or row >= self.table.rowCount() or self.table.isRowHidden(row)
-                or selection is None or not selection.hasSelection()):
+        has_selection = not (
+            row < 0
+            or row >= self.table.rowCount()
+            or self.table.isRowHidden(row)
+            or selection is None
+            or not selection.hasSelection()
+        )
+        self.menu_button.setVisible(has_selection)
+        if not has_selection:
             self.title.setText(tr("management.select_item"))
             self.meta.clear()
             self._refresh_actions(-1)
             self._refresh_overview_extra(False)
             for field, _, _ in self.value_rows:
                 field.hide()
+            self.empty_hint.setText(
+                tr("management.empty_list_hint") if shown == 0 else tr("management.select_item_hint")
+            )
+            self.empty_hint.setVisible(True)
+            self.selection_changed.emit(False)
             return
+        self.empty_hint.hide()
+        self.selection_changed.emit(True)
         name = self._value(row, self.title_column)
         self.title.setText(name[:160] or tr("management.select_item"))
         values = []
@@ -821,6 +927,15 @@ def selection_inspector(summary: SelectionSummary, detail: QWidget, *,
         detail.insert_section(overview_index, pane, "management.reference.overview")
         detail.setCurrentIndex(0)
     layout.addWidget(detail, 1)
+    empty_spacer = QWidget(host)
+    empty_spacer.setObjectName("ReferenceEmptySpacer")
+    empty_spacer.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+    layout.addWidget(empty_spacer, 1)
+    has_sel = summary.has_selection()
+    detail.setVisible(has_sel)
+    empty_spacer.setVisible(not has_sel)
+    summary.selection_changed.connect(detail.setVisible)
+    summary.selection_changed.connect(lambda sel: empty_spacer.setVisible(not sel))
     return host
 
 
@@ -858,28 +973,11 @@ class AdaptiveManagementSplit(QSplitter):
             return
         shell = self.widget(1)
         layout = shell.layout() if shell is not None else None
-        tabs = host.findChild(ManagementTabs)
-        summary = host.findChild(SelectionSummary)
-        if tabs is None or layout is None or summary is None or shell is None:
+        if layout is None or shell is None:
             return
-        current = tabs.currentWidget()
-        page = str(summary.table.property("referenceIcon") or "")
-        overview = current is not None and current.objectName() == "ReferenceOverview"
-        # Original desktop reference panel heights, with native overflow handled by
-        # the existing scroll area. Larger detail tabs retain the full available height.
-        target = {"clients": 495, "devices": 495, "extensions": 495, "workspaces": 559, "tasks": 581}.get(page)
-        if page == "gateway" and tabs.currentIndex() == 0:
-            target = 490
-            overview = True
-        if (self.orientation() != Qt.Orientation.Horizontal or self.window().width() <= 1000
-                or not overview or target is None):
-            host.setMinimumHeight(0)
-            host.setMaximumHeight(16777215)
-            layout.setAlignment(host, Qt.AlignmentFlag(0))
-            return
-        host.setFixedHeight(max(320, min(target, self.height())))
-        layout.setAlignment(host, Qt.AlignmentFlag.AlignTop)
-        host.updateGeometry()
+        host.setMinimumHeight(0)
+        host.setMaximumHeight(16777215)
+        layout.setAlignment(host, Qt.AlignmentFlag(0))
 
     def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802
         super().resizeEvent(event)

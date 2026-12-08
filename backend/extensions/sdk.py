@@ -16,7 +16,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from backend.extensions.models import SDK_API_VERSION, supports_caller_context
+from backend.extensions.models import (
+    SDK_API_VERSION,
+    supports_caller_context,
+    supports_contributions_v15,
+    supports_declarative_ui_v14,
+)
 
 
 @dataclass(frozen=True)
@@ -27,6 +32,17 @@ class CallerContext:
     scope: str
 
 
+@dataclass(frozen=True)
+class OwnerUiContext:
+    """Explicit owner-local UI identity; never represents a remote OAuth caller."""
+
+    origin: str
+    locale: str
+    theme: str
+    page_id: str
+    owner_scope: str
+
+
 class ExtensionApp:
     """Minimal standalone SDK app serving JSON-RPC 2.0 requests over newline-delimited stdio."""
 
@@ -35,8 +51,17 @@ class ExtensionApp:
         self.version = version
         self.api_version = api_version
         self._caller_context: ContextVar[CallerContext | None] = ContextVar("extension_caller_context", default=None)
+        self._ui_context: ContextVar[OwnerUiContext | None] = ContextVar("extension_owner_ui_context", default=None)
         self._tools: dict[str, tuple[Callable[..., Any], str, dict[str, Any]]] = {}
         self._ui_handler: Callable[[], dict[str, Any]] | None = None
+        self._ui_pages: dict[str, Callable[[OwnerUiContext, dict[str, Any]], dict[str, Any]]] = {}
+        self._ui_actions: dict[str, tuple[Callable[[OwnerUiContext, dict[str, Any]], dict[str, Any]], bool]] = {}
+        self._ui_widgets: dict[str, Callable[[OwnerUiContext], dict[str, Any]]] = {}
+        self._hooks: dict[str, Callable[[OwnerUiContext, str, dict[str, Any]], Any]] = {}
+        self._service_providers: dict[str, Callable[[OwnerUiContext, str, dict[str, Any]], dict[str, Any]]] = {}
+        self._status_provider: Callable[[OwnerUiContext], dict[str, Any]] | None = None
+        self._shutdown_handlers: list[Callable[[], Any]] = []
+        self._shutdown_ran: bool = False
         self._secrets: dict[str, str] = {}
         self.data_dir = Path(os.environ.get("MCP_EXTENSION_DATA_DIR") or ".").resolve()
 
@@ -65,14 +90,133 @@ class ExtensionApp:
 
         return decorator
 
+    def ui_page(
+        self, page_id: str
+    ) -> Callable[
+        [Callable[[OwnerUiContext, dict[str, Any]], dict[str, Any]]],
+        Callable[[OwnerUiContext, dict[str, Any]], dict[str, Any]],
+    ]:
+        """Register an SDK 1.4 declarative native UI page renderer."""
+        clean_id = (page_id or "").strip()
+
+        def decorator(
+            func: Callable[[OwnerUiContext, dict[str, Any]], dict[str, Any]],
+        ) -> Callable[[OwnerUiContext, dict[str, Any]], dict[str, Any]]:
+            self._ui_pages[clean_id] = func
+            return func
+
+        return decorator
+
+    def ui_action(
+        self, action_id: str, *, dangerous: bool = False
+    ) -> Callable[
+        [Callable[[OwnerUiContext, dict[str, Any]], dict[str, Any]]],
+        Callable[[OwnerUiContext, dict[str, Any]], dict[str, Any]],
+    ]:
+        """Register an SDK 1.4 owner-local UI action handler."""
+        clean_id = (action_id or "").strip()
+
+        def decorator(
+            func: Callable[[OwnerUiContext, dict[str, Any]], dict[str, Any]],
+        ) -> Callable[[OwnerUiContext, dict[str, Any]], dict[str, Any]]:
+            self._ui_actions[clean_id] = (func, bool(dangerous))
+            return func
+
+        return decorator
+
+    def dashboard_widget(
+        self, widget_id: str
+    ) -> Callable[[Callable[[OwnerUiContext], dict[str, Any]]], Callable[[OwnerUiContext], dict[str, Any]]]:
+        """Register an SDK 1.4 bounded Home dashboard widget renderer."""
+        clean_id = (widget_id or "").strip()
+
+        def decorator(
+            func: Callable[[OwnerUiContext], dict[str, Any]],
+        ) -> Callable[[OwnerUiContext], dict[str, Any]]:
+            self._ui_widgets[clean_id] = func
+            return func
+
+        return decorator
+
+    def hook(
+        self, event_name: str
+    ) -> Callable[
+        [Callable[[OwnerUiContext, str, dict[str, Any]], Any]],
+        Callable[[OwnerUiContext, str, dict[str, Any]], Any],
+    ]:
+        """Register an SDK 1.5 bounded event hook subscriber."""
+        clean_ev = (event_name or "").strip()
+
+        def decorator(
+            func: Callable[[OwnerUiContext, str, dict[str, Any]], Any],
+        ) -> Callable[[OwnerUiContext, str, dict[str, Any]], Any]:
+            self._hooks[clean_ev] = func
+            return func
+
+        return decorator
+
+    def service_provider(
+        self, contract: str
+    ) -> Callable[
+        [Callable[[OwnerUiContext, str, dict[str, Any]], dict[str, Any]]],
+        Callable[[OwnerUiContext, str, dict[str, Any]], dict[str, Any]],
+    ]:
+        """Register an SDK 1.5 versioned Service Provider contract implementation."""
+        clean_c = (contract or "").strip().lower()
+
+        def decorator(
+            func: Callable[[OwnerUiContext, str, dict[str, Any]], dict[str, Any]],
+        ) -> Callable[[OwnerUiContext, str, dict[str, Any]], dict[str, Any]]:
+            self._service_providers[clean_c] = func
+            return func
+
+        return decorator
+
+    def status_provider(
+        self,
+    ) -> Callable[[Callable[[OwnerUiContext], dict[str, Any]]], Callable[[OwnerUiContext], dict[str, Any]]]:
+        """Register an SDK 1.5 structured localized status provider."""
+
+        def decorator(
+            func: Callable[[OwnerUiContext], dict[str, Any]],
+        ) -> Callable[[OwnerUiContext], dict[str, Any]]:
+            self._status_provider = func
+            return func
+
+        return decorator
+
+    def on_shutdown(self) -> Callable[[Callable[[], Any]], Callable[[], Any]]:
+        """Register a cleanup callback invoked on worker `shutdown` RPC or stdio EOF."""
+
+        def decorator(func: Callable[[], Any]) -> Callable[[], Any]:
+            self._shutdown_handlers.append(func)
+            return func
+
+        return decorator
+
+    def _run_shutdown_handlers(self) -> None:
+        if self._shutdown_ran:
+            return
+        self._shutdown_ran = True
+        for handler in reversed(self._shutdown_handlers):
+            try:
+                handler()
+            except Exception:  # noqa: BLE001
+                pass
+
     def secret(self, key: str, default: str = "") -> str:
         """Read a declared secret supplied via `initialize` IPC (never read core secrets)."""
         return self._secrets.get(key, default)
 
     @property
     def caller_context(self) -> CallerContext | None:
-        """Available only during an API 1.3 tool invocation; capture explicitly for async work."""
+        """Available only during an API 1.3+ tool invocation; capture explicitly for async work."""
         return self._caller_context.get()
+
+    @property
+    def ui_context(self) -> OwnerUiContext | None:
+        """Available only during an API 1.4 owner-local UI render/action/widget invocation."""
+        return self._ui_context.get()
 
     def _handle_request(self, method: str, params: dict[str, Any]) -> Any:
         if method == "initialize":
@@ -126,7 +270,92 @@ class ExtensionApp:
             if self._ui_handler is not None:
                 return self._ui_handler()
             return {"status": "ok", "metrics": []}
+        if method in ("ui.render", "ui.action", "ui.widget"):
+            if not supports_declarative_ui_v14(self.api_version):
+                raise PermissionError("Declarative UI v1.4 methods require api_version 1.4+")
+            raw_ctx = params.get("ui_context")
+            if not isinstance(raw_ctx, dict) or raw_ctx.get("origin") != "owner_local":
+                raise PermissionError("Owner-local UI context required")
+            ui_ctx = OwnerUiContext(
+                origin="owner_local",
+                locale=str(raw_ctx.get("locale") or "ru"),
+                theme=str(raw_ctx.get("theme") or "dark"),
+                page_id=str(raw_ctx.get("page_id") or params.get("page_id") or ""),
+                owner_scope=str(raw_ctx.get("owner_scope") or ""),
+            )
+            ui_token = self._ui_context.set(ui_ctx)
+            try:
+                if method == "ui.render":
+                    pid = str(params.get("page_id") or "").strip()
+                    handler = self._ui_pages.get(pid)
+                    if handler is None:
+                        raise KeyError(f"Unknown UI page: {pid!r}")
+                    render_params = params.get("params") or {}
+                    if not isinstance(render_params, dict):
+                        raise ValueError("ui.render params must be an object")
+                    return handler(ui_ctx, dict(render_params))
+                if method == "ui.action":
+                    aid = str(params.get("action_id") or "").strip()
+                    action_entry = self._ui_actions.get(aid)
+                    if action_entry is None:
+                        raise KeyError(f"Unknown UI action: {aid!r}")
+                    act_fn, requires_confirm = action_entry
+                    if requires_confirm and not bool(params.get("confirmed", False)):
+                        raise PermissionError(f"UI action {aid!r} requires explicit owner confirmation")
+                    payload = params.get("payload") or {}
+                    if not isinstance(payload, dict):
+                        raise ValueError("ui.action payload must be an object")
+                    return act_fn(ui_ctx, dict(payload))
+                wid = str(params.get("widget_id") or "").strip()
+                w_handler = self._ui_widgets.get(wid)
+                if w_handler is None:
+                    raise KeyError(f"Unknown dashboard widget: {wid!r}")
+                return w_handler(ui_ctx)
+            finally:
+                self._ui_context.reset(ui_token)
+        if method in ("hook.notify", "provider.call", "status.describe"):
+            if not supports_contributions_v15(self.api_version):
+                raise PermissionError("SDK 1.5 methods require api_version 1.5+")
+            raw_ctx = params.get("ui_context")
+            if not isinstance(raw_ctx, dict) or raw_ctx.get("origin") != "owner_local":
+                raise PermissionError("Owner-local context required")
+            ui_ctx = OwnerUiContext(
+                origin="owner_local",
+                locale=str(raw_ctx.get("locale") or "ru"),
+                theme=str(raw_ctx.get("theme") or "dark"),
+                page_id=str(raw_ctx.get("page_id") or ""),
+                owner_scope=str(raw_ctx.get("owner_scope") or ""),
+            )
+            ui_token = self._ui_context.set(ui_ctx)
+            try:
+                if method == "hook.notify":
+                    ev = str(params.get("event") or "").strip()
+                    payload = params.get("payload") or {}
+                    if not isinstance(payload, dict):
+                        raise ValueError("hook.notify payload must be an object")
+                    h_fn = self._hooks.get(ev)
+                    if h_fn is None:
+                        return {"handled": False}
+                    res = h_fn(ui_ctx, ev, dict(payload))
+                    return {"handled": True, "result": res if isinstance(res, dict) else {}}
+                if method == "provider.call":
+                    contract = str(params.get("contract") or "").strip().lower()
+                    operation = str(params.get("operation") or "").strip()
+                    p_args = params.get("params") or {}
+                    if not isinstance(p_args, dict):
+                        raise ValueError("provider.call params must be an object")
+                    p_fn = self._service_providers.get(contract)
+                    if p_fn is None:
+                        raise KeyError(f"Unknown service provider contract: {contract!r}")
+                    return p_fn(ui_ctx, operation, dict(p_args))
+                # status.describe
+                if self._status_provider is not None:
+                    return self._status_provider(ui_ctx)
+                return {"readiness": "ready", "dependencies": [], "capabilities": []}
+            finally:
+                self._ui_context.reset(ui_token)
         if method == "shutdown":
+            self._run_shutdown_handlers()
             return {"stopping": True}
         raise ValueError(f"Unsupported RPC method: {method!r}")
 
@@ -140,35 +369,38 @@ class ExtensionApp:
                 except Exception:  # noqa: BLE001
                     pass
 
-        for raw_line in sys.stdin:
-            line = raw_line.strip()
-            if not line:
-                continue
-            req_id: Any = None
-            try:
-                msg = json.loads(line)
-                req_id = msg.get("id")
-                method = str(msg.get("method") or "")
-                params = msg.get("params") or {}
-                if not isinstance(params, dict):
-                    raise ValueError("RPC params must be an object")
-                result = self._handle_request(method, params)
-                reply = {"jsonrpc": "2.0", "id": req_id, "result": result}
-                sys.stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
-                sys.stdout.flush()
-                if method == "shutdown":
-                    break
-            except Exception as exc:  # noqa: BLE001
-                err_reply = {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {
-                        "code": -32000,
-                        "message": str(exc) or type(exc).__name__,
-                        "type": type(exc).__name__,
-                        "detail": traceback.format_exc(limit=3),
-                    },
-                }
-                sys.stdout.write(json.dumps(err_reply, ensure_ascii=False) + "\n")
-                sys.stdout.flush()
+        try:
+            for raw_line in sys.stdin:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                req_id: Any = None
+                try:
+                    msg = json.loads(line)
+                    req_id = msg.get("id")
+                    method = str(msg.get("method") or "")
+                    params = msg.get("params") or {}
+                    if not isinstance(params, dict):
+                        raise ValueError("RPC params must be an object")
+                    result = self._handle_request(method, params)
+                    reply = {"jsonrpc": "2.0", "id": req_id, "result": result}
+                    sys.stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
+                    sys.stdout.flush()
+                    if method == "shutdown":
+                        break
+                except Exception as exc:  # noqa: BLE001
+                    err_reply = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32000,
+                            "message": str(exc) or type(exc).__name__,
+                            "type": type(exc).__name__,
+                            "detail": traceback.format_exc(limit=3),
+                        },
+                    }
+                    sys.stdout.write(json.dumps(err_reply, ensure_ascii=False) + "\n")
+                    sys.stdout.flush()
+        finally:
+            self._run_shutdown_handlers()
         return 0

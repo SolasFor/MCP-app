@@ -139,6 +139,7 @@ class NavButton(QPushButton):
         self._tag_text = tag_text
         self._collapsed = False
         self._badge_count = 0
+        self._activity_state = "none"
 
         self.setObjectName("Nav")
         self.setCheckable(True)
@@ -151,6 +152,10 @@ class NavButton(QPushButton):
         self._badge.setObjectName("Badge")
         self._badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._badge.hide()
+
+        self._activity_dot = StatusDot(diameter=6, parent=self)
+        self._activity_dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._activity_dot.hide()
 
         self._tag = QLabel(tag_text, self)
         self._tag.setObjectName("Pill")
@@ -165,6 +170,32 @@ class NavButton(QPushButton):
         self._full_text = text
         self.setAccessibleName(text)
         self.setText("" if self._collapsed else text)
+
+    def set_icon_name(self, icon_name: str) -> None:
+        if icon_name and icon_name != self._icon_name:
+            self._icon_name = icon_name
+            self.refresh_theme()
+
+    def set_activity(self, state: str = "none", count: int = 0) -> None:
+        norm = state if state in ("none", "active", "attention", "error") else "none"
+        safe_count = max(0, min(99, int(count))) if norm != "none" else 0
+        self._activity_state = norm
+        if safe_count > 0:
+            self._activity_dot.hide()
+            self.set_badge(safe_count)
+            return
+        self.set_badge(0)
+        if norm == "none":
+            self._activity_dot.hide()
+            return
+        color = {
+            "active": theme.ACCENT,
+            "attention": theme.WARN,
+            "error": theme.ERR,
+        }.get(norm, theme.ACCENT)
+        self._activity_dot.set_state(color, pending=False)
+        self._activity_dot.show()
+        self._place_decorations()
 
     def set_collapsed(self, collapsed: bool) -> None:
         self._collapsed = collapsed
@@ -186,6 +217,13 @@ class NavButton(QPushButton):
     def refresh_theme(self) -> None:
         color = theme.TEXT_STRONG if self.isChecked() else theme.TEXT_MUTED
         self.setIcon(icons.vector_icon(self._icon_name, color, 17))
+        if self._activity_state != "none" and self._badge_count == 0:
+            dot_color = {
+                "active": theme.ACCENT,
+                "attention": theme.WARN,
+                "error": theme.ERR,
+            }.get(self._activity_state, theme.ACCENT)
+            self._activity_dot.set_state(dot_color, pending=False)
         desired_qss = (
             "QPushButton#Nav { padding-right: 54px; }"
             if (self._tag_text and not self._collapsed)
@@ -211,6 +249,11 @@ class NavButton(QPushButton):
             x = max(2, self.width() - hint.width() - (4 if self._collapsed else 8))
             y = 3 if self._collapsed else (self.height() - hint.height()) // 2
             self._badge.setGeometry(x, y, hint.width(), hint.height())
+        if not self._activity_dot.isHidden():
+            dw, dh = self._activity_dot.width(), self._activity_dot.height()
+            x = max(2, self.width() - dw - (3 if self._collapsed else 8))
+            y = 4 if self._collapsed else (self.height() - dh) // 2
+            self._activity_dot.setGeometry(x, y, dw, dh)
         if not self._tag.isHidden():
             self._tag.adjustSize()
             hint = self._tag.sizeHint()

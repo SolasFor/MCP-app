@@ -1,0 +1,127 @@
+{
+  "id": "github_actions",
+  "name": "GitHub Actions Monitor",
+  "titles": {
+    "ru": "GitHub Actions (CI и PR)",
+    "en": "GitHub Actions Monitor"
+  },
+  "version": "1.0.0",
+  "api_version": "1.6",
+  "entrypoint": "main.py",
+  "description": "Read-only GitHub Actions workflow runs and Pull Request status monitor with ETag caching, bounded rate limiting, and DPAPI SecretStore PAT protection.",
+  "descriptions": {
+    "ru": "Мониторинг сборок GitHub Actions и Pull Requests только для чтения (ETag-кэш, контроль лимитов, хранение PAT в DPAPI SecretStore).",
+    "en": "Read-only GitHub Actions workflow runs and Pull Request status monitor with ETag caching, bounded rate limiting, and DPAPI SecretStore PAT protection."
+  },
+  "author": "MCP-app",
+  "category": "devops",
+  "publisher": "MCP App Official",
+  "official": true,
+  "permissions": ["github_read"],
+  "default_permissions": ["github_read"],
+  "secret_keys": ["github_pat"],
+  "owner_settings": [
+    {
+      "key": "repositories",
+      "config_file": "owner-config.json",
+      "json_path": "github.repositories",
+      "type": "string",
+      "default": "",
+      "title": "Watched Repositories (owner/repo, comma-separated)",
+      "description": "Read-only repositories queried on demand via GitHub REST API v3 (e.g. SolasFor/MCP-app)."
+    }
+  ],
+  "min_profile": "allowlist",
+  "dynamic_island": true,
+  "tools": [
+    {
+      "name": "github_ci_status",
+      "description": "Read latest GitHub Actions workflow runs and open PRs for a configured owner/repo (read-only).",
+      "descriptions": {
+        "ru": "Чтение последних сборок GitHub Actions и открытых PR для настроенного репозитория (только чтение).",
+        "en": "Read latest GitHub Actions workflow runs and open PRs for a configured owner/repo (read-only)."
+      },
+      "permission": "github_read",
+      "read_only": true,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "repo": {"type": "string", "description": "Optional owner/repo slug"}
+        }
+      }
+    }
+  ],
+  "ui_pages": [
+    {
+      "id": "workflows",
+      "title": "GitHub Actions",
+      "titles": {
+        "ru": "GitHub Actions",
+        "en": "GitHub Actions"
+      },
+      "icon": "activity",
+      "description": "Read-only workflow runs, PR statuses, API freshness, and repository settings.",
+      "descriptions": {
+        "ru": "Статусы сборок GitHub Actions, открытые PR, свежесть данных API и выбор репозиториев.",
+        "en": "Read-only workflow runs, PR statuses, API freshness, and repository settings."
+      },
+      "refresh_interval_ms": 0,
+      "required_permissions": ["github_read"],
+      "pinnable": true,
+      "show_in_navigation": true
+    }
+  ],
+  "contributions": [
+    {
+      "id": "gh_nav_page",
+      "type": "navigation_page",
+      "target": "sidebar.extensions",
+      "page_id": "workflows",
+      "title": "GitHub Actions",
+      "titles": {"ru": "GitHub Actions", "en": "GitHub Actions"},
+      "icon": "activity",
+      "order": 80,
+      "pinnable": true,
+      "required_permissions": ["github_read"],
+      "default_enabled": true
+    },
+    {
+      "id": "ci_summary",
+      "type": "island_widget",
+      "target": "global.dynamic_island",
+      "widget_id": "ci_summary",
+      "page_id": "workflows",
+      "title": "GitHub CI",
+      "titles": {"ru": "GitHub CI", "en": "GitHub CI"},
+      "descriptions": {
+        "ru": "Статус последних сборок и PR настроенных репозиториев.",
+        "en": "Latest workflow and PR status for configured repositories."
+      },
+      "icon": "activity",
+      "order": 60,
+      "pinnable": true,
+      "required_permissions": ["github_read"],
+      "default_enabled": true
+    }
+  ],
+  "supported_actions": [
+    {
+      "id": "refresh_ci",
+      "title": "Refresh GitHub Status",
+      "titles": {"ru": "Обновить CI", "en": "Refresh CI"},
+      "page_id": "workflows",
+      "kind": "ui_action",
+      "icon": "refresh",
+      "required_permissions": ["github_read"]
+    },
+    {
+      "id": "open_gh_page",
+      "title": "Open GitHub Actions",
+      "titles": {"ru": "Открыть GitHub Actions", "en": "Open GitHub Actions"},
+      "page_id": "workflows",
+      "kind": "open_page",
+      "icon": "activity",
+      "required_permissions": ["github_read"]
+    }
+  ]
+}

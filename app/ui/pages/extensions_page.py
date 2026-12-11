@@ -1,14 +1,17 @@
 """Extensions GUI page: local catalog, signed/pinned ZIP install, permissions, declarative UI, rollback & logs."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
-import sqlite3
 from pathlib import Path
+import sqlite3
+import threading
+import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QCloseEvent
+from PyQt6.QtGui import QCloseEvent, QHideEvent
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -962,6 +965,22 @@ class ExtensionOwnerSettingsDialog(SilentDialog):
         return out
 
 
+class _AsyncCancelToken:
+    """Lightweight cooperative cancellation token for background ExtensionsPage tasks."""
+
+    __slots__ = ("_event",)
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+
+    def cancel(self) -> None:
+        self._event.set()
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+
 class ExtensionsPage(PageScaffold):
     """Local Extensions catalog, verified package installation, permissions, UI, rollback & logs."""
 
@@ -970,6 +989,14 @@ class ExtensionsPage(PageScaffold):
     secrets_changed = pyqtSignal()
     extensions_changed = pyqtSignal()
     open_extension_page_requested = pyqtSignal(str)
+    pin_page_requested = pyqtSignal(str, bool)
+    extension_uninstalled = pyqtSignal(str)
+
+    _async_list_ready = pyqtSignal(int, str, object, object)
+    _async_status_ready = pyqtSignal(int, str, object)
+    _async_logs_ready = pyqtSignal(int, str, object)
+    _async_toggle_phase = pyqtSignal(int, str, str)
+    _async_toggle_finished = pyqtSignal(int, str, bool, object, str)
 
     def __init__(
         self,
@@ -997,8 +1024,38 @@ class ExtensionsPage(PageScaffold):
         self._installed_cache: list[dict[str, Any]] = []
         self._catalog_cache: list[dict[str, Any]] = []
         self._selected_id: str | None = None
-        self._tool_switches: dict[str, ToggleSwitch] = {}
-        self._capability_switches: dict[str, ToggleSwitch] = {}
+        self.__tool_switches: dict[str, ToggleSwitch] = {}
+        self.__capability_switches: dict[str, ToggleSwitch] = {}
+        self._pinned_nav_ids: set[str] = set()
+
+        # Bounded background executor, generation counters, and cancellation tokens
+        self._executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="mcp-ext-ui")
+        self._jobs_lock = threading.Lock()
+        self._pending_jobs = 0
+        self._shutting_down = False
+        self._has_loaded_once = False
+        self._list_loading = False
+        self._list_gen = 0
+        self._detail_gen = 0
+        self._toggle_gen = 0
+        self._page_cancel = _AsyncCancelToken()
+        self._list_cancel = _AsyncCancelToken()
+        self._detail_cancel = _AsyncCancelToken()
+        self._inflight_toggles: dict[str, str] = {}
+        self._tools_dirty = True
+        self._perms_dirty = True
+        self._status_dirty = True
+        self._logs_dirty = True
+        self._rendered_tools_sig: tuple[Any, ...] | None = None
+        self._rendered_perms_sig: tuple[Any, ...] | None = None
+        self._rendered_status_ext_id: str | None = None
+        self._rendered_logs_ext_id: str | None = None
+
+        self._async_list_ready.connect(self._on_async_list_ready)
+        self._async_status_ready.connect(self._on_async_status_ready)
+        self._async_logs_ready.connect(self._on_async_logs_ready)
+        self._async_toggle_phase.connect(self._on_async_toggle_phase)
+        self._async_toggle_finished.connect(self._on_async_toggle_finished)
 
         self.set_header(tr("extensions.title"), tr("extensions.lead"))
 
@@ -1089,6 +1146,11 @@ class ExtensionsPage(PageScaffold):
         compact_management_button(self.open_ext_page_btn, primary=True)
         self.open_ext_page_btn.clicked.connect(self._open_selected_extension_page)
         self.open_ext_page_btn.hide()
+        self.pin_ext_page_btn = QPushButton(tr("ext.nav.pin"))
+        self.pin_ext_page_btn.setObjectName("Ghost")
+        compact_management_button(self.pin_ext_page_btn)
+        self.pin_ext_page_btn.clicked.connect(self._toggle_selected_extension_pin)
+        self.pin_ext_page_btn.hide()
         self.open_ext_settings_btn = QPushButton(tr("extensions.status.open_settings"))
         self.open_ext_settings_btn.setObjectName("Ghost")
         compact_management_button(self.open_ext_settings_btn)
@@ -1098,6 +1160,7 @@ class ExtensionsPage(PageScaffold):
         self._ui_actions_bar.addWidget(self.ext_readiness_badge)
         self._ui_actions_bar.addStretch(1)
         self._ui_actions_bar.addWidget(self.open_ext_page_btn)
+        self._ui_actions_bar.addWidget(self.pin_ext_page_btn)
         self._ui_actions_bar.addWidget(self.open_ext_settings_btn)
         ui_col.addLayout(self._ui_actions_bar)
 
@@ -1313,10 +1376,132 @@ class ExtensionsPage(PageScaffold):
             layout.insertWidget(1, self.catalog_summary)
         self.catalog_summary.hide()
         self.collection_tabs.currentChanged.connect(self._sync_collection_inspector)
+        self.detail_tabs.currentChanged.connect(self._on_detail_tab_changed)
         self._sync_collection_inspector(self.collection_tabs.currentIndex())
         self.content.addWidget(management_split(collection_with_toolbar(self.collection_toolbar, self.collection_tabs), host), 1)
         self.refresh_all()
         i18n.language_changed.connect(self._on_global_language_changed)
+
+    @property
+    def _tool_switches(self) -> dict[str, ToggleSwitch]:
+        if self._tools_dirty and not self._shutting_down:
+            self._ensure_tools_rendered(self._selected_installed())
+        return self.__tool_switches
+
+    @property
+    def _capability_switches(self) -> dict[str, ToggleSwitch]:
+        if self._perms_dirty and not self._shutting_down:
+            self._ensure_permissions_rendered(self._selected_installed())
+        return self.__capability_switches
+
+    def has_pending_async_work(self) -> bool:
+        with self._jobs_lock:
+            return self._pending_jobs > 0 or bool(self._inflight_toggles)
+
+    def is_extension_busy(self, ext_id: str) -> bool:
+        return (ext_id or "").strip() in self._inflight_toggles
+
+    def wait_for_pending_async(self, timeout_s: float = 10.0) -> bool:
+        """Pump Qt events until bounded background tasks finish (for deterministic tests)."""
+        app = QApplication.instance()
+        deadline = time.perf_counter() + max(0.05, float(timeout_s))
+        while time.perf_counter() < deadline:
+            if app is not None:
+                app.processEvents()
+            if not self.has_pending_async_work():
+                if app is not None:
+                    app.processEvents()
+                return True
+            time.sleep(0.005)
+        if app is not None:
+            app.processEvents()
+        return not self.has_pending_async_work()
+
+    def _submit_bg_job(self, fn: Callable[[], None]) -> bool:
+        if self._shutting_down or self._page_cancel.is_cancelled:
+            return False
+        with self._jobs_lock:
+            self._pending_jobs += 1
+
+        def _runner() -> None:
+            try:
+                if not self._shutting_down and not self._page_cancel.is_cancelled:
+                    fn()
+            finally:
+                with self._jobs_lock:
+                    self._pending_jobs = max(0, self._pending_jobs - 1)
+
+        try:
+            self._executor.submit(_runner)
+            return True
+        except RuntimeError:
+            with self._jobs_lock:
+                self._pending_jobs = max(0, self._pending_jobs - 1)
+            return False
+
+    def on_page_activated(self) -> None:
+        """Non-blocking entry path when navigating to Extensions: show cached/loading state & refresh async."""
+        if self._shutting_down:
+            return
+        if "refresh_all" in self.__dict__:
+            self.refresh_all()
+            return
+        if self._installed_cache:
+            self.installed_table.setVisible(True)
+            self.empty_state.setVisible(False)
+        elif not self._has_loaded_once:
+            self._list_loading = True
+            self.installed_table.setVisible(False)
+            self.empty_state.set_content(tr("extensions.loading.list"), "")
+            self.empty_state.setVisible(True)
+        self.request_refresh_async()
+
+    def request_refresh_async(self) -> None:
+        """Fetch updated installed and catalog metadata off the GUI thread."""
+        if self._shutting_down:
+            return
+        self._list_cancel.cancel()
+        token = _AsyncCancelToken()
+        self._list_cancel = token
+        self._list_gen += 1
+        gen = self._list_gen
+        query = self.search_input.text().strip()
+
+        def _job() -> None:
+            if token.is_cancelled or self._shutting_down:
+                return
+            installed = self.manager.list_extensions(query=query)
+            if token.is_cancelled or self._shutting_down:
+                return
+            catalog = self.manager.list_catalog(query=query)
+            if token.is_cancelled or self._shutting_down:
+                return
+            self._async_list_ready.emit(gen, query, installed, catalog)
+
+        self._submit_bg_job(_job)
+
+    def _on_async_list_ready(
+        self,
+        gen: int,
+        query: str,
+        installed_obj: object,
+        catalog_obj: object,
+    ) -> None:
+        if self._shutting_down or gen != self._list_gen:
+            return
+        if query != self.search_input.text().strip():
+            return
+        self._list_loading = False
+        self._has_loaded_once = True
+        self._installed_cache = list(installed_obj) if isinstance(installed_obj, list) else []
+        self._catalog_cache = list(catalog_obj) if isinstance(catalog_obj, list) else []
+        self._apply_tables_from_cache()
+        self._refresh_details()
+
+    def hideEvent(self, event: QHideEvent | None) -> None:  # noqa: N802
+        self._detail_cancel.cancel()
+        if event is not None:
+            super().hideEvent(event)
 
     def _on_global_language_changed(self, *_args: object) -> None:
         if self.window() is self:
@@ -1342,75 +1527,169 @@ class ExtensionsPage(PageScaffold):
         for view in (self.ui_preview, self.logs_view):
             view.setStyleSheet(rule)
 
-    def refresh_all(self) -> None:
-        query = self.search_input.text().strip()
-        self._installed_cache = self.manager.list_extensions(query=query)
-        self._catalog_cache = self.manager.list_catalog(query=query)
+    def _compute_installed_row_cells(self, item: dict[str, Any]) -> tuple[list[str], str, str, str]:
+        """Return (cells_6, status_color, status_tone, trust_err) incorporating any in-flight toggle."""
+        ext_id = str(item.get("id") or "")
+        inflight = self._inflight_toggles.get(ext_id, "")
+        st = str((item.get("runtime") or {}).get("state") or "stopped")
+        key_revoked = bool(item.get("signing_key_revoked"))
+        trust_err = str(item.get("trust_store_error") or "").strip()
+        if inflight:
+            status_cell = tr(f"extensions.status.{inflight}")
+            tone = "info" if inflight in ("enabling", "starting") else "warn"
+            color = theme.REFERENCE_BLUE if tone == "info" else theme.WARN
+        elif trust_err:
+            status_cell = tr("extensions.status.trust_store_error")
+            tone = "err"
+            color = theme.ERR
+        elif key_revoked:
+            status_cell = tr("extensions.status.key_revoked")
+            tone = "err"
+            color = theme.ERR
+        else:
+            status_cell = tr(f"extensions.status.{st}")
+            is_err = st == "crashed"
+            tone = "err" if is_err else ("ok" if st == "running" else "idle")
+            color = theme.ERR if is_err else (theme.OK if st == "running" else theme.IDLE)
 
-        has_inst = bool(self._installed_cache)
-        self.installed_table.setVisible(has_inst)
-        self.empty_state.setVisible(not has_inst)
+        trust_cell = str(item.get("verified_by") or item.get("source") or "")
+        if trust_err:
+            trust_cell = f"{trust_cell} [{tr('extensions.status.trust_store_error')}]"
+        elif key_revoked:
+            trust_cell = f"{trust_cell} [{tr('extensions.status.key_revoked')}]"
+        cells = [
+            ext_id,
+            str(item.get("name") or ext_id),
+            str(item.get("version") or ""),
+            status_cell,
+            trust_cell,
+            ", ".join(item.get("granted_permissions") or ()) or "—",
+        ]
+        return cells, color, tone, trust_err
 
-        self.installed_table.setRowCount(len(self._installed_cache))
-        for row, item in enumerate(self._installed_cache):
-            st = item["runtime"]["state"]
-            key_revoked = bool(item.get("signing_key_revoked"))
-            trust_err = str(item.get("trust_store_error") or "").strip()
-            if trust_err:
-                status_cell = tr("extensions.status.trust_store_error")
-            elif key_revoked:
-                status_cell = tr("extensions.status.key_revoked")
-            else:
-                status_cell = tr(f"extensions.status.{st}")
-            trust_cell = item["verified_by"] or item["source"]
-            if trust_err:
-                trust_cell = f"{trust_cell} [{tr('extensions.status.trust_store_error')}]"
-            elif key_revoked:
-                trust_cell = f"{trust_cell} [{tr('extensions.status.key_revoked')}]"
-            cells = [
-                item["id"],
-                item["name"],
-                item["version"],
-                status_cell,
-                trust_cell,
-                ", ".join(item["granted_permissions"]) or "—",
-            ]
-            for col, text in enumerate(cells):
+    def _update_single_installed_row_in_place(self, row: int, item: dict[str, Any]) -> None:
+        cells, color, tone, trust_err = self._compute_installed_row_cells(item)
+        for col, text in enumerate(cells):
+            existing = self.installed_table.item(row, col)
+            if existing is None:
                 cell = QTableWidgetItem(text)
                 if trust_err and col in (3, 4):
                     cell.setToolTip(trust_err)
                 if col == 3:
-                    is_err = bool(trust_err) or key_revoked or st == "crashed"
-                    color = theme.ERR if is_err else (theme.OK if st == "running" else theme.IDLE)
                     cell.setData(Qt.ItemDataRole.UserRole, color)
-                    cell.setData(
-                        Qt.ItemDataRole.UserRole + 42,
-                        "err" if is_err else ("ok" if st == "running" else "idle"),
-                    )
+                    cell.setData(Qt.ItemDataRole.UserRole + 42, tone)
                 self.installed_table.setItem(row, col, cell)
+            else:
+                if existing.text() != text:
+                    existing.setText(text)
+                tip = trust_err if (trust_err and col in (3, 4)) else ""
+                if existing.toolTip() != tip:
+                    existing.setToolTip(tip)
+                if col == 3:
+                    if existing.data(Qt.ItemDataRole.UserRole) != color:
+                        existing.setData(Qt.ItemDataRole.UserRole, color)
+                    if existing.data(Qt.ItemDataRole.UserRole + 42) != tone:
+                        existing.setData(Qt.ItemDataRole.UserRole + 42, tone)
+        if self.installed_table.cellWidget(row, 6) is None:
             self.installed_table.set_row_actions_cell(row, 6, tooltip=tr("common.actions"))
-        self.installed_table.resizeColumnsToContents()
 
-        self.catalog_table.setRowCount(len(self._catalog_cache))
-        for row, cat in enumerate(self._catalog_cache):
-            tag = f" {tr('extensions.catalog.installed_badge')}" if cat["installed"] else ""
-            def_perms = list(cat.get("default_permissions") or cat["permissions"] or ())
-            all_perms = list(cat.get("permissions") or ())
-            extra_count = max(0, len([p for p in all_perms if p not in def_perms]))
-            perm_text = ", ".join(def_perms) or "—"
-            if extra_count:
-                perm_text = f"{perm_text} (+{extra_count})"
-            cells = [
-                cat["id"],
-                cat["name"] + tag,
-                cat["version"],
-                perm_text,
-                extension_manifest_description(str(cat.get("id") or ""), cat),
-            ]
-            for col, text in enumerate(cells):
-                self.catalog_table.setItem(row, col, QTableWidgetItem(text))
-            self.catalog_table.set_row_actions_cell(row, 5, tooltip=tr("common.actions"))
-        self.catalog_table.resizeColumnsToContents()
+    def _apply_tables_from_cache(self) -> None:
+        has_inst = bool(self._installed_cache)
+        if not has_inst and not self._list_loading:
+            self.empty_state.set_content(tr("extensions.empty.title"), tr("extensions.empty.desc"))
+        self.installed_table.setVisible(has_inst)
+        self.empty_state.setVisible(not has_inst)
+
+        prev_selected_id = self._selected_id
+        if not prev_selected_id and self.installed_table.currentRow() >= 0:
+            cur_id_item = self.installed_table.item(self.installed_table.currentRow(), 0)
+            if cur_id_item is not None:
+                prev_selected_id = cur_id_item.text()
+        inst_vscroll = self.installed_table.verticalScrollBar().value()
+
+        existing_inst_ids = [
+            (self.installed_table.item(r, 0).text() if self.installed_table.item(r, 0) is not None else "")
+            for r in range(self.installed_table.rowCount())
+        ]
+        new_inst_ids = [str(item.get("id") or "") for item in self._installed_cache]
+        inst_structure_changed = existing_inst_ids != new_inst_ids
+
+        self.installed_table.blockSignals(True)
+        try:
+            if inst_structure_changed:
+                self.installed_table.setRowCount(len(self._installed_cache))
+            for row, item in enumerate(self._installed_cache):
+                self._update_single_installed_row_in_place(row, item)
+                if inst_structure_changed:
+                    self.installed_table.set_row_actions_cell(row, 6, tooltip=tr("common.actions"))
+            if prev_selected_id and prev_selected_id in new_inst_ids:
+                target_row = new_inst_ids.index(prev_selected_id)
+                if self.installed_table.currentRow() != target_row:
+                    self.installed_table.selectRow(target_row)
+                self._selected_id = prev_selected_id
+            elif self.installed_table.currentRow() >= len(new_inst_ids):
+                self.installed_table.clearSelection()
+                self._selected_id = None
+        finally:
+            self.installed_table.blockSignals(False)
+
+        if inst_structure_changed and not self.installed_table.property("referenceCompact"):
+            self.installed_table.resizeColumnsToContents()
+        self.installed_table.verticalScrollBar().setValue(inst_vscroll)
+        self.selection_summary._schedule_refresh()
+
+        cat_vscroll = self.catalog_table.verticalScrollBar().value()
+        existing_cat_ids = [
+            (self.catalog_table.item(r, 0).text() if self.catalog_table.item(r, 0) is not None else "")
+            for r in range(self.catalog_table.rowCount())
+        ]
+        new_cat_ids = [str(cat.get("id") or "") for cat in self._catalog_cache]
+        cat_structure_changed = existing_cat_ids != new_cat_ids
+
+        self.catalog_table.blockSignals(True)
+        try:
+            if cat_structure_changed:
+                self.catalog_table.setRowCount(len(self._catalog_cache))
+            for row, cat in enumerate(self._catalog_cache):
+                tag = f" {tr('extensions.catalog.installed_badge')}" if cat["installed"] else ""
+                def_perms = list(cat.get("default_permissions") or cat["permissions"] or ())
+                all_perms = list(cat.get("permissions") or ())
+                extra_count = max(0, len([p for p in all_perms if p not in def_perms]))
+                perm_text = ", ".join(def_perms) or "—"
+                if extra_count:
+                    perm_text = f"{perm_text} (+{extra_count})"
+                cells = [
+                    str(cat["id"]),
+                    str(cat["name"]) + tag,
+                    str(cat["version"]),
+                    perm_text,
+                    extension_manifest_description(str(cat.get("id") or ""), cat),
+                ]
+                for col, text in enumerate(cells):
+                    existing = self.catalog_table.item(row, col)
+                    if existing is None:
+                        self.catalog_table.setItem(row, col, QTableWidgetItem(text))
+                    elif existing.text() != text:
+                        existing.setText(text)
+                if cat_structure_changed or self.catalog_table.cellWidget(row, 5) is None:
+                    self.catalog_table.set_row_actions_cell(row, 5, tooltip=tr("common.actions"))
+        finally:
+            self.catalog_table.blockSignals(False)
+
+        if cat_structure_changed and not self.catalog_table.property("referenceCompact"):
+            self.catalog_table.resizeColumnsToContents()
+        self.catalog_table.verticalScrollBar().setValue(cat_vscroll)
+        self.catalog_summary._schedule_refresh()
+
+    def refresh_all(self) -> None:
+        self._list_cancel.cancel()
+        self._list_gen += 1
+        self._list_loading = False
+        self._has_loaded_once = True
+        query = self.search_input.text().strip()
+        self._installed_cache = self.manager.list_extensions(query=query)
+        self._catalog_cache = self.manager.list_catalog(query=query)
+        self._apply_tables_from_cache()
         self._refresh_details()
 
     def _reference_extension_fields(self, row: int) -> list[tuple[str, str]]:
@@ -1439,7 +1718,10 @@ class ExtensionsPage(PageScaffold):
             trust_parts.append(tr("extensions.status.trust_store_error"))
         elif item.get("signing_key_revoked"):
             trust_parts.append(tr("extensions.status.key_revoked"))
-        if trust_err:
+        inflight = self._inflight_toggles.get(str(item.get("id") or ""), "")
+        if inflight:
+            status_text = tr(f"extensions.status.{inflight}")
+        elif trust_err:
             status_text = tr("extensions.status.trust_store_error")
         elif item.get("signing_key_revoked"):
             status_text = tr("extensions.status.key_revoked")
@@ -1521,7 +1803,9 @@ class ExtensionsPage(PageScaffold):
         actions: list[MenuActionSpec] = []
         ui_pages = list(item.get("ui_pages") or [])
         if enabled and ui_pages and not item.get("signing_key_revoked") and not item.get("trust_store_error"):
-            first_pid = str(ui_pages[0].get("id") or "")
+            navigable_pages = [p for p in ui_pages if p.get("show_in_navigation", True)]
+            first_page = navigable_pages[0] if navigable_pages else ui_pages[0]
+            first_pid = str(first_page.get("id") or "")
             if first_pid:
                 nav_id = f"ext:{ext_id}:{first_pid}"
                 actions.append(
@@ -1532,18 +1816,40 @@ class ExtensionsPage(PageScaffold):
                         icon_name="extensions",
                     )
                 )
+                if navigable_pages and bool(first_page.get("pinnable", True)):
+                    is_pinned = nav_id in self._pinned_nav_ids
+                    actions.append(
+                        MenuActionSpec(
+                            key="pin_page",
+                            label=tr("ext.nav.unpin" if is_pinned else "ext.nav.pin"),
+                            callback=lambda nid=nav_id, p=(not is_pinned): self.pin_page_requested.emit(nid, p),
+                            icon_name="pin_off" if is_pinned else "pin",
+                        )
+                    )
+        inflight = self._inflight_toggles.get(ext_id, "")
+        busy = bool(inflight)
+        if inflight:
+            toggle_label = tr(
+                "extensions.btn.enabling"
+                if inflight in ("enabling", "starting")
+                else "extensions.btn.disabling"
+            )
+        else:
+            toggle_label = tr("extensions.btn.disable") if enabled else tr("extensions.btn.enable")
         actions.extend([
             MenuActionSpec(
                 key="toggle",
-                label=tr("extensions.btn.disable") if enabled else tr("extensions.btn.enable"),
+                label=toggle_label,
                 callback=lambda i=item: self._toggle_extension(i),
                 icon_name="power",
+                enabled=not busy,
             ),
             MenuActionSpec(
                 key="perms",
                 label=tr("extensions.btn.perms"),
                 callback=lambda i=item: self._edit_permissions_extension(i),
                 icon_name="shield",
+                enabled=not busy,
             ),
         ])
         if item.get("secret_keys"):
@@ -1553,6 +1859,7 @@ class ExtensionsPage(PageScaffold):
                     label=tr("extensions.btn.secrets"),
                     callback=lambda i=item: self._edit_secrets_extension(i),
                     icon_name="key",
+                    enabled=not busy,
                 )
             )
         if item.get("owner_settings"):
@@ -1562,6 +1869,7 @@ class ExtensionsPage(PageScaffold):
                     label=tr("extensions.btn.owner_settings"),
                     callback=lambda i=item: self._edit_owner_settings_extension(i),
                     icon_name="settings",
+                    enabled=not busy,
                 )
             )
         actions.extend([
@@ -1570,6 +1878,7 @@ class ExtensionsPage(PageScaffold):
                 label=tr("extensions.btn.update"),
                 callback=lambda i=item: self._update_zip_extension(i),
                 icon_name="refresh",
+                enabled=not busy,
             ),
             MenuActionSpec(
                 key="rollback",
@@ -1579,6 +1888,7 @@ class ExtensionsPage(PageScaffold):
                     expected_stamp=str(i.get("registry_stamp") or "") or None,
                 ),
                 icon_name="refresh",
+                enabled=not busy,
             ),
             MenuActionSpec(
                 key="diagnostics",
@@ -1600,6 +1910,7 @@ class ExtensionsPage(PageScaffold):
                 icon_name="trash",
                 danger=True,
                 separator_before=True,
+                enabled=not busy,
             ),
         ])
         return actions
@@ -1701,8 +2012,66 @@ class ExtensionsPage(PageScaffold):
 
     def _on_installed_selected(self) -> None:
         item = self._selected_installed()
-        self._selected_id = item["id"] if item else None
+        new_id = item["id"] if item else None
+        if new_id != self._selected_id:
+            self._detail_cancel.cancel()
+            self._detail_gen += 1
+        self._selected_id = new_id
         self._refresh_details()
+
+    def _has_extension_logs_fast(self, ext_id: str) -> bool:
+        if not ext_id:
+            return False
+        try:
+            lp = self._store.log_path(ext_id)
+            return lp.is_file() and lp.stat().st_size > 0
+        except (OSError, ValueError):
+            return False
+
+    def _tools_signature(self, item: dict[str, Any] | None) -> tuple[Any, ...]:
+        if item is None:
+            return ("__none__", tr("extensions.title"))
+        tools = tuple(
+            (str(t.get("name") or ""), str(t.get("description") or ""))
+            for t in (item.get("tools") or ())
+        )
+        disabled = tuple(sorted(str(x) for x in (item.get("disabled_tools") or ())))
+        return (
+            str(item.get("id") or ""),
+            bool(item.get("enabled")),
+            tools,
+            disabled,
+            self.ext_tool_search.text().strip().casefold(),
+            tr("extensions.title"),
+        )
+
+    def _perms_signature(self, item: dict[str, Any] | None) -> tuple[Any, ...]:
+        if item is None:
+            return ("__none__", tr("extensions.title"))
+        req = tuple(str(p) for p in (item.get("requested_permissions") or ()) if str(p).strip())
+        granted = tuple(sorted(str(p) for p in (item.get("granted_permissions") or ())))
+        return (
+            str(item.get("id") or ""),
+            req,
+            granted,
+            tr("extensions.title"),
+        )
+
+    def _ensure_tools_rendered(self, item: dict[str, Any] | None = None) -> None:
+        if item is None:
+            item = self._selected_installed()
+        sig = self._tools_signature(item)
+        if not self._tools_dirty and sig == self._rendered_tools_sig:
+            return
+        self._render_extension_tools(item)
+
+    def _ensure_permissions_rendered(self, item: dict[str, Any] | None = None) -> None:
+        if item is None:
+            item = self._selected_installed()
+        sig = self._perms_signature(item)
+        if not self._perms_dirty and sig == self._rendered_perms_sig:
+            return
+        self._render_extension_permissions(item)
 
     def _update_ext_tool_policy_info(self, item: dict[str, Any] | None) -> None:
         inactive = item is not None and not bool(item.get("enabled"))
@@ -1735,7 +2104,9 @@ class ExtensionsPage(PageScaffold):
     def _render_extension_tools(self, item: dict[str, Any] | None = None) -> None:
         if item is None:
             item = self._selected_installed()
-        self._tool_switches.clear()
+        self._tools_dirty = False
+        self._rendered_tools_sig = self._tools_signature(item)
+        self.__tool_switches.clear()
         while self.ext_tool_rows.count():
             it = self.ext_tool_rows.takeAt(0)
             widget = it.widget() if it is not None else None
@@ -1822,7 +2193,7 @@ class ExtensionsPage(PageScaffold):
                     eid, tn, checked, w
                 )
             )
-            self._tool_switches[tname] = switch
+            self.__tool_switches[tname] = switch
             layout.addLayout(text_col, 1)
             layout.addWidget(switch, 0, Qt.AlignmentFlag.AlignVCenter)
             self.ext_tool_rows.addWidget(row)
@@ -1874,8 +2245,11 @@ class ExtensionsPage(PageScaffold):
             switch.blockSignals(True)
             switch.setChecked(actual_state)
             switch.blockSignals(False)
-        self._update_ext_tool_counters(updated, len(self._tool_switches))
-        self._render_extension_permissions(updated)
+        self._rendered_tools_sig = self._tools_signature(updated)
+        self._update_ext_tool_counters(updated, len(self.__tool_switches))
+        self._perms_dirty = True
+        if self.detail_tabs.currentWidget() is self.reference_permissions:
+            self._ensure_permissions_rendered(updated)
 
     def _set_all_extension_tools_enabled(self, enabled: bool) -> None:
         item = self._selected_installed()
@@ -1916,8 +2290,11 @@ class ExtensionsPage(PageScaffold):
                 sw.blockSignals(True)
                 sw.setChecked(actual_state)
                 sw.blockSignals(False)
-        self._update_ext_tool_counters(updated, len(self._tool_switches))
-        self._render_extension_permissions(updated)
+        self._rendered_tools_sig = self._tools_signature(updated)
+        self._update_ext_tool_counters(updated, len(self.__tool_switches))
+        self._perms_dirty = True
+        if self.detail_tabs.currentWidget() is self.reference_permissions:
+            self._ensure_permissions_rendered(updated)
 
     def _on_extension_capability_toggled(
         self,
@@ -1983,7 +2360,9 @@ class ExtensionsPage(PageScaffold):
         self.ext_cap_count.setText(tr("extensions.cap.counter", granted=count, total=len(requested)))
 
     def _render_extension_permissions(self, item: dict[str, Any] | None) -> None:
-        self._capability_switches.clear()
+        self._perms_dirty = False
+        self._rendered_perms_sig = self._perms_signature(item)
+        self.__capability_switches.clear()
         while self.ext_cap_rows.count():
             it = self.ext_cap_rows.takeAt(0)
             widget = it.widget() if it is not None else None
@@ -2045,7 +2424,7 @@ class ExtensionsPage(PageScaffold):
                     eid, p, checked, w
                 )
             )
-            self._capability_switches[perm] = sw
+            self.__capability_switches[perm] = sw
             layout.addLayout(text_col, 1)
             layout.addWidget(sw, 0, Qt.AlignmentFlag.AlignVCenter)
             self.ext_cap_rows.addWidget(row)
@@ -2124,17 +2503,10 @@ class ExtensionsPage(PageScaffold):
             sw.blockSignals(False)
             self.status_message.emit(str(exc), "error")
 
-    def _render_extension_status_panel(self, item: dict[str, Any] | None) -> None:
-        for lay in (
-            self.ext_status_kv_lay,
-            self.ext_status_deps_lay,
-            self.ext_status_contribs_lay,
-            self.ext_status_providers_lay,
-        ):
-            self._clear_layout(lay)
-
+    def _render_status_static_header(self, item: dict[str, Any] | None) -> None:
         if not item:
             self.open_ext_page_btn.hide()
+            self.pin_ext_page_btn.hide()
             self.open_ext_settings_btn.hide()
             self.ui_sdk_badge.hide()
             self.ext_readiness_badge.hide()
@@ -2144,8 +2516,6 @@ class ExtensionsPage(PageScaffold):
             self.ext_status_contribs_box.hide()
             self.ext_status_providers_box.hide()
             self.widget_optin_row.hide()
-            self.ui_preview.setPlainText("—")
-            self.logs_view.setPlainText("")
             return
 
         ext_id = str(item["id"])
@@ -2154,51 +2524,70 @@ class ExtensionsPage(PageScaffold):
         self.ui_sdk_badge.setText(tr("extensions.badge.sdk", version=api_ver))
         self.ui_sdk_badge.show()
 
+        busy = ext_id in self._inflight_toggles
         can_open = bool(
-            item.get("enabled")
+            not busy
+            and item.get("enabled")
             and ui_pages
             and not item.get("signing_key_revoked")
             and not item.get("trust_store_error")
         )
         self.open_ext_page_btn.setVisible(bool(ui_pages))
         self.open_ext_page_btn.setEnabled(can_open)
+        nav_pages = [p for p in ui_pages if p.get("show_in_navigation", True) and p.get("pinnable", True)]
+        if nav_pages:
+            primary_nav_id = f"ext:{ext_id}:{nav_pages[0].get('id')}"
+            is_pinned = primary_nav_id in self._pinned_nav_ids
+            self.pin_ext_page_btn.setText(tr("ext.nav.unpin" if is_pinned else "ext.nav.pin"))
+            self.pin_ext_page_btn.setVisible(True)
+            self.pin_ext_page_btn.setEnabled((can_open or is_pinned) and not busy)
+        else:
+            self.pin_ext_page_btn.hide()
         self.open_ext_settings_btn.setVisible(bool(item.get("owner_settings")))
+        self.open_ext_settings_btn.setEnabled(not busy)
 
-        try:
-            st = self.manager.describe_extension_status(
-                ext_id,
-                locale=i18n.language,
-                theme_mode=theme.manager().resolved,
+        has_widget = item.get("dashboard_widget") is not None
+        self.widget_optin_row.setVisible(has_widget)
+        if has_widget:
+            self.widget_optin_switch.blockSignals(True)
+            self.widget_optin_switch.setChecked(bool(item.get("dashboard_widget_enabled")))
+            self.widget_optin_switch.blockSignals(False)
+            self.widget_optin_switch.setEnabled(
+                bool(not busy and item.get("enabled") and not item.get("signing_key_revoked") and not item.get("trust_store_error"))
             )
-        except Exception as exc:  # noqa: BLE001
-            st = {
-                "readiness": "degraded" if item.get("enabled") else "disabled",
-                "summary": str(exc),
-                "mode": "",
-                "dependencies": [],
-                "contributions": [],
-                "service_providers": [],
-                "callout": {"level": "warn", "text": str(exc)},
-                "probe_error": str(exc),
+
+    def _populate_status_panel_from_payload(self, item: dict[str, Any], st: dict[str, Any]) -> None:
+        for lay in (
+            self.ext_status_kv_lay,
+            self.ext_status_deps_lay,
+            self.ext_status_contribs_lay,
+            self.ext_status_providers_lay,
+        ):
+            self._clear_layout(lay)
+
+        ext_id = str(item["id"])
+        inflight = self._inflight_toggles.get(ext_id, "")
+        if inflight:
+            self.ext_readiness_badge.setText(tr(f"extensions.status.{inflight}"))
+            self.ext_readiness_badge.set_variant("neutral")
+            self.ext_readiness_badge.show()
+        else:
+            readiness = str(st.get("readiness") or ("disabled" if not item.get("enabled") else "degraded"))
+            variant_map = {
+                "ready": "ok",
+                "degraded": "warn",
+                "missing_dependency": "warn",
+                "blocked": "err",
+                "disabled": "neutral",
             }
+            badge_key = f"extensions.status.{readiness}"
+            badge_txt = tr(badge_key)
+            if badge_txt == badge_key:
+                badge_txt = readiness
+            self.ext_readiness_badge.setText(badge_txt)
+            self.ext_readiness_badge.set_variant(variant_map.get(readiness, "neutral"))
+            self.ext_readiness_badge.show()
 
-        readiness = str(st.get("readiness") or ("disabled" if not item.get("enabled") else "degraded"))
-        variant_map = {
-            "ready": "ok",
-            "degraded": "warn",
-            "missing_dependency": "warn",
-            "blocked": "err",
-            "disabled": "neutral",
-        }
-        badge_key = f"extensions.status.{readiness}"
-        badge_txt = tr(badge_key)
-        if badge_txt == badge_key:
-            badge_txt = readiness
-        self.ext_readiness_badge.setText(badge_txt)
-        self.ext_readiness_badge.set_variant(variant_map.get(readiness, "neutral"))
-        self.ext_readiness_badge.show()
-
-        # Callout (error/warning/actionable banner)
         callout = st.get("callout") if isinstance(st.get("callout"), dict) else None
         callout_txt = ""
         if callout and str(callout.get("text") or "").strip():
@@ -2234,7 +2623,6 @@ class ExtensionsPage(PageScaffold):
         else:
             self.ext_status_callout.hide()
 
-        # Key-value summary block
         tools_total = len(item.get("tools") or ())
         disabled_tools = set(item.get("disabled_tools") or ())
         tools_enabled = sum(1 for t in (item.get("tools") or ()) if t.get("name") not in disabled_tools)
@@ -2263,7 +2651,6 @@ class ExtensionsPage(PageScaffold):
             self.ext_status_kv_lay.addWidget(row_w)
         self.ext_status_kv_box.show()
 
-        # Dependencies block
         deps = [d for d in (st.get("dependencies") or ()) if isinstance(d, dict)]
         if deps:
             hdr = QLabel(tr("extensions.status.deps"))
@@ -2296,7 +2683,6 @@ class ExtensionsPage(PageScaffold):
         else:
             self.ext_status_deps_box.hide()
 
-        # Contributions toggles
         contribs = [c for c in (st.get("contributions") or ()) if isinstance(c, dict)]
         if contribs:
             chdr = QLabel(tr("extensions.status.integrations"))
@@ -2336,7 +2722,6 @@ class ExtensionsPage(PageScaffold):
         else:
             self.ext_status_contribs_box.hide()
 
-        # Service Providers toggles
         providers = [sp for sp in (st.get("service_providers") or ()) if isinstance(sp, dict)]
         if providers:
             phdr = QLabel(tr("extensions.status.providers"))
@@ -2382,26 +2767,118 @@ class ExtensionsPage(PageScaffold):
         else:
             self.ext_status_providers_box.hide()
 
-        has_widget = item.get("dashboard_widget") is not None
-        self.widget_optin_row.setVisible(has_widget)
-        if has_widget:
-            self.widget_optin_switch.blockSignals(True)
-            self.widget_optin_switch.setChecked(bool(item.get("dashboard_widget_enabled")))
-            self.widget_optin_switch.blockSignals(False)
-            self.widget_optin_switch.setEnabled(
-                bool(item.get("enabled") and not item.get("signing_key_revoked") and not item.get("trust_store_error"))
-            )
+    def _request_extension_status_async(self, item: dict[str, Any] | None) -> None:
+        self._render_status_static_header(item)
+        if not item:
+            for lay in (
+                self.ext_status_kv_lay,
+                self.ext_status_deps_lay,
+                self.ext_status_contribs_lay,
+                self.ext_status_providers_lay,
+            ):
+                self._clear_layout(lay)
+            self.ui_preview.setPlainText("—")
+            self._status_dirty = False
+            return
 
-        try:
-            ui = self.manager.get_ui(ext_id)
-            if ui_pages:
-                ui["ui_pages"] = ui_pages
-            self.ui_preview.setPlainText(json.dumps(ui, indent=2, ensure_ascii=False))
-        except Exception as exc:  # noqa: BLE001
-            self.ui_preview.setPlainText(str(exc))
-        lines = self.manager.get_logs(ext_id, tail=100)
+        ext_id = str(item["id"])
+        self._status_dirty = False
+        self._rendered_status_ext_id = ext_id
+        # Show immediate cached/static summary while probing worker off the GUI thread
+        placeholder_st = {
+            "readiness": "disabled" if not item.get("enabled") else "ready",
+            "summary": extension_manifest_description(ext_id, item) or "—",
+            "mode": "",
+            "dependencies": [],
+            "contributions": [],
+            "service_providers": [],
+        }
+        self._populate_status_panel_from_payload(item, placeholder_st)
+        if item.get("enabled") and ext_id not in self._inflight_toggles:
+            self.ext_readiness_badge.setText(tr("extensions.loading.status"))
+            self.ext_readiness_badge.set_variant("neutral")
+            self.ext_readiness_badge.show()
+
+        gen = self._detail_gen
+        token = self._detail_cancel
+        locale = i18n.language
+        theme_mode = theme.manager().resolved
+
+        def _job() -> None:
+            if token.is_cancelled or self._shutting_down:
+                return
+            try:
+                st = self.manager.describe_extension_status(
+                    ext_id,
+                    locale=locale,
+                    theme_mode=theme_mode,
+                )
+            except Exception as exc:  # noqa: BLE001
+                st = {
+                    "readiness": "degraded" if item.get("enabled") else "disabled",
+                    "summary": str(exc),
+                    "mode": "",
+                    "dependencies": [],
+                    "contributions": [],
+                    "service_providers": [],
+                    "callout": {"level": "warn", "text": str(exc)},
+                    "probe_error": str(exc),
+                }
+            if token.is_cancelled or self._shutting_down:
+                return
+            self._async_status_ready.emit(gen, ext_id, st)
+
+        self._submit_bg_job(_job)
+
+    def _on_async_status_ready(self, gen: int, ext_id: str, st_obj: object) -> None:
+        if self._shutting_down or gen != self._detail_gen:
+            return
+        item = self._selected_installed()
+        if not item or str(item.get("id") or "") != ext_id:
+            return
+        if not isinstance(st_obj, dict):
+            return
+        self._render_status_static_header(item)
+        self._populate_status_panel_from_payload(item, st_obj)
+
+    def _request_extension_logs_async(self, item: dict[str, Any] | None) -> None:
+        if not item:
+            self.logs_view.setPlainText("")
+            self._logs_dirty = False
+            return
+        ext_id = str(item["id"])
+        self._logs_dirty = False
+        if self._rendered_logs_ext_id != ext_id:
+            self.logs_view.setPlainText(tr("extensions.loading.logs"))
+        self._rendered_logs_ext_id = ext_id
+        gen = self._detail_gen
+        token = self._detail_cancel
+
+        def _job() -> None:
+            if token.is_cancelled or self._shutting_down:
+                return
+            try:
+                lines = self.manager.get_logs(ext_id, tail=100)
+            except Exception as exc:  # noqa: BLE001
+                lines = [str(exc)]
+            if token.is_cancelled or self._shutting_down:
+                return
+            self._async_logs_ready.emit(gen, ext_id, lines)
+
+        self._submit_bg_job(_job)
+
+    def _on_async_logs_ready(self, gen: int, ext_id: str, lines_obj: object) -> None:
+        if self._shutting_down or gen != self._detail_gen:
+            return
+        item = self._selected_installed()
+        if not item or str(item.get("id") or "") != ext_id:
+            return
+        lines = [str(x) for x in lines_obj] if isinstance(lines_obj, list) else []
         self.logs_view.setPlainText("\n".join(lines))
         self.detail_tabs.set_section_available(self._logs_tab_pane, bool(lines))
+
+    def _render_extension_status_panel(self, item: dict[str, Any] | None) -> None:
+        self._request_extension_status_async(item)
 
     def select_extension(self, ext_id: str) -> None:
         clean = (ext_id or "").strip()
@@ -2434,17 +2911,53 @@ class ExtensionsPage(PageScaffold):
             self.widget_optin_switch.blockSignals(False)
             SilentMessageBox.warning(self, tr("extensions.title"), str(exc))
 
-    def _refresh_details(self) -> None:
+    def _on_detail_tab_changed(self, _index: int = -1) -> None:
+        if self._shutting_down:
+            return
         item = self._selected_installed()
-        self._render_extension_tools(item)
-        self._render_extension_permissions(item)
-        self._render_extension_status_panel(item)
+        current = self.detail_tabs.currentWidget()
+        if current is self.reference_tools:
+            self._ensure_tools_rendered(item)
+        elif current is self.reference_permissions:
+            self._ensure_permissions_rendered(item)
+        elif current is self._ui_tab_pane:
+            if self._status_dirty or (item and str(item.get("id") or "") != self._rendered_status_ext_id):
+                self._request_extension_status_async(item)
+            else:
+                self._render_status_static_header(item)
+        elif current is self._logs_tab_pane:
+            if self._logs_dirty or (item and str(item.get("id") or "") != self._rendered_logs_ext_id):
+                self._request_extension_logs_async(item)
+
+    def _refresh_details(self) -> None:
+        self._detail_cancel.cancel()
+        self._detail_cancel = _AsyncCancelToken()
+        self._detail_gen += 1
+
+        item = self._selected_installed()
+        ext_id = str(item.get("id") or "") if item else ""
+
+        if self._tools_signature(item) != self._rendered_tools_sig:
+            self._tools_dirty = True
+        if self._perms_signature(item) != self._rendered_perms_sig:
+            self._perms_dirty = True
+        self._status_dirty = True
+        self._logs_dirty = True
+        self.ui_preview.setPlainText("")
+        self._update_ext_tool_policy_info(item)
+
         self.detail_tabs.set_section_available(self.reference_tools, bool(item and item.get("tools")))
         self.detail_tabs.set_section_available(
             self.reference_permissions,
             bool(item and item.get("requested_permissions")),
         )
         self.detail_tabs.set_section_available(self._ui_tab_pane, bool(item))
+        self.detail_tabs.set_section_available(
+            self._logs_tab_pane,
+            bool(item and self._has_extension_logs_fast(ext_id)),
+        )
+        self._render_status_static_header(item)
+        self._on_detail_tab_changed(self.detail_tabs.currentIndex())
         self._sync_collection_inspector(self.collection_tabs.currentIndex())
 
     def install_zip_interactive(self) -> None:
@@ -2476,19 +2989,105 @@ class ExtensionsPage(PageScaffold):
         except Exception as exc:  # noqa: BLE001
             SilentMessageBox.warning(self, tr("extensions.title"), str(exc))
 
+    def _apply_inflight_visual_state(self, ext_id: str) -> None:
+        for row, entry in enumerate(self._installed_cache):
+            if str(entry.get("id") or "") == ext_id:
+                self._update_single_installed_row_in_place(row, entry)
+                break
+        self.selection_summary.refresh()
+        if self._selected_id == ext_id:
+            item = self._selected_installed()
+            self._render_status_static_header(item)
+            if self.detail_tabs.currentWidget() is self._ui_tab_pane and ext_id in self._inflight_toggles:
+                inflight = self._inflight_toggles[ext_id]
+                self.ext_readiness_badge.setText(tr(f"extensions.status.{inflight}"))
+                self.ext_readiness_badge.set_variant("neutral")
+                self.ext_readiness_badge.show()
+
     def _toggle_extension(self, item: dict[str, Any]) -> None:
+        if self._shutting_down:
+            return
+        ext_id = str(item.get("id") or "").strip()
+        if not ext_id or ext_id in self._inflight_toggles:
+            return
+        currently_enabled = bool(item.get("enabled"))
         expected_stamp = str(item.get("registry_stamp") or "") or None
-        try:
-            if item["enabled"]:
-                self.manager.disable(item["id"], expected_stamp=expected_stamp)
-            else:
-                self.manager.enable(item["id"], expected_stamp=expected_stamp)
-            self.refresh_all()
-            self.extensions_changed.emit()
-        except Exception as exc:  # noqa: BLE001
-            self.refresh_all()
-            self.extensions_changed.emit()
-            SilentMessageBox.warning(self, tr("extensions.title"), str(exc))
+        initial_phase = "disabling" if currently_enabled else "enabling"
+        self._inflight_toggles[ext_id] = initial_phase
+        self._toggle_gen += 1
+        gen = self._toggle_gen
+        self._apply_inflight_visual_state(ext_id)
+
+        def _job() -> None:
+            next_phase = "stopping" if currently_enabled else "starting"
+            if not self._shutting_down:
+                self._async_toggle_phase.emit(gen, ext_id, next_phase)
+            try:
+                if currently_enabled:
+                    updated = self.manager.disable(ext_id, expected_stamp=expected_stamp)
+                else:
+                    updated = self.manager.enable(ext_id, expected_stamp=expected_stamp)
+                if not self._shutting_down:
+                    self._async_toggle_finished.emit(gen, ext_id, True, updated, "")
+            except Exception as exc:  # noqa: BLE001
+                actual: dict[str, Any] | None = None
+                try:
+                    actual = self.manager.info(ext_id)
+                except Exception:  # noqa: BLE001
+                    actual = None
+                if not self._shutting_down:
+                    self._async_toggle_finished.emit(gen, ext_id, False, actual, str(exc))
+
+        if not self._submit_bg_job(_job):
+            self._inflight_toggles.pop(ext_id, None)
+            self._apply_inflight_visual_state(ext_id)
+
+    def _on_async_toggle_phase(self, _gen: int, ext_id: str, phase: str) -> None:
+        if self._shutting_down or ext_id not in self._inflight_toggles:
+            return
+        self._inflight_toggles[ext_id] = phase
+        self._apply_inflight_visual_state(ext_id)
+
+    def _on_async_toggle_finished(
+        self,
+        _gen: int,
+        ext_id: str,
+        ok: bool,
+        record_obj: object,
+        error_text: str,
+    ) -> None:
+        if self._shutting_down:
+            self._inflight_toggles.pop(ext_id, None)
+            return
+        self._inflight_toggles.pop(ext_id, None)
+        ext_name = ext_id
+        if isinstance(record_obj, dict):
+            ext_name = str(record_obj.get("name") or ext_id)
+            self._sync_cached_extension_record(record_obj)
+            for row, entry in enumerate(self._installed_cache):
+                if str(entry.get("id") or "") == ext_id:
+                    self._update_single_installed_row_in_place(row, entry)
+                    break
+        else:
+            for entry in self._installed_cache:
+                if str(entry.get("id") or "") == ext_id:
+                    ext_name = str(entry.get("name") or ext_id)
+                    break
+            query = self.search_input.text().strip()
+            self._installed_cache = self.manager.list_extensions(query=query)
+            self._apply_tables_from_cache()
+
+        self.selection_summary.refresh()
+        if self._selected_id == ext_id:
+            self._refresh_details()
+        self.extensions_changed.emit()
+
+        if not ok:
+            clean_reason = self._redactor.redact_text(error_text).strip() or "Error"
+            self.status_message.emit(
+                tr("extensions.toggle_error", name=ext_name, reason=clean_reason),
+                "error",
+            )
 
     def toggle_selected(self) -> None:
         item = self._selected_installed()
@@ -2645,8 +3244,29 @@ class ExtensionsPage(PageScaffold):
         if self._selected_id == item["id"]:
             self._selected_id = None
         self.toast_requested.emit(tr("extensions.toast.removed", name=item["name"]))
+        self.extension_uninstalled.emit(str(item["id"]))
         self.refresh_all()
         self.extensions_changed.emit()
+
+    def set_pinned_pages(self, pinned_nav_ids: set[str] | list[str] | tuple[str, ...]) -> None:
+        self._pinned_nav_ids = {str(x) for x in pinned_nav_ids}
+        item = self._selected_installed()
+        if item:
+            ui_pages = list(item.get("ui_pages") or [])
+            nav_pages = [p for p in ui_pages if p.get("show_in_navigation", True) and p.get("pinnable", True)]
+            if nav_pages:
+                nid = f"ext:{item['id']}:{nav_pages[0].get('id')}"
+                self.pin_ext_page_btn.setText(tr("ext.nav.unpin" if nid in self._pinned_nav_ids else "ext.nav.pin"))
+
+    def _toggle_selected_extension_pin(self) -> None:
+        item = self._selected_installed()
+        if not item:
+            return
+        ui_pages = [p for p in (item.get("ui_pages") or []) if p.get("show_in_navigation", True) and p.get("pinnable", True)]
+        if not ui_pages:
+            return
+        nav_id = f"ext:{item['id']}:{ui_pages[0].get('id')}"
+        self.pin_page_requested.emit(nav_id, nav_id not in self._pinned_nav_ids)
 
     def uninstall_selected(self) -> None:
         item = self._selected_installed()
@@ -2654,13 +3274,33 @@ class ExtensionsPage(PageScaffold):
             self._uninstall_extension(item)
 
     def shutdown(self) -> None:
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        self._page_cancel.cancel()
+        self._list_cancel.cancel()
+        self._detail_cancel.cancel()
+        self._list_gen += 1
+        self._detail_gen += 1
+        self._toggle_gen += 1
+        self._inflight_toggles.clear()
         try:
             i18n.language_changed.disconnect(self._on_global_language_changed)
         except (TypeError, RuntimeError):
             pass
         self.manager.shutdown_all()
+        try:
+            self._executor.shutdown(wait=True, cancel_futures=True)
+        except Exception:  # noqa: BLE001
+            pass
 
     def retranslate(self) -> None:
+        self._rendered_tools_sig = None
+        self._rendered_perms_sig = None
+        self._tools_dirty = True
+        self._perms_dirty = True
+        self._status_dirty = True
+        self._logs_dirty = True
         self.set_header(tr("extensions.title"), tr("extensions.lead"))
         self.guide_btn.setText(tr("management.guide.open"))
         self.search_input.setPlaceholderText(tr("extensions.search"))

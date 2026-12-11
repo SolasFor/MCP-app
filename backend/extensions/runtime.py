@@ -21,6 +21,8 @@ from app.platform import get_platform
 from app.platform.base import ProcessIdentity, ProcessJobHandle
 from backend.extensions.store import runtime_entrypoint_prefix
 
+STARTF_FORCEOFFFEEDBACK = 0x00000080
+
 
 def run_extension_entrypoint(entrypoint: str) -> int:
     """Execute an extension entrypoint inside `MCPApp.exe --run-extension <path>`."""
@@ -57,6 +59,7 @@ class ExtensionProcessHost:
         data_dir: Path,
         declared_secrets: dict[str, str],
         on_log: Callable[[str], None],
+        on_notification: Callable[[str, dict[str, Any]], None] | None = None,
         redactor: SecretRedactor | None = None,
     ) -> None:
         self.extension_id = extension_id
@@ -64,6 +67,7 @@ class ExtensionProcessHost:
         self.data_dir = Path(data_dir).resolve()
         self.declared_secrets = dict(declared_secrets)
         self._on_log = on_log
+        self._on_notification = on_notification
         self._redactor = redactor
         self._rpc_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -245,6 +249,11 @@ class ExtensionProcessHost:
             }
             if sys.platform == "win32":
                 kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                si = subprocess.STARTUPINFO()
+                # STARTF_FORCEOFFFEEDBACK (0x80) prevents Windows IDC_APPSTARTING busy cursor near mouse.
+                si.dwFlags |= STARTF_FORCEOFFFEEDBACK | getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001)
+                si.wShowWindow = 0
+                kwargs["startupinfo"] = si
             else:
                 kwargs["start_new_session"] = True
             proc: subprocess.Popen[str] | None = None
@@ -279,7 +288,11 @@ class ExtensionProcessHost:
                 t_err.start()
                 init_res = self._rpc_locked(
                     "initialize",
-                    {"data_dir": str(self.data_dir), "secrets": self.declared_secrets},
+                    {
+                        "data_dir": str(self.data_dir),
+                        "secrets": self.declared_secrets,
+                        "supports_notifications": self._on_notification is not None,
+                    },
                     timeout_seconds=timeout_seconds,
                 )
             except BaseException:
@@ -300,14 +313,28 @@ class ExtensionProcessHost:
                 text = line.strip()
                 if not text:
                     continue
+                if len(text) > 1_048_576:
+                    self._on_log("[runtime] dropped oversized worker stdout line (>1 MiB)")
+                    continue
                 try:
                     obj = json.loads(text)
                     if isinstance(obj, dict) and obj.get("jsonrpc") == "2.0":
+                        if "id" not in obj and isinstance(obj.get("method"), str):
+                            if len(text.encode("utf-8")) <= 16_384 and self._on_notification is not None:
+                                raw_params = obj.get("params")
+                                try:
+                                    self._on_notification(
+                                        str(obj["method"]),
+                                        raw_params if isinstance(raw_params, dict) else {},
+                                    )
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            continue
                         target_replies.put(obj)
                         continue
                 except json.JSONDecodeError:
                     pass
-                self._on_log(text)
+                self._on_log(text[:4096])
         except (OSError, ValueError):
             pass
         finally:
@@ -383,11 +410,11 @@ class ExtensionProcessHost:
                     proc = self._proc
                 if proc is not None and proc.poll() is None:
                     try:
-                        self._rpc_locked("shutdown", {}, timeout_seconds=2.0)
+                        self._rpc_locked("shutdown", {}, timeout_seconds=1.2)
                     except Exception:  # noqa: BLE001
                         pass
                     try:
-                        proc.wait(timeout=2.0)
+                        proc.wait(timeout=0.35)
                     except (OSError, subprocess.TimeoutExpired):
                         pass
             with self._state_lock:

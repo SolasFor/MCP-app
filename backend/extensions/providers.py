@@ -92,6 +92,107 @@ def validate_diagnostics_supplement(payload: Any) -> dict[str, Any]:
     }
 
 
+def validate_workspace_agent_capabilities(payload: Any) -> dict[str, Any]:
+    """Validate ``workspace_agent_provider:describe_capabilities`` output."""
+    if not isinstance(payload, dict):
+        raise ValueError("workspace_agent_provider capabilities must be a JSON object")
+    raw_agents = payload.get("agents") or []
+    if not isinstance(raw_agents, list) or len(raw_agents) > 16:
+        raise ValueError("workspace_agent_provider 'agents' must contain 0..16 items")
+    agents: list[dict[str, Any]] = []
+    for item in raw_agents:
+        if not isinstance(item, dict):
+            continue
+        aid = str(item.get("id") or "").strip().lower()[:48]
+        if not aid:
+            continue
+        models_raw = item.get("models") or []
+        models = [str(m).strip()[:128] for m in models_raw if isinstance(m, str) and str(m).strip()][:32] if isinstance(models_raw, list) else []
+        modes_raw = item.get("supported_modes") or ["plan_only"]
+        modes = [str(m).strip()[:48] for m in modes_raw if isinstance(m, str) and str(m).strip()][:6] if isinstance(modes_raw, list) else ["plan_only"]
+        agents.append({
+            "id": aid,
+            "name": str(item.get("name") or aid).strip()[:80],
+            "readiness": str(item.get("readiness") or "unavailable").strip().lower()[:32],
+            "models": models,
+            "default_model": str(item.get("default_model") or "").strip()[:128],
+            "supported_modes": modes,
+            "supports_images": bool(item.get("supports_images", False)),
+            "requires_workspace": bool(item.get("requires_workspace", aid != "mock")),
+        })
+
+    raw_ws = payload.get("workspaces") or []
+    workspaces: list[dict[str, str]] = []
+    if isinstance(raw_ws, list):
+        for w in raw_ws[:64]:
+            if isinstance(w, dict) and str(w.get("id") or "").strip():
+                workspaces.append({
+                    "id": str(w.get("id")).strip()[:128],
+                    "path": str(w.get("path") or "").strip()[:320],
+                    "mode_ceiling": str(w.get("mode_ceiling") or "plan_only").strip()[:48],
+                })
+
+    raw_modes = payload.get("allowed_modes") or ["plan_only"]
+    allowed_modes = (
+        [str(m).strip()[:48] for m in raw_modes if isinstance(m, str) and str(m).strip()][:6]
+        if isinstance(raw_modes, list)
+        else ["plan_only"]
+    )
+    return {
+        "source": str(payload.get("source") or "provider")[:64],
+        "available": bool(payload.get("available", True)),
+        "provider_title": str(payload.get("provider_title") or "Agent Provider")[:80],
+        "nav_page_id": str(payload.get("nav_page_id") or "")[:96],
+        "default_agent": str(payload.get("default_agent") or "auto")[:48],
+        "default_mode": str(payload.get("default_mode") or "plan_only")[:48],
+        "max_mode": str(payload.get("max_mode") or "plan_only")[:48],
+        "allowed_modes": allowed_modes or ["plan_only"],
+        "agents": agents,
+        "workspaces": workspaces,
+        "supports_cancel": bool(payload.get("supports_cancel", False)),
+        "supports_resume": bool(payload.get("supports_resume", False)),
+        "supports_image_attachments": bool(payload.get("supports_image_attachments", False)),
+        "policy_summary": str(payload.get("policy_summary") or "")[:240],
+    }
+
+
+def validate_workspace_agent_sessions(payload: Any) -> dict[str, Any]:
+    """Validate ``workspace_agent_provider:list_sessions`` output."""
+    if not isinstance(payload, dict):
+        raise ValueError("workspace_agent_provider sessions must be a JSON object")
+    raw_list = payload.get("sessions") or []
+    if not isinstance(raw_list, list):
+        raise ValueError("workspace_agent_provider 'sessions' must be a list")
+    sessions: list[dict[str, Any]] = []
+    for item in raw_list[:32]:
+        if not isinstance(item, dict):
+            continue
+        sid = str(item.get("session_id") or "").strip()[:128]
+        if not sid:
+            continue
+        sessions.append({
+            "session_id": sid,
+            "title": str(item.get("title") or sid[:10]).strip()[:100],
+            "agent": str(item.get("agent") or "").strip()[:48],
+            "model": str(item.get("model") or "").strip()[:128],
+            "project_id": str(item.get("project_id") or "").strip()[:128],
+            "execution_mode": str(item.get("execution_mode") or "plan_only").strip()[:48],
+            "state": str(item.get("state") or "ready").strip().lower()[:32],
+            "task_state": str(item.get("task_state") or "").strip().lower()[:32],
+            "result_preview": str(item.get("result_preview") or "").strip()[:240],
+            "cancellable": bool(item.get("cancellable", False)),
+            "resumable": bool(item.get("resumable", False)),
+            "updated_at": float(item.get("updated_at") or 0.0) if isinstance(item.get("updated_at"), (int, float)) else 0.0,
+            "nav_page_id": str(item.get("nav_page_id") or "")[:96],
+        })
+    return {
+        "source": str(payload.get("source") or "provider")[:64],
+        "available": bool(payload.get("available", True)),
+        "nav_page_id": str(payload.get("nav_page_id") or "")[:96],
+        "sessions": sessions,
+    }
+
+
 def parse_manifest_service_providers(
     raw_list: Any,
     *,
@@ -165,6 +266,26 @@ def default_core_fallback(contract: str, operation: str, _params: dict[str, Any]
     if contract == "metrics_provider":
         return {"source": "core", "items": []}
     if contract == "workspace_agent_provider":
+        if operation == "describe_capabilities":
+            return {
+                "source": "core",
+                "available": False,
+                "operation": operation,
+                "provider_title": "",
+                "nav_page_id": "",
+                "default_agent": "",
+                "default_mode": "plan_only",
+                "max_mode": "plan_only",
+                "allowed_modes": ["plan_only"],
+                "agents": [],
+                "workspaces": [],
+                "supports_cancel": False,
+                "supports_resume": False,
+                "supports_image_attachments": False,
+                "policy_summary": "",
+            }
+        if operation == "list_sessions":
+            return {"source": "core", "available": False, "operation": operation, "nav_page_id": "", "sessions": []}
         return {"source": "core", "available": False, "operation": operation}
     if contract == "task_handler":
         return {"source": "core", "tasks": [], "operation": operation}

@@ -334,6 +334,7 @@ def run_gui(argv: list[str]) -> int:
     if tray_available:
         tray = TrayIcon(manager, settings, should_notify=lambda: not window.isVisible())
         tray.show_requested.connect(window.show_and_raise)
+        tray.activity_center_requested.connect(window.open_activity_center)
         tray.quit_requested.connect(app.quit)
         window.task_notification.connect(tray.notify_task_event)
         tray.show()

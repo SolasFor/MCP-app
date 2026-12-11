@@ -1,6 +1,6 @@
 [project]
 name = "mcp-app"
-version = "1.3.0"
+version = "1.4.0"
 license = "GPL-3.0-only"
 description = "Windows desktop MCP server, gateway, and tunnel manager"
 requires-python = ">=3.12"
@@ -44,7 +44,9 @@ files = [
     "backend/desktop",
     "backend/extensions",
     "backend/remote",
+    "backend/activity_bus.py",
     "backend/admin_api.py",
+    "backend/agent_adapters.py",
     "backend/backup.py",
     "backend/monitoring.py",
     "backend/managed_servers.py",

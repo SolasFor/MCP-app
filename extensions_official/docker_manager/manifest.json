@@ -2,7 +2,7 @@
   "id": "docker_manager",
   "name": "Docker Manager",
   "version": "1.2.0",
-  "api_version": "1.5",
+  "api_version": "1.6",
   "entrypoint": "main.py",
   "description": "Local Docker inventory, container diagnostics, and opt-in lifecycle & resource actions.",
   "descriptions": {
@@ -202,6 +202,34 @@
       "icon": "gateway",
       "required_permissions": ["docker_read"],
       "default_enabled": true
+    },
+    {
+      "id": "docker_containers",
+      "type": "island_widget",
+      "target": "global.dynamic_island",
+      "widget_id": "docker_containers",
+      "page_id": "docker",
+      "title": "Docker Containers",
+      "title_ru": "Контейнеры Docker",
+      "title_en": "Docker Containers",
+      "description_ru": "Фактическое состояние локального демона и контейнеров Docker.",
+      "description_en": "Factual local Docker daemon and container status.",
+      "icon": "gateway",
+      "order": 70,
+      "pinnable": true,
+      "required_permissions": ["docker_read"],
+      "default_enabled": true
+    }
+  ],
+  "supported_actions": [
+    {
+      "id": "open_docker_page",
+      "title": "Open Docker Manager",
+      "titles": {"ru": "Открыть Docker", "en": "Open Docker"},
+      "page_id": "docker",
+      "kind": "open_page",
+      "icon": "gateway",
+      "required_permissions": ["docker_read"]
     }
   ],
   "service_providers": [

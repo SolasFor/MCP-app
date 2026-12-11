@@ -378,6 +378,11 @@ class ExtensionsIntegrationTests(unittest.TestCase):
             self.assertEqual(page.installed_table.rowCount(), 1)
             page.installed_table.selectRow(0)
             page.toggle_selected()
+            self.assertIn(
+                page.installed_table.item(0, 3).text(),
+                ("Включение…", "Запуск…", "Работает"),
+            )
+            self.assertTrue(page.wait_for_pending_async(10.0))
             self.assertIn("Работает", page.installed_table.item(0, 3).text())
 
             i18n.set_language(LANG_EN)
@@ -638,9 +643,12 @@ class ExtensionsIntegrationTests(unittest.TestCase):
             stale_row = page._installed_at(0)
             assert stale_row is not None
             ext_mgr2.set_client_access("note_counter", ())  # external instance revokes all clients
-            with patch.object(SilentMessageBox, "warning") as warn2:
-                page._toggle_extension(stale_row)
-            warn2.assert_called_once()
+            toggle_errs: list[tuple[str, str]] = []
+            page.status_message.connect(lambda msg, lvl: toggle_errs.append((msg, lvl)))
+            page._toggle_extension(stale_row)
+            self.assertTrue(page.wait_for_pending_async(10.0))
+            self.assertEqual(len(toggle_errs), 1)
+            self.assertEqual(toggle_errs[0][1], "error")
             self.assertEqual(ext_mgr2.info("note_counter")["allowed_clients"], [])
             self.assertFalse(ext_mgr2.info("note_counter")["enabled"])
 

@@ -9,7 +9,39 @@ from typing import Any
 
 SDK_API_VERSION = "1.0"
 SUPPORTED_API_MAJOR = 1
-SUPPORTED_API_MINOR = 5
+SUPPORTED_API_MINOR = 6
+
+RESERVED_SYSTEM_PAGE_IDS = frozenset({
+    "home",
+    "connections",
+    "clients",
+    "gateway",
+    "tasks",
+    "workspaces",
+    "extensions",
+    "devices",
+    "security",
+    "logs",
+    "settings",
+    "servers",
+    "server_manager",
+    "managed_servers",
+    "automation",
+})
+FORBIDDEN_MANIFEST_KEYS = frozenset({
+    "python_widgets",
+    "qwidget_class",
+    "qwidget_entrypoint",
+    "override_system_pages",
+    "auto_pin",
+    "auto_pin_pages",
+    "auto_pin_widgets",
+    "force_pinned",
+    "force_widget_visible",
+    "sidebar_order",
+    "widget_order",
+})
+ALLOWED_SUPPORTED_ACTION_KINDS = frozenset({"ui_action", "open_page", "cancel_task"})
 
 EXTENSION_ACCESS_MODES = ("allowlist", "full")
 EXTENSION_POLICY_LEGACY = 1
@@ -30,6 +62,23 @@ def parse_localized_descriptions(data: dict[str, Any]) -> dict[str, str]:
     for lang in ("ru", "en"):
         alt = data.get(f"description_{lang}")
         if isinstance(alt, str) and alt.strip() and lang not in out:
+            out[lang] = alt.strip()
+    return out
+
+
+def parse_localized_titles(data: dict[str, Any]) -> dict[str, str]:
+    """Extract optional sanitized language -> title map from manifest/page/action JSON."""
+    out: dict[str, str] = {}
+    raw_map = data.get("titles")
+    if isinstance(raw_map, dict):
+        for raw_lang, raw_val in raw_map.items():
+            lang = str(raw_lang or "").strip().lower()
+            text = str(raw_val or "").strip()
+            if lang and len(lang) <= 12 and text and len(text) <= 120:
+                out[lang] = text
+    for lang in ("ru", "en"):
+        alt = data.get(f"title_{lang}")
+        if isinstance(alt, str) and alt.strip() and len(alt.strip()) <= 120 and lang not in out:
             out[lang] = alt.strip()
     return out
 
@@ -160,6 +209,7 @@ ALLOWED_EXTENSION_PERMISSIONS = frozenset({
     "secrets_read",
     "workspace_read",
     "network_local",
+    "github_read",
 })
 
 ALLOWED_UI_COMPONENT_TYPES = frozenset({
@@ -307,6 +357,12 @@ def supports_contributions_v15(api_version: str) -> bool:
     return ok and int(api_version.strip().split(".")[1]) >= 5
 
 
+def supports_navigation_v16(api_version: str) -> bool:
+    """API 1.6+ opt-in for pinnable Extension Navigation, Page Activity, Dynamic Island events, and Supported Actions."""
+    ok, _ = check_api_compatibility(api_version)
+    return ok and int(api_version.strip().split(".")[1]) >= 6
+
+
 def validate_entrypoint(entrypoint: str) -> str:
     raw = (entrypoint or "").strip().replace("\\", "/")
     if not raw or "\x00" in raw or raw.startswith("/") or ":" in raw:
@@ -403,8 +459,113 @@ _OWNER_SETTING_TYPES = ("choice", "boolean", "string", "integer", "string_list")
 
 
 @dataclass(frozen=True)
+class ExtensionSupportedActionSpec:
+    """SDK 1.6 declarative description of an extension action safely routable by Core UI/Dynamic Island."""
+
+    id: str
+    title: str
+    page_id: str
+    kind: str = "ui_action"
+    title_ru: str = ""
+    title_en: str = ""
+    description: str = ""
+    description_ru: str = ""
+    description_en: str = ""
+    icon: str = ""
+    required_permissions: tuple[str, ...] = ()
+    dangerous: bool = False
+
+    def __post_init__(self) -> None:
+        from backend.extensions.ui_schema import FORBIDDEN_KEYS, validate_ui_icon, validate_ui_id
+
+        clean_id = validate_ui_id(self.id, field_name="supported_actions.id")
+        if clean_id in FORBIDDEN_KEYS:
+            raise ValueError(f"Forbidden supported_actions.id: {clean_id!r}")
+        object.__setattr__(self, "id", clean_id)
+        clean_pid = validate_ui_id(self.page_id, field_name="supported_actions.page_id")
+        object.__setattr__(self, "page_id", clean_pid)
+        if self.kind not in ALLOWED_SUPPORTED_ACTION_KINDS:
+            raise ValueError(f"Unsupported supported_actions.kind: {self.kind!r}")
+        clean_title = self.title.strip()
+        if not clean_title or len(clean_title) > 80:
+            raise ValueError("supported_actions.title is required and <= 80 chars")
+        object.__setattr__(self, "title", clean_title)
+        if self.icon:
+            object.__setattr__(self, "icon", validate_ui_icon(self.icon, default=""))
+        for perm in self.required_permissions:
+            if perm not in ALLOWED_EXTENSION_PERMISSIONS:
+                raise ValueError(f"Unsupported permission in supported_actions: {perm!r}")
+
+    def localized_title(self, lang: str) -> str:
+        if lang == "en" and self.title_en:
+            return self.title_en
+        if lang == "ru" and self.title_ru:
+            return self.title_ru
+        return self.title
+
+    def localized_description(self, lang: str) -> str:
+        if lang == "en" and self.description_en:
+            return self.description_en
+        if lang == "ru" and self.description_ru:
+            return self.description_ru
+        return self.description
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "id": self.id,
+            "title": self.title,
+            "page_id": self.page_id,
+            "kind": self.kind,
+            "required_permissions": list(self.required_permissions),
+            "dangerous": self.dangerous,
+        }
+        if self.title_ru:
+            out["title_ru"] = self.title_ru
+        if self.title_en:
+            out["title_en"] = self.title_en
+        if self.description:
+            out["description"] = self.description
+        if self.description_ru:
+            out["description_ru"] = self.description_ru
+        if self.description_en:
+            out["description_en"] = self.description_en
+        if self.icon:
+            out["icon"] = self.icon
+        return out
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ExtensionSupportedActionSpec:
+        if not isinstance(data, dict):
+            raise ValueError("supported_actions entry must be a JSON object")
+        for bad in FORBIDDEN_MANIFEST_KEYS:
+            if bad in data:
+                raise ValueError(f"Forbidden key in supported_actions: {bad!r}")
+        raw_perms = data.get("required_permissions") or []
+        if not isinstance(raw_perms, list) or any(not isinstance(p, str) for p in raw_perms):
+            raise ValueError("supported_actions.required_permissions must be a list of strings")
+        if "dangerous" in data and not isinstance(data["dangerous"], bool):
+            raise ValueError("supported_actions.dangerous must be a boolean")
+        titles = parse_localized_titles(data)
+        descs = parse_localized_descriptions(data)
+        return cls(
+            id=str(data.get("id") or "").strip(),
+            title=str(data.get("title") or "").strip(),
+            page_id=str(data.get("page_id") or "").strip(),
+            kind=str(data.get("kind") or "ui_action").strip(),
+            title_ru=titles.get("ru", "")[:80],
+            title_en=titles.get("en", "")[:80],
+            description=str(data.get("description") or "").strip()[:240],
+            description_ru=descs.get("ru", "")[:240],
+            description_en=descs.get("en", "")[:240],
+            icon=str(data.get("icon") or "").strip(),
+            required_permissions=tuple(p.strip() for p in raw_perms if p.strip()),
+            dangerous=bool(data.get("dangerous", False)),
+        )
+
+
+@dataclass(frozen=True)
 class ExtensionUiPageSpec:
-    """SDK 1.4 manifest declaration of a native desktop UI page."""
+    """SDK 1.4–1.6 manifest declaration of a native desktop UI page."""
 
     id: str
     title: str
@@ -416,19 +577,27 @@ class ExtensionUiPageSpec:
     description_en: str = ""
     refresh_interval_ms: int = 0
     required_permissions: tuple[str, ...] = ()
+    pinnable: bool = True
+    show_in_navigation: bool = True
 
     def __post_init__(self) -> None:
         from backend.extensions.ui_schema import MAX_REFRESH_INTERVAL_MS, MIN_REFRESH_INTERVAL_MS, validate_ui_icon, validate_ui_id
 
         clean_id = validate_ui_id(self.id, field_name="ui_pages.id")
+        if clean_id in RESERVED_SYSTEM_PAGE_IDS:
+            raise ValueError(f"Extension ui_pages.id {clean_id!r} conflicts with a reserved system page ID")
         object.__setattr__(self, "id", clean_id)
         if not self.title.strip() or len(self.title.strip()) > 120:
             raise ValueError("UI page title is required and <= 120 chars")
+        if len(self.description) > 300 or len(self.description_ru) > 300 or len(self.description_en) > 300:
+            raise ValueError("UI page description must be <= 300 chars")
         object.__setattr__(self, "icon", validate_ui_icon(self.icon, default="extensions"))
         ms = int(self.refresh_interval_ms)
         if ms != 0 and not (MIN_REFRESH_INTERVAL_MS <= ms <= MAX_REFRESH_INTERVAL_MS):
             raise ValueError(f"UI page refresh_interval_ms must be 0 or {MIN_REFRESH_INTERVAL_MS}..{MAX_REFRESH_INTERVAL_MS}")
         object.__setattr__(self, "refresh_interval_ms", ms)
+        if not isinstance(self.pinnable, bool) or not isinstance(self.show_in_navigation, bool):
+            raise ValueError("ui_pages 'pinnable' and 'show_in_navigation' must be booleans")
         for perm in self.required_permissions:
             if perm not in ALLOWED_EXTENSION_PERMISSIONS:
                 raise ValueError(f"Unsupported permission in ui_pages: {perm!r}")
@@ -440,6 +609,13 @@ class ExtensionUiPageSpec:
             return self.title_ru
         return self.title
 
+    def localized_description(self, lang: str) -> str:
+        if lang == "en" and self.description_en:
+            return self.description_en
+        if lang == "ru" and self.description_ru:
+            return self.description_ru
+        return self.description
+
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "id": self.id,
@@ -447,6 +623,8 @@ class ExtensionUiPageSpec:
             "icon": self.icon,
             "refresh_interval_ms": self.refresh_interval_ms,
             "required_permissions": list(self.required_permissions),
+            "pinnable": self.pinnable,
+            "show_in_navigation": self.show_in_navigation,
         }
         if self.title_ru:
             out["title_ru"] = self.title_ru
@@ -462,23 +640,36 @@ class ExtensionUiPageSpec:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ExtensionUiPageSpec:
+        for bad in FORBIDDEN_MANIFEST_KEYS:
+            if bad in data:
+                raise ValueError(f"Forbidden key in ui_pages: {bad!r}")
+        if "override_page" in data or "system_page" in data:
+            raise ValueError("Extensions cannot override system pages")
         raw_perms = data.get("required_permissions") or []
         if not isinstance(raw_perms, list):
             raise ValueError("ui_pages.required_permissions must be a list")
         raw_ms = data.get("refresh_interval_ms", 0)
         if isinstance(raw_ms, bool) or not isinstance(raw_ms, int):
             raise ValueError("ui_pages.refresh_interval_ms must be an integer")
+        if "pinnable" in data and not isinstance(data["pinnable"], bool):
+            raise ValueError("ui_pages.pinnable must be a boolean")
+        if "show_in_navigation" in data and not isinstance(data["show_in_navigation"], bool):
+            raise ValueError("ui_pages.show_in_navigation must be a boolean")
+        titles = parse_localized_titles(data)
+        descs = parse_localized_descriptions(data)
         return cls(
             id=str(data.get("id") or "").strip(),
             title=str(data.get("title") or "").strip(),
-            title_ru=str(data.get("title_ru") or "").strip(),
-            title_en=str(data.get("title_en") or "").strip(),
+            title_ru=titles.get("ru", ""),
+            title_en=titles.get("en", ""),
             icon=str(data.get("icon") or "extensions").strip(),
             description=str(data.get("description") or "").strip(),
-            description_ru=str(data.get("description_ru") or "").strip(),
-            description_en=str(data.get("description_en") or "").strip(),
+            description_ru=descs.get("ru", ""),
+            description_en=descs.get("en", ""),
             refresh_interval_ms=raw_ms,
             required_permissions=tuple(str(p).strip() for p in raw_perms if str(p).strip()),
+            pinnable=bool(data.get("pinnable", True)),
+            show_in_navigation=bool(data.get("show_in_navigation", True)),
         )
 
 
@@ -689,6 +880,9 @@ class ExtensionManifest:
     hooks: tuple[str, ...] = ()
     service_providers: tuple[dict[str, Any], ...] = ()
     default_permissions: tuple[str, ...] | None = None
+    titles: dict[str, str] = field(default_factory=dict)
+    dynamic_island: bool = False
+    supported_actions: tuple[ExtensionSupportedActionSpec, ...] = ()
 
     def __post_init__(self) -> None:
         validate_extension_id(self.id)
@@ -764,6 +958,32 @@ class ExtensionManifest:
                 extension_id=self.id,
                 extension_name=self.name,
             )
+        if (self.dynamic_island or self.supported_actions) and not supports_navigation_v16(self.api_version):
+            raise ValueError(
+                "Manifest 'dynamic_island' and 'supported_actions' require SDK api_version 1.6+"
+            )
+        if len(self.supported_actions) > 24:
+            raise ValueError("Extension may declare at most 24 supported_actions")
+        seen_actions: set[str] = set()
+        for act in self.supported_actions:
+            if act.id in seen_actions:
+                raise ValueError(f"Duplicate supported_actions id: {act.id!r}")
+            seen_actions.add(act.id)
+            if act.page_id not in seen_pages:
+                raise ValueError(
+                    f"Supported action {act.id!r} references undeclared ui_pages id {act.page_id!r}"
+                )
+            for req in act.required_permissions:
+                if req not in self.permissions:
+                    raise ValueError(
+                        f"Supported action {act.id!r} requires undeclared permission {req!r}"
+                    )
+
+    def localized_name(self, lang: str) -> str:
+        clean_lang = (lang or "").strip().lower()
+        if clean_lang in self.titles and self.titles[clean_lang]:
+            return self.titles[clean_lang]
+        return self.name
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -799,12 +1019,21 @@ class ExtensionManifest:
             out["service_providers"] = [dict(sp) for sp in self.service_providers]
         if self.default_permissions is not None:
             out["default_permissions"] = list(self.default_permissions)
+        if self.titles:
+            out["titles"] = dict(self.titles)
+        if self.dynamic_island:
+            out["dynamic_island"] = True
+        if self.supported_actions:
+            out["supported_actions"] = [a.to_dict() for a in self.supported_actions]
         return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ExtensionManifest:
         if not isinstance(data, dict):
             raise ValueError("Manifest JSON must be an object")
+        for bad in FORBIDDEN_MANIFEST_KEYS:
+            if bad in data:
+                raise ValueError(f"Security policy forbids manifest key {bad!r}")
         for req_str in ("id", "name", "version", "api_version", "entrypoint"):
             if not isinstance(data.get(req_str), str):
                 raise ValueError(f"Manifest {req_str!r} must be a string")
@@ -813,6 +1042,13 @@ class ExtensionManifest:
                 raise ValueError(f"Manifest {opt_str!r} must be a string")
         if "official" in data and not isinstance(data["official"], bool):
             raise ValueError("Manifest 'official' must be a boolean")
+        if "dynamic_island" in data and not isinstance(data["dynamic_island"], bool):
+            raise ValueError("Manifest 'dynamic_island' must be a boolean")
+        raw_supported_actions = data.get("supported_actions")
+        if raw_supported_actions is None:
+            raw_supported_actions = []
+        if not isinstance(raw_supported_actions, list) or any(not isinstance(item, dict) for item in raw_supported_actions):
+            raise ValueError("Manifest 'supported_actions' must be a list of JSON objects")
         raw_tools = data.get("tools")
         if raw_tools is None:
             raw_tools = []
@@ -910,6 +1146,9 @@ class ExtensionManifest:
                 if raw_def_perms is not None
                 else None
             ),
+            titles=parse_localized_titles(data),
+            dynamic_island=bool(data.get("dynamic_island", False)),
+            supported_actions=tuple(ExtensionSupportedActionSpec.from_dict(item) for item in raw_supported_actions),
         )
 
 

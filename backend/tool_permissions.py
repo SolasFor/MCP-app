@@ -6,7 +6,9 @@ Each OAuth client can have an owner-selected profile overriding the global defau
 from __future__ import annotations
 
 import inspect
+import itertools
 from collections.abc import Callable, Collection
+import re
 import time
 from typing import Any
 
@@ -15,6 +17,7 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import ListToolsResult
 
 if __package__:
+    from .agent_adapters import identify_ai_agent_client
     from .oauth_execution import ExecutionApprovals
     from .oauth_store import OAuthStore
     from .tool_registry import (
@@ -33,6 +36,7 @@ if __package__:
         ToolRegistry,
     )
 else:
+    from agent_adapters import identify_ai_agent_client
     from oauth_execution import ExecutionApprovals
     from oauth_store import OAuthStore
     from tool_registry import (
@@ -105,12 +109,128 @@ def require_execution_permission(
     )
 
 
+_TOOL_CALL_COUNTER = itertools.count(1)
+_SAFE_EXT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_SAFE_TOOL_NAME_RE = re.compile(r"^[a-zA-Z0-9_.:-]{1,64}$")
+
+
+def _resolve_tool_source_and_nav(
+    display_tool: str,
+    *,
+    is_gateway: bool = False,
+    raw_arguments: Any = None,
+) -> tuple[str, str, str]:
+    """Return (source, nav_page_id, safe_title) without ever reading sensitive arguments."""
+    if is_gateway and display_tool != "__unknown__":
+        return ("mcp_gateway", "gateway", display_tool)
+    if display_tool == "ext_call_tool" and isinstance(raw_arguments, dict):
+        raw_ext = str(raw_arguments.get("extension_id") or "").strip()
+        raw_sub = str(raw_arguments.get("tool_name") or "").strip()
+        if _SAFE_EXT_ID_RE.match(raw_ext):
+            safe_title = f"{raw_ext}.{raw_sub}" if _SAFE_TOOL_NAME_RE.match(raw_sub) else f"{raw_ext}.tool"
+            return (f"ext:{raw_ext}", "extensions", safe_title)
+        return ("extensions", "extensions", display_tool)
+    if display_tool.startswith(("ext_",)):
+        return ("extensions", "extensions", display_tool)
+    if display_tool.startswith(("remote_", "sftp_")):
+        return ("remote_devices", "devices", display_tool)
+    if display_tool.startswith("task_"):
+        return ("task_manager", "tasks", display_tool)
+    if display_tool.startswith(("workspace_", "server_", "git_")):
+        return ("mcp_core", "workspaces", display_tool)
+    return ("mcp_core", "home", display_tool)
+
+
+def _emit_tool_activity_start(
+    activity_bus: Any,
+    *,
+    event_id: str,
+    display_tool: str,
+    client_id: str = "",
+    client_name: str = "",
+    is_gateway: bool = False,
+    raw_arguments: Any = None,
+) -> tuple[str, str, str]:
+    tool_src, tool_nav, safe_tool_title = _resolve_tool_source_and_nav(
+        display_tool,
+        is_gateway=is_gateway,
+        raw_arguments=raw_arguments,
+    )
+    agent = identify_ai_agent_client(client_id, client_name)
+    if agent is not None:
+        cat = "agents"
+        state = "agent_working"
+        src = agent.agent_id
+        title = f"{agent.display_name} · {safe_tool_title}"
+        detail_ru = f"Вызов MCP-инструмента {safe_tool_title} ({tool_src})"
+        detail_en = f"Calling MCP tool {safe_tool_title} ({tool_src})"
+        icon = "bot"
+        nav = "clients" if tool_nav == "home" else tool_nav
+    else:
+        cat = "mcp_tools"
+        state = "tool_running"
+        src = tool_src
+        title = safe_tool_title
+        actor = client_name or client_id or "local"
+        detail_ru = f"Источник: {tool_src} · клиент: {actor}"
+        detail_en = f"Source: {tool_src} · client: {actor}"
+        icon = "wrench"
+        nav = tool_nav
+    if activity_bus is not None:
+        try:
+            activity_bus.publish(
+                event_id=event_id,
+                category=cat,
+                state=state,
+                source=src,
+                title=title,
+                detail=detail_en,
+                details={"ru": detail_ru, "en": detail_en},
+                icon=icon,
+                nav_page_id=nav,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    return cat, src, title
+
+
+def _emit_tool_activity_end(
+    activity_bus: Any,
+    *,
+    event_id: str,
+    category: str,
+    source: str,
+    title: str,
+    duration_ms: int,
+    error: bool,
+    reason: str = "",
+) -> None:
+    if activity_bus is None:
+        return
+    try:
+        detail_ru = reason or ("Ошибка выполнения" if error else "Выполнено")
+        detail_en = reason or ("Execution failed" if error else "Completed")
+        activity_bus.publish(
+            event_id=event_id,
+            category=category,
+            state="error" if error else "completed",
+            source=source,
+            title=title,
+            detail=detail_en,
+            details={"ru": detail_ru, "en": detail_en},
+            duration_ms=max(0, int(duration_ms)),
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def make_metrics_middleware(
     metrics_registry: Any,
     *,
     registry: ToolRegistry = DEFAULT_REGISTRY,
     gateway_router: Any = None,
     known_tools_provider: Callable[[], Collection[str]] | None = None,
+    activity_bus: Any = None,
 ):
     """Lightweight metrics middleware when OAuth enforcement is disabled."""
 
@@ -135,30 +255,70 @@ def make_metrics_middleware(
             name = params.get("name") if isinstance(params, dict) else getattr(params, "name", None)
             clean_name = str(name or "unknown")
             is_known = _is_known_tool(name)
+            display_tool = clean_name if is_known else "__unknown__"
+            is_gw = bool(
+                is_known
+                and gateway_router is not None
+                and isinstance(name, str)
+                and gateway_router.is_gateway_tool(name)
+            )
+            raw_args = (
+                params.get("arguments")
+                if isinstance(params, dict)
+                else getattr(params, "arguments", None)
+            )
+            ev_id = f"tool:{next(_TOOL_CALL_COUNTER)}"
+            ev_cat, ev_src, ev_title = _emit_tool_activity_start(
+                activity_bus,
+                event_id=ev_id,
+                display_tool=display_tool,
+                is_gateway=is_gw,
+                raw_arguments=raw_args if display_tool == "ext_call_tool" else None,
+            )
             try:
                 res = await call_next(ctx)
             except Exception:
+                dur_ms = (time.monotonic() - t0) * 1000.0
                 if metrics_registry is not None:
                     metrics_registry.record_call(
                         clean_name,
-                        (time.monotonic() - t0) * 1000.0,
+                        dur_ms,
                         error=True,
                         known_tool=is_known,
                     )
-                raise
-            if metrics_registry is not None:
-                is_err = (
-                    bool(getattr(res, "isError", False))
-                    or bool(getattr(res, "is_error", False))
-                    or (isinstance(res, dict) and bool(res.get("isError")))
-                    or not is_known
+                _emit_tool_activity_end(
+                    activity_bus,
+                    event_id=ev_id,
+                    category=ev_cat,
+                    source=ev_src,
+                    title=ev_title,
+                    duration_ms=int(dur_ms),
+                    error=True,
                 )
+                raise
+            is_err = (
+                bool(getattr(res, "isError", False))
+                or bool(getattr(res, "is_error", False))
+                or (isinstance(res, dict) and bool(res.get("isError")))
+                or not is_known
+            )
+            dur_ms = (time.monotonic() - t0) * 1000.0
+            if metrics_registry is not None:
                 metrics_registry.record_call(
                     clean_name,
-                    (time.monotonic() - t0) * 1000.0,
+                    dur_ms,
                     error=is_err,
                     known_tool=is_known,
                 )
+            _emit_tool_activity_end(
+                activity_bus,
+                event_id=ev_id,
+                category=ev_cat,
+                source=ev_src,
+                title=ev_title,
+                duration_ms=int(dur_ms),
+                error=is_err,
+            )
             return res
 
         try:
@@ -183,7 +343,25 @@ def make_tool_middleware(
     desktop_policy_store: Any = None,
     session_tracker: Any = None,
     security_audit: Any = None,
+    activity_bus: Any = None,
+    client_name_resolver: Callable[[str], str] | None = None,
 ):
+    def _resolve_client_name(client_id: str) -> str:
+        if not client_id:
+            return ""
+        if client_name_resolver is not None:
+            try:
+                return str(client_name_resolver(client_id) or "")
+            except Exception:  # noqa: BLE001
+                return ""
+        if store is not None:
+            try:
+                info = store.get_client(client_id)
+                if info is not None and info.client_name:
+                    return str(info.client_name)
+            except Exception:  # noqa: BLE001
+                pass
+        return ""
     def _clean_client_id(principal: Any) -> str:
         cid = getattr(principal, "client_id", None)
         if not isinstance(cid, str) or not cid or cid == "mcp-app-user":
@@ -287,6 +465,11 @@ def make_tool_middleware(
         if ctx.method == "tools/list":
             _audit_auth_activity(principal)
         if session_tracker is not None and getattr(ctx, "session", None) is not None:
+            is_first_seen = bool(
+                clean_cid
+                and hasattr(session_tracker, "has_recent_session")
+                and not session_tracker.has_recent_session(clean_cid)
+            )
             gw_names: frozenset[str] = frozenset()
             if gateway_router is not None:
                 try:
@@ -294,6 +477,23 @@ def make_tool_middleware(
                 except Exception:  # noqa: BLE001
                     gw_names = frozenset()
             session_tracker.observe(ctx.session, principal, allowed | gw_names)
+            if is_first_seen and activity_bus is not None:
+                cname = _resolve_client_name(clean_cid) or clean_cid
+                try:
+                    activity_bus.publish(
+                        event_id=f"client:session:{clean_cid[:48]}",
+                        category="clients",
+                        state="completed",
+                        source="oauth",
+                        title=cname,
+                        detail="MCP session active",
+                        details={"ru": "Сессия MCP подключена", "en": "MCP session active"},
+                        icon="clients",
+                        duration_ms=max(0, int((time.monotonic() - t_req0) * 1000)),
+                        nav_page_id="clients",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
         if ctx.method == "tools/call":
             params = ctx.params
             name = params.get("name") if isinstance(params, dict) else getattr(params, "name", None)
@@ -302,6 +502,30 @@ def make_tool_middleware(
             is_known = isinstance(name, str) and (
                 name in registry.registered_names()
                 or (gateway_router is not None and gateway_router.is_gateway_tool(name))
+            )
+            display_tool = str(name) if (isinstance(name, str) and is_known) else "__unknown__"
+            is_gw = bool(
+                is_known
+                and gateway_router is not None
+                and isinstance(name, str)
+                and name not in registry.registered_names()
+                and gateway_router.is_gateway_tool(name)
+            )
+            raw_args = (
+                params.get("arguments")
+                if isinstance(params, dict)
+                else getattr(params, "arguments", None)
+            )
+            cname = _resolve_client_name(clean_cid)
+            ev_id = f"tool:{next(_TOOL_CALL_COUNTER)}"
+            ev_cat, ev_src, ev_title = _emit_tool_activity_start(
+                activity_bus,
+                event_id=ev_id,
+                display_tool=display_tool,
+                client_id=clean_cid,
+                client_name=cname,
+                is_gateway=is_gw,
+                raw_arguments=raw_args if display_tool == "ext_call_tool" else None,
             )
             try:
                 if isinstance(name, str) and name in registry.registered_names() and name not in allowed:
@@ -330,44 +554,74 @@ def make_tool_middleware(
                             raise MCPError(code=FORBIDDEN_TOOL, message=str(exc)) from exc
                         except Exception as exc:
                             raise MCPError(code=-32603, message=f"Gateway tool call failed: {exc}") from exc
+                        is_err = (
+                            bool(getattr(res, "isError", False))
+                            or bool(getattr(res, "is_error", False))
+                            or (isinstance(res, dict) and bool(res.get("isError")))
+                        )
+                        dur_ms = (time.monotonic() - t0) * 1000.0
                         if metrics_registry is not None:
-                            is_err = (
-                                bool(getattr(res, "isError", False))
-                                or bool(getattr(res, "is_error", False))
-                                or (isinstance(res, dict) and bool(res.get("isError")))
-                            )
                             metrics_registry.record_call(
                                 name,
-                                (time.monotonic() - t0) * 1000.0,
+                                dur_ms,
                                 error=is_err,
                                 client_id=clean_cid,
                                 known_tool=is_known,
                             )
+                        _emit_tool_activity_end(
+                            activity_bus,
+                            event_id=ev_id,
+                            category=ev_cat,
+                            source=ev_src,
+                            title=ev_title,
+                            duration_ms=int(dur_ms),
+                            error=is_err,
+                        )
                         return res
                 res = await call_next(ctx)
             except Exception:
+                dur_ms = (time.monotonic() - t0) * 1000.0
                 if metrics_registry is not None:
                     metrics_registry.record_call(
                         str(name or "unknown"),
-                        (time.monotonic() - t0) * 1000.0,
+                        dur_ms,
                         error=True,
                         client_id=clean_cid,
                         known_tool=is_known,
                     )
-                raise
-            if metrics_registry is not None:
-                is_err = (
-                    bool(getattr(res, "isError", False))
-                    or bool(getattr(res, "is_error", False))
-                    or (isinstance(res, dict) and bool(res.get("isError")))
+                _emit_tool_activity_end(
+                    activity_bus,
+                    event_id=ev_id,
+                    category=ev_cat,
+                    source=ev_src,
+                    title=ev_title,
+                    duration_ms=int(dur_ms),
+                    error=True,
                 )
+                raise
+            is_err = (
+                bool(getattr(res, "isError", False))
+                or bool(getattr(res, "is_error", False))
+                or (isinstance(res, dict) and bool(res.get("isError")))
+            )
+            dur_ms = (time.monotonic() - t0) * 1000.0
+            if metrics_registry is not None:
                 metrics_registry.record_call(
                     str(name or "unknown"),
-                    (time.monotonic() - t0) * 1000.0,
+                    dur_ms,
                     error=is_err,
                     client_id=clean_cid,
                     known_tool=is_known,
                 )
+            _emit_tool_activity_end(
+                activity_bus,
+                event_id=ev_id,
+                category=ev_cat,
+                source=ev_src,
+                title=ev_title,
+                duration_ms=int(dur_ms),
+                error=is_err,
+            )
             return res
 
         try:

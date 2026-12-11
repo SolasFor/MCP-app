@@ -401,6 +401,9 @@ class TasksPage(PageScaffold):
 
     def reload(self) -> None:
         self._reload_tasks()
+        if getattr(self, "_ext_task_tabs_dirty", False):
+            self._ext_task_tabs_dirty = False
+            self._refresh_ext_task_tabs()
 
     def _reload_tasks(self) -> None:
         store = self._open_store()
@@ -827,7 +830,11 @@ class TasksPage(PageScaffold):
         self.collection_tabs.tabBar().setVisible(has_ext)
         if not has_ext:
             self.collection_tabs.setCurrentIndex(0)
-        self._refresh_ext_task_tabs()
+        if self.isVisible():
+            self._ext_task_tabs_dirty = False
+            self._refresh_ext_task_tabs()
+        else:
+            self._ext_task_tabs_dirty = True
 
     def _refresh_ext_task_tabs(self) -> None:
         if self._ext_manager is None or not self._ext_task_tabs:

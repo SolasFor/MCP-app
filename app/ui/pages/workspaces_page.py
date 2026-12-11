@@ -1934,8 +1934,9 @@ class WorkspacesPage(PageScaffold):
                 spec.title_en or spec.title,
             )
 
-        prof = self._profiles.get(self._selected_id() or "")
-        self._refresh_ext_workspace_tabs(prof)
+        if self.isVisible():
+            prof = self._profiles.get(self._selected_id() or "")
+            self._refresh_ext_workspace_tabs(prof)
 
     def _dispatch_workspace_hook_and_tabs(self, prof: WorkspaceProfile | None) -> None:
         if self._ext_manager is None:

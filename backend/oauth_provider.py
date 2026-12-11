@@ -690,6 +690,7 @@ class LocalConsentOAuthProvider(
         language: str | None = None,
         bind_owner: bool = True,
         security_audit: Any = None,
+        activity_callback: Any = None,
     ) -> None:
         if not owner_secret:
             raise ValueError("owner_secret must not be empty")
@@ -706,6 +707,7 @@ class LocalConsentOAuthProvider(
         self._configured_language = (language or "").strip().lower()
         self._default_profile = default_profile
         self._security_audit = security_audit
+        self._activity_callback = activity_callback
         self.clients: dict[str, OAuthClientInformationFull] = {}
         self.pending: dict[str, PendingConsent] = {}
         self.codes: dict[str, AuthorizationCode] = {}
@@ -753,6 +755,14 @@ class LocalConsentOAuthProvider(
                 reason=reason,
                 details=details,
             )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _emit_activity(self, phase: str, client_id: str, client_name: str = "") -> None:
+        if self._activity_callback is None:
+            return
+        try:
+            self._activity_callback(phase, str(client_id or ""), str(client_name or ""))
         except Exception:  # noqa: BLE001
             pass
 
@@ -816,6 +826,7 @@ class LocalConsentOAuthProvider(
             actor="client",
             reason="DCR registration",
         )
+        self._emit_activity("registered", client_info.client_id, client_info.client_name or "")
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         self._cleanup()
@@ -858,6 +869,7 @@ class LocalConsentOAuthProvider(
         self.pending[token_digest(ticket)] = PendingConsent(
             client=client, params=params, expires_at=time.time() + CODE_SECONDS
         )
+        self._emit_activity("awaiting_consent", cid, client.client_name or "")
         self._log_oauth(
             "INFO",
             "oauth_consent_created",
@@ -1140,6 +1152,7 @@ class LocalConsentOAuthProvider(
                 actor="owner",
                 reason="Owner denied OAuth consent",
             )
+            self._emit_activity("consent_denied", pending.client.client_id or "", pending.client.client_name or "")
             return RedirectResponse(
                 construct_redirect_uri(target, error="access_denied", state=state),
                 status_code=303,
@@ -1224,6 +1237,7 @@ class LocalConsentOAuthProvider(
             actor="owner",
             reason="Owner approved OAuth consent",
         )
+        self._emit_activity("consent_approved", pending.client.client_id or "", pending.client.client_name or "")
         return RedirectResponse(
             construct_redirect_uri(target, code=code, state=state, iss=self.issuer),
             status_code=303,

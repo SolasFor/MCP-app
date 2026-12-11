@@ -34,23 +34,32 @@ from backend.extensions.models import (
     supports_caller_context,
     supports_contributions_v15,
     supports_declarative_ui_v14,
+    supports_navigation_v16,
     validate_extension_id,
 )
 from backend.extensions.contributions import (
+    _EMBEDDED_SLOT_TYPES,
     ExtensionContributionRegistry,
     parse_manifest_contributions,
 )
-from backend.extensions.hooks import ExtensionHookDispatcher
+from backend.extensions.hooks import ExtensionHookDispatcher, _BucketLimiter
 from backend.extensions.providers import (
     ExtensionServiceProviderRegistry,
     parse_manifest_service_providers,
     validate_diagnostics_supplement,
+    validate_workspace_agent_capabilities,
+    validate_workspace_agent_sessions,
 )
 from backend.extensions.ui_schema import (
+    UiSchemaError,
     validate_action_payload,
     validate_action_response,
     validate_dashboard_widget_payload,
+    validate_extension_island_event,
+    validate_island_widget_payload,
+    validate_page_activity_payload,
     validate_ui_tree,
+    validate_widget_updated_payload,
 )
 from backend.extensions.packaging import (
     MANIFEST_FILE,
@@ -226,12 +235,31 @@ class ExtensionManager:
         self.catalog_dir = Path(catalog_dir) if catalog_dir is not None else official_extensions_dir()
         self._redactor = redactor or SecretRedactor()
         self._lock = threading.RLock()
+        self._lifecycle_locks_guard = threading.Lock()
+        self._lifecycle_locks: dict[str, threading.RLock] = {}
+        self._catalog_cache_lock = threading.Lock()
+        self._catalog_cache_sig: tuple[Any, ...] | None = None
+        self._catalog_cache_manifests: list[ExtensionManifest] = []
+        self._owner_record_cache: dict[tuple[str, str, str, int], dict[str, Any]] = {}
+        self._nav_pages_cache: tuple[str, str, list[dict[str, Any]]] | None = None
+        self._dashboard_widgets_cache: tuple[str, str, list[dict[str, Any]]] | None = None
+        self._island_widgets_cache: tuple[str, str, list[dict[str, Any]]] | None = None
+        self._last_integrations_stamp: tuple[str, str] | None = None
+        self._own_stamp_transitions: dict[str, tuple[str, str]] = {}
         self._hosts: dict[str, ExtensionProcessHost] = {}
         self._host_secret_fp: dict[str, str] = {}
         self._contextual_clients: dict[str, set[str]] = {}
         self._contextual_policy: dict[str, tuple[Any, ...]] = {}
         self._contextual_profiles: dict[str, dict[str, str]] = {}
         self._contextual_remote: dict[str, set[tuple[str, str, tuple[str, str]]]] = {}
+        self._notif_lock = threading.Lock()
+        self._notif_specs: dict[str, dict[str, Any]] = {}
+        self._island_limiters: dict[str, _BucketLimiter] = {}
+        self._activity_limiters: dict[str, _BucketLimiter] = {}
+        self._dropped_notif_counts: dict[str, int] = {}
+        self._page_activities: dict[str, dict[str, Any]] = {}
+        self._island_listeners: list[Callable[[dict[str, Any]], None]] = []
+        self._page_activity_listeners: list[Callable[[dict[str, Any]], None]] = []
         self.contributions = ExtensionContributionRegistry()
         self.hooks = ExtensionHookDispatcher(
             invoker=self._invoke_hook_worker,
@@ -242,29 +270,72 @@ class ExtensionManager:
         self._register_all_secrets()
         self.sync_integrations()
 
+    def _lifecycle_lock_for(self, ext_id: str) -> threading.RLock:
+        with self._lifecycle_locks_guard:
+            lk = self._lifecycle_locks.get(ext_id)
+            if lk is None:
+                lk = threading.RLock()
+                self._lifecycle_locks[ext_id] = lk
+            return lk
+
+    def _invalidate_metadata_caches(self) -> None:
+        self._owner_record_cache.clear()
+        self._nav_pages_cache = None
+        self._dashboard_widgets_cache = None
+        self._island_widgets_cache = None
+        self._last_integrations_stamp = None
+
     def _register_all_secrets(self) -> None:
         for secret in self.store.collect_secret_values():
             self._redactor.register(secret)
 
     # ------------------------------------------------------------------ Catalog
-    def list_catalog(self, query: str = "", *, include_legacy: bool = False) -> list[dict[str, Any]]:
-        """List official bundled extensions matching optional text query."""
-        q = (query or "").strip().lower()
-        installed = self.store.load_all()
-        items: list[dict[str, Any]] = []
+    def _load_cached_catalog_manifests(self) -> list[ExtensionManifest]:
         if not self.catalog_dir.is_dir():
-            return items
-        for child in sorted(self.catalog_dir.iterdir()):
-            manifest_path = child / MANIFEST_FILE
-            if not child.is_dir() or not manifest_path.is_file():
-                continue
+            return []
+        sig_entries: list[tuple[str, int, int]] = []
+        manifest_paths: list[Path] = []
+        try:
+            for child in sorted(self.catalog_dir.iterdir()):
+                m_path = child / MANIFEST_FILE
+                if not child.is_dir():
+                    continue
+                try:
+                    st = m_path.stat()
+                except OSError:
+                    continue
+                sig_entries.append((child.name, st.st_mtime_ns, st.st_size))
+                manifest_paths.append(m_path)
+        except OSError:
+            return []
+
+        sig = (str(self.catalog_dir), tuple(sig_entries))
+        with self._catalog_cache_lock:
+            if self._catalog_cache_sig == sig:
+                return list(self._catalog_cache_manifests)
+
+        parsed: list[ExtensionManifest] = []
+        for m_path in manifest_paths:
             try:
-                raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+                raw = json.loads(m_path.read_text(encoding="utf-8"))
                 manifest = ExtensionManifest.from_dict(raw)
             except (OSError, ValueError, json.JSONDecodeError):
                 continue
-            if manifest.id == "starter_template":
+            if manifest.id == "starter_template" or manifest.category == "templates":
                 continue
+            parsed.append(manifest)
+
+        with self._catalog_cache_lock:
+            self._catalog_cache_sig = sig
+            self._catalog_cache_manifests = list(parsed)
+        return parsed
+
+    def list_catalog(self, query: str = "", *, include_legacy: bool = False) -> list[dict[str, Any]]:
+        """List official bundled extensions matching optional text query with mtime-invalidated manifest cache."""
+        q = (query or "").strip().lower()
+        installed = self.store.load_all()
+        items: list[dict[str, Any]] = []
+        for manifest in self._load_cached_catalog_manifests():
             if not include_legacy and manifest.id in DEFAULT_HIDDEN_CATALOG_IDS:
                 continue
             if (
@@ -297,6 +368,8 @@ class ExtensionManager:
                 "ui_pages": [p.to_dict() for p in manifest.ui_pages],
                 "has_dashboard_widget": manifest.dashboard_widget is not None,
                 "has_service_providers": bool(manifest.service_providers),
+                "dynamic_island": bool(manifest.dynamic_island),
+                "supported_actions": [a.to_dict() for a in manifest.supported_actions],
                 "contributions": [dict(c) for c in manifest.contributions],
                 "installed": rec is not None,
                 "installed_version": rec.manifest.version if rec is not None else "",
@@ -383,21 +456,29 @@ class ExtensionManager:
         Installed extension directories and user `data/<id>` directories are never auto-deleted.
         """
         clean_key = (key_id or "").strip()
+        detached: list[ExtensionProcessHost] = []
         with self.store.lock(), self._lock:
+            self._invalidate_metadata_caches()
             try:
                 self.store.revoke_trusted_key(clean_key, reason=reason, expected_stamp=expected_stamp)
             except ExtensionTrustStoreError:
                 for ext_id in tuple(self._hosts):
-                    self._stop_host_locked(ext_id)
+                    h = self._detach_host_locked(ext_id)
+                    if h is not None:
+                        detached.append(h)
+                self._stop_detached_hosts(detached)
                 raise
             installed = self.store.load_all()
             stopped = 0
             for ext_id in tuple(self._hosts):
                 ext = installed.get(ext_id)
                 if ext is None or _provenance_signer_key_id(ext.provenance, ext.verified_by) == clean_key:
-                    self._stop_host_locked(ext_id)
+                    h = self._detach_host_locked(ext_id)
+                    if h is not None:
+                        detached.append(h)
                     stopped += 1
-            return stopped
+        self._stop_detached_hosts(detached)
+        return stopped
 
     def list_extensions(
         self,
@@ -447,6 +528,25 @@ class ExtensionManager:
                     ]
 
                 st = self._status_locked(ext)
+                owner_cfg_mtime = 0
+                if not is_non_owner and ext.manifest.owner_settings:
+                    cfg_p = Path(ext.data_dir or self.store.data_dir(ext.manifest.id)) / "owner-config.json"
+                    try:
+                        owner_cfg_mtime = cfg_p.stat().st_mtime_ns
+                    except OSError:
+                        owner_cfg_mtime = 0
+                cache_key = (
+                    ext.manifest.id,
+                    reg_stamp,
+                    f"{int(key_revoked)}:{trust_store_error}",
+                    owner_cfg_mtime,
+                )
+                if not is_non_owner and cache_key in self._owner_record_cache:
+                    cached_rec = dict(self._owner_record_cache[cache_key])
+                    cached_rec["runtime"] = st.to_dict()
+                    items.append(cached_rec)
+                    continue
+
                 prov = ext.provenance or infer_provenance_from_legacy(
                     manifest=ext.manifest,
                     raw_source=ext.source,
@@ -510,6 +610,11 @@ class ExtensionManager:
                     record["contributions"] = [dict(c) for c in ext.manifest.contributions]
                     record["hooks"] = list(ext.manifest.hooks)
                     record["service_providers"] = [dict(sp) for sp in ext.manifest.service_providers]
+                    record["dynamic_island"] = bool(ext.manifest.dynamic_island)
+                    record["supported_actions"] = [a.to_dict() for a in ext.manifest.supported_actions]
+                    if len(self._owner_record_cache) > 128:
+                        self._owner_record_cache.clear()
+                    self._owner_record_cache[cache_key] = dict(record)
                 items.append(record)
         return items
 
@@ -730,9 +835,10 @@ class ExtensionManager:
                 disabled_tools=disabled_tools,
                 bundled_official=False,
             )
-            if enable_after_install:
-                self._enable_locked(ext_id)
-            result = self.info(ext_id)
+            if not enable_after_install:
+                result = self.info(ext_id)
+        if enable_after_install:
+            result = self.enable(ext_id)
         self._dispatch_lifecycle_hook(ext_id, "installed", str(result.get("version") or ""))
         return result
 
@@ -769,22 +875,24 @@ class ExtensionManager:
                 else tuple(manifest_obj.permissions)
             )
         )
-        with self.store.lock(), self._lock:
-            tmp_zip = self.store.base_dir / f".official_{clean}_{os.getpid()}_{secrets.token_hex(6)}.zip"
-            try:
-                sha = create_extension_zip(src_dir, tmp_zip)
-                self._install_zip_locked(
-                    tmp_zip,
-                    expected_sha256=sha,
-                    owner_confirmed=True,
-                    grant_permissions=effective_perms,
-                    bundled_official=True,
-                )
-            finally:
-                tmp_zip.unlink(missing_ok=True)
+        with self._lifecycle_lock_for(clean):
+            with self.store.lock(), self._lock:
+                tmp_zip = self.store.base_dir / f".official_{clean}_{os.getpid()}_{secrets.token_hex(6)}.zip"
+                try:
+                    sha = create_extension_zip(src_dir, tmp_zip)
+                    self._install_zip_locked(
+                        tmp_zip,
+                        expected_sha256=sha,
+                        owner_confirmed=True,
+                        grant_permissions=effective_perms,
+                        bundled_official=True,
+                    )
+                finally:
+                    tmp_zip.unlink(missing_ok=True)
+                if not enable_after_install:
+                    result = self.info(clean)
             if enable_after_install:
-                self._enable_locked(clean)
-            result = self.info(clean)
+                result = self.enable(clean)
         self._dispatch_lifecycle_hook(clean, "installed", str(result.get("version") or ""))
         return result
 
@@ -1066,14 +1174,17 @@ class ExtensionManager:
     ) -> dict[str, Any]:
         clean = validate_extension_id(ext_id)
         removed_ver = ""
-        with self.store.lock(), self._lock:
-            self.store.assert_writable(expected_stamp=expected_stamp)
-            locked_stamp = self.store.registry_stamp()
-            removed = self._remove_record(clean, locked_stamp)
-            if removed is None:
-                raise KeyError(f"Extension not installed: {clean}")
-            removed_ver = str(removed.manifest.version or "")
-            self._stop_host_locked(clean)
+        with self._lifecycle_lock_for(clean):
+            with self.store.lock(), self._lock:
+                self.store.assert_writable(expected_stamp=expected_stamp)
+                locked_stamp = self.store.registry_stamp()
+                removed = self._remove_record(clean, locked_stamp)
+                if removed is None:
+                    raise KeyError(f"Extension not installed: {clean}")
+                removed_ver = str(removed.manifest.version or "")
+                detached_host = self._detach_host_locked(clean)
+            if detached_host is not None:
+                detached_host.stop()
             shutil.rmtree(self.store.installed_root / clean, ignore_errors=True)
             shutil.rmtree(self.store.backups_root / clean, ignore_errors=True)
             if not keep_data:
@@ -1093,20 +1204,55 @@ class ExtensionManager:
                 valid.append(perm)
         return tuple(valid)
 
+    def _record_own_stamp_transition_locked(
+        self, before_stamp: str, after_stamp: str, mutated_ext_id: str
+    ) -> None:
+        if not before_stamp or not after_stamp or before_stamp == after_stamp:
+            return
+        if len(self._own_stamp_transitions) >= 32:
+            oldest_key = next(iter(self._own_stamp_transitions))
+            self._own_stamp_transitions.pop(oldest_key, None)
+        self._own_stamp_transitions[before_stamp] = (after_stamp, mutated_ext_id)
+
+    def _resolve_expected_stamp_for_ext_locked(
+        self, ext_id: str, expected_stamp: str | None
+    ) -> str | None:
+        """Advance expected_stamp only across this manager's own concurrent mutations of OTHER extensions."""
+        if expected_stamp is None:
+            return None
+        actual = self.store.registry_stamp()
+        cur = expected_stamp
+        hops = 0
+        while cur != actual and cur in self._own_stamp_transitions and hops < 32:
+            nxt, touched_id = self._own_stamp_transitions[cur]
+            if touched_id == ext_id:
+                return expected_stamp
+            cur = nxt
+            hops += 1
+        return cur
+
     def _upsert_record(self, ext: InstalledExtension, expected_stamp: str | None = None) -> None:
+        self._invalidate_metadata_caches()
+        before_stamp = self.store.registry_stamp()
         if expected_stamp is not None and getattr(self.store.upsert, "__func__", None) is ExtensionStore.upsert:
             self.store.upsert(ext, expected_stamp=expected_stamp)
         else:
             self.store.upsert(ext)
+        after_stamp = self.store.registry_stamp()
+        self._record_own_stamp_transition_locked(before_stamp, after_stamp, ext.manifest.id)
         self._sync_integrations_locked()
 
     def _remove_record(
         self, ext_id: str, expected_stamp: str | None = None
     ) -> InstalledExtension | None:
+        self._invalidate_metadata_caches()
+        before_stamp = self.store.registry_stamp()
         if expected_stamp is not None and getattr(self.store.remove, "__func__", None) is ExtensionStore.remove:
             removed = self.store.remove(ext_id, expected_stamp=expected_stamp)
         else:
             removed = self.store.remove(ext_id)
+        after_stamp = self.store.registry_stamp()
+        self._record_own_stamp_transition_locked(before_stamp, after_stamp, ext_id)
         self._sync_integrations_locked()
         return removed
 
@@ -1119,6 +1265,7 @@ class ExtensionManager:
     ) -> dict[str, Any]:
         """Atomically update which OAuth clients may invoke an extension without altering tools/capabilities."""
         clean = validate_extension_id(ext_id)
+        detached_host: ExtensionProcessHost | None = None
         with self.store.lock(), self._lock:
             self.store.assert_writable(expected_stamp=expected_stamp)
             ext = self.store.get(clean, strict=True)
@@ -1138,13 +1285,16 @@ class ExtensionManager:
                 (supports_caller_context(ext.manifest.api_version) and old_policy != self._worker_policy(ext))
                 or self.store.last_keys_error is not None
             ):
-                self._stop_host_locked(clean)
+                detached_host = self._detach_host_locked(clean)
             self.store.append_log(
                 clean,
                 f"Updated client access: clients={len(ext.allowed_clients)}",
                 redactor=self._redactor,
             )
-            return self.info(clean)
+            res = self.info(clean)
+        if detached_host is not None:
+            detached_host.stop()
+        return res
 
     def set_capabilities(
         self,
@@ -1155,6 +1305,7 @@ class ExtensionManager:
     ) -> dict[str, Any]:
         """Atomically update manifest capability grants for an extension."""
         clean = validate_extension_id(ext_id)
+        detached_host: ExtensionProcessHost | None = None
         with self.store.lock(), self._lock:
             self.store.assert_writable(expected_stamp=expected_stamp)
             ext = self.store.get(clean, strict=True)
@@ -1170,13 +1321,16 @@ class ExtensionManager:
                 (supports_caller_context(ext.manifest.api_version) and old_policy != self._worker_policy(ext))
                 or self.store.last_keys_error is not None
             ):
-                self._stop_host_locked(clean)
+                detached_host = self._detach_host_locked(clean)
             self.store.append_log(
                 clean,
                 f"Updated capabilities: permissions={list(ext.granted_permissions)}",
                 redactor=self._redactor,
             )
-            return self.info(clean)
+            res = self.info(clean)
+        if detached_host is not None:
+            detached_host.stop()
+        return res
 
     def set_permissions(
         self,
@@ -1359,6 +1513,7 @@ class ExtensionManager:
             if key not in ext.manifest.secret_keys:
                 raise ValueError(f"Undeclared secret key {key!r} for extension {clean!r}")
             ref = self.store.set_secret(clean, key, value)
+            self._invalidate_metadata_caches()
             self._redactor.register(value)
             self._restart_running_host_on_secret_change_locked(ext, clean)
             return ref
@@ -1372,6 +1527,7 @@ class ExtensionManager:
             if key not in ext.manifest.secret_keys:
                 raise ValueError(f"Undeclared secret key {key!r} for extension {clean!r}")
             removed = self.store.delete_secret(clean, key)
+            self._invalidate_metadata_caches()
             self._restart_running_host_on_secret_change_locked(ext, clean)
             return removed
 
@@ -1509,14 +1665,18 @@ class ExtensionManager:
                     prev_mode = prev_raw if prev_raw in ("isolated", "existing") else "isolated"
                     _switch_opencode_profile_mode(oc_node, coerced, prev_mode=prev_mode)
             atomic_write_json(cfg_path, cfg, indent=2, restrict_acl=True)
+            self._invalidate_metadata_caches()
             # Stop any active worker immediately so active sessions do not cross profile modes.
-            self._stop_host_locked(clean)
+            detached_host = self._detach_host_locked(clean)
             self.store.append_log(
                 clean,
                 f"Owner setting updated locally: {spec.key}",
                 redactor=self._redactor,
             )
-            return {**spec.to_dict(), "current_value": coerced}
+            res = {**spec.to_dict(), "current_value": coerced}
+        if detached_host is not None:
+            detached_host.stop()
+        return res
 
     # ------------------------------------------------------------------ Lifecycle & Execution
     def _host_for_locked(self, ext: InstalledExtension) -> ExtensionProcessHost:
@@ -1535,12 +1695,16 @@ class ExtensionManager:
             def _emit_log(line: str, eid: str = cid) -> None:
                 self.store.append_log(eid, line, redactor=self._redactor)
 
+            def _emit_notification(method: str, params: dict[str, Any], eid: str = cid) -> None:
+                self._handle_worker_notification(eid, method, params)
+
             existing = ExtensionProcessHost(
                 extension_id=cid,
                 entrypoint=entry,
                 data_dir=Path(ext.data_dir or self.store.data_dir(cid)),
                 declared_secrets=secrets,
                 on_log=_emit_log,
+                on_notification=_emit_notification,
                 redactor=self._redactor,
             )
             self._hosts[cid] = existing
@@ -1588,6 +1752,7 @@ class ExtensionManager:
         ):
             self._stop_host_locked(cid)
         host = self._host_for_locked(ext)
+        self._refresh_notif_spec_for_ext(ext)
         if not host.is_alive():
             self._contextual_clients.pop(cid, None)
             self._contextual_profiles.pop(cid, None)
@@ -1601,17 +1766,146 @@ class ExtensionManager:
             self._contextual_policy[cid] = self._worker_policy(ext)
         return host
 
-    def _stop_host_locked(self, ext_id: str) -> None:
-        host = self._hosts.get(ext_id)
-        if host is not None:
-            host.stop()
-            self._hosts.pop(ext_id, None)
+    def _detach_host_locked(self, ext_id: str) -> ExtensionProcessHost | None:
+        """Atomically detach worker host from active map under manager lock without waiting on process stop."""
+        self._clear_extension_live_ui_state(ext_id)
+        host = self._hosts.pop(ext_id, None)
         self._host_secret_fp.pop(ext_id, None)
         self._contextual_clients.pop(ext_id, None)
         self._contextual_policy.pop(ext_id, None)
         self._contextual_profiles.pop(ext_id, None)
         self._contextual_remote.pop(ext_id, None)
         self.hooks.unregister(ext_id)
+        return host
+
+    @staticmethod
+    def _stop_detached_hosts(hosts: Iterable[ExtensionProcessHost]) -> None:
+        for h in hosts:
+            try:
+                h.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _stop_host_locked(self, ext_id: str) -> None:
+        host = self._detach_host_locked(ext_id)
+        if host is not None:
+            host.stop()
+
+    def _prepare_host_launch_locked(
+        self, ext: InstalledExtension
+    ) -> tuple[ExtensionProcessHost, list[ExtensionProcessHost], str, bool]:
+        """Prepare worker host instance under store+manager locks without starting the subprocess yet."""
+        cid = ext.manifest.id
+        try:
+            self._assert_extension_not_revoked_locked(ext)
+        except PermissionError:
+            stale = self._detach_host_locked(cid)
+            if stale is not None:
+                stale.stop()
+            raise
+        detached: list[ExtensionProcessHost] = []
+        tracked = self._contextual_policy.get(cid)
+        contextual = supports_caller_context(ext.manifest.api_version)
+        secret_fp = self.store.declared_secrets_fingerprint(cid, ext.manifest.secret_keys)
+        if (
+            (tracked is not None and tracked != self._worker_policy(ext))
+            or (contextual and tracked is None and cid in self._hosts)
+            or (cid in self._hosts and self._host_secret_fp.get(cid) != secret_fp)
+        ):
+            old_h = self._detach_host_locked(cid)
+            if old_h is not None:
+                detached.append(old_h)
+
+        entry = (Path(ext.install_dir) / ext.manifest.entrypoint).resolve()
+        if not entry.is_file():
+            self._stop_detached_hosts(detached)
+            raise FileNotFoundError(f"Missing extension entrypoint: {entry}")
+        secrets = self.store.get_declared_secrets(cid, ext.manifest.secret_keys)
+        for v in secrets.values():
+            self._redactor.register(v)
+        existing = self._hosts.get(cid)
+        if existing is None or existing.entrypoint != entry:
+            if existing is not None:
+                detached.append(existing)
+
+            def _emit_log(line: str, eid: str = cid) -> None:
+                self.store.append_log(eid, line, redactor=self._redactor)
+
+            def _emit_notification(method: str, params: dict[str, Any], eid: str = cid) -> None:
+                self._handle_worker_notification(eid, method, params)
+
+            existing = ExtensionProcessHost(
+                extension_id=cid,
+                entrypoint=entry,
+                data_dir=Path(ext.data_dir or self.store.data_dir(cid)),
+                declared_secrets=secrets,
+                on_log=_emit_log,
+                on_notification=_emit_notification,
+                redactor=self._redactor,
+            )
+            self._hosts[cid] = existing
+        else:
+            existing.declared_secrets = secrets
+        self._refresh_notif_spec_for_ext(ext)
+        if not existing.is_alive():
+            self._contextual_clients.pop(cid, None)
+            self._contextual_profiles.pop(cid, None)
+            self._contextual_remote.pop(cid, None)
+        return existing, detached, secret_fp, contextual
+
+    def _start_prepared_host_unlocked(
+        self,
+        ext_id: str,
+        host: ExtensionProcessHost,
+        detached: list[ExtensionProcessHost],
+        *,
+        secret_fp: str,
+        contextual: bool,
+        expected_api_version: str,
+    ) -> ExtensionProcessHost:
+        """Spawn/initialize worker subprocess outside store & manager locks, then re-verify TOCTOU state."""
+        self._stop_detached_hosts(detached)
+        if not host.is_alive():
+            initialized = host.start()
+            if contextual and initialized.get("api_version") != expected_api_version:
+                with self._lock:
+                    if self._hosts.get(ext_id) is host:
+                        self._detach_host_locked(ext_id)
+                host.stop()
+                raise RuntimeError("Extension did not confirm its declared contextual API version")
+
+        abort_exc: BaseException | None = None
+        should_stop = False
+        with self.store.lock(), self._lock:
+            fresh = self.store.get(ext_id, strict=True)
+            if fresh is None:
+                if self._hosts.get(ext_id) is host:
+                    self._detach_host_locked(ext_id)
+                should_stop = True
+                abort_exc = KeyError(f"Extension not installed: {ext_id}")
+            else:
+                try:
+                    self._assert_extension_not_revoked_locked(fresh)
+                except PermissionError as exc:
+                    if self._hosts.get(ext_id) is host:
+                        self._detach_host_locked(ext_id)
+                    should_stop = True
+                    abort_exc = exc
+                else:
+                    if not fresh.enabled or self._hosts.get(ext_id) is not host:
+                        if self._hosts.get(ext_id) is host:
+                            self._detach_host_locked(ext_id)
+                        should_stop = True
+                        abort_exc = PermissionError(f"Extension {ext_id!r} is disabled")
+                    else:
+                        self._host_secret_fp[ext_id] = secret_fp
+                        if contextual:
+                            self._contextual_policy[ext_id] = self._worker_policy(fresh)
+        if should_stop:
+            host.stop()
+        if abort_exc is not None:
+            raise abort_exc
+        return host
 
     def _enable_locked(self, clean: str, *, expected_stamp: str | None = None) -> None:
         self.store.assert_writable(expected_stamp=expected_stamp)
@@ -1632,26 +1926,59 @@ class ExtensionManager:
 
     def enable(self, ext_id: str, *, expected_stamp: str | None = None) -> dict[str, Any]:
         clean = validate_extension_id(ext_id)
-        with self.store.lock(), self._lock:
-            self._enable_locked(clean, expected_stamp=expected_stamp)
+        with self._lifecycle_lock_for(clean):
+            revoked_host: ExtensionProcessHost | None = None
+            with self.store.lock(), self._lock:
+                eff_stamp = self._resolve_expected_stamp_for_ext_locked(clean, expected_stamp)
+                self.store.assert_writable(expected_stamp=eff_stamp)
+                ext = self.store.get(clean, strict=True)
+                if ext is None:
+                    raise KeyError(f"Extension not installed: {clean}")
+                try:
+                    self._assert_extension_not_revoked_locked(ext)
+                except PermissionError:
+                    revoked_host = self._detach_host_locked(clean)
+                    if revoked_host is not None:
+                        revoked_host.stop()
+                    raise
+                locked_stamp = self.store.registry_stamp()
+                ext.enabled = True
+                ext.updated_at = time.time()
+                self._upsert_record(ext, locked_stamp)
+                host, detached, secret_fp, contextual = self._prepare_host_launch_locked(ext)
+                api_ver = ext.manifest.api_version
+                self.store.append_log(clean, "Extension enabled", redactor=self._redactor)
+
+            self._start_prepared_host_unlocked(
+                clean,
+                host,
+                detached,
+                secret_fp=secret_fp,
+                contextual=contextual,
+                expected_api_version=api_ver,
+            )
             result = self.info(clean)
         self._dispatch_lifecycle_hook(clean, "enabled", str(result.get("version") or ""))
         return result
 
     def disable(self, ext_id: str, *, expected_stamp: str | None = None) -> dict[str, Any]:
         clean = validate_extension_id(ext_id)
-        with self.store.lock(), self._lock:
-            self.store.assert_writable(expected_stamp=expected_stamp)
-            ext = self.store.get(clean, strict=True)
-            if ext is None:
-                raise KeyError(f"Extension not installed: {clean}")
-            locked_stamp = self.store.registry_stamp()
-            ext.enabled = False
-            ext.updated_at = time.time()
-            self._upsert_record(ext, locked_stamp)
-            self._stop_host_locked(clean)
-            self.store.append_log(clean, "Extension disabled", redactor=self._redactor)
-            result = self.info(clean)
+        with self._lifecycle_lock_for(clean):
+            with self.store.lock(), self._lock:
+                eff_stamp = self._resolve_expected_stamp_for_ext_locked(clean, expected_stamp)
+                self.store.assert_writable(expected_stamp=eff_stamp)
+                ext = self.store.get(clean, strict=True)
+                if ext is None:
+                    raise KeyError(f"Extension not installed: {clean}")
+                locked_stamp = self.store.registry_stamp()
+                ext.enabled = False
+                ext.updated_at = time.time()
+                self._upsert_record(ext, locked_stamp)
+                detached_host = self._detach_host_locked(clean)
+                self.store.append_log(clean, "Extension disabled", redactor=self._redactor)
+                result = self.info(clean)
+            if detached_host is not None:
+                detached_host.stop()
         self._dispatch_lifecycle_hook(clean, "disabled", str(result.get("version") or ""))
         return result
 
@@ -1721,53 +2048,129 @@ class ExtensionManager:
             return self.info(clean)
 
     def list_navigable_ui_pages(self) -> list[dict[str, Any]]:
-        """Return active, trust-verified SDK 1.4 declarative UI pages for Sidebar/MainWindow navigation."""
+        """Return active, trust-verified SDK 1.4–1.6 declarative UI pages for Sidebar/MainWindow navigation."""
         pages: list[dict[str, Any]] = []
         with self.store.lock(), self._lock:
+            reg_stamp = self.store._registry_stamp_unlocked()
+            keys_stamp = self.store._trusted_keys_stamp_unlocked()
+            with self._notif_lock:
+                activities_snap = {k: dict(v) for k, v in self._page_activities.items()}
+            cached = self._nav_pages_cache
+            if (
+                cached is not None
+                and cached[0] == reg_stamp
+                and cached[1] == keys_stamp
+                and not self.store.last_load_error
+                and not self.store.last_keys_error
+            ):
+                return [
+                    {**p, "activity": activities_snap.get(str(p["nav_page_id"]))}
+                    for p in cached[2]
+                ]
             try:
                 revoked_map = self.store.revoked_keys()
             except ExtensionTrustStoreError:
+                self._nav_pages_cache = None
                 return []
             if self.store.last_load_error:
+                self._nav_pages_cache = None
                 return []
             all_installed = self.store.load_all()
+            if self.store.last_load_error:
+                self._nav_pages_cache = None
+                return []
             for ext_id in sorted(all_installed):
                 ext = all_installed[ext_id]
                 if not ext.enabled or not supports_declarative_ui_v14(ext.manifest.api_version):
                     continue
+                if not ext.manifest.ui_pages:
+                    continue
                 if self._extension_revoked_key_id(ext, revoked=revoked_map):
                     continue
+                contribs, _unsup = parse_manifest_contributions(ext.manifest)
+                disabled_c = set(ext.disabled_contributions)
+                standalone_contribs = {
+                    c.page_id: c
+                    for c in contribs
+                    if c.type in ("standalone_page", "navigation_page") and c.page_id
+                }
+                embedded_only_pages = {
+                    c.page_id for c in contribs if c.type in _EMBEDDED_SLOT_TYPES and c.page_id
+                } - set(standalone_contribs)
+                actions_by_page: dict[str, list[dict[str, Any]]] = {}
+                for act in ext.manifest.supported_actions:
+                    if set(act.required_permissions).issubset(ext.granted_permissions):
+                        actions_by_page.setdefault(act.page_id, []).append(act.to_dict())
                 for spec in ext.manifest.ui_pages:
-                    missing = [p for p in spec.required_permissions if p not in ext.granted_permissions]
+                    if not spec.show_in_navigation or spec.id in embedded_only_pages:
+                        continue
+                    page_contrib = standalone_contribs.get(spec.id)
+                    if page_contrib is not None and page_contrib.id in disabled_c:
+                        continue
+                    req_perms = tuple(
+                        dict.fromkeys([*spec.required_permissions, *(page_contrib.required_permissions if page_contrib else ())])
+                    )
+                    missing = [p for p in req_perms if p not in ext.granted_permissions]
+                    if missing:
+                        continue
+                    pinnable = bool(spec.pinnable and (page_contrib.pinnable if page_contrib is not None else True))
+                    nav_id = f"ext:{ext.manifest.id}:{spec.id}"
+                    order_val = page_contrib.order if page_contrib is not None else 100
                     pages.append({
-                        "nav_page_id": f"ext:{ext.manifest.id}:{spec.id}",
+                        "nav_page_id": nav_id,
                         "extension_id": ext.manifest.id,
                         "extension_name": ext.manifest.name,
+                        "extension_titles": dict(ext.manifest.titles),
                         "extension_version": ext.manifest.version,
                         "api_version": ext.manifest.api_version,
                         "page_id": spec.id,
-                        "title": spec.title,
-                        "title_ru": spec.title_ru or spec.title,
-                        "title_en": spec.title_en or spec.title,
-                        "icon": spec.icon,
+                        "title": (page_contrib.title if page_contrib and page_contrib.title else spec.title),
+                        "title_ru": (page_contrib.title_ru if page_contrib and page_contrib.title_ru else spec.title_ru) or spec.title,
+                        "title_en": (page_contrib.title_en if page_contrib and page_contrib.title_en else spec.title_en) or spec.title,
+                        "icon": (page_contrib.icon if page_contrib and page_contrib.icon else spec.icon),
                         "description": spec.description,
                         "description_ru": spec.description_ru or spec.description,
                         "description_en": spec.description_en or spec.description,
                         "refresh_interval_ms": spec.refresh_interval_ms,
-                        "required_permissions": list(spec.required_permissions),
+                        "required_permissions": list(req_perms),
                         "missing_permissions": missing,
+                        "pinnable": pinnable,
+                        "order": order_val,
+                        "supported_actions": actions_by_page.get(spec.id, []),
+                        "activity": activities_snap.get(nav_id),
                     })
+            pages.sort(key=lambda item: (int(item.get("order", 100)), str(item["extension_id"]), str(item["page_id"])))
+            self._nav_pages_cache = (
+                self.store._registry_stamp_unlocked(),
+                self.store._trusted_keys_stamp_unlocked(),
+                [dict(p) for p in pages],
+            )
         return pages
 
     def list_enabled_dashboard_widgets(self) -> list[dict[str, Any]]:
         """Return owner-opted-in SDK 1.4 dashboard widgets for enabled, healthy extensions."""
         widgets: list[dict[str, Any]] = []
         with self.store.lock(), self._lock:
+            reg_stamp = self.store._registry_stamp_unlocked()
+            keys_stamp = self.store._trusted_keys_stamp_unlocked()
+            cached = self._dashboard_widgets_cache
+            if (
+                cached is not None
+                and cached[0] == reg_stamp
+                and cached[1] == keys_stamp
+                and not self.store.last_load_error
+                and not self.store.last_keys_error
+            ):
+                return [dict(w) for w in cached[2]]
             try:
                 revoked_map = self.store.revoked_keys()
             except ExtensionTrustStoreError:
+                self._dashboard_widgets_cache = None
                 return []
             all_installed = self.store.load_all()
+            if self.store.last_load_error:
+                self._dashboard_widgets_cache = None
+                return []
             for ext_id in sorted(all_installed):
                 ext = all_installed[ext_id]
                 w = ext.manifest.dashboard_widget
@@ -1796,6 +2199,85 @@ class ExtensionManager:
                     "max_metrics": w.max_metrics,
                     "refresh_interval_ms": w.refresh_interval_ms,
                 })
+            self._dashboard_widgets_cache = (
+                self.store._registry_stamp_unlocked(),
+                self.store._trusted_keys_stamp_unlocked(),
+                [dict(w) for w in widgets],
+            )
+        return widgets
+
+    def list_island_widgets(self) -> list[dict[str, Any]]:
+        """Return validated SDK 1.6 declarative ``island_widget`` descriptors for enabled, healthy extensions."""
+        widgets: list[dict[str, Any]] = []
+        with self.store.lock(), self._lock:
+            reg_stamp = self.store._registry_stamp_unlocked()
+            keys_stamp = self.store._trusted_keys_stamp_unlocked()
+            cached = self._island_widgets_cache
+            if (
+                cached is not None
+                and cached[0] == reg_stamp
+                and cached[1] == keys_stamp
+                and not self.store.last_load_error
+                and not self.store.last_keys_error
+            ):
+                return [dict(w) for w in cached[2]]
+            try:
+                revoked_map = self.store.revoked_keys()
+            except ExtensionTrustStoreError:
+                self._island_widgets_cache = None
+                return []
+            all_installed = self.store.load_all()
+            if self.store.last_load_error:
+                self._island_widgets_cache = None
+                return []
+            for ext_id in sorted(all_installed):
+                ext = all_installed[ext_id]
+                if (
+                    not ext.enabled
+                    or not supports_navigation_v16(ext.manifest.api_version)
+                    or self._extension_revoked_key_id(ext, revoked=revoked_map)
+                ):
+                    continue
+                specs, _unsup = parse_manifest_contributions(ext.manifest)
+                disabled_c = set(ext.disabled_contributions)
+                for spec in specs:
+                    if spec.type != "island_widget" or spec.id in disabled_c:
+                        continue
+                    if any(p not in ext.granted_permissions for p in spec.required_permissions):
+                        continue
+                    wid = spec.widget_id or spec.id
+                    nav_page = (
+                        f"ext:{ext.manifest.id}:{spec.page_id}"
+                        if spec.page_id
+                        else (
+                            f"ext:{ext.manifest.id}:{ext.manifest.ui_pages[0].id}"
+                            if ext.manifest.ui_pages
+                            else "extensions"
+                        )
+                    )
+                    widgets.append({
+                        "extension_id": ext.manifest.id,
+                        "extension_name": ext.manifest.name,
+                        "contribution_id": spec.id,
+                        "widget_id": wid,
+                        "full_widget_id": f"ext:{ext.manifest.id}:{wid}",
+                        "nav_page_id": nav_page,
+                        "title": spec.title,
+                        "title_ru": spec.title_ru or spec.title,
+                        "title_en": spec.title_en or spec.title,
+                        "description": spec.description,
+                        "description_ru": spec.description_ru or spec.description,
+                        "description_en": spec.description_en or spec.description,
+                        "icon": spec.icon,
+                        "order": spec.order,
+                        "pinnable": spec.pinnable,
+                    })
+            widgets.sort(key=lambda item: (int(item["order"]), str(item["full_widget_id"])))
+            self._island_widgets_cache = (
+                self.store._registry_stamp_unlocked(),
+                self.store._trusted_keys_stamp_unlocked(),
+                [dict(w) for w in widgets],
+            )
         return widgets
 
     def _prepare_ui_dispatch_locked(
@@ -1899,7 +2381,21 @@ class ExtensionManager:
             },
             timeout_seconds=timeout_seconds,
         )
-        return validate_ui_tree(raw, redactor=self._redactor)
+        tree = validate_ui_tree(raw, redactor=self._redactor)
+        page_act = tree.get("page_activity")
+        if isinstance(page_act, dict):
+            clean_ext = validate_extension_id(ext_id)
+            self._apply_validated_page_activity({
+                "extension_id": clean_ext,
+                "page_id": page_id,
+                "nav_page_id": f"ext:{clean_ext}:{page_id}",
+                "state": str(page_act.get("state") or "none"),
+                "count": int(page_act.get("count") or 0),
+                "tooltip": str(page_act.get("tooltip") or ""),
+                "tooltip_ru": "",
+                "tooltip_en": "",
+            })
+        return tree
 
     def invoke_ui_action(
         self,
@@ -1945,6 +2441,328 @@ class ExtensionManager:
                 )
             raise
         return validate_action_response(raw, redactor=self._redactor)
+
+    def invoke_supported_action(
+        self,
+        ext_id: str,
+        action_id: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        locale: str = "ru",
+        theme_mode: str = "dark",
+        confirmed: bool = False,
+        timeout_seconds: float = 20.0,
+    ) -> dict[str, Any]:
+        """Safely route a declaratively registered SDK 1.6 `supported_actions` entry through Core checks."""
+        clean_ext = validate_extension_id(ext_id)
+        clean_aid = (action_id or "").strip()
+        if not clean_aid:
+            raise ValueError("action_id is required")
+        with self.store.lock(), self._lock:
+            ext = self.store.get(clean_ext, strict=True)
+            if ext is None:
+                raise KeyError(f"Extension not installed: {clean_ext}")
+            self._assert_extension_not_revoked_locked(ext)
+            if not ext.enabled:
+                raise PermissionError(f"Extension {clean_ext!r} is disabled")
+            if not supports_navigation_v16(ext.manifest.api_version):
+                raise PermissionError(f"Extension {clean_ext!r} does not declare SDK 1.6 supported_actions")
+            spec = next((a for a in ext.manifest.supported_actions if a.id == clean_aid), None)
+            if spec is None:
+                raise PermissionError(f"Action {clean_aid!r} is not declared in supported_actions for {clean_ext!r}")
+            missing = [p for p in spec.required_permissions if p not in ext.granted_permissions]
+            if missing:
+                raise PermissionError(f"Extension {clean_ext!r} lacks permissions {missing} for action {clean_aid!r}")
+            if spec.dangerous and not confirmed:
+                raise PermissionError(f"Supported action {clean_aid!r} requires explicit owner confirmation")
+            target_page = spec.page_id
+            kind = spec.kind
+        if kind == "open_page":
+            return {
+                "ok": True,
+                "message": "",
+                "tone": "ok",
+                "refresh": False,
+                "clear_drafts": False,
+                "navigate_tab": "",
+                "navigate_page": f"ext:{clean_ext}:{target_page}",
+                "copy_text": "",
+                "close_dialog": False,
+                "dialog": None,
+            }
+        return self.invoke_ui_action(
+            clean_ext,
+            target_page,
+            clean_aid,
+            payload,
+            locale=locale,
+            theme_mode=theme_mode,
+            confirmed=confirmed,
+            timeout_seconds=timeout_seconds,
+        )
+
+    # ------------------------------------------------------------------ SDK 1.6 Real-Time Notifications
+    def add_island_listener(self, listener: Callable[[dict[str, Any]], None]) -> None:
+        with self._notif_lock:
+            if listener not in self._island_listeners:
+                self._island_listeners.append(listener)
+
+    def remove_island_listener(self, listener: Callable[[dict[str, Any]], None]) -> None:
+        with self._notif_lock:
+            if listener in self._island_listeners:
+                self._island_listeners.remove(listener)
+
+    def add_page_activity_listener(self, listener: Callable[[dict[str, Any]], None]) -> None:
+        with self._notif_lock:
+            if listener not in self._page_activity_listeners:
+                self._page_activity_listeners.append(listener)
+
+    def remove_page_activity_listener(self, listener: Callable[[dict[str, Any]], None]) -> None:
+        with self._notif_lock:
+            if listener in self._page_activity_listeners:
+                self._page_activity_listeners.remove(listener)
+
+    def get_page_activities(self) -> dict[str, dict[str, Any]]:
+        with self._notif_lock:
+            return {k: dict(v) for k, v in self._page_activities.items()}
+
+    def dropped_notification_count(self, ext_id: str) -> int:
+        with self._notif_lock:
+            return int(self._dropped_notif_counts.get(ext_id, 0))
+
+    def _refresh_notif_spec_for_ext(self, ext: InstalledExtension) -> None:
+        eid = ext.manifest.id
+        spec = {
+            "api_version": ext.manifest.api_version,
+            "dynamic_island": bool(ext.manifest.dynamic_island),
+            "name": ext.manifest.name,
+            "declared_pages": {p.id for p in ext.manifest.ui_pages},
+            "declared_actions": {a.id: a for a in ext.manifest.supported_actions},
+            "granted_permissions": set(ext.granted_permissions),
+        }
+        with self._notif_lock:
+            self._notif_specs[eid] = spec
+
+    def _clear_extension_live_ui_state(self, ext_id: str) -> None:
+        prefix = f"ext:{ext_id}:"
+        cleared_pages: list[dict[str, Any]] = []
+        with self._notif_lock:
+            self._notif_specs.pop(ext_id, None)
+            self._island_limiters.pop(ext_id, None)
+            self._activity_limiters.pop(ext_id, None)
+            for nav_id in [k for k in self._page_activities if k.startswith(prefix)]:
+                old = self._page_activities.pop(nav_id, None)
+                if old is not None:
+                    cleared_pages.append({
+                        "extension_id": ext_id,
+                        "page_id": str(old.get("page_id") or ""),
+                        "nav_page_id": nav_id,
+                        "state": "none",
+                        "count": 0,
+                        "tooltip": "",
+                        "tooltip_ru": "",
+                        "tooltip_en": "",
+                    })
+            island_cbs = tuple(self._island_listeners)
+            page_cbs = tuple(self._page_activity_listeners)
+
+        clear_ev = {
+            "event_id": f"ext:{ext_id}:__all__",
+            "source": "extension",
+            "category": "extensions",
+            "extension_id": ext_id,
+            "state": "extension_cleared",
+        }
+        for cb in island_cbs:
+            try:
+                cb(clear_ev)
+            except Exception:  # noqa: BLE001
+                pass
+        for item in cleared_pages:
+            for cb in page_cbs:
+                try:
+                    cb(item)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _apply_validated_page_activity(self, validated: dict[str, Any]) -> None:
+        nav_id = str(validated["nav_page_id"])
+        with self._notif_lock:
+            if validated["state"] == "none" and int(validated["count"]) == 0:
+                self._page_activities.pop(nav_id, None)
+            else:
+                self._page_activities[nav_id] = dict(validated)
+            listeners = tuple(self._page_activity_listeners)
+        for cb in listeners:
+            try:
+                cb(dict(validated))
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _handle_worker_notification(self, ext_id: str, method: str, params: dict[str, Any]) -> None:
+        if method not in ("ui.island_event", "ui.page_activity", "ui.widget_updated"):
+            return
+        now = time.monotonic()
+        with self._notif_lock:
+            spec = self._notif_specs.get(ext_id)
+            if spec is None or not supports_navigation_v16(str(spec["api_version"])):
+                self._dropped_notif_counts[ext_id] = self._dropped_notif_counts.get(ext_id, 0) + 1
+                return
+            if method in ("ui.island_event", "ui.widget_updated"):
+                if method == "ui.island_event" and not spec["dynamic_island"]:
+                    self._dropped_notif_counts[ext_id] = self._dropped_notif_counts.get(ext_id, 0) + 1
+                    return
+                lim = self._island_limiters.setdefault(
+                    ext_id, _BucketLimiter(tokens=10.0, rate_per_sec=4.0, capacity=10.0)
+                )
+            else:
+                lim = self._activity_limiters.setdefault(
+                    ext_id, _BucketLimiter(tokens=10.0, rate_per_sec=4.0, capacity=10.0)
+                )
+            if not lim.allow(now):
+                self._dropped_notif_counts[ext_id] = self._dropped_notif_counts.get(ext_id, 0) + 1
+                return
+            ext_name = str(spec["name"])
+            declared_pages = set(spec["declared_pages"])
+            declared_actions = dict(spec["declared_actions"])
+            granted_perms = set(spec["granted_permissions"])
+            island_cbs = tuple(self._island_listeners)
+
+        try:
+            if method == "ui.island_event":
+                validated_ev = validate_extension_island_event(
+                    ext_id,
+                    ext_name,
+                    params,
+                    declared_pages=declared_pages,
+                    declared_actions=declared_actions,
+                    granted_permissions=granted_perms,
+                    redactor=self._redactor,
+                )
+                for cb in island_cbs:
+                    try:
+                        cb(dict(validated_ev))
+                    except Exception:  # noqa: BLE001
+                        pass
+            elif method == "ui.widget_updated":
+                validated_w = validate_widget_updated_payload(ext_id, params)
+                for cb in island_cbs:
+                    try:
+                        cb(dict(validated_w))
+                    except Exception:  # noqa: BLE001
+                        pass
+            else:
+                validated_act = validate_page_activity_payload(
+                    ext_id,
+                    params,
+                    declared_pages=declared_pages,
+                    redactor=self._redactor,
+                )
+                self._apply_validated_page_activity(validated_act)
+        except (UiSchemaError, ValueError, TypeError):
+            with self._notif_lock:
+                self._dropped_notif_counts[ext_id] = self._dropped_notif_counts.get(ext_id, 0) + 1
+
+    def render_island_widget(
+        self,
+        ext_id: str,
+        widget_id: str,
+        *,
+        locale: str = "ru",
+        theme_mode: str = "dark",
+        timeout_seconds: float = 4.0,
+    ) -> dict[str, Any]:
+        """Fetch and validate an SDK 1.6 Live Hub / Dynamic Island widget without holding global lock across RPC."""
+        clean = validate_extension_id(ext_id)
+        clean_wid = str(widget_id or "").strip()
+        if not clean_wid:
+            raise ValueError("widget_id is required")
+        prepared_launch: tuple[ExtensionProcessHost, list[ExtensionProcessHost], str, bool, str] | None = None
+        with self.store.lock(), self._lock:
+            ext = self.store.get(clean, strict=True)
+            if ext is None:
+                raise KeyError(f"Extension not installed: {clean}")
+            self._assert_extension_not_revoked_locked(ext)
+            if not ext.enabled:
+                raise PermissionError(f"Extension {clean!r} is disabled")
+            if not supports_navigation_v16(ext.manifest.api_version):
+                raise ValueError(f"Extension {clean!r} requires SDK 1.6 for island_widget")
+            specs, _unsup = parse_manifest_contributions(ext.manifest)
+            w_spec = next(
+                (s for s in specs if s.type == "island_widget" and (s.widget_id or s.id) == clean_wid),
+                None,
+            )
+            if w_spec is None:
+                raise KeyError(f"Undeclared island_widget {clean_wid!r} for extension {clean!r}")
+            if w_spec.id in ext.disabled_contributions:
+                raise PermissionError(f"Island widget {clean_wid!r} is disabled by owner")
+            missing = [p for p in w_spec.required_permissions if p not in ext.granted_permissions]
+            if missing:
+                raise PermissionError(f"Extension {clean!r} lacks permissions {missing} for island_widget {clean_wid!r}")
+            declared_pages = {p.id for p in ext.manifest.ui_pages}
+            declared_actions = {a.id: a for a in ext.manifest.supported_actions}
+            granted_perms = set(ext.granted_permissions)
+            host = self._hosts.get(clean)
+            if host is None or not host.is_alive():
+                h_prep, detached, sec_fp, ctx_flag = self._prepare_host_launch_locked(ext)
+                prepared_launch = (h_prep, detached, sec_fp, ctx_flag, ext.manifest.api_version)
+                host = h_prep
+            owner_scope = hashlib.sha256(f"owner_local:{clean}".encode("utf-8")).hexdigest()
+
+        if prepared_launch is not None:
+            h_prep, detached, sec_fp, ctx_flag, api_ver = prepared_launch
+            host = self._start_prepared_host_unlocked(
+                clean,
+                h_prep,
+                detached,
+                secret_fp=sec_fp,
+                contextual=ctx_flag,
+                expected_api_version=api_ver,
+            )
+
+        with self.store.lock(), self._lock:
+            fresh = self.store.get(clean, strict=True)
+            if fresh is None or not fresh.enabled:
+                raise PermissionError(f"Extension {clean!r} is no longer enabled")
+            self._assert_extension_not_revoked_locked(fresh)
+            fresh_specs, _ = parse_manifest_contributions(fresh.manifest)
+            f_spec = next(
+                (s for s in fresh_specs if s.type == "island_widget" and (s.widget_id or s.id) == clean_wid),
+                None,
+            )
+            if (
+                f_spec is None
+                or f_spec.id in fresh.disabled_contributions
+                or any(p not in fresh.granted_permissions for p in f_spec.required_permissions)
+            ):
+                raise PermissionError(f"Permissions changed for island_widget {clean_wid!r}")
+            declared_pages = {p.id for p in fresh.manifest.ui_pages}
+            declared_actions = {a.id: a for a in fresh.manifest.supported_actions}
+            granted_perms = set(fresh.granted_permissions)
+
+        raw = host.request(
+            "ui.widget",
+            {
+                "widget_id": clean_wid,
+                "ui_context": {
+                    "origin": "owner_local",
+                    "locale": locale,
+                    "theme": theme_mode,
+                    "page_id": clean_wid,
+                    "owner_scope": owner_scope,
+                },
+            },
+            timeout_seconds=timeout_seconds,
+        )
+        return validate_island_widget_payload(
+            clean,
+            clean_wid,
+            raw,
+            declared_pages=declared_pages,
+            declared_actions=declared_actions,
+            granted_permissions=granted_perms,
+            redactor=self._redactor,
+        )
 
     def render_dashboard_widget(
         self,
@@ -2189,9 +3007,20 @@ class ExtensionManager:
             self._sync_integrations_locked()
 
     def _sync_integrations_locked(self) -> None:
+        cur_stamps = (
+            self.store._registry_stamp_unlocked(),
+            self.store._trusted_keys_stamp_unlocked(),
+        )
+        if (
+            self._last_integrations_stamp == cur_stamps
+            and not self.store.last_load_error
+            and not self.store.last_keys_error
+        ):
+            return
         try:
             all_ext = list(self.store.load_all().values())
         except Exception:  # noqa: BLE001
+            self._last_integrations_stamp = None
             self.contributions.clear()
             self.hooks.clear()
             self.providers.sync([])
@@ -2220,9 +3049,13 @@ class ExtensionManager:
             trust_error_checker=_has_trust_err,
         )
         seen_ids: set[str] = set()
+        active_notif_ids: set[str] = set()
         for ext in all_ext:
             eid = ext.manifest.id
             seen_ids.add(eid)
+            if ext.enabled and not trust_err and not _is_revoked(ext):
+                active_notif_ids.add(eid)
+                self._refresh_notif_spec_for_ext(ext)
             if (
                 ext.enabled
                 and not trust_err
@@ -2233,6 +3066,18 @@ class ExtensionManager:
                 self.hooks.set_subscriptions(eid, ext.manifest.hooks)
             else:
                 self.hooks.unregister(eid)
+        with self._notif_lock:
+            stale_notif_ids = [eid for eid in self._notif_specs if eid not in active_notif_ids]
+        for stale_id in stale_notif_ids:
+            self._clear_extension_live_ui_state(stale_id)
+        self._last_integrations_stamp = (
+            None
+            if trust_err
+            else (
+                self.store._registry_stamp_unlocked(),
+                self.store._trusted_keys_stamp_unlocked(),
+            )
+        )
 
     def _record_hook_error(self, ext_id: str, message: str) -> None:
         try:
@@ -2395,6 +3240,7 @@ class ExtensionManager:
         """Execute an owner-approved service provider contract with automatic Core fallback."""
         def _invoke(ext_id: str, c_name: str, op_name: str, p: dict[str, Any]) -> dict[str, Any]:
             clean = validate_extension_id(ext_id)
+            prepared_launch: tuple[ExtensionProcessHost, list[ExtensionProcessHost], str, bool, str] | None = None
             with self.store.lock(), self._lock:
                 ext = self.store.get(clean, strict=True)
                 if ext is None:
@@ -2416,8 +3262,22 @@ class ExtensionManager:
                 missing = [perm for perm in spec.required_permissions if perm not in ext.granted_permissions]
                 if missing:
                     raise PermissionError(f"Extension {clean!r} lacks permissions {missing}")
-                host = self._ensure_host_started_locked(ext)
+                host = self._hosts.get(clean)
+                if host is None or not host.is_alive():
+                    h_prep, detached, sec_fp, ctx_flag = self._prepare_host_launch_locked(ext)
+                    prepared_launch = (h_prep, detached, sec_fp, ctx_flag, ext.manifest.api_version)
+                    host = h_prep
                 owner_scope = hashlib.sha256(f"owner_local:{clean}".encode("utf-8")).hexdigest()
+            if prepared_launch is not None:
+                h_prep, detached, sec_fp, ctx_flag, api_ver = prepared_launch
+                host = self._start_prepared_host_unlocked(
+                    clean,
+                    h_prep,
+                    detached,
+                    secret_fp=sec_fp,
+                    contextual=ctx_flag,
+                    expected_api_version=api_ver,
+                )
             raw = host.request(
                 "provider.call",
                 {
@@ -2438,6 +3298,11 @@ class ExtensionManager:
             out = redacted if isinstance(redacted, dict) else {"value": redacted}
             if c_name == "diagnostics_provider" and op_name == "connection_supplement":
                 return validate_diagnostics_supplement(out)
+            if c_name == "workspace_agent_provider":
+                if op_name == "describe_capabilities":
+                    return validate_workspace_agent_capabilities(out)
+                if op_name == "list_sessions":
+                    return validate_workspace_agent_sessions(out)
             return out
 
         return self.providers.call_with_fallback(
@@ -2456,8 +3321,9 @@ class ExtensionManager:
         theme_mode: str = "dark",
         timeout_seconds: float = 4.0,
     ) -> dict[str, Any]:
-        """Collect structured runtime, permission, dependency, and integration status for an extension."""
+        """Collect structured runtime, permission, dependency, and integration status without holding global lock across RPC."""
         clean = validate_extension_id(ext_id)
+        prepared_launch: tuple[ExtensionProcessHost, list[ExtensionProcessHost], str, bool, str] | None = None
         with self.store.lock(), self._lock:
             ext = self.store.get(clean, strict=True)
             if ext is None:
@@ -2470,7 +3336,7 @@ class ExtensionManager:
             except ExtensionTrustStoreError:
                 revoked = True
             trust_err = bool(self.store.last_load_error or self.store.last_keys_error)
-            info_rec = self.info(clean)
+            manifest_desc = ext.manifest.description
             can_probe = (
                 ext.enabled
                 and not revoked
@@ -2478,10 +3344,11 @@ class ExtensionManager:
                 and (supports_contributions_v15(ext.manifest.api_version) or ext.manifest.ui_components)
             )
             host: ExtensionProcessHost | None = self._hosts.get(clean) if can_probe else None
-            if can_probe and host is None:
+            if can_probe and (host is None or not host.is_alive()):
                 try:
-                    host = self._ensure_host_started_locked(ext)
-                    runtime_st = self._status_locked(ext)
+                    h_prep, detached, sec_fp, ctx_flag = self._prepare_host_launch_locked(ext)
+                    prepared_launch = (h_prep, detached, sec_fp, ctx_flag, ext.manifest.api_version)
+                    host = h_prep
                 except Exception as exc:  # noqa: BLE001
                     host = None
                     runtime_st = ExtensionRuntimeStatus(
@@ -2491,6 +3358,29 @@ class ExtensionManager:
                     )
             is_v15 = supports_contributions_v15(ext.manifest.api_version)
             owner_scope = hashlib.sha256(f"owner_local:{clean}".encode("utf-8")).hexdigest()
+
+        if prepared_launch is not None:
+            h_prep, detached, sec_fp, ctx_flag, api_ver = prepared_launch
+            try:
+                host = self._start_prepared_host_unlocked(
+                    clean,
+                    h_prep,
+                    detached,
+                    secret_fp=sec_fp,
+                    contextual=ctx_flag,
+                    expected_api_version=api_ver,
+                )
+                with self.store.lock(), self._lock:
+                    cur_ext = self.store.get(clean)
+                    if cur_ext is not None:
+                        runtime_st = self._status_locked(cur_ext)
+            except Exception as exc:  # noqa: BLE001
+                host = None
+                runtime_st = ExtensionRuntimeStatus(
+                    extension_id=clean,
+                    state="crashed",
+                    last_error=f"{type(exc).__name__}: {exc}",
+                )
 
         probe: dict[str, Any] = {}
         probe_error = ""
@@ -2554,7 +3444,7 @@ class ExtensionManager:
             "requested_permissions": list(ext.manifest.permissions),
             "granted_permissions": list(ext.granted_permissions),
             "missing_permissions": missing_perms,
-            "summary": str(probe.get("summary") or info_rec.get("description") or ""),
+            "summary": str(probe.get("summary") or manifest_desc or ""),
             "mode": str(probe.get("mode") or ""),
             "dependencies": list(probe.get("dependencies") or []) if isinstance(probe.get("dependencies"), list) else [],
             "metrics": list(probe.get("metrics") or []) if isinstance(probe.get("metrics"), list) else [],
@@ -2614,11 +3504,7 @@ class ExtensionManager:
 
     def shutdown_all(self) -> None:
         with self._lock:
-            for host in list(self._hosts.values()):
-                try:
-                    host.stop()
-                except Exception:  # noqa: BLE001
-                    pass
+            hosts_to_stop = list(self._hosts.values())
             self._hosts.clear()
             self._host_secret_fp.clear()
             self._contextual_clients.clear()
@@ -2628,3 +3514,9 @@ class ExtensionManager:
             self.contributions.clear()
             self.providers.sync([])
             self.hooks.shutdown(wait=False)
+        self._stop_detached_hosts(hosts_to_stop)
+        with self._notif_lock:
+            self._notif_specs.clear()
+            self._island_limiters.clear()
+            self._activity_limiters.clear()
+            self._page_activities.clear()

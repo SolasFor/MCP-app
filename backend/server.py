@@ -93,7 +93,9 @@ if __package__:
     from .remote import DeviceStore, RemoteManager, SSHConnectionError
     from .remote.onboarding import ResolvedSSHTarget, resolve_effective_ssh_target
     from .remote.ssh_client import SSHConnectionManager, SSHTrustPolicy
+    from .activity_bus import ActivityEventBus
     from .admin_api import SecurityRevisionConflictError, build_admin_app
+    from .agent_adapters import describe_agent_integrations, parse_agent_hook_payload
     from .monitoring import MetricsRegistry, SystemMetricsSampler
     from .security_audit import SecurityAuditStore, default_security_audit_path, sanitize_audit_text
     from .security_center import SecurityCenterService
@@ -239,7 +241,9 @@ else:
     from remote import DeviceStore, RemoteManager, SSHConnectionError
     from remote.onboarding import ResolvedSSHTarget, resolve_effective_ssh_target
     from remote.ssh_client import SSHConnectionManager, SSHTrustPolicy
+    from activity_bus import ActivityEventBus
     from admin_api import SecurityRevisionConflictError, build_admin_app
+    from agent_adapters import describe_agent_integrations, parse_agent_hook_payload
     from monitoring import MetricsRegistry, SystemMetricsSampler
     from security_audit import SecurityAuditStore, default_security_audit_path, sanitize_audit_text
     from security_center import SecurityCenterService
@@ -569,10 +573,17 @@ GATEWAY_ROUTER = GatewayRouter(
     redactor=REDACTOR,
 )
 METRICS_REGISTRY = MetricsRegistry()
+ACTIVITY_BUS = ActivityEventBus(redactor=REDACTOR)
+EXTENSION_MANAGER.add_island_listener(ACTIVITY_BUS.publish_extension_event)
 _SYSTEM_SAMPLER = SystemMetricsSampler(min_interval_s=1.0)
 ADMIN_HOST = "127.0.0.1"
 ADMIN_PORT = int(os.environ.get("MCP_ADMIN_PORT", "0") or "0")
 ADMIN_TOKEN = (os.environ.get("MCP_ADMIN_TOKEN") or "").strip() or secrets.token_urlsafe(24)
+ACTIVITY_HOOK_TOKEN = (os.environ.get("MCP_ACTIVITY_HOOK_TOKEN") or "").strip() or secrets.token_urlsafe(24)
+if ACTIVITY_HOOK_TOKEN == ADMIN_TOKEN:
+    ACTIVITY_HOOK_TOKEN = secrets.token_urlsafe(24)
+REDACTOR.register(ADMIN_TOKEN, allow_short=True)
+REDACTOR.register(ACTIVITY_HOOK_TOKEN, allow_short=True)
 _SCHEDULER_POLL_SECONDS = max(0.05, float(os.environ.get("MCP_SCHEDULER_TICK_SECONDS", "1.0") or "1.0"))
 REDACTOR.register(ADMIN_TOKEN)
 _ = default_security_audit_path
@@ -846,6 +857,60 @@ DEFAULT_ACCESS_PROFILE = (
     else (_raw_default_profile if _raw_default_profile in PROFILES else PROFILE_SAFE)
 )
 
+def _oauth_activity_handler(phase: str, client_id: str, client_name: str) -> None:
+    label = (client_name or client_id or "MCP client").strip()
+    cid_safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in (client_id or "client"))[:48] or "client"
+    if phase == "registered":
+        ACTIVITY_BUS.publish(
+            event_id=f"client:oauth:{cid_safe}",
+            category="clients",
+            state="client_connecting",
+            source="oauth",
+            title=label,
+            detail="OAuth client registered",
+            details={"ru": "Регистрация OAuth-клиента", "en": "OAuth client registered"},
+            icon="clients",
+            nav_page_id="clients",
+        )
+    elif phase == "awaiting_consent":
+        ACTIVITY_BUS.publish(
+            event_id=f"client:oauth:{cid_safe}",
+            category="clients",
+            state="awaiting_confirmation",
+            source="oauth",
+            title=label,
+            detail="Awaiting owner consent in browser",
+            details={"ru": "Ожидает подтверждения владельца в браузере", "en": "Awaiting owner consent in browser"},
+            icon="shield",
+            confirmation_note="browser_oauth",
+            nav_page_id="clients",
+        )
+    elif phase == "consent_approved":
+        ACTIVITY_BUS.publish(
+            event_id=f"client:oauth:{cid_safe}",
+            category="clients",
+            state="completed",
+            source="oauth",
+            title=label,
+            detail="OAuth access approved",
+            details={"ru": "Доступ клиента подтверждён", "en": "OAuth access approved"},
+            icon="clients",
+            nav_page_id="clients",
+        )
+    elif phase == "consent_denied":
+        ACTIVITY_BUS.publish(
+            event_id=f"client:oauth:{cid_safe}",
+            category="clients",
+            state="error",
+            source="oauth",
+            title=label,
+            detail="OAuth consent denied",
+            details={"ru": "Доступ клиента отклонён", "en": "OAuth consent denied"},
+            icon="shield",
+            nav_page_id="clients",
+        )
+
+
 oauth_provider = (
     LocalConsentOAuthProvider(
         BASE_URL, RESOURCE_URL, OWNER_SECRET,
@@ -854,6 +919,7 @@ oauth_provider = (
         transport_secret=SECRET_TOKEN,
         bind_owner=TOKEN_FROM_ENV,
         security_audit=SECURITY_AUDIT,
+        activity_callback=_oauth_activity_handler,
     )
     if OAUTH_ENABLED else None
 )
@@ -1010,6 +1076,7 @@ mcp = (
                 desktop_policy_store=DESKTOP_POLICY_STORE,
                 session_tracker=SESSION_TRACKER,
                 security_audit=SECURITY_AUDIT,
+                activity_bus=ACTIVITY_BUS,
             )
         ],
     )
@@ -1024,6 +1091,7 @@ mcp = (
                 registry=DEFAULT_REGISTRY,
                 gateway_router=GATEWAY_ROUTER,
                 known_tools_provider=lambda: getattr(getattr(mcp, "_tool_manager", None), "_tools", {}).keys(),
+                activity_bus=ACTIVITY_BUS,
             )
         ],
     )
@@ -2777,6 +2845,18 @@ async def extension_logs(extension_id: str, tail: int = 80) -> dict:
 
 
 def _remote_call_error(exc: Exception) -> dict:
+    if isinstance(exc, SSHConnectionError):
+        ACTIVITY_BUS.publish(
+            event_id="device:ssh_error",
+            category="devices",
+            state="error",
+            source="remote_devices",
+            title="SSH Device",
+            titles={"ru": "SSH-устройство", "en": "SSH Device"},
+            detail=REDACTOR.redact_text(str(exc))[:180] or "SSH connection failed",
+            icon="devices",
+            nav_page_id="devices",
+        )
     if isinstance(exc, PermissionError):
         return {"error": f"Remote access denied: {exc}"}
     return {"error": REDACTOR.redact_text(str(exc)) or type(exc).__name__}
@@ -3280,6 +3360,65 @@ async def _task_command_executor(rec: TaskRecord, spec: TaskSpec) -> CommandResu
     return out
 
 
+def _dispatch_task_and_activity_hook(event: str, payload: dict[str, Any]) -> list[dict[str, Any]]:
+    try:
+        tid = str(payload.get("task_id") or "").strip()
+        if tid:
+            title = str(payload.get("title") or tid)
+            status = str(payload.get("status") or "").strip().lower()
+            started_raw = payload.get("started_at") or payload.get("created_at")
+            started_ts = float(started_raw) if isinstance(started_raw, (int, float)) and started_raw > 0 else None
+            if event in ("task.created", "task.started"):
+                phase_ru = "В очереди" if event == "task.created" else "Выполняется"
+                phase_en = "Queued" if event == "task.created" else "Running"
+                ACTIVITY_BUS.publish(
+                    event_id=f"task:{tid}",
+                    category="tasks",
+                    state="background_task",
+                    source="task_manager",
+                    title=title,
+                    detail=phase_en,
+                    details={"ru": phase_ru, "en": phase_en},
+                    icon="tasks",
+                    started_at=started_ts,
+                    cancellable=True,
+                    cancel_kind="backend_task",
+                    cancel_target={"task_id": tid},
+                    nav_page_id="tasks",
+                    open_params={"task_id": tid},
+                )
+            elif event == "task.finished":
+                is_err = status in ("failed", "interrupted")
+                if status == "cancelled":
+                    det_ru, det_en = "Задача отменена", "Task cancelled"
+                    st = "completed"
+                elif is_err:
+                    err_txt = str(payload.get("error") or "Task failed")
+                    det_ru = err_txt
+                    det_en = err_txt
+                    st = "error"
+                else:
+                    det_ru, det_en = "Задача завершена", "Task completed"
+                    st = "completed"
+                ACTIVITY_BUS.publish(
+                    event_id=f"task:{tid}",
+                    category="tasks",
+                    state=st,
+                    source="task_manager",
+                    title=title,
+                    detail=det_en,
+                    details={"ru": det_ru, "en": det_en},
+                    result_preview=str(payload.get("result_preview") or ""),
+                    icon="tasks",
+                    started_at=started_ts,
+                    nav_page_id="tasks",
+                    open_params={"task_id": tid},
+                )
+    except Exception:  # noqa: BLE001
+        pass
+    return EXTENSION_MANAGER.dispatch_hook(event, payload)
+
+
 TASK_MANAGER = TaskManager(
     TASK_STORE,
     PROCESS_RUNNER,
@@ -3288,7 +3427,7 @@ TASK_MANAGER = TaskManager(
     auth_rechecker=_task_auth_rechecker,
     command_executor=_task_command_executor,
     workspace_task_executor=WORKSPACE_MANAGER.execute_restarted_task,
-    hook_dispatcher=EXTENSION_MANAGER.dispatch_hook,
+    hook_dispatcher=_dispatch_task_and_activity_hook,
 )
 
 
@@ -4450,11 +4589,14 @@ class _SecurityAdminController:
         return {"desktop": updated.to_dict(), "policy_revision": self.snapshot()["policy_revision"]}
 
 
-def build_local_admin_app(*, read_only_token: str = ""):
+def build_local_admin_app(*, read_only_token: str = "", hook_token: str = ""):
     """Strictly separate localhost-only Admin REST API (never mounted on public tunnels)."""
     tokens: dict[str, frozenset[str]] = {ADMIN_TOKEN: frozenset({"admin:read", "admin:write"})}
     if read_only_token.strip():
         tokens[read_only_token.strip()] = frozenset({"admin:read"})
+    eff_hook = (hook_token or ACTIVITY_HOOK_TOKEN).strip()
+    if eff_hook and eff_hook not in tokens:
+        tokens[eff_hook] = frozenset({"activity:hook"})
     sec_ctrl = _SecurityAdminController()
 
     def _telemetry_snapshot(range_key: str = "3m") -> dict[str, Any]:
@@ -4552,7 +4694,42 @@ def build_local_admin_app(*, read_only_token: str = ""):
         security_revoke_temp_grant_fn=sec_ctrl.revoke_temp_grant,
         security_emergency_stop_fn=sec_ctrl.set_emergency_stop,
         security_desktop_policy_fn=sec_ctrl.update_desktop_policy,
+        activity_snapshot_fn=ACTIVITY_BUS.snapshot,
+        activity_subscribe_fn=ACTIVITY_BUS.subscribe,
+        activity_subscribe_with_snapshot_fn=ACTIVITY_BUS.subscribe_with_snapshot,
+        activity_resync_fn=ACTIVITY_BUS.resync_subscriber,
+        activity_agents_fn=describe_agent_integrations,
+        activity_agent_hook_fn=lambda body: _ingest_agent_hook(body),
+        task_cancel_fn=lambda tid: _owner_cancel_task(tid),
     )
+
+
+def _ingest_agent_hook(body: dict[str, Any]) -> dict[str, Any]:
+    parsed = parse_agent_hook_payload(body, redactor=REDACTOR)
+    ev = ACTIVITY_BUS.publish(
+        event_id=parsed["event_id"],
+        category=parsed["category"],
+        state=parsed["state"],
+        source=parsed["source"],
+        title=parsed["title"],
+        titles=parsed.get("titles"),
+        detail=parsed.get("detail", ""),
+        details=parsed.get("details"),
+        icon=parsed.get("icon", "bot"),
+        confirmation_note=parsed.get("confirmation_note", ""),
+        nav_page_id=parsed.get("nav_page_id", "clients"),
+    )
+    return {"accepted": True, "event": ev.to_dict()}
+
+
+def _owner_cancel_task(task_id: str) -> dict[str, Any]:
+    clean_tid = str(task_id or "").strip()
+    if not clean_tid:
+        raise ValueError("task_id is required")
+    rec = TASK_STORE.get_task(clean_tid)
+    if rec is None:
+        raise KeyError(f"Unknown task: {clean_tid!r}")
+    return TASK_MANAGER.cancel(clean_tid, owner_client_id=rec.owner_client_id)
 
 
 async def _serve_with_local_admin(main_server: Any, admin_server: Any | None) -> None:

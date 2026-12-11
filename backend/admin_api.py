@@ -5,12 +5,14 @@ import asyncio
 import hmac
 import inspect
 import json
+import threading
+import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 _ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
@@ -33,10 +35,42 @@ def _extract_token(request: Request) -> str:
     return (request.headers.get("x-mcp-admin-token") or "").strip()
 
 
+MAX_AGENT_HOOK_BODY_BYTES = 16_384
+
+
+class _PayloadTooLargeError(ValueError):
+    """Raised before full body buffering when a request exceeds its byte cap (HTTP 413)."""
+
+
+class _HookRateLimiter:
+    """Thread-safe token-bucket rate limiter protecting loopback hook ingestion from floods."""
+
+    def __init__(self, *, capacity: int = 20, refill_per_sec: float = 10.0) -> None:
+        self._capacity = float(max(1, int(capacity)))
+        self._refill_per_sec = max(0.0, float(refill_per_sec))
+        self._tokens = self._capacity
+        self._last_ts = time.monotonic()
+        self._lock = threading.Lock()
+
+    def allow(self) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            elapsed = max(0.0, now - self._last_ts)
+            self._last_ts = now
+            if self._refill_per_sec > 0.0:
+                self._tokens = min(self._capacity, self._tokens + elapsed * self._refill_per_sec)
+            if self._tokens >= 1.0:
+                self._tokens -= 1.0
+                return True
+            return False
+
+
 def _authorize_request(
     request: Request,
     admin_tokens: dict[str, frozenset[str]],
     required_scope: str,
+    *,
+    forbid_scopes: frozenset[str] = frozenset(),
 ) -> Response | None:
     host_hdr = (request.headers.get("host") or "").strip().lower()
     try:
@@ -62,6 +96,16 @@ def _authorize_request(
             break
     if matched_scopes is None:
         return JSONResponse({"error": "Invalid admin credentials"}, status_code=401)
+    if forbid_scopes and (matched_scopes & forbid_scopes):
+        return JSONResponse(
+            {
+                "error": (
+                    f"Privileged admin credentials cannot be used on this endpoint; "
+                    f"requires isolated {required_scope} token"
+                )
+            },
+            status_code=403,
+        )
     if required_scope not in matched_scopes:
         return JSONResponse({"error": f"Insufficient admin scope (requires {required_scope})"}, status_code=403)
     return None
@@ -73,14 +117,37 @@ async def _maybe_await(value: Any) -> Any:
     return value
 
 
-async def _read_json_object(request: Request) -> dict[str, Any]:
-    raw = await request.body()
-    if not raw.strip():
+async def _read_bounded_json_object(request: Request, *, max_bytes: int) -> dict[str, Any]:
+    """Read and parse a JSON object while enforcing ``max_bytes`` BEFORE full stream buffering."""
+    cl_raw = (request.headers.get("content-length") or "").strip()
+    if cl_raw:
+        try:
+            declared_len = int(cl_raw)
+        except ValueError as exc:
+            raise ValueError("Invalid Content-Length header") from exc
+        if declared_len < 0:
+            raise ValueError("Negative Content-Length header")
+        if declared_len > max_bytes:
+            raise _PayloadTooLargeError(f"Payload exceeds {max_bytes} byte limit")
+
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > max_bytes:
+            raise _PayloadTooLargeError(f"Payload exceeds {max_bytes} byte limit")
+        buf.extend(chunk)
+
+    if not buf or not bytes(buf).strip():
         return {}
-    parsed = json.loads(raw.decode("utf-8"))
+    parsed = json.loads(buf.decode("utf-8"))
     if not isinstance(parsed, dict):
         raise ValueError("Request JSON body must be an object")
     return parsed
+
+
+async def _read_json_object(request: Request) -> dict[str, Any]:
+    return await _read_bounded_json_object(request, max_bytes=262_144)
 
 
 class SecurityRevisionConflictError(ValueError):
@@ -114,6 +181,15 @@ class _AdminEndpoints:
         security_emergency_stop_fn: Callable[[dict[str, Any]], Any] | None = None,
         security_desktop_policy_fn: Callable[[dict[str, Any]], Any] | None = None,
         telemetry_snapshot_fn: Callable[[], dict[str, Any]] | None = None,
+        activity_snapshot_fn: Callable[[], dict[str, Any]] | None = None,
+        activity_subscribe_fn: Callable[[], tuple[asyncio.Queue[dict[str, Any]], Callable[[], None]]] | None = None,
+        activity_subscribe_with_snapshot_fn: Callable[[], tuple[Any, dict[str, Any], Callable[[], None]]] | None = None,
+        activity_resync_fn: Callable[[Any], dict[str, Any]] | None = None,
+        activity_agent_hook_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        activity_agents_fn: Callable[[], dict[str, Any]] | None = None,
+        task_cancel_fn: Callable[[str], dict[str, Any]] | None = None,
+        hook_rate_capacity: int = 20,
+        hook_rate_per_sec: float = 10.0,
     ) -> None:
         self._tokens = admin_tokens
         self._srv_list = server_list_provider
@@ -136,9 +212,23 @@ class _AdminEndpoints:
         self._sec_emergency_stop = security_emergency_stop_fn
         self._sec_desktop_policy = security_desktop_policy_fn
         self._telemetry_snapshot = telemetry_snapshot_fn
+        self._activity_snapshot = activity_snapshot_fn
+        self._activity_subscribe = activity_subscribe_fn
+        self._activity_subscribe_with_snapshot = activity_subscribe_with_snapshot_fn
+        self._activity_resync = activity_resync_fn
+        self._activity_agent_hook = activity_agent_hook_fn
+        self._activity_agents = activity_agents_fn
+        self._task_cancel = task_cancel_fn
+        self._hook_limiter = _HookRateLimiter(capacity=hook_rate_capacity, refill_per_sec=hook_rate_per_sec)
 
-    def _deny(self, request: Request, scope: str) -> Response | None:
-        return _authorize_request(request, self._tokens, scope)
+    def _deny(
+        self,
+        request: Request,
+        scope: str,
+        *,
+        forbid_scopes: frozenset[str] = frozenset(),
+    ) -> Response | None:
+        return _authorize_request(request, self._tokens, scope, forbid_scopes=forbid_scopes)
 
     async def retired_automation_read(self, request: Request) -> Response:
         return self._retired_automation(request, "admin:read")
@@ -415,6 +505,138 @@ class _AdminEndpoints:
         except Exception as exc:  # noqa: BLE001
             return self._error_response(exc)
 
+    async def activity_snapshot(self, request: Request) -> Response:
+        denied = self._deny(request, "admin:read")
+        if denied is not None:
+            return denied
+        if self._activity_snapshot is None:
+            return JSONResponse({"error": "Activity bus not configured"}, status_code=501)
+        try:
+            snap = await asyncio.to_thread(self._activity_snapshot)
+            return JSONResponse(snap)
+        except Exception as exc:  # noqa: BLE001
+            return self._error_response(exc)
+
+    async def activity_stream(self, request: Request) -> Response:
+        denied = self._deny(request, "admin:read")
+        if denied is not None:
+            return denied
+        if self._activity_subscribe_with_snapshot is None and (
+            self._activity_subscribe is None or self._activity_snapshot is None
+        ):
+            return JSONResponse({"error": "Activity stream not configured"}, status_code=501)
+        sub_handle: Any = None
+        try:
+            if self._activity_subscribe_with_snapshot is not None:
+                sub_handle, initial, unsubscribe = self._activity_subscribe_with_snapshot()
+                queue = sub_handle.queue
+            else:
+                assert self._activity_subscribe is not None and self._activity_snapshot is not None
+                queue, unsubscribe = self._activity_subscribe()
+                initial = await asyncio.to_thread(self._activity_snapshot)
+        except RuntimeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=429)
+        except Exception as exc:  # noqa: BLE001
+            return self._error_response(exc)
+
+        resync_fn = self._activity_resync
+
+        async def _sse_gen():
+            last_seq = int(initial.get("seq", 0) or 0) if isinstance(initial, dict) else 0
+            try:
+                yield f"event: snapshot\ndata: {json.dumps(initial, ensure_ascii=False)}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    if (
+                        sub_handle is not None
+                        and resync_fn is not None
+                        and getattr(sub_handle, "overflowed", False)
+                    ):
+                        fresh = await asyncio.to_thread(resync_fn, sub_handle)
+                        last_seq = int(fresh.get("seq", 0) or 0)
+                        yield f"event: snapshot\ndata: {json.dumps(fresh, ensure_ascii=False)}\n\n"
+                        continue
+                    try:
+                        ev = await asyncio.wait_for(queue.get(), timeout=20.0)
+                        if (
+                            sub_handle is not None
+                            and resync_fn is not None
+                            and getattr(sub_handle, "overflowed", False)
+                        ):
+                            fresh = await asyncio.to_thread(resync_fn, sub_handle)
+                            last_seq = int(fresh.get("seq", 0) or 0)
+                            yield f"event: snapshot\ndata: {json.dumps(fresh, ensure_ascii=False)}\n\n"
+                            continue
+                        ev_seq = int(ev.get("seq", 0) or 0) if isinstance(ev, dict) else 0
+                        if ev_seq > 0 and last_seq > 0 and ev_seq <= last_seq:
+                            continue
+                        if ev_seq > 0:
+                            last_seq = ev_seq
+                        yield f"event: activity\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+            except asyncio.CancelledError:
+                pass
+            finally:
+                unsubscribe()
+
+        return StreamingResponse(
+            _sse_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    async def activity_agents(self, request: Request) -> Response:
+        denied = self._deny(request, "admin:read")
+        if denied is not None:
+            return denied
+        if self._activity_agents is None:
+            return JSONResponse({"error": "Agent adapters not configured"}, status_code=501)
+        try:
+            res = await asyncio.to_thread(self._activity_agents)
+            return JSONResponse({"agents": res})
+        except Exception as exc:  # noqa: BLE001
+            return self._error_response(exc)
+
+    async def activity_agent_hook(self, request: Request) -> Response:
+        denied = self._deny(
+            request,
+            "activity:hook",
+            forbid_scopes=frozenset({"admin:read", "admin:write"}),
+        )
+        if denied is not None:
+            return denied
+        if self._activity_agent_hook is None:
+            return JSONResponse({"error": "Agent hook endpoint not configured"}, status_code=501)
+        if not self._hook_limiter.allow():
+            return JSONResponse({"error": "Agent hook rate limit exceeded"}, status_code=429)
+        try:
+            parsed = await _read_bounded_json_object(request, max_bytes=MAX_AGENT_HOOK_BODY_BYTES)
+            res = await asyncio.to_thread(self._activity_agent_hook, parsed)
+            return JSONResponse(res)
+        except _PayloadTooLargeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=413)
+        except Exception as exc:  # noqa: BLE001
+            return self._error_response(exc)
+
+    async def cancel_task(self, request: Request) -> Response:
+        denied = self._deny(request, "admin:write")
+        if denied is not None:
+            return denied
+        if self._task_cancel is None:
+            return JSONResponse({"error": "Task manager not configured"}, status_code=501)
+        try:
+            task_id = str(request.path_params.get("task_id") or "").strip()
+            res = await asyncio.to_thread(self._task_cancel, task_id)
+            return JSONResponse(res)
+        except Exception as exc:  # noqa: BLE001
+            return self._error_response(exc)
+
 
 def build_admin_app(
     *,
@@ -439,6 +661,15 @@ def build_admin_app(
     security_emergency_stop_fn: Callable[[dict[str, Any]], Any] | None = None,
     security_desktop_policy_fn: Callable[[dict[str, Any]], Any] | None = None,
     telemetry_snapshot_fn: Callable[[], dict[str, Any]] | None = None,
+    activity_snapshot_fn: Callable[[], dict[str, Any]] | None = None,
+    activity_subscribe_fn: Callable[[], tuple[asyncio.Queue[dict[str, Any]], Callable[[], None]]] | None = None,
+    activity_subscribe_with_snapshot_fn: Callable[[], tuple[Any, dict[str, Any], Callable[[], None]]] | None = None,
+    activity_resync_fn: Callable[[Any], dict[str, Any]] | None = None,
+    activity_agent_hook_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    activity_agents_fn: Callable[[], dict[str, Any]] | None = None,
+    task_cancel_fn: Callable[[str], dict[str, Any]] | None = None,
+    hook_rate_capacity: int = 20,
+    hook_rate_per_sec: float = 10.0,
 ) -> Starlette:
     """Create Starlette app enforcing loopback Host, no tunnel headers, and scoped bearer auth."""
     ep = _AdminEndpoints(
@@ -463,6 +694,15 @@ def build_admin_app(
         security_emergency_stop_fn=security_emergency_stop_fn,
         security_desktop_policy_fn=security_desktop_policy_fn,
         telemetry_snapshot_fn=telemetry_snapshot_fn,
+        activity_snapshot_fn=activity_snapshot_fn,
+        activity_subscribe_fn=activity_subscribe_fn,
+        activity_subscribe_with_snapshot_fn=activity_subscribe_with_snapshot_fn,
+        activity_resync_fn=activity_resync_fn,
+        activity_agent_hook_fn=activity_agent_hook_fn,
+        activity_agents_fn=activity_agents_fn,
+        task_cancel_fn=task_cancel_fn,
+        hook_rate_capacity=hook_rate_capacity,
+        hook_rate_per_sec=hook_rate_per_sec,
     )
     read_retired = ep.retired_automation_read
     write_retired = ep.retired_automation_write
@@ -496,5 +736,10 @@ def build_admin_app(
         Route("/api/v1/security/emergency-stop", ep.security_emergency_stop, methods=["POST"]),
         Route("/api/v1/security/desktop-policy", ep.security_desktop_policy, methods=["POST"]),
         Route("/api/v1/telemetry/snapshot", ep.telemetry_snapshot, methods=["GET"]),
+        Route("/api/v1/activity/snapshot", ep.activity_snapshot, methods=["GET"]),
+        Route("/api/v1/activity/stream", ep.activity_stream, methods=["GET"]),
+        Route("/api/v1/activity/agents", ep.activity_agents, methods=["GET"]),
+        Route("/api/v1/activity/agent-hook", ep.activity_agent_hook, methods=["POST"]),
+        Route("/api/v1/tasks/{task_id}/cancel", ep.cancel_task, methods=["POST"]),
     ]
     return Starlette(routes=routes)

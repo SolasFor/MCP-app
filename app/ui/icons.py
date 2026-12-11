@@ -426,6 +426,49 @@ def _draw_vector_glyph(p: QPainter, name: str, s: float, pen: QPen, fill: QColor
         p.drawPath(path)
         p.drawLine(QPointF(s * 0.36, s * 0.52), QPointF(s * 0.46, s * 0.62))
         p.drawLine(QPointF(s * 0.46, s * 0.62), QPointF(s * 0.66, s * 0.40))
+    elif name in ("pin", "pin_off"):
+        path = QPainterPath(QPointF(s * 0.34, s * 0.18))
+        path.lineTo(QPointF(s * 0.66, s * 0.18))
+        path.lineTo(QPointF(s * 0.62, s * 0.44))
+        path.lineTo(QPointF(s * 0.74, s * 0.56))
+        path.lineTo(QPointF(s * 0.26, s * 0.56))
+        path.lineTo(QPointF(s * 0.38, s * 0.44))
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawLine(QPointF(s * 0.50, s * 0.56), QPointF(s * 0.50, s * 0.84))
+        if name == "pin_off":
+            p.drawLine(QPointF(s * 0.20, s * 0.80), QPointF(s * 0.80, s * 0.20))
+    elif name == "activity":
+        path = QPainterPath(QPointF(s * 0.14, s * 0.52))
+        path.lineTo(QPointF(s * 0.32, s * 0.52))
+        path.lineTo(QPointF(s * 0.42, s * 0.22))
+        path.lineTo(QPointF(s * 0.58, s * 0.78))
+        path.lineTo(QPointF(s * 0.68, s * 0.52))
+        path.lineTo(QPointF(s * 0.86, s * 0.52))
+        p.drawPath(path)
+    elif name == "island":
+        p.drawRoundedRect(QRectF(s * 0.14, s * 0.32, s * 0.72, s * 0.36), s * 0.18, s * 0.18)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(fill)
+        p.drawEllipse(QPointF(s * 0.32, s * 0.50), s * 0.06, s * 0.06)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawLine(QPointF(s * 0.46, s * 0.50), QPointF(s * 0.70, s * 0.50))
+    elif name == "chevron-left":
+        p.drawLine(QPointF(s * 0.62, s * 0.24), QPointF(s * 0.36, s * 0.50))
+        p.drawLine(QPointF(s * 0.36, s * 0.50), QPointF(s * 0.62, s * 0.76))
+    elif name == "chevron-up":
+        p.drawLine(QPointF(s * 0.24, s * 0.62), QPointF(s * 0.50, s * 0.36))
+        p.drawLine(QPointF(s * 0.50, s * 0.36), QPointF(s * 0.76, s * 0.62))
+    elif name == "bot":
+        p.drawRoundedRect(QRectF(s * 0.20, s * 0.30, s * 0.60, s * 0.48), 3, 3)
+        p.drawLine(QPointF(s * 0.50, s * 0.16), QPointF(s * 0.50, s * 0.30))
+        p.drawPoint(QPointF(s * 0.38, s * 0.52))
+        p.drawPoint(QPointF(s * 0.62, s * 0.52))
+        p.drawLine(QPointF(s * 0.38, s * 0.64), QPointF(s * 0.62, s * 0.64))
+    elif name in ("puzzle", "key"):
+        p.drawRoundedRect(QRectF(s * 0.22, s * 0.22, s * 0.56, s * 0.56), 2.5, 2.5)
+        p.drawEllipse(QRectF(s * 0.42, s * 0.42, s * 0.16, s * 0.16))
     else:
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(fill)

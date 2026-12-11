@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -49,6 +50,30 @@ LOG_LEVEL_NAMES = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 ACCESS_PROFILES = ("safe", "allowlist", "full")
 CHART_RANGES = ("3m", "15m", "1h", "6h")
 DEFAULT_ACCESS_PROFILE = "allowlist"
+ISLAND_DISPLAY_MODES = ("always", "active_only")
+ISLAND_STYLES = ("notch", "capsule")
+ISLAND_NEON_LEVELS = ("off", "soft", "expressive")
+ISLAND_DENSITIES = ("compact", "comfortable")
+ISLAND_IDLE_MODES = ("minimal", "server_clients", "active_tasks", "last_result", "extension_widget")
+ISLAND_POSITIONS = ("top_center", "top_left", "top_right")
+ISLAND_EXPAND_TRIGGERS = ("click", "hover")
+ISLAND_SOUND_MODES = ("off", "important", "all")
+ISLAND_EVENT_CATEGORIES = (
+    "mcp_tools",
+    "tasks",
+    "clients",
+    "connections",
+    "devices",
+    "agents",
+    "extensions",
+    "notifications",
+)
+_PINNED_EXT_PAGE_RE = re.compile(r"^ext:[a-z][a-z0-9_-]{1,47}:[a-z0-9][a-z0-9_-]{0,63}$")
+_PINNED_ISLAND_WIDGET_RE = re.compile(r"^ext:[a-z][a-z0-9_-]{1,47}:[a-z0-9][a-z0-9_-]{0,63}$")
+_QUICK_ACTION_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{1,95}$")
+_HOTKEY_SPEC_RE = re.compile(
+    r"^(?:(?:Ctrl|Alt|Shift|Win)\+){1,3}(?:Space|Tab|Grave|Backslash|F(?:[1-9]|1[0-2])|[A-Z0-9])$"
+)
 DEFAULT_UI_FONT_FAMILY = ""
 DEFAULT_MONO_FONT_FAMILY = ""
 DEFAULT_FONT_STYLE = ""
@@ -195,6 +220,32 @@ class Settings:
     window_x: int | None = None
     window_y: int | None = None
     window_maximized: bool = False
+    # Dynamic Island & MCP Live Hub (v1.4.0)
+    island_enabled: bool = True
+    island_style: str = "notch"               # notch | capsule
+    island_neon_level: str = "soft"           # off | soft | expressive
+    island_density: str = "compact"           # compact | comfortable
+    island_idle_mode: str = "minimal"         # minimal | server_clients | active_tasks | last_result | extension_widget
+    island_idle_pinned: bool = False
+    island_idle_widget_id: str = ""
+    island_display_mode: str = "always"       # always | active_only
+    island_monitor: str = "primary"           # primary | active | <QScreen.name()>
+    island_position: str = "top_center"       # top_center | top_left | top_right
+    island_margin_top: int = 0
+    island_margin_x: int = 16
+    island_expand_trigger: str = "click"      # click | hover
+    island_animations_enabled: bool = True
+    island_hide_fullscreen: bool = True
+    island_categories: list[str] = field(default_factory=lambda: list(ISLAND_EVENT_CATEGORIES))
+    island_sound_mode: str = "off"             # off | important | all
+    pinned_island_widgets: list[str] = field(default_factory=list)
+    favorite_quick_actions: list[str] = field(default_factory=list)
+    global_palette_hotkey_enabled: bool = False
+    global_palette_hotkey: str = "Ctrl+Alt+Space"
+    notifications_quiet_mode: bool = False
+    notification_categories: list[str] = field(default_factory=lambda: list(ISLAND_EVENT_CATEGORIES))
+    # Закреплённые страницы расширений (v1.4.0)
+    pinned_extension_pages: list[str] = field(default_factory=list)
     migrated_from_provider: str = field(default="", repr=False, compare=False)
 
     # ------------------------------------------------------------------ свойства
@@ -384,6 +435,114 @@ class Settings:
             val = getattr(self, coord)
             if val is not None and (not isinstance(val, int) or isinstance(val, bool)):
                 setattr(self, coord, None)
+        for island_bool in (
+            "island_enabled",
+            "island_animations_enabled",
+            "island_hide_fullscreen",
+            "island_idle_pinned",
+        ):
+            if not isinstance(getattr(self, island_bool), bool):
+                setattr(self, island_bool, True)
+        for opt_false_bool in ("global_palette_hotkey_enabled", "notifications_quiet_mode"):
+            if not isinstance(getattr(self, opt_false_bool), bool):
+                setattr(self, opt_false_bool, False)
+        if not isinstance(self.island_style, str) or self.island_style not in ISLAND_STYLES:
+            self.island_style = "notch"
+        if not isinstance(self.island_neon_level, str) or self.island_neon_level not in ISLAND_NEON_LEVELS:
+            self.island_neon_level = "soft"
+        if not isinstance(self.island_density, str) or self.island_density not in ISLAND_DENSITIES:
+            self.island_density = "compact"
+        if not isinstance(self.island_idle_mode, str) or self.island_idle_mode not in ISLAND_IDLE_MODES:
+            self.island_idle_mode = "minimal"
+        if not isinstance(self.island_idle_widget_id, str) or (
+            self.island_idle_widget_id and not _PINNED_ISLAND_WIDGET_RE.fullmatch(self.island_idle_widget_id)
+        ):
+            self.island_idle_widget_id = ""
+        if not isinstance(self.global_palette_hotkey, str) or not _HOTKEY_SPEC_RE.fullmatch(
+            self.global_palette_hotkey.strip()
+        ):
+            self.global_palette_hotkey = "Ctrl+Alt+Space"
+        else:
+            self.global_palette_hotkey = self.global_palette_hotkey.strip()
+        if not isinstance(self.island_display_mode, str) or self.island_display_mode not in ISLAND_DISPLAY_MODES:
+            self.island_display_mode = "always"
+        if (
+            not isinstance(self.island_monitor, str)
+            or not self.island_monitor.strip()
+            or len(self.island_monitor.strip()) > 80
+            or any(ord(ch) < 32 for ch in self.island_monitor)
+        ):
+            self.island_monitor = "primary"
+        else:
+            self.island_monitor = self.island_monitor.strip()
+        if not isinstance(self.island_position, str) or self.island_position not in ISLAND_POSITIONS:
+            self.island_position = "top_center"
+        for attr, default, minimum, maximum in (
+            ("island_margin_top", 0, 0, 120),
+            ("island_margin_x", 16, 0, 240),
+        ):
+            val = getattr(self, attr)
+            if not isinstance(val, int) or isinstance(val, bool) or val < minimum or val > maximum:
+                setattr(self, attr, default)
+        if not isinstance(self.island_expand_trigger, str) or self.island_expand_trigger not in ISLAND_EXPAND_TRIGGERS:
+            self.island_expand_trigger = "click"
+        if not isinstance(self.island_sound_mode, str) or self.island_sound_mode not in ISLAND_SOUND_MODES:
+            self.island_sound_mode = "off"
+        if not isinstance(self.island_categories, list):
+            self.island_categories = list(ISLAND_EVENT_CATEGORIES)
+        else:
+            seen_cats: list[str] = []
+            for item in self.island_categories:
+                if isinstance(item, str) and item in ISLAND_EVENT_CATEGORIES and item not in seen_cats:
+                    seen_cats.append(item)
+            self.island_categories = seen_cats
+        if not isinstance(self.notification_categories, list):
+            self.notification_categories = list(ISLAND_EVENT_CATEGORIES)
+        else:
+            seen_ncats: list[str] = []
+            for item in self.notification_categories:
+                if isinstance(item, str) and item in ISLAND_EVENT_CATEGORIES and item not in seen_ncats:
+                    seen_ncats.append(item)
+            self.notification_categories = seen_ncats
+        if not isinstance(self.pinned_island_widgets, list):
+            self.pinned_island_widgets = []
+        else:
+            seen_wids: list[str] = []
+            for item in self.pinned_island_widgets:
+                if (
+                    isinstance(item, str)
+                    and _PINNED_ISLAND_WIDGET_RE.fullmatch(item)
+                    and item not in seen_wids
+                    and len(seen_wids) < 24
+                ):
+                    seen_wids.append(item)
+            self.pinned_island_widgets = seen_wids
+        if not isinstance(self.favorite_quick_actions, list):
+            self.favorite_quick_actions = []
+        else:
+            seen_favs: list[str] = []
+            for item in self.favorite_quick_actions:
+                if (
+                    isinstance(item, str)
+                    and _QUICK_ACTION_ID_RE.fullmatch(item)
+                    and item not in seen_favs
+                    and len(seen_favs) < 32
+                ):
+                    seen_favs.append(item)
+            self.favorite_quick_actions = seen_favs
+        if not isinstance(self.pinned_extension_pages, list):
+            self.pinned_extension_pages = []
+        else:
+            seen_pins: list[str] = []
+            for item in self.pinned_extension_pages:
+                if (
+                    isinstance(item, str)
+                    and _PINNED_EXT_PAGE_RE.fullmatch(item)
+                    and item not in seen_pins
+                    and len(seen_pins) < 32
+                ):
+                    seen_pins.append(item)
+            self.pinned_extension_pages = seen_pins
 
     def save(self) -> None:
         from app.core.atomic_io import atomic_write_json

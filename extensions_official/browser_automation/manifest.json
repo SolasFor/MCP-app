@@ -2,7 +2,7 @@
   "id": "browser_automation",
   "name": "Browser Automation",
   "version": "1.2.0",
-  "api_version": "1.5",
+  "api_version": "1.6",
   "entrypoint": "main.py",
   "description": "Isolated Chromium (Edge/Chrome) CDP sessions, http/https navigation, DOM reading, screenshots, and opt-in interaction.",
   "descriptions": {
@@ -272,6 +272,34 @@
       "icon": "connections",
       "required_permissions": ["browser_control"],
       "default_enabled": true
+    },
+    {
+      "id": "browser_tasks",
+      "type": "island_widget",
+      "target": "global.dynamic_island",
+      "widget_id": "browser_tasks",
+      "page_id": "browser",
+      "title": "Browser Sessions",
+      "title_ru": "Браузерные сессии",
+      "title_en": "Browser Sessions",
+      "description_ru": "Активные изолированные сессии Chromium CDP владельца.",
+      "description_en": "Active owner isolated Chromium CDP sessions.",
+      "icon": "connections",
+      "order": 75,
+      "pinnable": true,
+      "required_permissions": ["browser_control"],
+      "default_enabled": true
+    }
+  ],
+  "supported_actions": [
+    {
+      "id": "open_browser_page",
+      "title": "Open Browser Automation",
+      "titles": {"ru": "Открыть браузер", "en": "Open Browser"},
+      "page_id": "browser",
+      "kind": "open_page",
+      "icon": "connections",
+      "required_permissions": ["browser_control"]
     }
   ]
 }

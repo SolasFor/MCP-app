@@ -122,6 +122,7 @@ class TaskManager:
                         error="Interrupted during TaskManager shutdown",
                     )
                     break
+                self._emit_task_hook("task.started", rec, status=STATUS_RUNNING)
                 worker = asyncio.create_task(self._run_worker(rec, spec), name=f"task-{rec.task_id}")
                 self._workers[rec.task_id] = worker
                 tid = rec.task_id
@@ -360,7 +361,14 @@ class TaskManager:
             spool_manager=self.spool,
             artifacts_dir=self.artifacts_dir,
         )
-        self._emit_task_hook("task.finished", rec, status=status, exit_code=exit_code)
+        self._emit_task_hook(
+            "task.finished",
+            rec,
+            status=status,
+            exit_code=exit_code,
+            error=clean_err,
+            result_preview=clean_summary[:240],
+        )
 
     def _emit_task_hook(
         self,
@@ -369,6 +377,8 @@ class TaskManager:
         *,
         status: str | None = None,
         exit_code: int | None = None,
+        error: str = "",
+        result_preview: str = "",
     ) -> None:
         if self._hook_dispatcher is None:
             return
@@ -380,9 +390,15 @@ class TaskManager:
                 "workspace_id": str(getattr(rec, "workspace_id", "") or ""),
                 "client_id": rec.owner_client_id,
                 "owner_scope": "owner_local",
+                "created_at": rec.created_at,
+                "started_at": rec.started_at,
             }
             if exit_code is not None:
                 payload["exit_code"] = exit_code
+            if error:
+                payload["error"] = error[:240]
+            if result_preview:
+                payload["result_preview"] = result_preview[:240]
             self._hook_dispatcher(event, payload)
         except Exception:  # noqa: BLE001
             pass
@@ -527,6 +543,7 @@ class TaskManager:
         if self._auto_start:
             self.ensure_started()
         self._wake()
+        self._emit_task_hook("task.created", rec)
         return rec.to_public_dict(self.redactor)
 
     def read_artifacts(

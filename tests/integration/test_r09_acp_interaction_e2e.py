@@ -30,11 +30,17 @@ from app.ui.pages.extension_host_page import ExtensionHostPage
 
 
 
+_QAPP_KEEPALIVE: QApplication | None = None
+
+
 def _ensure_qapp() -> QApplication:
+    global _QAPP_KEEPALIVE
     inst = QApplication.instance()
     if isinstance(inst, QApplication):
+        _QAPP_KEEPALIVE = inst
         return inst
-    return QApplication([])
+    _QAPP_KEEPALIVE = QApplication([])
+    return _QAPP_KEEPALIVE
 
 
 class _OpenAiLoopbackHandler(BaseHTTPRequestHandler):
@@ -172,7 +178,7 @@ class R09AcpInteractionE2ETests(unittest.TestCase):
         self.assertIsInstance(host, ExtensionHostPage)
 
         tree = mgr.render_ui_page("acp_connector", "acp_hub", locale="ru", theme_mode="dark")
-        self.assertEqual(tree["ui_schema_version"], "1.5")
+        self.assertEqual(tree["ui_schema_version"], "1.6")
         self.assertTrue(tree["compact_header"])
         self.assertFalse(any(n["type"] == "tabs" for n in tree["children"]))
         providers_list = next(n for n in tree["children"] if n["type"] == "list" and n["id"] == "providers")

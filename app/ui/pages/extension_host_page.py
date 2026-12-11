@@ -43,6 +43,7 @@ class ExtensionHostPage(PageScaffold):
     status_message = pyqtSignal(str, str)
     open_manager_requested = pyqtSignal(str)
     navigate_page_requested = pyqtSignal(str)
+    pin_toggled = pyqtSignal(str, bool)
 
     def __init__(
         self,
@@ -64,10 +65,13 @@ class ExtensionHostPage(PageScaffold):
         self._workers: list[_AsyncExtCallWorker] = []
         self._shutting_down = False
         self._loaded_once = False
+        self._needs_refresh_on_show = False
         self._busy = False
         self._last_tree: dict[str, Any] | None = None
         self._preserve_drafts_on_render = True
         self._dynamic_action_btns: list[QPushButton] = []
+        self._is_pinned = False
+        self._open_params: dict[str, Any] = {}
 
         self.back_btn = QPushButton(f"← {tr('nav.extensions')}", self)
         self.back_btn.setObjectName("Ghost")
@@ -81,6 +85,13 @@ class ExtensionHostPage(PageScaffold):
             parent=self,
         )
         self.header_actions.addWidget(self.sdk_badge)
+
+        self.pin_btn = QPushButton(tr("ext.nav.pin"), self)
+        self.pin_btn.setObjectName("Ghost")
+        self.pin_btn.setFixedHeight(30)
+        self.pin_btn.clicked.connect(lambda: self.pin_toggled.emit(self.nav_page_id, not self._is_pinned))
+        self.pin_btn.setVisible(bool(self.page_spec.get("pinnable", True)))
+        self.header_actions.addWidget(self.pin_btn)
 
         self.refresh_btn = QPushButton(tr("ext.host.refresh"), self)
         self.refresh_btn.setObjectName("ManagementAction")
@@ -143,7 +154,8 @@ class ExtensionHostPage(PageScaffold):
     def showEvent(self, event: QShowEvent | None) -> None:  # noqa: N802
         super().showEvent(event)
         if not self._shutting_down:
-            if not self._loaded_once or self._auto_timer.interval() >= 1000:
+            if not self._loaded_once or self._needs_refresh_on_show or self._auto_timer.interval() >= 1000:
+                self._needs_refresh_on_show = False
                 self.refresh_now(force=False)
             if self._auto_timer.interval() >= 1000 and not self._auto_timer.isActive():
                 self._auto_timer.start()
@@ -179,6 +191,23 @@ class ExtensionHostPage(PageScaffold):
         worker.finished.connect(_cleanup)
         worker.start()
 
+    def set_pinned(self, pinned: bool) -> None:
+        self._is_pinned = bool(pinned)
+        self.pin_btn.setVisible(bool(self.page_spec.get("pinnable", True)))
+        self._sync_pin_button()
+
+    def _sync_pin_button(self) -> None:
+        label = tr("ext.nav.unpin" if self._is_pinned else "ext.nav.pin")
+        icon_name = "pin_off" if self._is_pinned else "pin"
+        self.pin_btn.setText(label)
+        self.pin_btn.setToolTip(label)
+        self.pin_btn.setIcon(icons.vector_icon(icon_name, theme.TEXT_MUTED, 14))
+
+    def set_open_params(self, params: dict[str, Any] | None) -> None:
+        self._open_params = dict(params or {})
+        if self.isVisible() and not self._shutting_down:
+            self.refresh_now(force=True, preserve_drafts=False)
+
     def refresh_now(self, *, force: bool = True, preserve_drafts: bool = True) -> None:
         if self._shutting_down:
             return
@@ -193,8 +222,17 @@ class ExtensionHostPage(PageScaffold):
         mgr = self._manager
         ext_id = self.ext_id
         pid = self.page_id
+        render_params = dict(self._open_params) if self._open_params else None
+        self._open_params.clear()
         self._start_worker(
-            lambda: mgr.render_ui_page(ext_id, pid, locale=locale, theme_mode=theme_mode, timeout_seconds=10.0),
+            lambda: mgr.render_ui_page(
+                ext_id,
+                pid,
+                locale=locale,
+                theme_mode=theme_mode,
+                params=render_params,
+                timeout_seconds=10.0,
+            ),
             self._on_render_ok,
             self._on_render_err,
         )
@@ -391,19 +429,27 @@ class ExtensionHostPage(PageScaffold):
         self.set_header(title, desc)
         self.back_btn.setText(f"← {tr('nav.extensions')}")
         self.sdk_badge.setText(tr("ext.host.badge_sdk", version=str(self.page_spec.get("api_version") or "1.4")))
+        self.pin_btn.setVisible(bool(self.page_spec.get("pinnable", True)))
+        self._sync_pin_button()
         self.refresh_btn.setText(tr("ext.host.refresh"))
         self.manage_btn.setText(tr("ext.host.manage"))
         self.loading_lbl.setText(tr("ext.host.loading"))
         self.unavailable_state.set_content(tr("ext.host.unavailable_title"), tr("ext.host.unavailable_desc"))
-        if self._loaded_once and self.isVisible() and not self._busy:
-            self.refresh_now(force=False, preserve_drafts=True)
+        if self._loaded_once:
+            if self.isVisible() and not self._busy:
+                self.refresh_now(force=False, preserve_drafts=True)
+            else:
+                self._needs_refresh_on_show = True
 
     def apply_theme(self) -> None:
+        self._sync_pin_button()
         self.error_banner.apply_theme()
         self.unavailable_state.apply_theme()
-        if self._last_tree is not None and self.renderer.isVisible():
+        if self._last_tree is not None:
             self._apply_header_tree_chrome(self._last_tree)
             self.renderer.render_tree(self._last_tree, extension_name=self.ext_name, preserve_drafts=True)
+            if not self.isVisible():
+                self._needs_refresh_on_show = True
 
     def shutdown(self) -> None:
         self._shutting_down = True

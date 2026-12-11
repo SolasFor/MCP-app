@@ -323,7 +323,8 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         area = page.findChild(QScrollArea)
         self.assertIsNotNone(area)
         controller = page.update_controller
-        self.assertEqual(len(page.categories), 7)
+        self.assertEqual(len(page.categories), 8)
+        self.assertIn("dynamic_island", page.categories)
         for size in ((1366, 768), (800, 540)):
             w.resize(*size)
             for lang in (LANG_RU, LANG_EN):

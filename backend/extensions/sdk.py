@@ -10,6 +10,7 @@ import json
 import os
 import re
 import sys
+import threading
 import traceback
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ from backend.extensions.models import (
     supports_caller_context,
     supports_contributions_v15,
     supports_declarative_ui_v14,
+    supports_navigation_v16,
 )
 
 
@@ -63,6 +65,7 @@ class ExtensionApp:
         self._shutdown_handlers: list[Callable[[], Any]] = []
         self._shutdown_ran: bool = False
         self._secrets: dict[str, str] = {}
+        self._stdout_lock = threading.Lock()
         self.data_dir = Path(os.environ.get("MCP_EXTENSION_DATA_DIR") or ".").resolve()
 
     def tool(
@@ -208,6 +211,138 @@ class ExtensionApp:
         """Read a declared secret supplied via `initialize` IPC (never read core secrets)."""
         return self._secrets.get(key, default)
 
+    def _emit_notification(self, method: str, params: dict[str, Any], *, max_bytes: int = 8192) -> bool:
+        """Write a bounded thread-safe JSON-RPC 2.0 notification line to stdout (SDK 1.6+)."""
+        if not supports_navigation_v16(self.api_version):
+            raise PermissionError(f"Notification {method!r} requires SDK api_version 1.6+")
+        msg = {"jsonrpc": "2.0", "method": method, "params": params}
+        line = json.dumps(msg, ensure_ascii=False, allow_nan=False)
+        if len(line.encode("utf-8")) > max_bytes:
+            raise ValueError(f"Notification {method!r} exceeds {max_bytes} byte limit")
+        if not getattr(self, "_host_supports_notifications", False):
+            return False
+        with self._stdout_lock:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+        return True
+
+    def emit_island_event(
+        self,
+        event_id: str,
+        state: str = "background_task",
+        *,
+        title: str = "",
+        title_ru: str = "",
+        title_en: str = "",
+        titles: dict[str, str] | None = None,
+        detail: str = "",
+        detail_ru: str = "",
+        detail_en: str = "",
+        details: dict[str, str] | None = None,
+        result_preview: str = "",
+        icon: str = "puzzle",
+        category: str = "extensions",
+        page_id: str = "",
+        session_id: str = "",
+        open_params: dict[str, Any] | None = None,
+        started_at: float | None = None,
+        cancellable: bool | None = None,
+        cancel_action_id: str = "",
+        cancel_payload: dict[str, Any] | None = None,
+        duration_ms: float | int | None = None,
+    ) -> bool:
+        """Emit a validated SDK 1.6 Dynamic Island activity event to Core."""
+        eff_titles = dict(titles or {})
+        if title_ru and "ru" not in eff_titles:
+            eff_titles["ru"] = title_ru
+        if title_en and "en" not in eff_titles:
+            eff_titles["en"] = title_en
+        eff_details = dict(details or {})
+        if detail_ru and "ru" not in eff_details:
+            eff_details["ru"] = detail_ru
+        if detail_en and "en" not in eff_details:
+            eff_details["en"] = detail_en
+        params: dict[str, Any] = {
+            "event_id": str(event_id or "").strip(),
+            "state": str(state or "").strip(),
+            "title": title or eff_titles.get("en") or eff_titles.get("ru") or "",
+            "icon": icon,
+            "category": category,
+        }
+        if eff_titles:
+            params["titles"] = eff_titles
+        if detail or eff_details:
+            params["detail"] = detail or eff_details.get("en") or eff_details.get("ru") or ""
+        if eff_details:
+            params["details"] = eff_details
+        if result_preview:
+            params["result_preview"] = result_preview
+        if page_id:
+            params["page_id"] = page_id
+        if session_id:
+            params["session_id"] = session_id
+        if open_params:
+            params["open_params"] = dict(open_params)
+        if started_at is not None:
+            params["started_at"] = float(started_at)
+        if cancellable is not None:
+            params["cancellable"] = bool(cancellable)
+        elif cancel_action_id:
+            params["cancellable"] = True
+        if cancel_action_id:
+            params["cancel_action_id"] = cancel_action_id
+        if cancel_payload:
+            params["cancel_payload"] = dict(cancel_payload)
+        if duration_ms is not None:
+            params["duration_ms"] = int(duration_ms)
+        return self._emit_notification("ui.island_event", params, max_bytes=8192)
+
+    def notify_widget_updated(self, widget_id: str) -> bool:
+        """Emit an event-driven SDK 1.6 signal telling Live Hub to refresh a visible island_widget."""
+        return self._emit_notification(
+            "ui.widget_updated",
+            {"widget_id": str(widget_id or "").strip()},
+            max_bytes=1024,
+        )
+
+    def island_widget(
+        self, widget_id: str
+    ) -> Callable[[Callable[[OwnerUiContext], dict[str, Any]]], Callable[[OwnerUiContext], dict[str, Any]]]:
+        """Register an SDK 1.6 declarative Live Hub / Dynamic Island widget handler."""
+        clean_wid = (widget_id or "").strip()
+
+        def decorator(
+            func: Callable[[OwnerUiContext], dict[str, Any]],
+        ) -> Callable[[OwnerUiContext], dict[str, Any]]:
+            self._ui_widgets[clean_wid] = func
+            return func
+
+        return decorator
+
+    def set_page_activity(
+        self,
+        page_id: str,
+        *,
+        state: str = "none",
+        count: int = 0,
+        tooltip: str = "",
+        tooltip_ru: str = "",
+        tooltip_en: str = "",
+    ) -> bool:
+        """Update a bounded SDK 1.6 Sidebar page activity indicator."""
+        params: dict[str, Any] = {
+            "page_id": str(page_id or "").strip(),
+            "state": str(state or "none").strip(),
+            "count": int(count),
+        }
+        if tooltip:
+            params["tooltip"] = tooltip
+        if tooltip_ru:
+            params["tooltip_ru"] = tooltip_ru
+        if tooltip_en:
+            params["tooltip_en"] = tooltip_en
+        return self._emit_notification("ui.page_activity", params, max_bytes=4096)
+
     @property
     def caller_context(self) -> CallerContext | None:
         """Available only during an API 1.3+ tool invocation; capture explicitly for async work."""
@@ -227,6 +362,7 @@ class ExtensionApp:
             raw_secrets = params.get("secrets")
             if isinstance(raw_secrets, dict):
                 self._secrets = {str(k): str(v) for k, v in raw_secrets.items()}
+            self._host_supports_notifications = bool(params.get("supports_notifications", False))
             return {
                 "extension_id": self.extension_id,
                 "version": self.version,
@@ -384,8 +520,9 @@ class ExtensionApp:
                         raise ValueError("RPC params must be an object")
                     result = self._handle_request(method, params)
                     reply = {"jsonrpc": "2.0", "id": req_id, "result": result}
-                    sys.stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
-                    sys.stdout.flush()
+                    with self._stdout_lock:
+                        sys.stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
+                        sys.stdout.flush()
                     if method == "shutdown":
                         break
                 except Exception as exc:  # noqa: BLE001
@@ -399,8 +536,9 @@ class ExtensionApp:
                             "detail": traceback.format_exc(limit=3),
                         },
                     }
-                    sys.stdout.write(json.dumps(err_reply, ensure_ascii=False) + "\n")
-                    sys.stdout.flush()
+                    with self._stdout_lock:
+                        sys.stdout.write(json.dumps(err_reply, ensure_ascii=False) + "\n")
+                        sys.stdout.flush()
         finally:
             self._run_shutdown_handlers()
         return 0

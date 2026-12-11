@@ -1,0 +1,4587 @@
+"""Native PyQt6 Dynamic Island — MacBook-style Notch & Capsule overlay with controlled neon accents.
+
+Event-driven architecture:
+- Subscribes to loopback Admin SSE (``GET /api/v1/activity/stream``) when enabled and backend is active.
+- Multi-source 9-state connection model separating local backend, public tunnel, public endpoint,
+  loopback SSE stream, external AI agents, and individual extensions with health-aligned grace & debounce.
+- Receives direct in-process signals from ``ServiceManager``, ``ExtensionManager`` (SDK 1.6),
+  ``ToastManager``, and verified local owner confirmation callbacks.
+- Zero active timers, zero background threads, and zero extra CPU/RAM load when disabled; zero idle animation load.
+- Compatible with Windows 10/11 multi-monitor physical/logical DPI (100-200%), YASB, GlazeWM,
+  fullscreen foreground apps, and system tray.
+"""
+from __future__ import annotations
+
+import atexit
+import codecs
+from collections import deque
+from collections.abc import Callable
+import ctypes
+from ctypes import wintypes
+from dataclasses import dataclass, replace
+import json
+import math
+import _socket
+import socket
+import sys
+import threading
+import time
+from typing import Any
+import weakref
+
+from PyQt6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QObject,
+    QPointF,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    QThread,
+    QTimer,
+    QVariantAnimation,
+    pyqtSignal,
+)
+from PyQt6.QtGui import (
+    QAction,
+    QColor,
+    QContextMenuEvent,
+    QCursor,
+    QEnterEvent,
+    QFont,
+    QFontMetrics,
+    QGuiApplication,
+    QKeyEvent,
+    QLinearGradient,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QScreen,
+    QWheelEvent,
+)
+from PyQt6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLayout,
+    QLineEdit,
+    QMenu,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.config import (
+    ISLAND_DENSITIES,
+    ISLAND_EVENT_CATEGORIES,
+    ISLAND_IDLE_MODES,
+    ISLAND_NEON_LEVELS,
+    ISLAND_STYLES,
+    PROVIDER_LOCAL,
+    PROVIDER_NONE,
+    Settings,
+)
+from app.core.admin_client import AdminApiError, AdminBackendUnavailableError
+from app.core.redaction import SecretRedactor
+from app.ui import icons, theme
+from app.ui.i18n import i18n, tr
+from backend.activity_bus import (
+    ACTIVE_ITEM_STATES,
+    TERMINAL_ITEM_STATES,
+    ActivityEvent,
+)
+
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
+GWL_EXSTYLE = -20
+MONITOR_DEFAULTTONULL = 0x00000000
+MONITOR_DEFAULTTONEAREST = 0x00000002
+CCHDEVICENAME = 32
+
+_SHELL_WINDOW_CLASSES = frozenset(
+    {
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+    }
+)
+
+# Dedicated Dynamic Island color tokens (Stage 3.3)
+@dataclass(frozen=True)
+class IslandVisualTokens:
+    bg: str = "#08090F"
+    elevated: str = "#11131C"
+    elevated_hover: str = "#181C2A"
+    hairline: str = "#1F2436"
+    text_primary: str = "#F1F3FA"
+    text_secondary: str = "#969DB2"
+    cyan: str = "#45DFFF"
+    electric_blue: str = "#637BFF"
+    violet: str = "#A679FF"
+    success: str = "#35D5A0"
+    attention: str = "#FFC46B"
+    error: str = "#FF526E"
+    idle_dot: str = "#5D657D"
+
+
+ISLAND_PALETTE = IslandVisualTokens()
+
+# Explicit 9-state connection model (Stage 1.2)
+ISLAND_CONNECTION_STATES: tuple[str, ...] = (
+    "stopped",
+    "starting",
+    "connecting",
+    "connected",
+    "reconnecting",
+    "degraded",
+    "disconnected",
+    "blocked",
+    "error",
+)
+
+# Health-check aligned grace & debounce durations (Stage 1.2):
+# - STARTUP_GRACE_S = 30.0s matches ServiceManager.TUNNEL_STARTUP_GRACE_MS (30_000 ms)
+# - TRANSIENT_DEBOUNCE_S = 6.0s matches HealthMonitor HEALTH_RESTART_THRESHOLD (3 * 2.0s)
+STARTUP_GRACE_S = 30.0
+TRANSIENT_DEBOUNCE_S = 6.0
+
+
+class _MONITORINFOEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+        ("szDevice", wintypes.WCHAR * CCHDEVICENAME),
+    ]
+
+
+def _apply_win32_passive_tool_styles(hwnd: int, *, passive: bool = True) -> None:
+    """Apply WS_EX_TOOLWINDOW and (when passive) WS_EX_NOACTIVATE so GlazeWM ignores tiling and focus never steals."""
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        is_64 = ctypes.sizeof(ctypes.c_void_p) == 8
+        get_fn = user32.GetWindowLongPtrW if is_64 else user32.GetWindowLongW
+        set_fn = user32.SetWindowLongPtrW if is_64 else user32.SetWindowLongW
+        get_fn.argtypes = [wintypes.HWND, ctypes.c_int]
+        get_fn.restype = ctypes.c_ssize_t
+        set_fn.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        set_fn.restype = ctypes.c_ssize_t
+        cur = get_fn(wintypes.HWND(hwnd), GWL_EXSTYLE)
+        if passive:
+            desired = cur | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        else:
+            desired = (cur | WS_EX_TOOLWINDOW) & ~WS_EX_NOACTIVATE
+        if desired != cur:
+            set_fn(wintypes.HWND(hwnd), GWL_EXSTYLE, desired)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def rect_covers_monitor_fullscreen(
+    win_rect: tuple[int, int, int, int],
+    mon_rect: tuple[int, int, int, int],
+    *,
+    tolerance_px: int = 2,
+) -> bool:
+    """Pure coordinate check verifying a window rect covers the full physical monitor bounds."""
+    wl, wt, wr, wb = win_rect
+    ml, mt, mr, mb = mon_rect
+    if (mr - ml) <= 0 or (mb - mt) <= 0:
+        return False
+    return (
+        wl <= ml + tolerance_px
+        and wt <= mt + tolerance_px
+        and wr >= mr - tolerance_px
+        and wb >= mb - tolerance_px
+    )
+
+
+def _screen_matches_win32_monitor(
+    screen: QScreen,
+    mon_device: str,
+    mon_rect: tuple[int, int, int, int],
+) -> bool:
+    """Match a Qt QScreen against Win32 MONITORINFOEXW across 100-200% DPI and multi-monitor offsets."""
+    scr_name = (screen.name() or "").strip().lower()
+    dev_name = (mon_device or "").strip().lower()
+    if scr_name and dev_name and scr_name == dev_name:
+        return True
+    s_geo = screen.geometry()
+    dpr = max(1.0, float(screen.devicePixelRatio() or 1.0))
+    ml, mt, mr, mb = mon_rect
+    mw, mh = mr - ml, mb - mt
+    for scale in (dpr, 1.0):
+        sw = int(round(s_geo.width() * scale))
+        sh = int(round(s_geo.height() * scale))
+        sx_scaled = int(round(s_geo.left() * scale))
+        sy_scaled = int(round(s_geo.top() * scale))
+        size_ok = abs(sw - mw) <= 4 and abs(sh - mh) <= 4
+        origin_ok = (
+            (abs(sx_scaled - ml) <= 8 and abs(sy_scaled - mt) <= 8)
+            or (abs(s_geo.left() - ml) <= 8 and abs(s_geo.top() - mt) <= 8)
+        )
+        if size_ok and origin_ok:
+            return True
+    return False
+
+
+def detect_win32_fullscreen_on_screen(screen: QScreen | None, own_hwnds: set[int]) -> bool:
+    """Detect whether the real foreground Win32 window covers ``screen`` in fullscreen mode."""
+    if sys.platform != "win32" or screen is None:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        fg_fn = user32.GetForegroundWindow
+        fg_fn.argtypes = []
+        fg_fn.restype = wintypes.HWND
+        raw_fg = fg_fn()
+        fg = int(raw_fg or 0) & 0xFFFFFFFFFFFFFFFF
+        norm_own = {int(h) & 0xFFFFFFFFFFFFFFFF for h in own_hwnds}
+        if not fg or fg in norm_own:
+            return False
+        hwnd_fg = wintypes.HWND(fg)
+        if not user32.IsWindowVisible(hwnd_fg) or user32.IsIconic(hwnd_fg):
+            return False
+        cls_buf = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(hwnd_fg, cls_buf, 64)
+        if cls_buf.value in _SHELL_WINDOW_CLASSES:
+            return False
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(hwnd_fg, ctypes.byref(rect)):
+            return False
+        win_tuple = (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+
+        # Primary Win32 physical-coordinate path via MonitorFromWindow + GetMonitorInfoW
+        mon_fn = user32.MonitorFromWindow
+        mon_fn.argtypes = [wintypes.HWND, wintypes.DWORD]
+        mon_fn.restype = wintypes.HMONITOR
+        hmon = mon_fn(hwnd_fg, MONITOR_DEFAULTTONEAREST)
+        if hmon:
+            info = _MONITORINFOEXW()
+            info.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+            info_fn = user32.GetMonitorInfoW
+            info_fn.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+            info_fn.restype = wintypes.BOOL
+            if info_fn(wintypes.HMONITOR(hmon), ctypes.byref(info)):
+                mon_tuple = (
+                    int(info.rcMonitor.left),
+                    int(info.rcMonitor.top),
+                    int(info.rcMonitor.right),
+                    int(info.rcMonitor.bottom),
+                )
+                if _screen_matches_win32_monitor(screen, info.szDevice, mon_tuple):
+                    if rect_covers_monitor_fullscreen(win_tuple, mon_tuple, tolerance_px=2):
+                        return True
+                    # Fallback for DPI-virtualized foreground apps reporting logical bounds
+                    s_geo = screen.geometry()
+                    log_tuple = (
+                        s_geo.left(),
+                        s_geo.top(),
+                        s_geo.left() + s_geo.width(),
+                        s_geo.top() + s_geo.height(),
+                    )
+                    if rect_covers_monitor_fullscreen(win_tuple, log_tuple, tolerance_px=2):
+                        return True
+                return False
+
+        # Secondary fallback if MonitorFromWindow unavailable
+        dpr = max(1.0, float(screen.devicePixelRatio() or 1.0))
+        s_geo = screen.geometry()
+        for scale in (dpr, 1.0):
+            scaled_mon = (
+                int(round(s_geo.left() * scale)),
+                int(round(s_geo.top() * scale)),
+                int(round((s_geo.left() + s_geo.width()) * scale)),
+                int(round((s_geo.top() + s_geo.height()) * scale)),
+            )
+            if rect_covers_monitor_fullscreen(win_tuple, scaled_mon, tolerance_px=2):
+                return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def format_factual_duration(
+    *,
+    started_at: float = 0.0,
+    duration_ms: int | None = None,
+    now: float | None = None,
+) -> str:
+    """Format actual task/tool duration without inventing progress percentages."""
+    if duration_ms is not None and duration_ms >= 0:
+        if duration_ms < 1000:
+            return f"{duration_ms}ms"
+        total_s = max(1, int(round(duration_ms / 1000.0)))
+    elif started_at > 0.0:
+        cur = now if now is not None else time.time()
+        total_s = max(0, int(cur - started_at))
+    else:
+        return ""
+    if total_s < 60:
+        return f"{total_s}s"
+    mins, secs = divmod(total_s, 60)
+    if mins < 60:
+        return f"{mins}m {secs:02d}s"
+    hours, rem_m = divmod(mins, 60)
+    return f"{hours}h {rem_m:02d}m"
+
+
+def _lerp_color(c1: QColor, c2: QColor, t: float) -> QColor:
+    clamped = max(0.0, min(1.0, float(t)))
+    return QColor(
+        int(round(c1.red() + (c2.red() - c1.red()) * clamped)),
+        int(round(c1.green() + (c2.green() - c1.green()) * clamped)),
+        int(round(c1.blue() + (c2.blue() - c1.blue()) * clamped)),
+        int(round(c1.alpha() + (c2.alpha() - c1.alpha()) * clamped)),
+    )
+
+
+def build_notch_painter_path(body_rect: QRectF, *, ear_radius: float = 11.0, bottom_radius: float = 15.0) -> QPainterPath:
+    """Build organic MacBook-style Notch path with concave top Bezier ears and rounded bottom corners."""
+    left = body_rect.left()
+    right = body_rect.right()
+    top = body_rect.top()
+    bottom = body_rect.bottom()
+    h = max(12.0, bottom - top)
+    w = max(24.0, right - left)
+    ear = max(4.0, min(ear_radius, h * 0.44))
+    br = max(6.0, min(bottom_radius, h * 0.50, w * 0.35))
+
+    path = QPainterPath()
+    path.moveTo(left - ear, top)
+    # Top-left concave Bezier transition into left vertical wall
+    path.cubicTo(
+        QPointF(left - ear * 0.30, top),
+        QPointF(left, top + ear * 0.32),
+        QPointF(left, top + ear),
+    )
+    path.lineTo(left, bottom - br)
+    # Bottom-left smooth rounded corner
+    path.cubicTo(
+        QPointF(left, bottom - br * 0.42),
+        QPointF(left + br * 0.42, bottom),
+        QPointF(left + br, bottom),
+    )
+    path.lineTo(right - br, bottom)
+    # Bottom-right smooth rounded corner
+    path.cubicTo(
+        QPointF(right - br * 0.42, bottom),
+        QPointF(right, bottom - br * 0.42),
+        QPointF(right, bottom - br),
+    )
+    path.lineTo(right, top + ear)
+    # Top-right concave Bezier transition back to top edge
+    path.cubicTo(
+        QPointF(right, top + ear * 0.32),
+        QPointF(right + ear * 0.30, top),
+        QPointF(right + ear, top),
+    )
+    path.closeSubpath()
+    return path
+
+
+def paint_mcp_glyph(painter: QPainter, rect: QRectF, color: QColor) -> None:
+    """Paint a crisp minimalist MCP geometric vector glyph without raster blur."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(color, 1.55, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    cx = rect.center().x()
+    cy = rect.center().y()
+    r = min(rect.width(), rect.height()) * 0.40
+    # Dual interlocking node arches representing MCP host <-> client bridge
+    left_arch = QPainterPath()
+    left_arch.moveTo(cx - r, cy + r * 0.65)
+    left_arch.lineTo(cx - r, cy - r * 0.25)
+    left_arch.cubicTo(
+        QPointF(cx - r, cy - r * 0.85),
+        QPointF(cx - r * 0.08, cy - r * 0.85),
+        QPointF(cx - r * 0.08, cy - r * 0.15),
+    )
+    left_arch.lineTo(cx - r * 0.08, cy + r * 0.65)
+
+    right_arch = QPainterPath()
+    right_arch.moveTo(cx - r * 0.08, cy - r * 0.15)
+    right_arch.cubicTo(
+        QPointF(cx - r * 0.08, cy - r * 0.85),
+        QPointF(cx + r, cy - r * 0.85),
+        QPointF(cx + r, cy - r * 0.25),
+    )
+    right_arch.lineTo(cx + r, cy + r * 0.65)
+
+    painter.drawPath(left_arch)
+    painter.drawPath(right_arch)
+    painter.restore()
+
+
+def resolve_state_neon_colors(
+    underlying_state: str,
+    *,
+    expanded: bool = False,
+) -> tuple[QColor, QColor, QColor, bool]:
+    """Return (primary_color, secondary_color, tertiary_color, is_neon_active) for state."""
+    p = ISLAND_PALETTE
+    if underlying_state in ("tool_running", "background_task", "agent_working", "parallel_tasks", "client_connecting"):
+        return QColor(p.cyan), QColor(p.electric_blue), QColor(p.violet), True
+    if underlying_state == "connecting":
+        return QColor(p.cyan), QColor(p.electric_blue), QColor(p.cyan), True
+    if underlying_state in ("reconnecting", "degraded", "awaiting_confirmation"):
+        att = QColor(p.attention)
+        return att, _lerp_color(att, QColor(p.electric_blue), 0.2), att, True
+    if underlying_state == "completed":
+        ok = QColor(p.success)
+        return ok, _lerp_color(ok, QColor(p.cyan), 0.35), ok, True
+    if underlying_state in ("error", "connection_lost", "blocked"):
+        err = QColor(p.error)
+        return err, _lerp_color(err, QColor(p.violet), 0.2), err, True
+    if expanded:
+        hl = QColor("#2B3350")
+        return hl, QColor("#364066"), hl, False
+    quiet = QColor(p.hairline)
+    return quiet, quiet, quiet, False
+
+
+def paint_island_chrome(
+    painter: QPainter,
+    *,
+    body_rect: QRectF,
+    style: str,
+    neon_level: str,
+    underlying_state: str,
+    expanded: bool,
+    docked_top: bool,
+    pulse_phase: float = 0.0,
+    glow_override: QColor | None = None,
+) -> QPainterPath:
+    """Render Notch or Capsule obsidian body, depth shadow, and controlled neon rim/halo."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+    is_notch = (style in ISLAND_STYLES and style == "notch") or style not in ISLAND_STYLES
+    ear_r = 12.0 if expanded else (10.0 if body_rect.height() <= 34.0 else 11.5)
+    bot_r = 18.0 if expanded else min(16.0, body_rect.height() * 0.46)
+
+    if is_notch and docked_top:
+        shape_path = build_notch_painter_path(body_rect, ear_radius=ear_r, bottom_radius=bot_r)
+    else:
+        shape_path = QPainterPath()
+        rad = 16.0 if expanded else min(body_rect.height() * 0.5, 19.0)
+        shape_path.addRoundedRect(body_rect, rad, rad)
+
+    c1, c2, c3, neon_active = resolve_state_neon_colors(underlying_state, expanded=expanded)
+    if glow_override is not None and glow_override.isValid():
+        c1 = glow_override
+
+    level = neon_level if neon_level in ISLAND_NEON_LEVELS else "soft"
+    pulse_boost = 0.85 + 0.15 * math.sin(pulse_phase * math.pi * 2.0) if neon_active else 1.0
+
+    # 1. Soft depth drop-shadow (lightweight 2-pass vector halo, zero desktop blur capture)
+    for step, alpha in ((4.0, 26), (2.0, 48)):
+        sh_rect = body_rect.adjusted(-step * 0.6, 0.0 if (is_notch and docked_top) else step * 0.5, step * 0.6, step)
+        if is_notch and docked_top:
+            sh_path = build_notch_painter_path(sh_rect, ear_radius=ear_r + step * 0.35, bottom_radius=bot_r + step * 0.4)
+        else:
+            sh_path = QPainterPath()
+            sh_path.addRoundedRect(sh_rect, bot_r + step * 0.4, bot_r + step * 0.4)
+        painter.fillPath(sh_path, QColor(2, 3, 8, alpha))
+
+    # 2. Controlled outer neon aura (only when state is active/alert and neon != "off")
+    if neon_active and level != "off":
+        base_aura_alpha = 28 if level == "soft" else 56
+        aura_alpha = max(8, min(90, int(round(base_aura_alpha * pulse_boost))))
+        aura_grad = QLinearGradient(body_rect.topLeft(), body_rect.bottomRight())
+        ac1, ac2, ac3 = QColor(c1), QColor(c2), QColor(c3)
+        ac1.setAlpha(aura_alpha)
+        ac2.setAlpha(aura_alpha)
+        ac3.setAlpha(aura_alpha)
+        aura_grad.setColorAt(0.0, ac1)
+        aura_grad.setColorAt(0.52, ac2)
+        aura_grad.setColorAt(1.0, ac3)
+        aura_spread = 2.4 if level == "soft" else 3.8
+        aura_pen = QPen(aura_grad, aura_spread)
+        aura_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(aura_pen)
+        painter.drawPath(shape_path)
+
+    # 3. Deep obsidian base fill (#08090F -> subtle #0C0E17 bottom depth)
+    bg_grad = QLinearGradient(body_rect.topLeft(), body_rect.bottomLeft())
+    bg_top = QColor(ISLAND_PALETTE.bg)
+    bg_top.setAlpha(252 if is_notch else 248)
+    bg_bot = QColor("#0C0E17" if expanded else ISLAND_PALETTE.bg)
+    bg_bot.setAlpha(252 if is_notch else 248)
+    bg_grad.setColorAt(0.0, bg_top)
+    bg_grad.setColorAt(1.0, bg_bot)
+    painter.fillPath(shape_path, bg_grad)
+
+    # 4. Crisp border / neon rim (omitting top horizontal stroke when docked as a physical notch)
+    if neon_active and level != "off":
+        rim_alpha = int(round((175 if level == "soft" else 235) * pulse_boost))
+        rim_w = 1.15 if level == "soft" else 1.55
+        rim_grad = QLinearGradient(body_rect.left(), body_rect.top(), body_rect.right(), body_rect.bottom())
+        rc1, rc2, rc3 = QColor(c1), QColor(c2), QColor(c3)
+        rc1.setAlpha(rim_alpha)
+        rc2.setAlpha(rim_alpha)
+        rc3.setAlpha(rim_alpha)
+        rim_grad.setColorAt(0.0, rc1)
+        rim_grad.setColorAt(0.5, rc2)
+        rim_grad.setColorAt(1.0, rc3)
+        rim_pen = QPen(rim_grad, rim_w)
+    elif neon_active and level == "off":
+        muted_rim = QColor(c1)
+        muted_rim.setAlpha(125)
+        rim_pen = QPen(muted_rim, 1.0)
+    else:
+        quiet_c = QColor(ISLAND_PALETTE.hairline)
+        quiet_c.setAlpha(155 if expanded else 115)
+        rim_pen = QPen(quiet_c, 1.0)
+
+    painter.setPen(rim_pen)
+    if is_notch and docked_top:
+        # Clip top 1.2 px so the flush top attachment blends seamlessly into the screen/YASB edge
+        painter.save()
+        painter.setClipRect(QRectF(0.0, body_rect.top() + 1.1, painter.device().width(), painter.device().height()))
+        painter.drawPath(shape_path)
+        painter.restore()
+    else:
+        painter.drawPath(shape_path)
+
+    painter.restore()
+    return shape_path
+
+
+MAX_SSE_SNAPSHOT_BYTES = 262_144
+MAX_SSE_EVENT_BYTES = 16_384
+
+
+class SseStreamDecoder:
+    """Incremental UTF-8 SSE framing decoder operating on HTTP-decoded chunks."""
+
+    def __init__(
+        self,
+        *,
+        max_snapshot_bytes: int = MAX_SSE_SNAPSHOT_BYTES,
+        max_event_bytes: int = MAX_SSE_EVENT_BYTES,
+    ) -> None:
+        self._max_snapshot_bytes = max(4096, int(max_snapshot_bytes))
+        self._max_event_bytes = max(1024, int(max_event_bytes))
+        self._hard_cap = max(self._max_snapshot_bytes, self._max_event_bytes)
+        self._utf8 = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._line_buf: str = ""
+        self._pending_cr: bool = False
+        self._discarding_line: bool = False
+        self._oversize_event: bool = False
+        self._event_type: str = "message"
+        self._data_lines: list[str] = []
+        self._data_bytes: int = 0
+
+    def _current_limit(self) -> int:
+        if self._event_type == "snapshot":
+            return self._max_snapshot_bytes
+        if self._event_type == "message":
+            return self._hard_cap
+        return self._max_event_bytes
+
+    def _process_line(self, line: str, out: list[tuple[str, dict[str, Any]]]) -> None:
+        if not line:
+            if not self._oversize_event and self._data_lines:
+                joined = "\n".join(self._data_lines)
+                eff_limit = (
+                    self._max_snapshot_bytes
+                    if self._event_type == "snapshot"
+                    else self._max_event_bytes
+                )
+                if len(joined.encode("utf-8")) <= eff_limit:
+                    try:
+                        parsed = json.loads(joined)
+                    except ValueError:
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        out.append((self._event_type, parsed))
+            self._event_type = "message"
+            self._data_lines.clear()
+            self._data_bytes = 0
+            self._oversize_event = False
+            return
+
+        if self._oversize_event:
+            return
+        if line.startswith(":"):
+            return
+
+        if ":" in line:
+            field_name, _, value = line.partition(":")
+            if value.startswith(" "):
+                value = value[1:]
+        else:
+            field_name, value = line, ""
+
+        if field_name == "event":
+            self._event_type = value.strip() or "message"
+            if self._data_bytes > self._current_limit():
+                self._oversize_event = True
+                self._data_lines.clear()
+        elif field_name == "data":
+            val_bytes = len(value.encode("utf-8")) + (1 if self._data_lines else 0)
+            if self._data_bytes + val_bytes > self._current_limit():
+                self._oversize_event = True
+                self._data_lines.clear()
+                return
+            self._data_lines.append(value)
+            self._data_bytes += val_bytes
+
+    def feed(self, raw_bytes: bytes, *, final: bool = False) -> list[tuple[str, dict[str, Any]]]:
+        text = self._utf8.decode(raw_bytes, final=final)
+        out: list[tuple[str, dict[str, Any]]] = []
+        if not text and not final:
+            return out
+
+        idx = 0
+        n = len(text)
+        if self._pending_cr:
+            self._pending_cr = False
+            if idx < n and text[idx] == "\n":
+                idx += 1
+
+        while idx < n:
+            nl_pos = text.find("\n", idx)
+            cr_pos = text.find("\r", idx)
+            if nl_pos == -1 and cr_pos == -1:
+                rem = text[idx:]
+                if not self._discarding_line:
+                    if len(self._line_buf) + len(rem) > self._hard_cap:
+                        self._line_buf = ""
+                        self._discarding_line = True
+                        self._oversize_event = True
+                        self._data_lines.clear()
+                    else:
+                        self._line_buf += rem
+                break
+
+            if nl_pos != -1 and (cr_pos == -1 or nl_pos < cr_pos):
+                brk = nl_pos
+                next_idx = nl_pos + 1
+            else:
+                brk = cr_pos
+                if cr_pos + 1 < n:
+                    next_idx = cr_pos + 2 if text[cr_pos + 1] == "\n" else cr_pos + 1
+                else:
+                    self._pending_cr = True
+                    next_idx = n
+
+            seg = text[idx:brk]
+            idx = next_idx
+            if self._discarding_line:
+                self._discarding_line = False
+                self._line_buf = ""
+                continue
+            if len(self._line_buf) + len(seg) > self._hard_cap:
+                self._line_buf = ""
+                self._oversize_event = True
+                self._data_lines.clear()
+                continue
+            full_line = self._line_buf + seg if self._line_buf else seg
+            self._line_buf = ""
+            self._process_line(full_line, out)
+
+        if final and (self._line_buf or self._discarding_line):
+            if not self._discarding_line and self._line_buf:
+                self._process_line(self._line_buf, out)
+            self._line_buf = ""
+            self._discarding_line = False
+        return out
+
+
+class _AdminActivityStreamThread(QThread):
+    """Event-driven SSE listener reading HTTP-decoded chunks (zero idle CPU polling)."""
+
+    snapshot_received = pyqtSignal(int, dict)
+    event_received = pyqtSignal(int, dict)
+    stream_disconnected = pyqtSignal(int, str)
+
+    def __init__(
+        self,
+        admin_client_provider: Callable[[], Any],
+        *,
+        generation: int,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.generation = int(generation)
+        self._provider = admin_client_provider
+        self._stop_flag = threading.Event()
+        self._conn_lock = threading.Lock()
+        self._conn: Any = None
+        self._sock: socket.socket | None = None
+
+    @property
+    def is_stopping(self) -> bool:
+        return self._stop_flag.is_set()
+
+    def _register_socket(self, conn: Any, sock: socket.socket) -> None:
+        with self._conn_lock:
+            if self._stop_flag.is_set():
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                raise OSError("SSE stream worker stopped")
+            self._conn = conn
+            self._sock = sock
+
+    def request_stop(self) -> None:
+        self._stop_flag.set()
+        with self._conn_lock:
+            conn = self._conn
+            sock = self._sock
+            self._conn = None
+            self._sock = None
+        targets: list[socket.socket] = []
+        if sock is not None:
+            targets.append(sock)
+        if conn is not None:
+            conn_sock = getattr(conn, "sock", None)
+            if isinstance(conn_sock, socket.socket) and conn_sock not in targets:
+                targets.append(conn_sock)
+        for s in targets:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                _socket.socket.close(s)
+            except OSError:
+                pass
+            try:
+                s.close()
+            except OSError:
+                pass
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def run(self) -> None:
+        backoff = 0.25
+        while not self._stop_flag.is_set():
+            client = self._provider()
+            if client is None:
+                if self._stop_flag.wait(0.5):
+                    break
+                continue
+            conn = None
+            resp = None
+            try:
+                try:
+                    conn, resp = client.open_activity_stream(
+                        connect_timeout=3.0,
+                        read_timeout=30.0,
+                        stop_event=self._stop_flag,
+                        on_socket_created=self._register_socket,
+                    )
+                except TypeError:
+                    conn, resp = client.open_activity_stream(connect_timeout=3.0, read_timeout=30.0)
+                with self._conn_lock:
+                    if self._stop_flag.is_set():
+                        conn.close()
+                        break
+                    self._conn = conn
+                    if getattr(conn, "sock", None) is not None:
+                        self._sock = conn.sock
+                backoff = 0.25
+                decoder = SseStreamDecoder()
+                read_chunk = getattr(resp, "read1", None) or resp.read
+                while not self._stop_flag.is_set():
+                    raw_chunk = read_chunk(4096)
+                    if not raw_chunk:
+                        for ev_type, parsed in decoder.feed(b"", final=True):
+                            if self._stop_flag.is_set():
+                                break
+                            if ev_type == "snapshot":
+                                self.snapshot_received.emit(self.generation, parsed)
+                            else:
+                                self.event_received.emit(self.generation, parsed)
+                        break
+                    for ev_type, parsed in decoder.feed(raw_chunk):
+                        if self._stop_flag.is_set():
+                            break
+                        if ev_type == "snapshot":
+                            self.snapshot_received.emit(self.generation, parsed)
+                        else:
+                            self.event_received.emit(self.generation, parsed)
+            except (AdminBackendUnavailableError, AdminApiError, OSError, TimeoutError) as exc:
+                if not self._stop_flag.is_set():
+                    self.stream_disconnected.emit(self.generation, str(exc))
+            except Exception as exc:  # noqa: BLE001
+                if not self._stop_flag.is_set():
+                    self.stream_disconnected.emit(self.generation, type(exc).__name__)
+            finally:
+                with self._conn_lock:
+                    self._conn = None
+                    self._sock = None
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+            if self._stop_flag.wait(backoff):
+                break
+            backoff = min(4.0, backoff * 2.0)
+
+
+_ACTIVE_STREAM_WORKERS_LOCK = threading.Lock()
+_ACTIVE_STREAM_WORKERS: set[_AdminActivityStreamThread] = set()
+
+
+def _worker_alive(worker: _AdminActivityStreamThread | None) -> bool:
+    if worker is None:
+        return False
+    try:
+        return bool(worker.isRunning())
+    except RuntimeError:
+        return False
+
+
+def _reap_stream_worker(worker: _AdminActivityStreamThread) -> None:
+    if _worker_alive(worker):
+        return
+    with _ACTIVE_STREAM_WORKERS_LOCK:
+        _ACTIVE_STREAM_WORKERS.discard(worker)
+    try:
+        worker.deleteLater()
+    except RuntimeError:
+        pass
+
+
+def global_active_stream_worker_count() -> int:
+    """Return accurate count of all currently running SSE stream workers (including detached ones)."""
+    with _ACTIVE_STREAM_WORKERS_LOCK:
+        workers = list(_ACTIVE_STREAM_WORKERS)
+    running = 0
+    for worker in workers:
+        if _worker_alive(worker):
+            running += 1
+        else:
+            with _ACTIVE_STREAM_WORKERS_LOCK:
+                _ACTIVE_STREAM_WORKERS.discard(worker)
+    return running
+
+
+def _drain_stream_workers_at_exit(max_wait_ms: int = 2000) -> None:
+    deadline = time.monotonic() + (max(0, int(max_wait_ms)) / 1000.0)
+    with _ACTIVE_STREAM_WORKERS_LOCK:
+        workers = list(_ACTIVE_STREAM_WORKERS)
+    for worker in workers:
+        try:
+            worker.request_stop()
+        except Exception:  # noqa: BLE001
+            pass
+    for worker in workers:
+        try:
+            if worker.isRunning():
+                rem_ms = max(0, int((deadline - time.monotonic()) * 1000.0))
+                if rem_ms > 0:
+                    worker.wait(rem_ms)
+            if not worker.isRunning():
+                with _ACTIVE_STREAM_WORKERS_LOCK:
+                    _ACTIVE_STREAM_WORKERS.discard(worker)
+        except RuntimeError:
+            with _ACTIVE_STREAM_WORKERS_LOCK:
+                _ACTIVE_STREAM_WORKERS.discard(worker)
+
+
+atexit.register(_drain_stream_workers_at_exit)
+
+
+class _McpGlyphWidget(QWidget):
+    """Lightweight vector glyph widget for compact Notch idle/connecting/active header."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(16, 16)
+        self._color = QColor(ISLAND_PALETTE.text_primary)
+        self._icon_name = ""
+
+    def set_visual(self, *, icon_name: str = "", color_hex: str = ISLAND_PALETTE.text_primary) -> None:
+        new_c = QColor(color_hex)
+        if self._icon_name == icon_name and self._color == new_c:
+            return
+        self._icon_name = icon_name
+        self._color = new_c
+        self.update()
+
+    def paintEvent(self, _event: Any) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if not self._icon_name or self._icon_name == "island":
+            paint_mcp_glyph(painter, QRectF(self.rect()), self._color)
+        else:
+            pix = icons.vector_icon(self._icon_name, self._color.name(), 15).pixmap(QSize(15, 15))
+            painter.drawPixmap(0, 0, pix)
+        painter.end()
+
+
+class _ActivityWaveWidget(QWidget):
+    """Lightweight 3-bar vector activity wave driven by _pulse_phase (zero timers, zero fake %)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(13, 14)
+        self._phase = 0.0
+        self._color = QColor(ISLAND_PALETTE.cyan)
+
+    def set_wave(self, phase: float, color_hex: str = ISLAND_PALETTE.cyan) -> None:
+        self._phase = float(phase)
+        self._color = QColor(color_hex)
+        self.update()
+
+    def paintEvent(self, _event: Any) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self._color)
+        offsets = (0.0, 0.33, 0.66)
+        xs = (1.5, 5.5, 9.5)
+        for idx, x in enumerate(xs):
+            amp = 0.42 + 0.58 * (0.5 + 0.5 * math.sin((self._phase + offsets[idx]) * math.pi * 2.0))
+            bar_h = max(3.5, min(11.5, 11.5 * amp))
+            y = (self.height() - bar_h) * 0.5
+            painter.drawRoundedRect(QRectF(x, y, 2.2, bar_h), 1.1, 1.1)
+        painter.end()
+
+
+class _ParallelDotsWidget(QWidget):
+    """Segmented neon indicator dots for parallel active tasks (LH-09)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(10)
+        self._count = 0
+        self._active = 0
+
+    def set_state(self, count: int, active_idx: int) -> None:
+        shown = max(0, min(4, int(count)))
+        act = max(0, min(max(0, shown - 1), int(active_idx)))
+        if shown == self._count and act == self._active:
+            return
+        self._count = shown
+        self._active = act
+        self.setFixedWidth(max(12, shown * 7 + 2))
+        self.update()
+
+    def paintEvent(self, _event: Any) -> None:  # noqa: N802
+        if self._count < 2:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        cy = self.height() * 0.5
+        for idx in range(self._count):
+            is_cur = idx == self._active
+            c = QColor(ISLAND_PALETTE.cyan if is_cur else ISLAND_PALETTE.text_secondary)
+            if not is_cur:
+                c.setAlpha(115)
+            painter.setBrush(c)
+            r = 2.6 if is_cur else 1.9
+            cx = 4.0 + idx * 6.8
+            painter.drawEllipse(QPointF(cx, cy), r, r)
+        painter.end()
+
+
+class _IslandWidgetCard(QFrame):
+    """Compact declarative Extension Island Widget card inside Live Hub (LH-04)."""
+
+    open_clicked = pyqtSignal(str)
+    action_clicked = pyqtSignal(str, str, dict)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._nav_page_id = ""
+        self._ext_id = ""
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 5, 8, 5)
+        lay.setSpacing(3)
+
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(6)
+        self.dot = QLabel(self)
+        self.dot.setFixedSize(6, 6)
+        self.title_btn = QPushButton(self)
+        self.title_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.title_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.title_btn.clicked.connect(self._on_open)
+        self.value_lbl = QLabel(self)
+        self.value_lbl.setTextFormat(Qt.TextFormat.PlainText)
+
+        self.act_btns: list[QPushButton] = []
+        for _ in range(2):
+            ab = QPushButton(self)
+            ab.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            ab.setCursor(Qt.CursorShape.PointingHandCursor)
+            ab.setFixedHeight(20)
+            ab.hide()
+            self.act_btns.append(ab)
+
+        top.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        top.addWidget(self.title_btn, 1, Qt.AlignmentFlag.AlignVCenter)
+        top.addWidget(self.value_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        for ab in self.act_btns:
+            top.addWidget(ab, 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addLayout(top)
+
+        self.sub_lbl = QLabel(self)
+        self.sub_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.sub_lbl.hide()
+        lay.addWidget(self.sub_lbl)
+
+    def _on_open(self) -> None:
+        if self._nav_page_id:
+            self.open_clicked.emit(self._nav_page_id)
+
+    def bind_card(self, card: dict[str, Any]) -> None:
+        p = ISLAND_PALETTE
+        self._ext_id = str(card.get("extension_id") or "").strip()
+        self._nav_page_id = str(card.get("nav_page_id") or "extensions").strip()
+        title = str(card.get("title") or self._ext_id or "Widget").strip()
+        avail = str(card.get("availability") or "ready").strip().lower()
+        is_avail = avail in ("ready", "available", "degraded")
+        tone = str(card.get("tone") or "").strip().lower()
+        status = str(card.get("status") or tone or "idle").strip().lower()
+        status_colors = {
+            "ok": p.success,
+            "ready": p.success,
+            "running": p.cyan,
+            "accent": p.cyan,
+            "warn": p.attention,
+            "warning": p.attention,
+            "degraded": p.attention,
+            "err": p.error,
+            "error": p.error,
+            "idle": p.idle_dot,
+            "neutral": p.idle_dot,
+        }
+        dot_c = p.idle_dot if not is_avail else status_colors.get(status, status_colors.get(tone, p.idle_dot))
+        self.dot.setStyleSheet(f"background-color: {dot_c}; border-radius: 3px;")
+        fm = QFontMetrics(self.title_btn.font())
+        self.title_btn.setText(fm.elidedText(title, Qt.TextElideMode.ElideRight, 155))
+
+        if not is_avail:
+            reason = str(
+                card.get("availability_reason")
+                or card.get("unavailable_reason")
+                or tr("island.widgets.unavailable")
+            ).strip()
+            self.value_lbl.setText(fm.elidedText(reason, Qt.TextElideMode.ElideRight, 165))
+            self.sub_lbl.hide()
+        else:
+            cval = str(card.get("compact_value") or card.get("status") or "").strip()
+            self.value_lbl.setText(fm.elidedText(cval, Qt.TextElideMode.ElideRight, 130))
+            metrics = card.get("metrics") if isinstance(card.get("metrics"), list) else []
+            parts: list[str] = []
+            for m in metrics[:3]:
+                if isinstance(m, dict):
+                    ml = str(m.get("label") or "").strip()
+                    mv = str(m.get("value") or "").strip()
+                    if ml and mv:
+                        parts.append(f"{ml}: {mv}")
+            if not parts:
+                items = card.get("items") if isinstance(card.get("items"), list) else []
+                for it in items[:2]:
+                    if isinstance(it, dict) and it.get("title"):
+                        parts.append(str(it["title"]).strip())
+            if not parts and card.get("subtitle"):
+                parts.append(str(card["subtitle"]).strip())
+            if parts:
+                sfm = QFontMetrics(self.sub_lbl.font())
+                self.sub_lbl.setText(sfm.elidedText(" · ".join(parts), Qt.TextElideMode.ElideRight, 330))
+                self.sub_lbl.show()
+            else:
+                self.sub_lbl.hide()
+
+        actions = card.get("actions") if (is_avail and isinstance(card.get("actions"), list)) else []
+        for idx, ab in enumerate(self.act_btns):
+            try:
+                ab.clicked.disconnect()
+            except TypeError:
+                pass
+            if idx < len(actions) and isinstance(actions[idx], dict):
+                act = actions[idx]
+                act_id = str(act.get("id") or act.get("action_id") or "").strip()
+                lbl = str(act.get("label") or act_id).strip()[:18]
+                raw_prm = act.get("payload") if isinstance(act.get("payload"), dict) else act.get("params")
+                params = dict(raw_prm or {}) if isinstance(raw_prm, dict) else {}
+                if act.get("dangerous"):
+                    params["__dangerous__"] = True
+                ext_id = self._ext_id
+                if ext_id and act_id:
+                    ab.setText(lbl)
+                    ab.clicked.connect(
+                        lambda _c=False, e=ext_id, a=act_id, prm=params: self.action_clicked.emit(e, a, prm)
+                    )
+                    ab.show()
+                    continue
+            ab.hide()
+
+
+class _AgentSessionRow(QFrame):
+    """Compact live workspace_agent_provider session row inside Live Hub Agents tab (LH-03)."""
+
+    open_clicked = pyqtSignal(str, str)
+    cancel_clicked = pyqtSignal(str)
+    resume_clicked = pyqtSignal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._session_id = ""
+        self._nav_page_id = ""
+        row = QHBoxLayout(self)
+        row.setContentsMargins(7, 4, 7, 4)
+        row.setSpacing(5)
+
+        self.dot = QLabel(self)
+        self.dot.setFixedSize(6, 6)
+        self.title_btn = QPushButton(self)
+        self.title_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.title_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.title_btn.clicked.connect(lambda _c=False: self._session_id and self.open_clicked.emit(self._session_id, self._nav_page_id))
+
+        self.resume_btn = QPushButton("↻", self)
+        self.resume_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.resume_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.resume_btn.setFixedSize(22, 20)
+        self.resume_btn.clicked.connect(lambda _c=False: self._session_id and self.resume_clicked.emit(self._session_id))
+        self.resume_btn.hide()
+
+        self.cancel_btn = QPushButton("✕", self)
+        self.cancel_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cancel_btn.setFixedSize(22, 20)
+        self.cancel_btn.clicked.connect(lambda _c=False: self._session_id and self.cancel_clicked.emit(self._session_id))
+        self.cancel_btn.hide()
+
+        row.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(self.title_btn, 1, Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(self.resume_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(self.cancel_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def bind_session(self, sess: dict[str, Any], *, supports_resume: bool = False) -> None:
+        p = ISLAND_PALETTE
+        self._session_id = str(sess.get("session_id") or "").strip()
+        self._nav_page_id = str(sess.get("nav_page_id") or "extensions").strip()
+        status = str(sess.get("status") or "idle").strip().lower()
+        agent = str(sess.get("agent_name") or sess.get("agent_id") or "Agent").strip()
+        title = str(sess.get("title") or self._session_id).strip()
+        st_colors = {
+            "running": p.cyan,
+            "starting": p.cyan,
+            "awaiting_confirmation": p.attention,
+            "completed": p.success,
+            "failed": p.error,
+            "cancelled": p.idle_dot,
+        }
+        self.dot.setStyleSheet(f"background-color: {st_colors.get(status, p.idle_dot)}; border-radius: 3px;")
+        fm = QFontMetrics(self.title_btn.font())
+        label = f"{agent} · {title}"
+        self.title_btn.setText(fm.elidedText(label, Qt.TextElideMode.ElideRight, 250))
+        preview = str(sess.get("result_preview") or "").strip()
+        self.title_btn.setToolTip(preview or label)
+        self.cancel_btn.setVisible(bool(sess.get("cancellable")) and status in ("running", "starting"))
+        self.resume_btn.setVisible(bool(supports_resume and sess.get("resumable") and status not in ("running", "starting")))
+
+
+class _RecentResultRow(QPushButton):
+    """Compact 1-line clickable row inside Expanded panel showing a recent completed/error activity."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(22)
+        self.event_ref: ActivityEvent | None = None
+
+
+HUB_SECTIONS: tuple[str, ...] = ("activity", "agents", "server", "history")
+
+
+class DynamicIslandWindow(QWidget):
+    """Frameless passive floating window rendering MacBook-style Notch / Capsule & MCP Live Hub."""
+
+    expand_toggled = pyqtSignal(bool)
+    prev_requested = pyqtSignal()
+    next_requested = pyqtSignal()
+    open_requested = pyqtSignal()
+    open_main_requested = pyqtSignal()
+    cancel_requested = pyqtSignal()
+    confirm_requested = pyqtSignal()
+    reject_requested = pyqtSignal()
+    recent_item_clicked = pyqtSignal(object)
+    hub_section_changed = pyqtSignal(str)
+    server_action_requested = pyqtSignal(str)
+    activity_center_requested = pyqtSignal()
+    quick_ai_requested = pyqtSignal()
+    screen_capture_requested = pyqtSignal()
+    command_palette_requested = pyqtSignal()
+    hooks_setup_requested = pyqtSignal()
+    island_settings_requested = pyqtSignal()
+    idle_mode_selected = pyqtSignal(str)
+    idle_pin_toggled = pyqtSignal(bool)
+    style_mode_selected = pyqtSignal(str)
+    widget_open_requested = pyqtSignal(str)
+    widget_action_requested = pyqtSignal(str, str, dict)
+    agent_session_open_requested = pyqtSignal(str, str)
+    agent_session_cancel_requested = pyqtSignal(str)
+    agent_session_resume_requested = pyqtSignal(str)
+    inline_prompt_submitted = pyqtSignal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        self._expanded = False
+        self._interactive_input_active = False
+        self._switching_window_flags = False
+        super().__init__(None)
+        self._owner_ref = weakref.ref(parent) if parent is not None else None
+        self.setObjectName("DynamicIslandWindow")
+        self._passive_flags = (
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self._interactive_flags = (
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.setWindowFlags(self._passive_flags)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._hub_section = "activity"
+        self._underlying_state = "idle"
+        self._connection_state = "stopped"
+        self._connection_detail = ""
+        self._backend_running = False
+        self._style_mode = "notch"
+        self._neon_level = "soft"
+        self._density = "compact"
+        self._idle_mode = "minimal"
+        self._idle_pinned = False
+        self._idle_authorized_clients = 0
+        self._idle_active_tasks = 0
+        self._idle_last_result = ""
+        self._idle_widget_summary = ""
+        self._unread_notifications = 0
+        self._server_action_pending = False
+        self._server_facets: dict[str, str] = {
+            "backend": "stopped",
+            "tunnel": "none",
+            "endpoint": "none",
+            "sse": "stopped",
+            "uptime": "—",
+            "mcp_calls": "0",
+            "telemetry": "",
+        }
+        self._widget_cards_data: list[dict[str, Any]] = []
+        self._agent_sessions_data: list[dict[str, Any]] = []
+        self._agent_supports_resume = False
+        self._agent_provider_available = False
+        self._external_agents_summary = ""
+
+        self._expand_trigger = "click"
+        self._animations_enabled = True
+        self._position_mode = "top_center"
+        self._margin_top = 0
+        self._margin_x = 16
+        self._target_screen: QScreen | None = None
+        self._current_event: ActivityEvent | None = None
+        self._recent_events: list[ActivityEvent] = []
+        self._active_count = 0
+        self._active_index = 0
+        self._has_real_confirm = False
+
+        self._pulse_phase: float = 0.0
+        self._current_glow_color = QColor(ISLAND_PALETTE.hairline)
+        self._target_glow_color = QColor(ISLAND_PALETTE.hairline)
+
+        self._defer_single_click: bool = (QGuiApplication.platformName() or "").lower() != "offscreen"
+        self._single_click_timer = QTimer(self)
+        self._single_click_timer.setSingleShot(True)
+        self._single_click_timer.setInterval(185)
+        self._single_click_timer.timeout.connect(self._on_single_click_timeout)
+
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setSingleShot(True)
+        self._hover_timer.setInterval(180)
+        self._hover_timer.timeout.connect(self._on_hover_expand_timeout)
+
+        # Cohesive 180-320 ms motion system (Stage 3.5 & LH-09)
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(240)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_anim_size)
+
+        self._glow_anim = QVariantAnimation(self)
+        self._glow_anim.setDuration(220)
+        self._glow_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._glow_anim.valueChanged.connect(self._on_glow_anim_step)
+
+        self._pulse_anim = QVariantAnimation(self)
+        self._pulse_anim.setDuration(1700)
+        self._pulse_anim.setStartValue(0.0)
+        self._pulse_anim.setEndValue(1.0)
+        self._pulse_anim.setLoopCount(-1)
+        self._pulse_anim.valueChanged.connect(self._on_pulse_step)
+
+        self._target_body_size = QSize(128, 30)
+        self._current_body_size = QSize(128, 30)
+        self._target_rect = QRect(0, 0, 164, 40)
+
+        self._build_ui()
+        self.apply_theme()
+        self.retranslate()
+
+    @property
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    @property
+    def hub_section(self) -> str:
+        return self._hub_section
+
+    @property
+    def interactive_input_active(self) -> bool:
+        return self._interactive_input_active
+
+    @property
+    def visual_state(self) -> str:
+        return "expanded" if self._expanded else self._underlying_state
+
+    @property
+    def style_mode(self) -> str:
+        return self._style_mode
+
+    @property
+    def neon_level(self) -> str:
+        return self._neon_level
+
+    @property
+    def density(self) -> str:
+        return self._density
+
+    def _is_docked_notch(self) -> bool:
+        return self._style_mode == "notch" and self._margin_top <= 2
+
+    def _chrome_margins(self) -> tuple[int, int, int, int]:
+        """Return (left, top, right, bottom) transparent padding around body_rect for ears + shadow."""
+        if self._style_mode == "notch":
+            ear_pad = 18
+            top_pad = 0 if self._is_docked_notch() else 5
+            return (ear_pad, top_pad, ear_pad, 8)
+        return (8, 5, 8, 8)
+
+    def _build_ui(self) -> None:
+        self.setMinimumSize(64, 24)
+        self._root_layout = QVBoxLayout(self)
+        self._root_layout.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
+        self._root_layout.setContentsMargins(28, 4, 28, 12)
+        self._root_layout.setSpacing(0)
+
+        # Compact Notch / Capsule view
+        self.compact_host = QWidget(self)
+        self.compact_host.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        c_row = QHBoxLayout(self.compact_host)
+        c_row.setContentsMargins(4, 0, 4, 0)
+        c_row.setSpacing(6)
+
+        self.compact_icon = _McpGlyphWidget(self.compact_host)
+        self.compact_wave = _ActivityWaveWidget(self.compact_host)
+        self.compact_wave.hide()
+        self.compact_label = QLabel(self.compact_host)
+        self.compact_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.compact_sub_label = QLabel(self.compact_host)
+        self.compact_sub_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.compact_sub_label.hide()
+
+        self.compact_parallel_dots = _ParallelDotsWidget(self.compact_host)
+        self.compact_parallel_dots.hide()
+
+        self.compact_count_badge = QPushButton(self.compact_host)
+        self.compact_count_badge.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.compact_count_badge.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.compact_count_badge.setFixedHeight(18)
+        self.compact_count_badge.clicked.connect(lambda _c=False: self.next_requested.emit())
+        self.compact_count_badge.hide()
+
+        self.compact_duration = QLabel(self.compact_host)
+        self.compact_duration.setTextFormat(Qt.TextFormat.PlainText)
+        self.compact_duration.hide()
+
+        self.compact_reject_btn = QPushButton("✕", self.compact_host)
+        self.compact_reject_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.compact_reject_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.compact_reject_btn.setFixedSize(22, 20)
+        self.compact_reject_btn.clicked.connect(lambda _c=False: self.reject_requested.emit())
+        self.compact_reject_btn.hide()
+
+        self.compact_confirm_btn = QPushButton("✓", self.compact_host)
+        self.compact_confirm_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.compact_confirm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.compact_confirm_btn.setFixedSize(24, 20)
+        self.compact_confirm_btn.clicked.connect(lambda _c=False: self.confirm_requested.emit())
+        self.compact_confirm_btn.hide()
+
+        self.compact_dot = QLabel(self.compact_host)
+        self.compact_dot.setFixedSize(7, 7)
+        self._compact_idle_spacer = QWidget(self.compact_host)
+        self._compact_idle_spacer.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        c_row.addWidget(self.compact_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        c_row.addWidget(self.compact_wave, 0, Qt.AlignmentFlag.AlignVCenter)
+        c_row.addWidget(self._compact_idle_spacer, 1)
+        c_row.addWidget(self.compact_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        c_row.addWidget(self.compact_sub_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        c_row.addWidget(self.compact_parallel_dots, 0, Qt.AlignmentFlag.AlignVCenter)
+        c_row.addWidget(self.compact_count_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        c_row.addWidget(self.compact_duration, 0, Qt.AlignmentFlag.AlignVCenter)
+        c_row.addWidget(self.compact_reject_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        c_row.addWidget(self.compact_confirm_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        c_row.addWidget(self.compact_dot, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        # Expanded interactive Live Hub Notch panel view (LH-02)
+        self.expanded_host = QWidget(self)
+        self.expanded_host.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.expanded_host.hide()
+        self._exp_layout = QVBoxLayout(self.expanded_host)
+        self._exp_layout.setContentsMargins(4, 5, 4, 5)
+        self._exp_layout.setSpacing(6)
+
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(2, 0, 2, 0)
+        hdr.setSpacing(6)
+        self.exp_dot = QLabel(self.expanded_host)
+        self.exp_dot.setFixedSize(7, 7)
+        self.exp_icon = _McpGlyphWidget(self.expanded_host)
+        self.exp_state_label = QLabel(self.expanded_host)
+        self.exp_state_label.setTextFormat(Qt.TextFormat.PlainText)
+
+        self.exp_duration = QLabel(self.expanded_host)
+        self.exp_duration.setTextFormat(Qt.TextFormat.PlainText)
+
+        # Dedicated task switcher hit-zone for mouse wheel (LH-02)
+        self.switch_box = QWidget(self.expanded_host)
+        sw_lay = QHBoxLayout(self.switch_box)
+        sw_lay.setContentsMargins(0, 0, 0, 0)
+        sw_lay.setSpacing(3)
+        self.prev_btn = self._make_btn("‹", self.prev_requested.emit, fixed_w=22)
+        self.switch_label = QLabel(self.switch_box)
+        self.switch_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.next_btn = self._make_btn("›", self.next_requested.emit, fixed_w=22)
+        sw_lay.addWidget(self.prev_btn)
+        sw_lay.addWidget(self.switch_label)
+        sw_lay.addWidget(self.next_btn)
+
+        self.collapse_btn = self._make_btn("", lambda: self.set_expanded(False), fixed_w=24)
+
+        hdr.addWidget(self.exp_dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr.addWidget(self.exp_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr.addWidget(self.exp_state_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        hdr.addWidget(self.exp_duration, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr.addWidget(self.switch_box, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr.addWidget(self.collapse_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._exp_layout.addLayout(hdr)
+
+        # 4-section Live Hub pill switcher: Активность | Агенты | Сервер | История
+        self.hub_tabs_bar = QWidget(self.expanded_host)
+        tabs_lay = QHBoxLayout(self.hub_tabs_bar)
+        tabs_lay.setContentsMargins(0, 0, 0, 0)
+        tabs_lay.setSpacing(4)
+        self._hub_tab_btns: dict[str, QPushButton] = {}
+        for sec in HUB_SECTIONS:
+            tb = QPushButton("", self.hub_tabs_bar)
+            tb.setCheckable(True)
+            tb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            tb.setCursor(Qt.CursorShape.PointingHandCursor)
+            tb.setFixedHeight(22)
+            tb.clicked.connect(lambda _c=False, s=sec: self.set_hub_section(s))
+            tabs_lay.addWidget(tb, 1)
+            self._hub_tab_btns[sec] = tb
+        self._hub_tab_btns["activity"].setChecked(True)
+        self._exp_layout.addWidget(self.hub_tabs_bar)
+
+        # --- SECTION 1: ACTIVITY + PINNED WIDGETS ---
+        self.sec_activity_box = QWidget(self.expanded_host)
+        act_col = QVBoxLayout(self.sec_activity_box)
+        act_col.setContentsMargins(0, 0, 0, 0)
+        act_col.setSpacing(6)
+
+        self.exp_activity_card = QFrame(self.sec_activity_box)
+        card_lay = QVBoxLayout(self.exp_activity_card)
+        card_lay.setContentsMargins(10, 7, 10, 7)
+        card_lay.setSpacing(3)
+
+        self.exp_source_label = QLabel(self.exp_activity_card)
+        self.exp_source_label.setTextFormat(Qt.TextFormat.PlainText)
+        card_lay.addWidget(self.exp_source_label)
+
+        self.exp_title = QLabel(self.exp_activity_card)
+        self.exp_title.setTextFormat(Qt.TextFormat.PlainText)
+        self.exp_title.setWordWrap(True)
+        card_lay.addWidget(self.exp_title)
+
+        self.exp_detail = QLabel(self.exp_activity_card)
+        self.exp_detail.setTextFormat(Qt.TextFormat.PlainText)
+        self.exp_detail.setWordWrap(True)
+        card_lay.addWidget(self.exp_detail)
+
+        self.exp_preview_frame = QFrame(self.exp_activity_card)
+        p_lay = QVBoxLayout(self.exp_preview_frame)
+        p_lay.setContentsMargins(8, 4, 8, 4)
+        p_lay.setSpacing(0)
+        self.exp_preview_label = QLabel(self.exp_preview_frame)
+        self.exp_preview_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.exp_preview_label.setWordWrap(True)
+        p_lay.addWidget(self.exp_preview_label)
+        self.exp_preview_frame.hide()
+        card_lay.addWidget(self.exp_preview_frame)
+        act_col.addWidget(self.exp_activity_card)
+
+        actions = QHBoxLayout()
+        actions.setContentsMargins(2, 0, 2, 0)
+        actions.setSpacing(6)
+        self.open_btn = self._make_btn("", self.open_requested.emit)
+        self.cancel_btn = self._make_btn("", self.cancel_requested.emit)
+        self.confirm_btn = self._make_btn("", self.confirm_requested.emit)
+        self.reject_btn = self._make_btn("", self.reject_requested.emit)
+        actions.addWidget(self.open_btn)
+        actions.addStretch(1)
+        actions.addWidget(self.cancel_btn)
+        actions.addWidget(self.reject_btn)
+        actions.addWidget(self.confirm_btn)
+        act_col.addLayout(actions)
+
+        self.exp_widgets_box = QWidget(self.sec_activity_box)
+        w_lay = QVBoxLayout(self.exp_widgets_box)
+        w_lay.setContentsMargins(0, 0, 0, 0)
+        w_lay.setSpacing(4)
+        self.exp_widgets_hdr = QLabel(self.exp_widgets_box)
+        self.exp_widgets_hdr.setTextFormat(Qt.TextFormat.PlainText)
+        w_lay.addWidget(self.exp_widgets_hdr)
+        self._widget_cards: list[_IslandWidgetCard] = []
+        for _ in range(3):
+            wc = _IslandWidgetCard(self.exp_widgets_box)
+            wc.open_clicked.connect(self._on_widget_card_open)
+            wc.action_clicked.connect(self.widget_action_requested.emit)
+            wc.hide()
+            w_lay.addWidget(wc)
+            self._widget_cards.append(wc)
+        self.exp_widgets_box.hide()
+        act_col.addWidget(self.exp_widgets_box)
+        self._exp_layout.addWidget(self.sec_activity_box)
+
+        # --- SECTION 2: AI AGENTS & SESSIONS (LH-03) ---
+        self.sec_agents_box = QWidget(self.expanded_host)
+        ag_col = QVBoxLayout(self.sec_agents_box)
+        ag_col.setContentsMargins(0, 0, 0, 0)
+        ag_col.setSpacing(5)
+
+        self.agents_empty_label = QLabel(self.sec_agents_box)
+        self.agents_empty_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.agents_empty_label.setWordWrap(True)
+        ag_col.addWidget(self.agents_empty_label)
+
+        self._agent_rows: list[_AgentSessionRow] = []
+        for _ in range(3):
+            ar = _AgentSessionRow(self.sec_agents_box)
+            ar.open_clicked.connect(self._on_agent_session_open)
+            ar.cancel_clicked.connect(self.agent_session_cancel_requested.emit)
+            ar.resume_clicked.connect(self.agent_session_resume_requested.emit)
+            ar.hide()
+            ag_col.addWidget(ar)
+            self._agent_rows.append(ar)
+
+        self.agents_external_label = QLabel(self.sec_agents_box)
+        self.agents_external_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.agents_external_label.setWordWrap(True)
+        ag_col.addWidget(self.agents_external_label)
+
+        ag_btns = QHBoxLayout()
+        ag_btns.setContentsMargins(0, 0, 0, 0)
+        ag_btns.setSpacing(5)
+        self.agent_new_task_btn = self._make_btn("", self.quick_ai_requested.emit)
+        self.agent_inline_toggle_btn = self._make_btn("⌨", self._toggle_inline_prompt_mode, fixed_w=28)
+        self.agent_hooks_btn = self._make_btn("", self.hooks_setup_requested.emit)
+        ag_btns.addWidget(self.agent_new_task_btn)
+        ag_btns.addWidget(self.agent_inline_toggle_btn)
+        ag_btns.addStretch(1)
+        ag_btns.addWidget(self.agent_hooks_btn)
+        ag_col.addLayout(ag_btns)
+
+        self.inline_prompt_row = QWidget(self.sec_agents_box)
+        ip_lay = QHBoxLayout(self.inline_prompt_row)
+        ip_lay.setContentsMargins(0, 0, 0, 0)
+        ip_lay.setSpacing(4)
+        self.inline_prompt_input = QLineEdit(self.inline_prompt_row)
+        self.inline_prompt_input.returnPressed.connect(self._submit_inline_prompt)
+        self.inline_prompt_send_btn = self._make_btn("→", self._submit_inline_prompt, fixed_w=28)
+        ip_lay.addWidget(self.inline_prompt_input, 1)
+        ip_lay.addWidget(self.inline_prompt_send_btn)
+        self.inline_prompt_row.hide()
+        ag_col.addWidget(self.inline_prompt_row)
+        self.sec_agents_box.hide()
+        self._exp_layout.addWidget(self.sec_agents_box)
+
+        # --- SECTION 3: SERVER & TELEMETRY (LH-02, LH-07) ---
+        self.sec_server_box = QWidget(self.expanded_host)
+        srv_col = QVBoxLayout(self.sec_server_box)
+        srv_col.setContentsMargins(0, 0, 0, 0)
+        srv_col.setSpacing(5)
+
+        self.srv_facets_card = QFrame(self.sec_server_box)
+        sf_lay = QVBoxLayout(self.srv_facets_card)
+        sf_lay.setContentsMargins(9, 6, 9, 6)
+        sf_lay.setSpacing(3)
+        self.srv_facets_label = QLabel(self.srv_facets_card)
+        self.srv_facets_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.srv_facets_label.setWordWrap(True)
+        self.srv_counters_label = QLabel(self.srv_facets_card)
+        self.srv_counters_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.srv_telemetry_label = QLabel(self.srv_facets_card)
+        self.srv_telemetry_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.srv_telemetry_label.setWordWrap(True)
+        sf_lay.addWidget(self.srv_facets_label)
+        sf_lay.addWidget(self.srv_counters_label)
+        sf_lay.addWidget(self.srv_telemetry_label)
+        srv_col.addWidget(self.srv_facets_card)
+
+        srv_btns = QHBoxLayout()
+        srv_btns.setContentsMargins(0, 0, 0, 0)
+        srv_btns.setSpacing(5)
+        self.srv_start_btn = self._make_btn("", lambda: self._request_server_action("start"))
+        self.srv_stop_btn = self._make_btn("", lambda: self._request_server_action("stop"))
+        self.srv_restart_btn = self._make_btn("", lambda: self._request_server_action("restart"))
+        self.srv_pending_lbl = QLabel(self.sec_server_box)
+        self.srv_pending_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.srv_pending_lbl.hide()
+        srv_btns.addWidget(self.srv_start_btn)
+        srv_btns.addWidget(self.srv_stop_btn)
+        srv_btns.addWidget(self.srv_restart_btn)
+        srv_btns.addStretch(1)
+        srv_btns.addWidget(self.srv_pending_lbl)
+        srv_col.addLayout(srv_btns)
+        self.sec_server_box.hide()
+        self._exp_layout.addWidget(self.sec_server_box)
+
+        # --- SECTION 4: BOUNDED HISTORY (LH-02, LH-05) ---
+        self.exp_recent_box = QWidget(self.expanded_host)
+        r_lay = QVBoxLayout(self.exp_recent_box)
+        r_lay.setContentsMargins(2, 0, 2, 0)
+        r_lay.setSpacing(3)
+        self.exp_recent_hdr = QLabel(self.exp_recent_box)
+        self.exp_recent_hdr.setTextFormat(Qt.TextFormat.PlainText)
+        r_lay.addWidget(self.exp_recent_hdr)
+        self.exp_recent_empty = QLabel(self.exp_recent_box)
+        self.exp_recent_empty.setTextFormat(Qt.TextFormat.PlainText)
+        r_lay.addWidget(self.exp_recent_empty)
+        self._recent_rows: list[_RecentResultRow] = []
+        for _ in range(4):
+            rr = _RecentResultRow(self.exp_recent_box)
+            rr.clicked.connect(
+                lambda _c=False, row=rr: row.event_ref is not None and self.recent_item_clicked.emit(row.event_ref)
+            )
+            rr.hide()
+            r_lay.addWidget(rr)
+            self._recent_rows.append(rr)
+        self.exp_recent_box.hide()
+        self._exp_layout.addWidget(self.exp_recent_box)
+
+        # Shared Live Hub quick bar (Activity Center, Quick AI, Screen Region, Command Palette)
+        self.hub_quick_bar = QWidget(self.expanded_host)
+        qb_lay = QHBoxLayout(self.hub_quick_bar)
+        qb_lay.setContentsMargins(0, 1, 0, 0)
+        qb_lay.setSpacing(4)
+        self.hub_center_btn = self._make_btn("", self._on_open_center_from_hub)
+        self.hub_ai_btn = self._make_btn("", self._on_quick_ai_from_hub)
+        self.hub_capture_btn = self._make_btn("⬚", self._on_capture_from_hub, fixed_w=28)
+        self.hub_palette_btn = self._make_btn("⌘K", self._on_palette_from_hub, fixed_w=34)
+        qb_lay.addWidget(self.hub_center_btn)
+        qb_lay.addWidget(self.hub_ai_btn)
+        qb_lay.addStretch(1)
+        qb_lay.addWidget(self.hub_capture_btn)
+        qb_lay.addWidget(self.hub_palette_btn)
+        self._exp_layout.addWidget(self.hub_quick_bar)
+
+        self._root_layout.addWidget(self.compact_host)
+        self._root_layout.addWidget(self.expanded_host)
+
+    def _on_widget_card_open(self, nav_page_id: str) -> None:
+        self.set_expanded(False)
+        self.widget_open_requested.emit(nav_page_id)
+
+    def _on_agent_session_open(self, session_id: str, nav_page_id: str) -> None:
+        self.set_expanded(False)
+        self.agent_session_open_requested.emit(session_id, nav_page_id)
+
+    def _on_open_center_from_hub(self) -> None:
+        self.set_expanded(False)
+        self.activity_center_requested.emit()
+
+    def _on_quick_ai_from_hub(self) -> None:
+        self.set_expanded(False)
+        self.quick_ai_requested.emit()
+
+    def _on_capture_from_hub(self) -> None:
+        self.set_expanded(False)
+        self.screen_capture_requested.emit()
+
+    def _on_palette_from_hub(self) -> None:
+        self.set_expanded(False)
+        self.command_palette_requested.emit()
+
+    def _request_server_action(self, action: str) -> None:
+        if self._server_action_pending:
+            return
+        self.server_action_requested.emit(action)
+
+    def set_server_action_pending(self, pending: bool) -> None:
+        self._server_action_pending = bool(pending)
+        self.srv_pending_lbl.setVisible(self._server_action_pending)
+        self._sync_server_buttons()
+
+    def _sync_server_buttons(self) -> None:
+        busy = self._server_action_pending
+        self.srv_start_btn.setEnabled(not busy and not self._backend_running)
+        self.srv_stop_btn.setEnabled(not busy and self._backend_running)
+        self.srv_restart_btn.setEnabled(not busy and self._backend_running)
+
+    def set_hub_section(self, section: str) -> None:
+        clean = section if section in HUB_SECTIONS else "activity"
+        if clean != "agents" and self._interactive_input_active:
+            self.set_interactive_input_mode(False)
+        self._hub_section = clean
+        for sec, btn in self._hub_tab_btns.items():
+            btn.setChecked(sec == clean)
+        self.sec_activity_box.setVisible(clean == "activity")
+        self.sec_agents_box.setVisible(clean == "agents")
+        self.sec_server_box.setVisible(clean == "server")
+        self.exp_recent_box.setVisible(clean == "history")
+        if self._expanded and self.isVisible():
+            anim_ok = bool(getattr(theme, "animations_enabled", lambda: True)())
+            self._relayout_geometry(animate=self._animations_enabled and anim_ok)
+            self.update()
+        self.hub_section_changed.emit(clean)
+
+    def set_interactive_input_mode(self, active: bool) -> None:
+        """Temporarily allow keyboard input focus on explicit request, then restore passive WS_EX_NOACTIVATE."""
+        want = bool(active) and self._expanded
+        if want == self._interactive_input_active:
+            return
+        self._interactive_input_active = want
+        self.inline_prompt_row.setVisible(want)
+        was_visible = self.isVisible()
+        self._switching_window_flags = True
+        try:
+            if want:
+                self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
+                self.setWindowFlags(self._interactive_flags)
+                self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                if was_visible:
+                    self.show()
+                    try:
+                        _apply_win32_passive_tool_styles(int(self.winId()), passive=False)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self.activateWindow()
+                    self.inline_prompt_input.setFocus()
+            else:
+                self.inline_prompt_input.clearFocus()
+                self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+                self.setWindowFlags(self._passive_flags)
+                if was_visible:
+                    self.show()
+                    try:
+                        _apply_win32_passive_tool_styles(int(self.winId()), passive=True)
+                    except Exception:  # noqa: BLE001
+                        pass
+        finally:
+            self._switching_window_flags = False
+        if self._expanded and self.isVisible():
+            self._relayout_geometry(animate=False)
+
+    def _toggle_inline_prompt_mode(self) -> None:
+        self.set_interactive_input_mode(not self._interactive_input_active)
+
+    def _submit_inline_prompt(self) -> None:
+        text = self.inline_prompt_input.text().strip()
+        if not text:
+            return
+        self.inline_prompt_input.clear()
+        self.set_interactive_input_mode(False)
+        self.inline_prompt_submitted.emit(text)
+
+    def _make_btn(
+        self,
+        text: str,
+        slot: Callable[[], None],
+        *,
+        fixed_w: int | None = None,
+    ) -> QPushButton:
+        btn = QPushButton(text, self.expanded_host)
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setFixedHeight(23)
+        if fixed_w is not None:
+            btn.setFixedWidth(fixed_w)
+        btn.clicked.connect(lambda _checked=False: slot())
+        return btn
+
+    def stop_timers_and_animations(self) -> None:
+        self._hover_timer.stop()
+        self._single_click_timer.stop()
+        for anim in (self._anim, self._glow_anim, self._pulse_anim):
+            if anim.state() == QVariantAnimation.State.Running:
+                anim.stop()
+
+    def active_timer_count(self) -> int:
+        count = 0
+        for t in (self._hover_timer, self._single_click_timer):
+            try:
+                if t.isActive():
+                    count += 1
+            except RuntimeError:
+                pass
+        for anim in (self._anim, self._glow_anim, self._pulse_anim):
+            try:
+                if anim.state() == QVariantAnimation.State.Running:
+                    count += 1
+            except RuntimeError:
+                pass
+        return count
+
+    def set_layout_preferences(
+        self,
+        *,
+        screen: QScreen | None,
+        position: str,
+        margin_top: int,
+        margin_x: int,
+        expand_trigger: str,
+        animations_enabled: bool,
+        style_mode: str = "notch",
+        neon_level: str = "soft",
+        density: str = "compact",
+        idle_mode: str = "minimal",
+        idle_pinned: bool = False,
+    ) -> None:
+        self._target_screen = screen
+        self._position_mode = position
+        self._margin_top = margin_top
+        self._margin_x = margin_x
+        self._expand_trigger = expand_trigger
+        self._animations_enabled = animations_enabled
+        self._style_mode = style_mode if style_mode in ISLAND_STYLES else "notch"
+        self._neon_level = neon_level if neon_level in ISLAND_NEON_LEVELS else "soft"
+        self._density = density if density in ISLAND_DENSITIES else "compact"
+        self._idle_mode = idle_mode if idle_mode in ISLAND_IDLE_MODES else "minimal"
+        self._idle_pinned = bool(idle_pinned)
+        self._exp_layout.setSpacing(8 if self._density == "comfortable" else 6)
+        self._sync_root_margins()
+        self._sync_pulse_animation()
+        if self.isVisible():
+            self._relayout_geometry(animate=False)
+            self.update()
+
+    def _sync_root_margins(self) -> None:
+        cl, ct, cr, cb = self._chrome_margins()
+        pad_x = 12 if self._density == "comfortable" else 10
+        if self._expanded:
+            pad_y = 9 if self._density == "comfortable" else 7
+            self._root_layout.setContentsMargins(cl + pad_x, ct + pad_y, cr + pad_x, cb + pad_y + 1)
+        else:
+            pad_y = 4 if self._density == "comfortable" else 3
+            self._root_layout.setContentsMargins(cl + pad_x, ct + pad_y, cr + pad_x, cb + pad_y)
+
+    def set_expanded(self, expanded: bool, *, animate: bool = True) -> None:
+        new_val = bool(expanded)
+        if new_val == self._expanded:
+            return
+        self._single_click_timer.stop()
+        if not new_val and self._interactive_input_active:
+            self.set_interactive_input_mode(False)
+        self._expanded = new_val
+        self.compact_host.setVisible(not new_val)
+        self.expanded_host.setVisible(new_val)
+        if new_val:
+            self.sec_activity_box.setVisible(self._hub_section == "activity")
+            self.sec_agents_box.setVisible(self._hub_section == "agents")
+            self.sec_server_box.setVisible(self._hub_section == "server")
+            self.exp_recent_box.setVisible(self._hub_section == "history")
+        self._sync_root_margins()
+        anim_ok = bool(getattr(theme, "animations_enabled", lambda: True)())
+        self._relayout_geometry(animate=animate and self._animations_enabled and anim_ok)
+        self.update()
+        self.expand_toggled.emit(new_val)
+
+    def update_idle_summary_data(
+        self,
+        *,
+        authorized_clients: int = 0,
+        active_tasks: int = 0,
+        last_result: str = "",
+        widget_summary: str = "",
+        unread_notifications: int = 0,
+    ) -> None:
+        self._idle_authorized_clients = max(0, int(authorized_clients))
+        self._idle_active_tasks = max(0, int(active_tasks))
+        self._idle_last_result = str(last_result or "").strip()
+        self._idle_widget_summary = str(widget_summary or "").strip()
+        self._unread_notifications = max(0, int(unread_notifications))
+        self._update_center_button_text()
+
+    def _update_center_button_text(self) -> None:
+        base = tr("island.hub.open_center")
+        if self._unread_notifications > 0:
+            self.hub_center_btn.setText(f"{base} ({self._unread_notifications})")
+        else:
+            self.hub_center_btn.setText(base)
+
+    def update_live_hub_panels(
+        self,
+        *,
+        widget_cards: list[dict[str, Any]] | None = None,
+        agent_sessions: list[dict[str, Any]] | None = None,
+        agent_supports_resume: bool = False,
+        agent_provider_available: bool = False,
+        external_agents_summary: str = "",
+        server_facets: dict[str, str] | None = None,
+    ) -> None:
+        if widget_cards is not None:
+            self._widget_cards_data = list(widget_cards[:3])
+            if self._widget_cards_data:
+                for idx, wc in enumerate(self._widget_cards):
+                    if idx < len(self._widget_cards_data):
+                        wc.bind_card(self._widget_cards_data[idx])
+                        wc.show()
+                    else:
+                        wc.hide()
+                self.exp_widgets_box.show()
+            else:
+                for wc in self._widget_cards:
+                    wc.hide()
+                self.exp_widgets_box.hide()
+
+        if agent_sessions is not None:
+            self._agent_sessions_data = list(agent_sessions[:3])
+            self._agent_supports_resume = bool(agent_supports_resume)
+            self._agent_provider_available = bool(agent_provider_available)
+            if self._agent_sessions_data:
+                self.agents_empty_label.hide()
+                for idx, ar in enumerate(self._agent_rows):
+                    if idx < len(self._agent_sessions_data):
+                        ar.bind_session(
+                            self._agent_sessions_data[idx],
+                            supports_resume=self._agent_supports_resume,
+                        )
+                        ar.show()
+                    else:
+                        ar.hide()
+            else:
+                for ar in self._agent_rows:
+                    ar.hide()
+                self.agents_empty_label.setText(
+                    tr("island.agents.empty" if self._agent_provider_available else "island.agents.unavailable")
+                )
+                self.agents_empty_label.show()
+            self.agent_inline_toggle_btn.setEnabled(self._agent_provider_available)
+
+        if external_agents_summary:
+            self._external_agents_summary = external_agents_summary
+            self.agents_external_label.setText(external_agents_summary)
+
+        if server_facets is not None:
+            self._server_facets.update(server_facets)
+            self._refresh_server_section_labels()
+
+        if self._expanded and self.isVisible():
+            self._relayout_geometry(animate=False)
+            self.update()
+
+    def _refresh_server_section_labels(self) -> None:
+        sf = self._server_facets
+        line1 = (
+            f"{tr('island.server.backend')}: {sf.get('backend', 'stopped')}  ·  "
+            f"{tr('island.server.tunnel')}: {sf.get('tunnel', 'none')}\n"
+            f"{tr('island.server.endpoint')}: {sf.get('endpoint', 'none')}  ·  "
+            f"{tr('island.server.sse')}: {sf.get('sse', 'stopped')}"
+        )
+        self.srv_facets_label.setText(line1)
+        self.srv_counters_label.setText(
+            f"{tr('island.server.uptime')}: {sf.get('uptime', '—')}  ·  "
+            f"{tr('island.server.mcp_calls')}: {sf.get('mcp_calls', '0')}  ·  "
+            f"Auth: {self._idle_authorized_clients}"
+        )
+        telem = str(sf.get("telemetry") or "").strip()
+        self.srv_telemetry_label.setText(telem)
+        self.srv_telemetry_label.setVisible(bool(telem))
+        self._sync_server_buttons()
+
+    def _resolve_idle_compact_text(self) -> str:
+        mode = self._idle_mode if self._idle_mode in ISLAND_IDLE_MODES else "minimal"
+        if mode == "minimal":
+            return ""
+        if mode == "server_clients":
+            if not self._backend_running:
+                return tr("island.idle.server_stopped")
+            return tr("island.idle.server_clients_fmt", count=self._idle_authorized_clients)
+        if mode == "active_tasks":
+            if self._idle_active_tasks > 0:
+                return tr("island.idle.active_tasks_fmt", count=self._idle_active_tasks)
+            return tr("island.idle.no_activity" if self._backend_running else "island.idle.server_stopped")
+        if mode == "last_result":
+            if self._idle_last_result:
+                return self._idle_last_result
+            if self._recent_events:
+                rev = self._recent_events[0]
+                mark = "✕" if rev.state == "error" else "✓"
+                ts = time.strftime("%H:%M", time.localtime(rev.updated_at or time.time()))
+                return f"{mark} {rev.localized_title(i18n.language)} · {ts}"
+            return tr("island.idle.no_activity")
+        if mode == "extension_widget":
+            return self._idle_widget_summary or tr("island.idle.widget_unavailable")
+        return ""
+
+    @staticmethod
+    def _friendly_source_tag(ev: ActivityEvent | None) -> str:
+        if ev is None:
+            return "MCP APP"
+        src = (ev.source or "").strip()
+        if src.startswith("ext:"):
+            return src[4:].replace("_", " ").upper()
+        mapping = {
+            "mcp_core": "MCP CORE",
+            "mcp_gateway": "MCP GATEWAY",
+            "task_manager": "TASK MANAGER",
+            "extensions": "EXTENSIONS",
+            "oauth": "OAUTH 2.1",
+            "codex": "OPENAI CODEX",
+            "claude_code": "CLAUDE CODE",
+            "antigravity": "ANTIGRAVITY",
+            "remote_devices": "REMOTE SSH",
+            "local:owner_auth": "OWNER AUTH",
+            "local:task": "LOCAL TASK",
+            "mcp_app": "MCP APP",
+        }
+        return mapping.get(src, src.upper() or "MCP APP")
+
+    def _sync_pulse_animation(self) -> None:
+        anim_ok = bool(getattr(theme, "animations_enabled", lambda: True)())
+        should_pulse = (
+            self.isVisible()
+            and self._animations_enabled
+            and anim_ok
+            and self._underlying_state in (
+                "connecting",
+                "reconnecting",
+                "client_connecting",
+                "tool_running",
+                "background_task",
+                "agent_working",
+                "parallel_tasks",
+                "awaiting_confirmation",
+            )
+        )
+        if should_pulse:
+            if self._pulse_anim.state() != QVariantAnimation.State.Running:
+                self._pulse_anim.start()
+        else:
+            if self._pulse_anim.state() == QVariantAnimation.State.Running:
+                self._pulse_anim.stop()
+            self._pulse_phase = 0.0
+
+    def _transition_glow_color(self, next_color: QColor, *, animate: bool) -> None:
+        if next_color == self._target_glow_color:
+            return
+        start_c = QColor(self._current_glow_color)
+        self._target_glow_color = QColor(next_color)
+        if not animate or not self.isVisible():
+            if self._glow_anim.state() == QVariantAnimation.State.Running:
+                self._glow_anim.stop()
+            self._current_glow_color = QColor(next_color)
+            return
+        if self._glow_anim.state() == QVariantAnimation.State.Running:
+            self._glow_anim.stop()
+        self._glow_anim.setStartValue(0.0)
+        self._glow_anim.setEndValue(1.0)
+        self._glow_start_color = start_c
+        self._glow_anim.start()
+
+    def _on_glow_anim_step(self, value: Any) -> None:
+        t = float(value) if isinstance(value, (int, float)) else 1.0
+        start_c = getattr(self, "_glow_start_color", self._current_glow_color)
+        self._current_glow_color = _lerp_color(start_c, self._target_glow_color, t)
+        self.update()
+
+    def _on_pulse_step(self, value: Any) -> None:
+        if isinstance(value, (int, float)):
+            self._pulse_phase = float(value)
+            if not self.compact_wave.isHidden():
+                self.compact_wave.set_wave(self._pulse_phase, self._current_glow_color.name())
+            self.update()
+
+    def update_presentation(
+        self,
+        *,
+        underlying_state: str,
+        backend_running: bool,
+        current_event: ActivityEvent | None,
+        active_count: int,
+        active_index: int,
+        has_real_confirm: bool,
+        connection_state: str = "",
+        connection_detail: str = "",
+        recent_events: list[ActivityEvent] | None = None,
+        now: float | None = None,
+    ) -> None:
+        self._underlying_state = underlying_state
+        if connection_state:
+            self._connection_state = connection_state
+        else:
+            self._connection_state = "connected" if backend_running else "stopped"
+        self._connection_detail = connection_detail
+        self._backend_running = backend_running
+        self._current_event = current_event
+        self._recent_events = list(recent_events or [])
+        self._active_count = active_count
+        self._active_index = active_index
+        self._has_real_confirm = has_real_confirm
+
+        dot_hex, icon_name, state_text = self._resolve_state_visuals()
+        dot_style = f"background-color: {dot_hex}; border-radius: 3px;"
+        self.compact_dot.setStyleSheet(dot_style)
+        self.exp_dot.setStyleSheet(dot_style)
+
+        glyph_hex = ISLAND_PALETTE.text_primary if underlying_state == "idle" else dot_hex
+        self.compact_icon.set_visual(icon_name=icon_name if underlying_state != "idle" else "", color_hex=glyph_hex)
+        self.exp_icon.set_visual(icon_name=icon_name if underlying_state != "idle" else "", color_hex=dot_hex)
+
+        show_wave = underlying_state in ("tool_running", "background_task", "agent_working", "parallel_tasks")
+        self.compact_wave.setVisible(show_wave)
+        if show_wave:
+            self.compact_wave.set_wave(self._pulse_phase, dot_hex)
+
+        lang = i18n.language
+        dur_txt = ""
+        source_tag = self._friendly_source_tag(current_event)
+        compact_text = ""
+
+        if current_event is not None:
+            raw_title = current_event.localized_title(lang) or state_text
+            raw_detail = current_event.localized_detail(lang)
+            dur_txt = format_factual_duration(
+                started_at=current_event.started_at,
+                duration_ms=current_event.duration_ms,
+                now=now,
+            )
+            preview = current_event.result_preview
+            compact_text = raw_title
+        else:
+            preview = ""
+            if underlying_state in ("connection_lost", "blocked"):
+                key = "island.conn.blocked" if underlying_state == "blocked" else "island.state.connection_lost"
+                raw_title = tr(key)
+                raw_detail = connection_detail or tr(
+                    "island.conn.detail.blocked" if underlying_state == "blocked" else "island.connection_lost.detail"
+                )
+                compact_text = raw_title
+                source_tag = "CONNECTIONS"
+            elif underlying_state == "error":
+                raw_title = tr("island.conn.error")
+                raw_detail = connection_detail or tr("island.conn.detail.error")
+                compact_text = raw_title
+                source_tag = "MCP CORE"
+            elif underlying_state == "connecting":
+                is_starting = self._connection_state == "starting"
+                raw_title = tr("island.conn.starting" if is_starting else "island.conn.connecting")
+                raw_detail = connection_detail or tr(
+                    "island.conn.detail.starting" if is_starting else "island.conn.detail.connecting"
+                )
+                compact_text = raw_title
+                source_tag = "CONNECTIONS"
+            elif underlying_state == "reconnecting":
+                raw_title = tr("island.conn.reconnecting")
+                raw_detail = connection_detail or tr("island.conn.detail.reconnecting")
+                compact_text = raw_title
+                source_tag = "CONNECTIONS"
+            elif underlying_state == "degraded":
+                raw_title = tr("island.conn.degraded")
+                raw_detail = connection_detail or tr("island.conn.detail.degraded")
+                compact_text = raw_title
+                source_tag = "CONNECTIONS"
+            else:
+                raw_title = tr("island.state.idle" if backend_running else "island.state.idle_stopped")
+                raw_detail = tr("island.idle.detail_running" if backend_running else "island.idle.detail_stopped")
+                compact_text = self._resolve_idle_compact_text()
+                if self._idle_pinned and compact_text:
+                    compact_text = f"📌 {compact_text}"
+                source_tag = "MCP APP"
+
+        fm = QFontMetrics(self.compact_label.font())
+        if compact_text:
+            self._compact_idle_spacer.hide()
+            elide_px = 250 if (underlying_state == "idle" and current_event is None) else 215
+            self.compact_label.setText(fm.elidedText(compact_text, Qt.TextElideMode.ElideRight, elide_px))
+            self.compact_label.show()
+        else:
+            self.compact_label.clear()
+            self.compact_label.hide()
+            self._compact_idle_spacer.show()
+
+        if active_count >= 2:
+            self.compact_parallel_dots.set_state(active_count, active_index)
+            self.compact_parallel_dots.show()
+            self.compact_count_badge.setText(f"{active_index + 1}/{active_count}")
+            self.compact_count_badge.show()
+        else:
+            self.compact_parallel_dots.hide()
+            self.compact_count_badge.hide()
+
+        if dur_txt:
+            self.compact_duration.setText(dur_txt)
+            self.compact_duration.show()
+            self.exp_duration.setText(dur_txt)
+            self.exp_duration.show()
+        else:
+            self.compact_duration.hide()
+            self.exp_duration.hide()
+
+        can_confirm = bool(
+            current_event is not None
+            and current_event.state == "awaiting_confirmation"
+            and has_real_confirm
+        )
+        self.compact_confirm_btn.setVisible(can_confirm)
+        self.compact_reject_btn.setVisible(can_confirm)
+        self.compact_dot.setVisible(not can_confirm)
+
+        self.exp_state_label.setText(state_text)
+        self.exp_source_label.setText(source_tag)
+        self.exp_title.setText(raw_title)
+
+        detail_line = raw_detail
+        if current_event is not None and current_event.state == "awaiting_confirmation" and not has_real_confirm:
+            note_key = (
+                "island.confirm.browser_oauth"
+                if current_event.confirmation_note == "browser_oauth"
+                else "island.confirm.external_cli"
+            )
+            extra = tr(note_key)
+            detail_line = f"{raw_detail} — {extra}" if raw_detail else extra
+        self.exp_detail.setText(detail_line)
+        self.exp_detail.setVisible(bool(detail_line))
+
+        if preview:
+            is_truncated = len(preview) >= 278 or preview.endswith("…")
+            p_fm = QFontMetrics(self.exp_preview_label.font())
+            shown_prev = p_fm.elidedText(preview, Qt.TextElideMode.ElideRight, 420)
+            if is_truncated and tr("activity_center.truncated") not in shown_prev:
+                shown_prev = f"{shown_prev} {tr('activity_center.truncated')}"
+            self.exp_preview_label.setText(shown_prev)
+            self.exp_preview_frame.show()
+        else:
+            self.exp_preview_frame.hide()
+
+        # Bounded recent completed/error history rows inside History tab
+        shown_recent = list(self._recent_events)[: len(self._recent_rows)]
+        if shown_recent:
+            self.exp_recent_empty.hide()
+            r_fm = QFontMetrics(self._recent_rows[0].font())
+            for idx, row_btn in enumerate(self._recent_rows):
+                if idx < len(shown_recent):
+                    rev = shown_recent[idx]
+                    mark = "✕" if rev.state == "error" else "✓"
+                    r_dur = format_factual_duration(duration_ms=rev.duration_ms)
+                    ts_str = time.strftime("%H:%M", time.localtime(rev.updated_at or time.time()))
+                    trunc = f" {tr('activity_center.truncated')}" if len(rev.result_preview or "") >= 278 else ""
+                    r_title = r_fm.elidedText(
+                        rev.localized_title(lang) or rev.event_id,
+                        Qt.TextElideMode.ElideRight,
+                        220,
+                    )
+                    dur_part = f" · {r_dur}" if r_dur else ""
+                    row_btn.event_ref = rev
+                    row_btn.setText(f"{mark}  {r_title}{dur_part} · {ts_str}{trunc}")
+                    row_btn.show()
+                else:
+                    row_btn.event_ref = None
+                    row_btn.hide()
+        else:
+            for row_btn in self._recent_rows:
+                row_btn.event_ref = None
+                row_btn.hide()
+            self.exp_recent_empty.show()
+
+        multi = active_count >= 2
+        self.switch_box.setVisible(multi)
+        self.prev_btn.setVisible(multi)
+        self.switch_label.setVisible(multi)
+        self.next_btn.setVisible(multi)
+        if multi:
+            self.switch_label.setText(f"{active_index + 1}/{active_count}")
+
+        cancellable = bool(current_event is not None and current_event.cancellable)
+        self.cancel_btn.setVisible(cancellable)
+        self.confirm_btn.setVisible(can_confirm)
+        self.reject_btn.setVisible(can_confirm)
+        self._sync_server_buttons()
+
+        anim_ok = bool(getattr(theme, "animations_enabled", lambda: True)())
+        do_anim = self.isVisible() and self._animations_enabled and anim_ok
+        target_c1, _, _, _ = resolve_state_neon_colors(underlying_state, expanded=self._expanded)
+        self._transition_glow_color(target_c1, animate=do_anim)
+        self._relayout_geometry(animate=do_anim)
+        self._sync_pulse_animation()
+        self.update()
+
+    def _resolve_state_visuals(self) -> tuple[str, str, str]:
+        p = ISLAND_PALETTE
+        st = self._underlying_state
+        ev = self._current_event
+        ev_icon = ev.icon if ev is not None and ev.icon else ""
+        if st == "awaiting_confirmation":
+            return p.attention, ev_icon or "shield", tr("island.state.awaiting_confirmation")
+        if st == "blocked":
+            return p.error, "shield", tr("island.conn.blocked")
+        if st == "connection_lost":
+            return p.error, "connections", tr("island.state.connection_lost")
+        if st == "error":
+            return p.error, ev_icon or "alert", tr("island.state.error")
+        if st == "completed":
+            return p.success, ev_icon or "check", tr("island.state.completed")
+        if st == "connecting":
+            key = "island.conn.starting" if self._connection_state == "starting" else "island.conn.connecting"
+            return p.cyan, "connections", tr(key)
+        if st == "reconnecting":
+            return p.attention, "connections", tr("island.conn.reconnecting")
+        if st == "degraded":
+            return p.attention, "connections", tr("island.conn.degraded")
+        if st == "parallel_tasks":
+            return p.cyan, ev_icon or "activity", tr("island.state.parallel_tasks", count=max(2, self._active_count))
+        if st == "agent_working":
+            return p.cyan, ev_icon or "bot", tr("island.state.agent_working")
+        if st == "background_task":
+            return p.electric_blue, ev_icon or "tasks", tr("island.state.background_task")
+        if st == "tool_running":
+            return p.cyan, ev_icon or "wrench", tr("island.state.tool_running")
+        if st == "client_connecting":
+            return p.violet, ev_icon or "clients", tr("island.state.client_connecting")
+        if self._backend_running:
+            return p.success, "island", tr("island.state.idle")
+        return p.idle_dot, "island", tr("island.state.idle_stopped")
+
+    def retranslate(self) -> None:
+        self.open_btn.setText(tr("island.action.open_page"))
+        self.cancel_btn.setText(tr("island.action.cancel"))
+        self.confirm_btn.setText(tr("island.action.confirm"))
+        self.reject_btn.setText(tr("island.action.reject"))
+        self.compact_confirm_btn.setToolTip(tr("island.action.confirm"))
+        self.compact_reject_btn.setToolTip(tr("island.action.reject"))
+        self.collapse_btn.setToolTip(tr("island.action.collapse"))
+        self.prev_btn.setToolTip(tr("island.action.prev"))
+        self.next_btn.setToolTip(tr("island.action.next"))
+        self.exp_recent_hdr.setText(tr("island.recent.title").upper())
+        self.exp_recent_empty.setText(tr("island.idle.no_activity"))
+        self.exp_widgets_hdr.setText(tr("island.widgets.title").upper())
+
+        for sec, btn in self._hub_tab_btns.items():
+            btn.setText(tr(f"island.hub.tab.{sec}"))
+
+        self.agent_new_task_btn.setText(tr("island.agents.new_task"))
+        self.agent_hooks_btn.setText(tr("island.agents.hooks_setup"))
+        self.inline_prompt_input.setPlaceholderText(tr("island.agents.quick_prompt_placeholder"))
+        self.agents_empty_label.setText(
+            tr("island.agents.empty" if self._agent_provider_available else "island.agents.unavailable")
+        )
+
+        self.srv_start_btn.setText(tr("island.server.action.start"))
+        self.srv_stop_btn.setText(tr("island.server.action.stop"))
+        self.srv_restart_btn.setText(tr("island.server.action.restart"))
+        self.srv_pending_lbl.setText(tr("island.server.action.pending"))
+        self._refresh_server_section_labels()
+
+        self._update_center_button_text()
+        self.hub_ai_btn.setText(tr("island.hub.quick_ai"))
+        self.hub_capture_btn.setToolTip(tr("island.hub.capture_ai"))
+        self.hub_palette_btn.setToolTip(tr("island.hub.palette"))
+
+    def apply_theme(self) -> None:
+        p = ISLAND_PALETTE
+        base_px = max(11, int(theme.manager().ui_font_size or 13))
+        ui_font = QFont(QApplication.font()) if QApplication.instance() else QFont()
+        ui_font.setPixelSize(max(11, base_px - 1))
+        bold_font = QFont(ui_font)
+        bold_font.setWeight(QFont.Weight.DemiBold)
+        small_font = QFont(ui_font)
+        small_font.setPixelSize(max(10, base_px - 2))
+        micro_font = QFont(ui_font)
+        micro_font.setPixelSize(10)
+        micro_font.setWeight(QFont.Weight.DemiBold)
+        mono_font = QFont("Cascadia Mono")
+        mono_font.setStyleHint(QFont.StyleHint.Monospace)
+        mono_font.setPixelSize(max(10, base_px - 2))
+
+        self.compact_label.setFont(bold_font)
+        self.compact_label.setStyleSheet(f"color: {p.text_primary}; background: transparent;")
+        self.compact_sub_label.setFont(small_font)
+        self.compact_sub_label.setStyleSheet(f"color: {p.text_secondary}; background: transparent;")
+        self.compact_count_badge.setFont(mono_font)
+        self.compact_count_badge.setStyleSheet(
+            f"QPushButton {{ color: {p.cyan}; background-color: {p.elevated}; "
+            f"border: 1px solid #2A3660; border-radius: 9px; padding: 0 7px; }}"
+            f"QPushButton:hover {{ background-color: {p.elevated_hover}; border-color: {p.electric_blue}; }}"
+        )
+        self.compact_duration.setFont(mono_font)
+        self.compact_duration.setStyleSheet(f"color: {p.cyan}; background: transparent;")
+
+        self.compact_confirm_btn.setFont(small_font)
+        self.compact_confirm_btn.setStyleSheet(
+            f"QPushButton {{ background-color: #13362B; color: {p.success}; border: 1px solid {p.success}; border-radius: 9px; font-weight: 700; }}"
+            f"QPushButton:hover {{ background-color: #194A3B; }}"
+        )
+        self.compact_reject_btn.setFont(small_font)
+        self.compact_reject_btn.setStyleSheet(
+            f"QPushButton {{ background-color: #2B131C; color: {p.error}; border: 1px solid #6E2335; border-radius: 9px; }}"
+            f"QPushButton:hover {{ border-color: {p.error}; }}"
+        )
+
+        self.exp_state_label.setFont(small_font)
+        self.exp_state_label.setStyleSheet(f"color: {p.text_secondary}; background: transparent; border: none;")
+        self.exp_source_label.setFont(micro_font)
+        self.exp_source_label.setStyleSheet(f"color: {p.cyan}; background: transparent; border: none; letter-spacing: 0.6px;")
+        self.exp_duration.setFont(mono_font)
+        self.exp_duration.setStyleSheet(f"color: {p.cyan}; background: transparent; border: none;")
+        self.switch_label.setFont(mono_font)
+        self.switch_label.setStyleSheet(f"color: {p.text_secondary}; background: transparent; border: none;")
+
+        tab_qss = (
+            f"QPushButton {{ background-color: {p.elevated}; color: {p.text_secondary}; "
+            f"border: 1px solid {p.hairline}; border-radius: 7px; padding: 0 6px; }}"
+            f"QPushButton:hover {{ background-color: {p.elevated_hover}; color: {p.text_primary}; }}"
+            f"QPushButton:checked {{ background-color: #161F36; color: {p.cyan}; border-color: {p.electric_blue}; font-weight: 600; }}"
+        )
+        for tb in self._hub_tab_btns.values():
+            tb.setFont(small_font)
+            tb.setStyleSheet(tab_qss)
+
+        card_qss = f"QFrame {{ background-color: {p.elevated}; border: 1px solid {p.hairline}; border-radius: 10px; }}"
+        self.exp_activity_card.setStyleSheet(card_qss)
+        self.srv_facets_card.setStyleSheet(card_qss)
+
+        self.exp_title.setFont(bold_font)
+        self.exp_title.setStyleSheet(f"color: {p.text_primary}; background: transparent; border: none;")
+        self.exp_detail.setFont(small_font)
+        self.exp_detail.setStyleSheet(f"color: {p.text_secondary}; background: transparent; border: none;")
+
+        self.exp_preview_frame.setStyleSheet(
+            f"QFrame {{ background-color: {p.bg}; border: 1px solid {p.hairline}; border-radius: 7px; }}"
+        )
+        self.exp_preview_label.setFont(mono_font)
+        self.exp_preview_label.setStyleSheet(f"color: {p.text_primary}; background: transparent; border: none;")
+
+        self.exp_recent_hdr.setFont(micro_font)
+        self.exp_recent_hdr.setStyleSheet(f"color: {p.text_secondary}; background: transparent; letter-spacing: 0.5px;")
+        self.exp_recent_empty.setFont(small_font)
+        self.exp_recent_empty.setStyleSheet(f"color: {p.text_secondary}; background: transparent;")
+        self.exp_widgets_hdr.setFont(micro_font)
+        self.exp_widgets_hdr.setStyleSheet(f"color: {p.text_secondary}; background: transparent; letter-spacing: 0.5px;")
+
+        recent_qss = (
+            f"QPushButton {{ background-color: {p.elevated}; color: {p.text_secondary}; "
+            f"border: 1px solid {p.hairline}; border-radius: 6px; padding: 0 8px; text-align: left; }}"
+            f"QPushButton:hover {{ background-color: {p.elevated_hover}; color: {p.text_primary}; border-color: #2E3754; }}"
+        )
+        for rr in self._recent_rows:
+            rr.setFont(small_font)
+            rr.setStyleSheet(recent_qss)
+
+        ghost_qss = (
+            f"QPushButton {{ background-color: {p.elevated}; color: {p.text_primary}; "
+            f"border: 1px solid #262C42; border-radius: 7px; padding: 0 9px; }}"
+            f"QPushButton:hover {{ background-color: {p.elevated_hover}; border-color: {p.electric_blue}; }}"
+            f"QPushButton:disabled {{ color: {p.idle_dot}; border-color: {p.hairline}; }}"
+        )
+        accent_qss = (
+            f"QPushButton {{ background-color: #163C30; color: {p.success}; "
+            f"border: 1px solid {p.success}; border-radius: 7px; padding: 0 11px; font-weight: 600; }}"
+            f"QPushButton:hover {{ background-color: #1C4F3F; }}"
+            f"QPushButton:disabled {{ color: {p.idle_dot}; border-color: {p.hairline}; background-color: {p.elevated}; }}"
+        )
+        danger_qss = (
+            f"QPushButton {{ background-color: #2A121B; color: {p.error}; "
+            f"border: 1px solid #6D2335; border-radius: 7px; padding: 0 10px; }}"
+            f"QPushButton:hover {{ border-color: {p.error}; }}"
+            f"QPushButton:disabled {{ color: {p.idle_dot}; border-color: {p.hairline}; background-color: {p.elevated}; }}"
+        )
+        icon_btn_qss = (
+            f"QPushButton {{ background-color: {p.elevated}; color: {p.text_primary}; "
+            f"border: 1px solid #262C42; border-radius: 6px; padding: 0px; }}"
+            f"QPushButton:hover {{ background-color: {p.elevated_hover}; border-color: {p.electric_blue}; }}"
+        )
+        mini_btn_qss = (
+            f"QPushButton {{ background-color: {p.bg}; color: {p.cyan}; "
+            f"border: 1px solid #263252; border-radius: 5px; padding: 0 6px; }}"
+            f"QPushButton:hover {{ border-color: {p.cyan}; }}"
+        )
+        flat_title_qss = (
+            f"QPushButton {{ background: transparent; color: {p.text_primary}; border: none; text-align: left; font-weight: 600; }}"
+            f"QPushButton:hover {{ color: {p.cyan}; }}"
+        )
+
+        for wc in self._widget_cards:
+            wc.setStyleSheet(
+                f"QFrame {{ background-color: {p.elevated}; border: 1px solid {p.hairline}; border-radius: 8px; }}"
+            )
+            wc.title_btn.setFont(small_font)
+            wc.title_btn.setStyleSheet(flat_title_qss)
+            wc.value_lbl.setFont(mono_font)
+            wc.value_lbl.setStyleSheet(f"color: {p.cyan}; background: transparent; border: none;")
+            wc.sub_lbl.setFont(small_font)
+            wc.sub_lbl.setStyleSheet(f"color: {p.text_secondary}; background: transparent; border: none;")
+            for ab in wc.act_btns:
+                ab.setFont(micro_font)
+                ab.setStyleSheet(mini_btn_qss)
+
+        for ar in self._agent_rows:
+            ar.setStyleSheet(
+                f"QFrame {{ background-color: {p.elevated}; border: 1px solid {p.hairline}; border-radius: 7px; }}"
+            )
+            ar.title_btn.setFont(small_font)
+            ar.title_btn.setStyleSheet(flat_title_qss)
+            ar.resume_btn.setFont(small_font)
+            ar.resume_btn.setStyleSheet(mini_btn_qss)
+            ar.cancel_btn.setFont(small_font)
+            ar.cancel_btn.setStyleSheet(danger_qss)
+
+        for lbl in (
+            self.agents_empty_label,
+            self.agents_external_label,
+            self.srv_facets_label,
+            self.srv_telemetry_label,
+        ):
+            lbl.setFont(small_font)
+            lbl.setStyleSheet(f"color: {p.text_secondary}; background: transparent; border: none;")
+        self.srv_counters_label.setFont(mono_font)
+        self.srv_counters_label.setStyleSheet(f"color: {p.cyan}; background: transparent; border: none;")
+        self.srv_pending_lbl.setFont(small_font)
+        self.srv_pending_lbl.setStyleSheet(f"color: {p.attention}; background: transparent; border: none;")
+
+        self.inline_prompt_input.setFont(small_font)
+        self.inline_prompt_input.setStyleSheet(
+            f"QLineEdit {{ background-color: {p.bg}; color: {p.text_primary}; "
+            f"border: 1px solid {p.electric_blue}; border-radius: 6px; padding: 2px 7px; }}"
+        )
+
+        for btn in (
+            self.open_btn,
+            self.reject_btn,
+            self.agent_new_task_btn,
+            self.agent_hooks_btn,
+            self.srv_restart_btn,
+            self.hub_center_btn,
+            self.hub_ai_btn,
+        ):
+            btn.setFont(small_font)
+            btn.setStyleSheet(ghost_qss)
+        for ibtn in (
+            self.prev_btn,
+            self.next_btn,
+            self.collapse_btn,
+            self.agent_inline_toggle_btn,
+            self.inline_prompt_send_btn,
+            self.hub_capture_btn,
+            self.hub_palette_btn,
+        ):
+            ibtn.setFont(small_font)
+            ibtn.setStyleSheet(icon_btn_qss)
+        self.cancel_btn.setFont(small_font)
+        self.cancel_btn.setStyleSheet(danger_qss)
+        self.srv_stop_btn.setFont(small_font)
+        self.srv_stop_btn.setStyleSheet(danger_qss)
+        self.confirm_btn.setFont(small_font)
+        self.confirm_btn.setStyleSheet(accent_qss)
+        self.srv_start_btn.setFont(small_font)
+        self.srv_start_btn.setStyleSheet(accent_qss)
+        self.collapse_btn.setIcon(icons.vector_icon("chevron-up", p.text_secondary, 13))
+        self.update()
+
+    def _compute_desired_body_size(self, avail: QRect) -> QSize:
+        fm = QFontMetrics(self.compact_label.font())
+        comfort_pad_h = 4 if self._density == "comfortable" else 0
+        comfort_pad_w = 22 if self._density == "comfortable" else 0
+
+        if not self._expanded:
+            if self._underlying_state == "idle" and self._current_event is None:
+                if self.compact_label.isHidden():
+                    return QSize(116 + (comfort_pad_w // 2), max(29, min(32, fm.height() + 13)) + (comfort_pad_h // 2))
+                idle_tw = fm.horizontalAdvance(self.compact_label.text())
+                idle_w = max(156, min(268, idle_tw + 60 + (comfort_pad_w // 2)))
+                idle_h = max(30, min(35, fm.height() + 14 + (comfort_pad_h // 2)))
+                return QSize(idle_w, idle_h)
+
+            is_active_wide = self._underlying_state in (
+                "tool_running",
+                "background_task",
+                "agent_working",
+                "parallel_tasks",
+                "awaiting_confirmation",
+                "client_connecting",
+            )
+            h = max(40 if is_active_wide else 34, fm.height() + (20 if is_active_wide else 16)) + comfort_pad_h
+            text_w = fm.horizontalAdvance(self.compact_label.text()) if not self.compact_label.isHidden() else 0
+            extra_w = 68 + (18 if not self.compact_wave.isHidden() else 0)
+            if not self.compact_parallel_dots.isHidden():
+                extra_w += self.compact_parallel_dots.width() + 6
+            if not self.compact_count_badge.isHidden():
+                extra_w += fm.horizontalAdvance(self.compact_count_badge.text()) + 28
+            if not self.compact_duration.isHidden():
+                extra_w += fm.horizontalAdvance(self.compact_duration.text()) + 16
+            if not self.compact_confirm_btn.isHidden():
+                extra_w += 58
+            min_w = (228 if is_active_wide else 176) + (comfort_pad_w // 2)
+            max_w = (372 if self._underlying_state == "awaiting_confirmation" else 334) + (comfort_pad_w // 2)
+            w = max(min_w, min(max_w, text_w + extra_w, max(200, avail.width() - 64)))
+            return QSize(w, h)
+
+        # Expanded Live Hub panel: 380-452 wide, dynamic height by active section
+        target_w = 438 if self._density == "comfortable" else 416
+        w = max(368, min(target_w, max(340, avail.width() - 64)))
+        inner_w = w - 44
+        t_fm = QFontMetrics(self.exp_title.font())
+        d_fm = QFontMetrics(self.exp_detail.font())
+
+        # Header + 4-tab bar + quick bar
+        h = 30 + 28 + 30 + comfort_pad_h * 2
+        sec = self._hub_section
+
+        if sec == "activity":
+            t_rect = t_fm.boundingRect(0, 0, inner_w, 200, int(Qt.TextFlag.TextWordWrap), self.exp_title.text())
+            h += 24 + max(t_fm.height(), min(t_rect.height(), t_fm.height() * 2 + 4)) + 16
+            if not self.exp_detail.isHidden() and self.exp_detail.text():
+                d_rect = d_fm.boundingRect(0, 0, inner_w, 200, int(Qt.TextFlag.TextWordWrap), self.exp_detail.text())
+                h += max(d_fm.height(), min(d_rect.height(), d_fm.height() * 2 + 4)) + 6
+            if not self.exp_preview_frame.isHidden():
+                h += max(30, d_fm.height() + 16) + 6
+            h += 28  # open/cancel/confirm bar
+            if not self.exp_widgets_box.isHidden():
+                vis_cards = [c for c in self._widget_cards if not c.isHidden()]
+                if vis_cards:
+                    h += 18
+                    for c in vis_cards:
+                        h += 48 if not c.sub_lbl.isHidden() else 32
+        elif sec == "agents":
+            vis_ag = [r for r in self._agent_rows if not r.isHidden()]
+            if vis_ag:
+                h += len(vis_ag) * 32 + 6
+            else:
+                h += 34
+            h += 34  # external readiness line
+            h += 30  # action buttons
+            if self._interactive_input_active:
+                h += 30
+        elif sec == "server":
+            h += 76
+            if not self.srv_telemetry_label.isHidden() and self.srv_telemetry_label.text():
+                h += 24
+            h += 32
+        elif sec == "history":
+            vis_rows = sum(1 for r in self._recent_rows if not r.isHidden())
+            h += 20 + (vis_rows * 26 if vis_rows > 0 else 28) + 6
+
+        return QSize(w, min(max(168, h), max(200, avail.height() - 48)))
+
+    def _window_rect_for_body_size(self, body_sz: QSize, avail: QRect) -> QRect:
+        cl, ct, cr, cb = self._chrome_margins()
+        total_w = body_sz.width() + cl + cr
+        total_h = body_sz.height() + ct + cb
+        if self._position_mode == "top_left":
+            x = avail.left() + max(0, self._margin_x - cl)
+        elif self._position_mode == "top_right":
+            x = avail.right() - total_w - max(0, self._margin_x - cr) + 1
+        else:
+            x = avail.left() + (avail.width() - total_w) // 2
+
+        if self._style_mode == "notch":
+            y = avail.top() + max(0, self._margin_top)
+        else:
+            y = avail.top() + max(6, self._margin_top)
+
+        x = max(avail.left(), min(x, avail.right() - total_w + 1))
+        y = max(avail.top(), min(y, avail.bottom() - total_h + 1))
+        return QRect(x, y, total_w, total_h)
+
+    def compute_target_rect(self) -> QRect:
+        screen = self._target_screen or QGuiApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 800)
+        body_sz = self._compute_desired_body_size(avail)
+        self._target_body_size = body_sz
+        return self._window_rect_for_body_size(body_sz, avail)
+
+    def _relayout_geometry(self, *, animate: bool) -> None:
+        screen = self._target_screen or QGuiApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 800)
+        target_body = self._compute_desired_body_size(avail)
+        self._target_body_size = target_body
+        target = self._window_rect_for_body_size(target_body, avail)
+        self._target_rect = target
+        cur = self.geometry()
+        if not animate or not self.isVisible() or cur.width() <= 10 or cur == target:
+            if self._anim.state() == QVariantAnimation.State.Running:
+                self._anim.stop()
+            self._current_body_size = QSize(target_body)
+            self.setGeometry(target)
+            return
+        start_body = QSize(self._current_body_size)
+        if self._anim.state() == QVariantAnimation.State.Running:
+            cur_val = self._anim.currentValue()
+            if isinstance(cur_val, QSize):
+                start_body = QSize(cur_val)
+            self._anim.stop()
+        self._anim.setStartValue(start_body)
+        self._anim.setEndValue(target_body)
+        self._anim.start()
+
+    def _on_anim_size(self, value: Any) -> None:
+        if isinstance(value, QSize):
+            self._current_body_size = QSize(value)
+            screen = self._target_screen or QGuiApplication.primaryScreen()
+            avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 800)
+            self.setGeometry(self._window_rect_for_body_size(value, avail))
+
+    def showEvent(self, event: Any) -> None:  # noqa: N802
+        super().showEvent(event)
+        try:
+            _apply_win32_passive_tool_styles(int(self.winId()), passive=not self._interactive_input_active)
+        except Exception:  # noqa: BLE001
+            pass
+        self._sync_pulse_animation()
+
+    def hideEvent(self, event: Any) -> None:  # noqa: N802
+        super().hideEvent(event)
+        if not self._switching_window_flags and self._interactive_input_active:
+            self.set_interactive_input_mode(False)
+        if self._pulse_anim.state() == QVariantAnimation.State.Running:
+            self._pulse_anim.stop()
+
+    def changeEvent(self, event: QEvent | None) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if not self._switching_window_flags and event is not None and event.type() == QEvent.Type.WindowDeactivate:
+            if self._interactive_input_active:
+                self.set_interactive_input_mode(False)
+            if self._expanded:
+                self.set_expanded(False)
+
+    def keyPressEvent(self, event: QKeyEvent | None) -> None:  # noqa: N802
+        if event is not None and event.key() == Qt.Key.Key_Escape:
+            if self._interactive_input_active:
+                self.set_interactive_input_mode(False)
+            if self._expanded:
+                self.set_expanded(False)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def enterEvent(self, event: QEnterEvent | None) -> None:  # noqa: N802
+        super().enterEvent(event)
+        if self._expand_trigger == "hover" and not self._expanded:
+            self._hover_timer.start()
+
+    def leaveEvent(self, event: QEvent | None) -> None:  # noqa: N802
+        super().leaveEvent(event)
+        self._hover_timer.stop()
+        if self._expand_trigger == "hover" and self._expanded and not self._interactive_input_active:
+            self.set_expanded(False)
+
+    def _on_hover_expand_timeout(self) -> None:
+        if self._expand_trigger == "hover" and not self._expanded and self.underMouse():
+            self.set_expanded(True)
+
+    def _on_single_click_timeout(self) -> None:
+        if not self._expanded:
+            self.set_expanded(True)
+
+    def mousePressEvent(self, event: QMouseEvent | None) -> None:  # noqa: N802
+        if event is not None and event.button() == Qt.MouseButton.LeftButton and not self._expanded:
+            if self._defer_single_click:
+                self._single_click_timer.start()
+            else:
+                self.set_expanded(True)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent | None) -> None:  # noqa: N802
+        if event is not None and event.button() == Qt.MouseButton.LeftButton:
+            self._single_click_timer.stop()
+            if self._expanded:
+                self.set_expanded(False, animate=False)
+            self.open_main_requested.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def is_point_over_task_switcher(self, pos: Any) -> bool:
+        """Return True only if ``pos`` (in window coordinates) lies inside the task switcher area."""
+        if self._active_count < 2:
+            return False
+        pt = pos.toPoint() if hasattr(pos, "toPoint") else pos
+        if not self._expanded:
+            if self.compact_count_badge.isHidden():
+                return False
+            top_left = self.compact_count_badge.mapTo(self, self.compact_count_badge.rect().topLeft())
+            rect = QRect(top_left, self.compact_count_badge.size()).adjusted(-6, -4, 6, 4)
+            return rect.contains(pt)
+        if self.switch_box.isHidden():
+            return False
+        top_left = self.switch_box.mapTo(self, self.switch_box.rect().topLeft())
+        rect = QRect(top_left, self.switch_box.size()).adjusted(-4, -4, 4, 4)
+        return rect.contains(pt)
+
+    def wheelEvent(self, event: QWheelEvent | None) -> None:  # noqa: N802
+        if event is not None and self.is_point_over_task_switcher(event.position()):
+            delta = event.angleDelta().y()
+            if delta > 0:
+                self.prev_requested.emit()
+            elif delta < 0:
+                self.next_requested.emit()
+            event.accept()
+            return
+        if event is not None:
+            event.ignore()
+
+    def build_context_menu(self) -> QMenu:
+        p = ISLAND_PALETTE
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            f"QMenu {{ background-color: {p.elevated}; color: {p.text_primary}; "
+            f"border: 1px solid #28314D; border-radius: 8px; padding: 4px; }}"
+            f"QMenu::item {{ padding: 5px 18px 5px 10px; border-radius: 5px; }}"
+            f"QMenu::item:selected {{ background-color: #1A2440; color: {p.cyan}; }}"
+            f"QMenu::separator {{ height: 1px; background: {p.hairline}; margin: 4px 6px; }}"
+        )
+        act_toggle = QAction(
+            tr("island.action.collapse" if self._expanded else "island.ctx.expand"),
+            menu,
+        )
+        act_toggle.triggered.connect(lambda: self.set_expanded(not self._expanded))
+        menu.addAction(act_toggle)
+
+        act_main = QAction(tr("island.ctx.open_main"), menu)
+        act_main.triggered.connect(self.open_main_requested.emit)
+        menu.addAction(act_main)
+
+        act_center = QAction(tr("island.ctx.open_center"), menu)
+        act_center.triggered.connect(self._on_open_center_from_hub)
+        menu.addAction(act_center)
+
+        menu.addSeparator()
+
+        act_ai = QAction(tr("island.ctx.quick_ai"), menu)
+        act_ai.triggered.connect(self._on_quick_ai_from_hub)
+        menu.addAction(act_ai)
+
+        act_cap = QAction(tr("island.ctx.capture_ai"), menu)
+        act_cap.triggered.connect(self._on_capture_from_hub)
+        menu.addAction(act_cap)
+
+        act_pal = QAction(tr("island.ctx.palette"), menu)
+        act_pal.triggered.connect(self._on_palette_from_hub)
+        menu.addAction(act_pal)
+
+        menu.addSeparator()
+
+        idle_menu = menu.addMenu(tr("island.ctx.idle_mode_menu"))
+        if idle_menu is not None:
+            for mode in ISLAND_IDLE_MODES:
+                ma = QAction(tr(f"settings.island.idle_mode.{mode}"), idle_menu)
+                ma.setCheckable(True)
+                ma.setChecked(self._idle_mode == mode)
+                ma.triggered.connect(lambda _c=False, m=mode: self.idle_mode_selected.emit(m))
+                idle_menu.addAction(ma)
+            idle_menu.addSeparator()
+            pin_act = QAction(
+                tr("island.ctx.unpin_idle" if self._idle_pinned else "island.ctx.pin_idle"),
+                idle_menu,
+            )
+            pin_act.setCheckable(True)
+            pin_act.setChecked(self._idle_pinned)
+            pin_act.triggered.connect(lambda _c=False: self.idle_pin_toggled.emit(not self._idle_pinned))
+            idle_menu.addAction(pin_act)
+
+        style_menu = menu.addMenu(tr("settings.island.style"))
+        if style_menu is not None:
+            for st in ISLAND_STYLES:
+                sa = QAction(tr(f"settings.island.style.{st}"), style_menu)
+                sa.setCheckable(True)
+                sa.setChecked(self._style_mode == st)
+                sa.triggered.connect(lambda _c=False, s=st: self.style_mode_selected.emit(s))
+                style_menu.addAction(sa)
+
+        menu.addSeparator()
+        act_settings = QAction(tr("island.ctx.settings"), menu)
+        act_settings.triggered.connect(self.island_settings_requested.emit)
+        menu.addAction(act_settings)
+        return menu
+
+    def contextMenuEvent(self, event: QContextMenuEvent | None) -> None:  # noqa: N802
+        if event is None:
+            return
+        menu = self.build_context_menu()
+        try:
+            menu.exec(event.globalPos())
+        finally:
+            menu.deleteLater()
+        event.accept()
+
+    def paintEvent(self, _event: Any) -> None:  # noqa: N802
+        painter = QPainter(self)
+        cl, ct, cr, cb = self._chrome_margins()
+        body_rect = QRectF(
+            float(cl),
+            float(ct),
+            max(24.0, float(self.width() - cl - cr)),
+            max(16.0, float(self.height() - ct - cb)),
+        )
+        paint_island_chrome(
+            painter,
+            body_rect=body_rect,
+            style=self._style_mode,
+            neon_level=self._neon_level,
+            underlying_state=self._underlying_state,
+            expanded=self._expanded,
+            docked_top=self._is_docked_notch(),
+            pulse_phase=self._pulse_phase,
+            glow_override=self._current_glow_color,
+        )
+        painter.end()
+
+
+@dataclass
+class _BoundConfirmation:
+    on_approve: Callable[[], None]
+    on_reject: Callable[[], None]
+
+
+class ConnectionStateTracker:
+    """Multi-source 9-state connection model with health-check aligned grace and debounce (Stage 1)."""
+
+    def __init__(
+        self,
+        *,
+        startup_grace_s: float = STARTUP_GRACE_S,
+        transient_debounce_s: float = TRANSIENT_DEBOUNCE_S,
+        monotonic_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._startup_grace_s = max(1.0, float(startup_grace_s))
+        self._transient_debounce_s = max(0.5, float(transient_debounce_s))
+        self._now_fn = monotonic_fn
+
+        self.state: str = "stopped"
+        self.reason: str = ""
+        self.local_backend: str = "stopped"
+        self.public_tunnel: str = "none"
+        self.public_endpoint: str = "none"
+        self.sse_stream: str = "stopped"
+        self.agents: dict[str, str] = {}
+        self.extensions: dict[str, str] = {}
+
+        self._active_provider: str = PROVIDER_LOCAL
+        self._run_started_at: float = 0.0
+        self._ever_connected_in_run: bool = False
+        self._blip_started_at: float = 0.0
+        self._pending_deadline: float = 0.0
+        self._last_snapshot_args: dict[str, Any] = {}
+
+    @property
+    def pending_deadline(self) -> float:
+        return self._pending_deadline
+
+    def source_matrix(self) -> dict[str, Any]:
+        return {
+            "connection_state": self.state,
+            "reason": self.reason,
+            "local_backend": self.local_backend,
+            "public_tunnel": self.public_tunnel,
+            "public_endpoint": self.public_endpoint,
+            "sse_stream": self.sse_stream,
+            "agents": dict(self.agents),
+            "extensions": dict(self.extensions),
+        }
+
+    def set_sse_state(self, sse_state: str) -> None:
+        if sse_state in ("stopped", "connecting", "connected", "reconnecting"):
+            self.sse_stream = sse_state
+
+    def set_agent_state(self, agent_id: str, readiness: str) -> None:
+        clean = str(agent_id or "").strip().lower()
+        if clean:
+            self.agents[clean] = str(readiness or "unavailable").strip().lower()
+
+    def set_extension_state(self, ext_id: str, ext_state: str) -> None:
+        clean = str(ext_id or "").strip()
+        if clean:
+            self.extensions[clean] = str(ext_state or "disabled").strip().lower()
+
+    def evaluate_deadline(self) -> bool:
+        """Re-evaluate state if a startup grace or transient debounce timer has expired."""
+        if self._pending_deadline <= 0.0 or not self._last_snapshot_args:
+            return False
+        if self._now_fn() + 0.005 < self._pending_deadline:
+            return False
+        prev = (self.state, self.reason)
+        self.update(**self._last_snapshot_args)
+        return (self.state, self.reason) != prev
+
+    def update(
+        self,
+        *,
+        want_running: bool,
+        overall: str,
+        recovery_phase: str,
+        provider: str,
+        backend_running: bool,
+        server_proc_state: str = "",
+        tunnel_proc_state: str = "",
+        public_observation: str = "",
+        auth_observation: str = "",
+        blocked_reason: str = "",
+        last_error: str = "",
+        auto_restart: bool = True,
+        provider_switching: bool = False,
+        server_restarting: bool = False,
+    ) -> str:
+        now = self._now_fn()
+        self._last_snapshot_args = {
+            "want_running": want_running,
+            "overall": overall,
+            "recovery_phase": recovery_phase,
+            "provider": provider,
+            "backend_running": backend_running,
+            "server_proc_state": server_proc_state,
+            "tunnel_proc_state": tunnel_proc_state,
+            "public_observation": public_observation,
+            "auth_observation": auth_observation,
+            "blocked_reason": blocked_reason,
+            "last_error": last_error,
+            "auto_restart": auto_restart,
+            "provider_switching": provider_switching,
+            "server_restarting": server_restarting,
+        }
+        self._pending_deadline = 0.0
+
+        ov = (overall or "").strip().lower()
+        phase = (recovery_phase or "").strip().lower()
+        prov = (provider or PROVIDER_LOCAL).strip().lower()
+        srv_st = (server_proc_state or ("running" if backend_running else "stopped")).strip().lower()
+        tun_st = (tunnel_proc_state or "stopped").strip().lower()
+        uses_public = prov not in (PROVIDER_LOCAL, PROVIDER_NONE, "")
+
+        # Detect provider switch while active -> grant fresh startup grace without false error
+        if prov != self._active_provider:
+            self._active_provider = prov
+            if want_running or provider_switching:
+                self._run_started_at = now
+                self._ever_connected_in_run = False
+                self._blip_started_at = 0.0
+
+        # 1. Update separate subsystem facets truthfully
+        if srv_st == "running" and backend_running:
+            self.local_backend = "connected"
+        elif server_restarting or (want_running and phase in ("backoff", "recovering") and not backend_running):
+            self.local_backend = "reconnecting"
+        elif srv_st == "starting" or (want_running and not backend_running and ov == "starting"):
+            self.local_backend = "starting"
+        elif srv_st == "stopping" or ov == "stopping":
+            self.local_backend = "stopping"
+        elif srv_st == "failed":
+            self.local_backend = "error"
+        else:
+            self.local_backend = "stopped"
+
+        if not uses_public:
+            self.public_tunnel = "none"
+            self.public_endpoint = "none"
+        else:
+            if blocked_reason or phase == "blocked":
+                self.public_tunnel = "blocked"
+            elif tun_st == "running":
+                self.public_tunnel = "connected"
+            elif phase in ("backoff", "recovering"):
+                self.public_tunnel = "reconnecting"
+            elif tun_st == "starting" or (want_running and ov == "starting"):
+                self.public_tunnel = "starting"
+            elif tun_st == "failed":
+                self.public_tunnel = "error"
+            else:
+                self.public_tunnel = "stopped"
+
+            if blocked_reason or phase == "blocked":
+                self.public_endpoint = "blocked"
+            elif phase == "offline":
+                self.public_endpoint = "offline"
+            elif public_observation == "healthy" and (auth_observation in ("healthy", "")):
+                self.public_endpoint = "connected"
+            elif public_observation in ("", "stale") and want_running:
+                self.public_endpoint = "probing"
+            elif want_running:
+                self.public_endpoint = "degraded"
+            else:
+                self.public_endpoint = "unprobed"
+
+        # 2. Immediate confirmed blocks & unrecoverable errors (zero grace delay!)
+        if blocked_reason or phase == "blocked":
+            self._blip_started_at = 0.0
+            self.state = "blocked"
+            self.reason = blocked_reason or last_error or tr("island.conn.detail.blocked")
+            return self.state
+
+        if ov == "error" or phase == "exhausted":
+            self._blip_started_at = 0.0
+            self.state = "error"
+            self.reason = last_error or tr("island.conn.detail.error")
+            return self.state
+
+        # 3. Provider switch / deliberate restart in flight
+        if provider_switching or server_restarting:
+            self.state = "reconnecting" if self._ever_connected_in_run else "connecting"
+            self.reason = ""
+            return self.state
+
+        # 4. Intentional stop / idle
+        if not want_running:
+            self._run_started_at = 0.0
+            self._ever_connected_in_run = False
+            self._blip_started_at = 0.0
+            self.sse_stream = "stopped"
+            self.state = "stopped"
+            self.reason = ""
+            return self.state
+
+        # Start of a new wanted run
+        if self._run_started_at <= 0.0:
+            self._run_started_at = now
+            self._ever_connected_in_run = False
+            self._blip_started_at = 0.0
+
+        # 5. Confirmed healthy connected state
+        local_healthy = self.local_backend == "connected"
+        fully_healthy = (
+            phase == "healthy"
+            or (not uses_public and local_healthy and ov == "running")
+        )
+        if fully_healthy:
+            self._ever_connected_in_run = True
+            self._blip_started_at = 0.0
+            self.state = "connected"
+            self.reason = ""
+            return self.state
+
+        # 6. Active ServiceManager backoff/recovery
+        if phase in ("backoff", "recovering"):
+            self.state = "reconnecting"
+            self.reason = last_error
+            return self.state
+
+        # 7. Unrecoverable process crash when auto_restart is disabled
+        if not auto_restart and (srv_st == "failed" or (uses_public and tun_st == "failed")):
+            self.state = "error"
+            self.reason = last_error or tr("island.conn.detail.error")
+            return self.state
+
+        # 8. Initial cold-start / Quick-Tunnel DNS propagation grace window
+        if not self._ever_connected_in_run:
+            elapsed_start = now - self._run_started_at
+            if phase == "starting" and not backend_running and tun_st != "running":
+                self.state = "starting"
+                self.reason = ""
+                return self.state
+            if phase in ("starting", "unknown") or elapsed_start < self._startup_grace_s:
+                if elapsed_start < self._startup_grace_s and phase in ("degraded", "offline"):
+                    self._pending_deadline = self._run_started_at + self._startup_grace_s
+                self.state = "connecting"
+                self.reason = ""
+                return self.state
+            # Startup grace expired without ever connecting
+            if phase == "offline" or not local_healthy:
+                self.state = "disconnected"
+                self.reason = last_error or tr("island.connection_lost.detail")
+                return self.state
+            self.state = "degraded"
+            self.reason = last_error or tr("island.conn.detail.degraded")
+            return self.state
+
+        # 9. Already connected earlier in this run -> apply health-aligned transient debounce
+        if self._blip_started_at <= 0.0:
+            self._blip_started_at = now
+        blip_elapsed = now - self._blip_started_at
+        if blip_elapsed < self._transient_debounce_s:
+            self._pending_deadline = self._blip_started_at + self._transient_debounce_s
+            self.state = "reconnecting"
+            self.reason = last_error
+            return self.state
+
+        if phase == "offline" or not local_healthy:
+            self.state = "disconnected"
+            self.reason = last_error or tr("island.connection_lost.detail")
+            return self.state
+
+        self.state = "degraded"
+        self.reason = last_error or tr("island.conn.detail.degraded")
+        return self.state
+
+
+class DynamicIslandController(QObject):
+    """Central event-driven state machine for Dynamic Island."""
+
+    state_changed = pyqtSignal(str)
+    connection_state_changed = pyqtSignal(str)
+    navigate_requested = pyqtSignal(str, dict)
+    status_toast_requested = pyqtSignal(str, str)
+    event_ingested = pyqtSignal(object)
+    widget_updated = pyqtSignal(str, str)
+    extension_cleared = pyqtSignal(str)
+    _resync_snapshot_ready = pyqtSignal(int, dict)
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        admin_client_provider: Callable[[], Any],
+        backend_running_checker: Callable[[], bool],
+        extension_action_invoker: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None,
+        fullscreen_checker: Callable[[QScreen | None], bool] | None = None,
+        sound_player: Callable[[str], None] | None = None,
+        redactor: SecretRedactor | None = None,
+        monotonic_fn: Callable[[], float] = time.monotonic,
+        parent_window: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent_window)
+        self._settings = settings
+        self._admin_client_provider = admin_client_provider
+        self._backend_running_checker = backend_running_checker
+        self._extension_action_invoker = extension_action_invoker
+        self._fullscreen_checker = fullscreen_checker
+        self._sound_player = sound_player
+        self._redactor = redactor or SecretRedactor()
+        self._monotonic_fn = monotonic_fn
+        self._parent_window_ref = weakref.ref(parent_window) if parent_window is not None else None
+        weak_self = weakref.ref(self)
+
+        self.window = DynamicIslandWindow(parent_window)
+        self.window.expand_toggled.connect(
+            lambda exp, ws=weak_self: (inst := ws()) is not None and inst._on_window_expand_toggled(exp)
+        )
+        self.window.prev_requested.connect(
+            lambda ws=weak_self: (inst := ws()) is not None and inst.select_previous_task()
+        )
+        self.window.next_requested.connect(
+            lambda ws=weak_self: (inst := ws()) is not None and inst.select_next_task()
+        )
+        self.window.open_requested.connect(
+            lambda ws=weak_self: (inst := ws()) is not None and inst._on_open_clicked()
+        )
+        self.window.cancel_requested.connect(
+            lambda ws=weak_self: (inst := ws()) is not None and inst._on_cancel_clicked()
+        )
+        self.window.confirm_requested.connect(
+            lambda ws=weak_self: (inst := ws()) is not None and inst._on_confirm_clicked()
+        )
+        self.window.reject_requested.connect(
+            lambda ws=weak_self: (inst := ws()) is not None and inst._on_reject_clicked()
+        )
+        self.window.recent_item_clicked.connect(
+            lambda ev, ws=weak_self: (inst := ws()) is not None and inst._on_recent_item_clicked(ev)
+        )
+        self.window.widget_open_requested.connect(
+            lambda nav_id, ws=weak_self: (inst := ws()) is not None and inst.navigate_requested.emit(str(nav_id or "extensions"), {})
+        )
+        self.window.island_settings_requested.connect(
+            lambda ws=weak_self: (inst := ws()) is not None and inst.navigate_requested.emit("settings", {"section": "dynamic_island"})
+        )
+
+        self._server_uptime_text: str = "—"
+        self._server_mcp_calls_text: str = "0"
+        self._server_telemetry_text: str = ""
+
+        self._conn_tracker = ConnectionStateTracker(monotonic_fn=monotonic_fn)
+        self._active_items: dict[str, ActivityEvent] = {}
+        self._recent_history: deque[ActivityEvent] = deque(maxlen=6)
+        self._ingest_seq: int = 0
+        self._transient_event: ActivityEvent | None = None
+        self._connection_lost_reason: str = ""
+        self._selected_index: int = 0
+        self._confirm_handlers: dict[str, _BoundConfirmation] = {}
+        self._local_cancel_handlers: dict[str, Callable[[], None]] = {}
+        self._fullscreen_suppressed: bool = False
+        self._backend_running: bool = bool(backend_running_checker())
+        if self._backend_running:
+            self._conn_tracker.update(
+                want_running=True,
+                overall="running",
+                recovery_phase="healthy",
+                provider=PROVIDER_LOCAL,
+                backend_running=True,
+            )
+        self._shutting_down: bool = False
+        self._last_emitted_state: str = "idle"
+        self._last_emitted_conn_state: str = self._conn_tracker.state
+        self._screen_signals_connected: bool = False
+
+        self._coalesce_timer = QTimer(self)
+        self._coalesce_timer.setSingleShot(True)
+        self._coalesce_timer.setInterval(24)
+        self._coalesce_timer.timeout.connect(self._refresh_ui_now)
+
+        self._elapsed_timer = QTimer(self)
+        self._elapsed_timer.setInterval(1000)
+        self._elapsed_timer.timeout.connect(self._refresh_ui_now)
+
+        self._transient_timer = QTimer(self)
+        self._transient_timer.setSingleShot(True)
+        self._transient_timer.timeout.connect(self._clear_transient_event)
+
+        self._conn_debounce_timer = QTimer(self)
+        self._conn_debounce_timer.setSingleShot(True)
+        self._conn_debounce_timer.timeout.connect(self._on_conn_debounce_timeout)
+
+        self._fullscreen_timer = QTimer(self)
+        self._fullscreen_timer.setInterval(1500)
+        self._fullscreen_timer.timeout.connect(self._check_fullscreen_state)
+
+        self._stream_worker: _AdminActivityStreamThread | None = None
+        self._stream_generation: int = 0
+        self._owned_workers: set[_AdminActivityStreamThread] = set()
+        self._resync_threads_lock = threading.Lock()
+        self._resync_threads: set[threading.Thread] = set()
+        self._resync_in_flight: bool = False
+        self._backend_event_ids: set[str] = set()
+        self._gui_ext_event_ids: set[str] = set()
+        self._backend_instance_id: str = ""
+        self._last_backend_seq: int = 0
+        self._resync_snapshot_ready.connect(
+            lambda gen, snap: self._on_stream_snapshot(gen, snap, authoritative_resync=True)
+        )
+
+        def _screen_slot(*_args: Any) -> None:
+            inst = weak_self()
+            if inst is not None:
+                inst._on_screens_changed()
+
+        self._weak_screen_slot = _screen_slot
+        owned_workers = self._owned_workers
+        screen_slot = self._weak_screen_slot
+        island_win = self.window
+
+        def _on_controller_destroyed(*_args: Any) -> None:
+            for w in list(owned_workers):
+                try:
+                    w.request_stop()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                island_win.stop_timers_and_animations()
+                island_win.close()
+                island_win.deleteLater()
+            except RuntimeError:
+                pass
+            app = QGuiApplication.instance()
+            if isinstance(app, QGuiApplication):
+                for sig in (app.screenAdded, app.screenRemoved, app.primaryScreenChanged):
+                    try:
+                        sig.disconnect(screen_slot)
+                    except (TypeError, RuntimeError):
+                        pass
+
+        self.destroyed.connect(_on_controller_destroyed)
+        if parent_window is not None:
+            parent_window.destroyed.connect(_on_controller_destroyed)
+        weakref.finalize(self, _on_controller_destroyed)
+
+        self.apply_settings(settings)
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self._settings.island_enabled) and not self._shutting_down
+
+    @property
+    def connection_state(self) -> str:
+        return self._conn_tracker.state
+
+    def source_states(self) -> dict[str, Any]:
+        return self._conn_tracker.source_matrix()
+
+    def recent_items(self) -> list[ActivityEvent]:
+        return list(self._recent_history)
+
+    @property
+    def underlying_state(self) -> str:
+        filtered = self._visible_active_items()
+        cats = self._enabled_categories()
+        conn_enabled = "connections" in cats
+        cst = self._conn_tracker.state
+
+        for item in filtered:
+            if item.state == "awaiting_confirmation":
+                return "awaiting_confirmation"
+        if conn_enabled:
+            if cst == "blocked":
+                return "blocked"
+            if cst == "error":
+                return "error"
+            if cst == "disconnected" or self._connection_lost_reason:
+                return "connection_lost"
+        for item in filtered:
+            if item.state == "connection_lost":
+                return "connection_lost"
+        if len(filtered) >= 2:
+            return "parallel_tasks"
+        if len(filtered) == 1:
+            return filtered[0].state
+        if conn_enabled:
+            if cst in ("starting", "connecting"):
+                return "connecting"
+            if cst == "reconnecting":
+                return "reconnecting"
+            if cst == "degraded":
+                return "degraded"
+        if self._transient_event is not None and self._transient_event.category in cats:
+            return self._transient_event.state
+        return "idle"
+
+    @property
+    def visual_state(self) -> str:
+        return "expanded" if self.window.is_expanded else self.underlying_state
+
+    def active_items(self) -> list[ActivityEvent]:
+        return self._visible_active_items()
+
+    def active_stream_worker_count(self) -> int:
+        """Return exact number of still-running SSE stream and resync threads for this controller."""
+        running = 0
+        for w in list(self._owned_workers):
+            try:
+                if w.isRunning():
+                    running += 1
+                else:
+                    self._owned_workers.discard(w)
+                    if self._stream_worker is w:
+                        self._stream_worker = None
+                    _reap_stream_worker(w)
+            except RuntimeError:
+                self._owned_workers.discard(w)
+                if self._stream_worker is w:
+                    self._stream_worker = None
+        with self._resync_threads_lock:
+            alive_resync = {t for t in self._resync_threads if t.is_alive()}
+            self._resync_threads = alive_resync
+            running += len(alive_resync)
+        return running
+
+    def active_timer_count(self) -> int:
+        """Return total active QTimers, animations, and still-running background stream threads."""
+        try:
+            total = self.window.active_timer_count()
+        except RuntimeError:
+            total = 0
+        for timer in (
+            self._coalesce_timer,
+            self._elapsed_timer,
+            self._transient_timer,
+            self._conn_debounce_timer,
+            self._fullscreen_timer,
+        ):
+            try:
+                if timer.isActive():
+                    total += 1
+            except RuntimeError:
+                pass
+        total += self.active_stream_worker_count()
+        return total
+
+    def _enabled_categories(self) -> set[str]:
+        return set(self._settings.island_categories) & set(ISLAND_EVENT_CATEGORIES)
+
+    def _visible_active_items(self) -> list[ActivityEvent]:
+        cats = self._enabled_categories()
+        items = [ev for ev in self._active_items.values() if ev.category in cats]
+        items.sort(key=lambda ev: (0 if ev.state == "awaiting_confirmation" else 1, ev.seq))
+        return items
+
+    def resolve_target_screen(self) -> QScreen | None:
+        app = QGuiApplication.instance()
+        if app is None:
+            return None
+        screens = QGuiApplication.screens()
+        pref = (self._settings.island_monitor or "primary").strip()
+        if pref == "active":
+            at_cursor = QGuiApplication.screenAt(QCursor.pos())
+            if at_cursor is not None:
+                return at_cursor
+            pw = self._parent_window_ref() if self._parent_window_ref is not None else None
+            if pw is not None and pw.screen() is not None:
+                return pw.screen()
+        elif pref != "primary":
+            for scr in screens:
+                if scr.name() == pref:
+                    return scr
+        return QGuiApplication.primaryScreen() or (screens[0] if screens else None)
+
+    def apply_settings(self, settings: Settings) -> None:
+        self._settings = settings
+        if not settings.island_enabled or self._shutting_down:
+            self._stop_all_runtime()
+            return
+
+        self._connect_screen_signals()
+        self.window.set_layout_preferences(
+            screen=self.resolve_target_screen(),
+            position=settings.island_position,
+            margin_top=settings.island_margin_top,
+            margin_x=settings.island_margin_x,
+            expand_trigger=settings.island_expand_trigger,
+            animations_enabled=settings.island_animations_enabled,
+            style_mode=getattr(settings, "island_style", "notch"),
+            neon_level=getattr(settings, "island_neon_level", "soft"),
+            density=getattr(settings, "island_density", "compact"),
+            idle_mode=getattr(settings, "island_idle_mode", "minimal"),
+            idle_pinned=bool(getattr(settings, "island_idle_pinned", False)),
+        )
+        if settings.island_hide_fullscreen:
+            self._check_fullscreen_state()
+            if not self._fullscreen_timer.isActive():
+                self._fullscreen_timer.start()
+        else:
+            self._fullscreen_timer.stop()
+            self._fullscreen_suppressed = False
+
+        self._sync_stream_worker()
+        self._refresh_ui_now()
+
+    def _connect_screen_signals(self) -> None:
+        if self._screen_signals_connected:
+            return
+        app = QGuiApplication.instance()
+        if isinstance(app, QGuiApplication):
+            app.screenAdded.connect(self._weak_screen_slot)
+            app.screenRemoved.connect(self._weak_screen_slot)
+            app.primaryScreenChanged.connect(self._weak_screen_slot)
+            self._screen_signals_connected = True
+
+    def _disconnect_screen_signals(self) -> None:
+        if not self._screen_signals_connected:
+            return
+        app = QGuiApplication.instance()
+        if isinstance(app, QGuiApplication):
+            for sig in (app.screenAdded, app.screenRemoved, app.primaryScreenChanged):
+                try:
+                    sig.disconnect(self._weak_screen_slot)
+                except (TypeError, RuntimeError):
+                    pass
+        self._screen_signals_connected = False
+
+    def _on_screens_changed(self, *_args: Any) -> None:
+        if not self.enabled:
+            return
+        self.window.set_layout_preferences(
+            screen=self.resolve_target_screen(),
+            position=self._settings.island_position,
+            margin_top=self._settings.island_margin_top,
+            margin_x=self._settings.island_margin_x,
+            expand_trigger=self._settings.island_expand_trigger,
+            animations_enabled=self._settings.island_animations_enabled,
+            style_mode=getattr(self._settings, "island_style", "notch"),
+            neon_level=getattr(self._settings, "island_neon_level", "soft"),
+            density=getattr(self._settings, "island_density", "compact"),
+            idle_mode=getattr(self._settings, "island_idle_mode", "minimal"),
+            idle_pinned=bool(getattr(self._settings, "island_idle_pinned", False)),
+        )
+
+    def _stop_all_runtime(self) -> None:
+        self._coalesce_timer.stop()
+        self._elapsed_timer.stop()
+        self._transient_timer.stop()
+        self._conn_debounce_timer.stop()
+        self._fullscreen_timer.stop()
+        self._stop_stream_worker()
+        self._disconnect_screen_signals()
+        self.window.stop_timers_and_animations()
+        if self.window.is_expanded:
+            self.window.set_expanded(False, animate=False)
+        self.window.hide()
+
+    def shutdown(self) -> None:
+        self._shutting_down = True
+        self._stop_all_runtime()
+        self._confirm_handlers.clear()
+        self._local_cancel_handlers.clear()
+        self.window.close()
+
+    def set_agent_readiness(self, agent_id: str, readiness: str) -> None:
+        """Update an individual AI agent's state without altering global backend connection health."""
+        self._conn_tracker.set_agent_state(agent_id, readiness)
+
+    def set_extension_runtime_state(self, ext_id: str, ext_state: str) -> None:
+        """Update an individual extension's runtime state without altering global backend connection health."""
+        self._conn_tracker.set_extension_state(ext_id, ext_state)
+
+    def _arm_conn_debounce_timer(self) -> None:
+        deadline = self._conn_tracker.pending_deadline
+        if not self.enabled or deadline <= 0.0:
+            self._conn_debounce_timer.stop()
+            return
+        rem_ms = max(25, int(round((deadline - self._monotonic_fn()) * 1000.0)))
+        self._conn_debounce_timer.start(rem_ms)
+
+    def _on_conn_debounce_timeout(self) -> None:
+        if not self.enabled:
+            return
+        prev_st = self._conn_tracker.state
+        if self._conn_tracker.evaluate_deadline():
+            self._apply_post_connection_transition(prev_st)
+        self._arm_conn_debounce_timer()
+
+    def evaluate_connection_timers(self) -> None:
+        """Deterministically evaluate pending startup-grace or transient-debounce transitions (for tests/clocks)."""
+        prev_st = self._conn_tracker.state
+        if self._conn_tracker.evaluate_deadline():
+            self._apply_post_connection_transition(prev_st)
+        self._arm_conn_debounce_timer()
+
+    def _apply_post_connection_transition(self, prev_conn_state: str) -> None:
+        cur = self._conn_tracker.state
+        clean_reason = self._redactor.redact_text(self._conn_tracker.reason) if self._conn_tracker.reason else ""
+        if cur in ("disconnected", "blocked", "error"):
+            self._connection_lost_reason = clean_reason or tr("island.connection_lost.detail")
+            if prev_conn_state != cur:
+                self._maybe_play_sound(important=True)
+        else:
+            self._connection_lost_reason = ""
+
+        if cur == "stopped":
+            self._clear_inflight_backend_items()
+
+        if cur != self._last_emitted_conn_state:
+            self._last_emitted_conn_state = cur
+            self.connection_state_changed.emit(cur)
+
+        if self.enabled:
+            self._sync_stream_worker()
+            self._refresh_ui_now()
+        else:
+            self._stop_stream_worker()
+
+    def _clear_inflight_backend_items(self) -> None:
+        for eid in list(self._backend_event_ids):
+            self._active_items.pop(eid, None)
+        self._backend_event_ids.clear()
+        for eid in [
+            k
+            for k, v in self._active_items.items()
+            if not v.source.startswith("local:") and k not in self._gui_ext_event_ids
+        ]:
+            self._active_items.pop(eid, None)
+        self._last_backend_seq = 0
+        self._backend_instance_id = ""
+
+    def update_connection_snapshot(
+        self,
+        *,
+        want_running: bool,
+        overall: str,
+        recovery_phase: str,
+        provider: str,
+        backend_running: bool,
+        server_proc_state: str = "",
+        tunnel_proc_state: str = "",
+        public_observation: str = "",
+        auth_observation: str = "",
+        blocked_reason: str = "",
+        last_error: str = "",
+        auto_restart: bool = True,
+        provider_switching: bool = False,
+        server_restarting: bool = False,
+    ) -> str:
+        """Ingest multi-source ServiceManager snapshot into the 9-state connection model."""
+        self._backend_running = bool(backend_running)
+        prev_st = self._conn_tracker.state
+        new_st = self._conn_tracker.update(
+            want_running=want_running,
+            overall=overall,
+            recovery_phase=recovery_phase,
+            provider=provider,
+            backend_running=backend_running,
+            server_proc_state=server_proc_state,
+            tunnel_proc_state=tunnel_proc_state,
+            public_observation=public_observation,
+            auth_observation=auth_observation,
+            blocked_reason=self._redactor.redact_text(blocked_reason) if blocked_reason else "",
+            last_error=self._redactor.redact_text(last_error) if last_error else "",
+            auto_restart=auto_restart,
+            provider_switching=provider_switching,
+            server_restarting=server_restarting,
+        )
+        self._arm_conn_debounce_timer()
+        self._apply_post_connection_transition(prev_st)
+        return new_st
+
+    def set_backend_state(self, *, running: bool, connection_lost: bool = False, reason: str = "") -> None:
+        """Backward-compatible wrapper mapping boolean running/connection_lost onto the 9-state tracker."""
+        self._backend_running = bool(running)
+        prev_st = self._conn_tracker.state
+        if connection_lost:
+            clean_r = self._redactor.redact_text(reason or tr("island.connection_lost.detail"))
+            self._conn_tracker.state = "disconnected"
+            self._conn_tracker.reason = clean_r
+            self._conn_tracker.local_backend = "connected" if running else "error"
+            self._conn_debounce_timer.stop()
+            self._apply_post_connection_transition(prev_st)
+            return
+        if running:
+            self.update_connection_snapshot(
+                want_running=True,
+                overall="running",
+                recovery_phase="healthy",
+                provider=PROVIDER_LOCAL,
+                backend_running=True,
+                server_proc_state="running",
+            )
+        else:
+            self.update_connection_snapshot(
+                want_running=False,
+                overall="stopped",
+                recovery_phase="stopped",
+                provider=PROVIDER_LOCAL,
+                backend_running=False,
+                server_proc_state="stopped",
+            )
+
+    def _on_worker_finished_gui(self, worker: _AdminActivityStreamThread) -> None:
+        self._owned_workers.discard(worker)
+        if self._stream_worker is worker:
+            self._stream_worker = None
+        _reap_stream_worker(worker)
+        if self.enabled and self._backend_running and self.active_stream_worker_count() == 0:
+            self._sync_stream_worker()
+
+    def _sync_stream_worker(self) -> None:
+        if not self.enabled or not self._backend_running:
+            self._conn_tracker.set_sse_state("stopped")
+            self._stop_stream_worker()
+            return
+
+        for w in list(self._owned_workers):
+            if not _worker_alive(w):
+                self._owned_workers.discard(w)
+                if self._stream_worker is w:
+                    self._stream_worker = None
+                _reap_stream_worker(w)
+
+        if (
+            self._stream_worker is not None
+            and _worker_alive(self._stream_worker)
+            and not self._stream_worker.is_stopping
+            and self._stream_worker.generation == self._stream_generation
+        ):
+            return
+
+        stale_running = [w for w in list(self._owned_workers) if _worker_alive(w)]
+        if stale_running:
+            for w in stale_running:
+                w.request_stop()
+            deadline = time.monotonic() + 0.4
+            for w in stale_running:
+                rem_ms = max(1, int((deadline - time.monotonic()) * 1000.0))
+                try:
+                    w.wait(rem_ms)
+                except RuntimeError:
+                    pass
+                if not _worker_alive(w):
+                    self._owned_workers.discard(w)
+                    if self._stream_worker is w:
+                        self._stream_worker = None
+                    _reap_stream_worker(w)
+            if any(_worker_alive(w) for w in list(self._owned_workers)):
+                return
+
+        self._stream_generation += 1
+        gen = self._stream_generation
+        self._last_backend_seq = 0
+        self._conn_tracker.set_sse_state("connecting")
+        weak_self = weakref.ref(self)
+        holder: list[_AdminActivityStreamThread | None] = [None]
+
+        def _provider_proxy() -> Any:
+            inst = weak_self()
+            w_cur = holder[0]
+            if inst is None or not inst.enabled or inst._stream_generation != gen:
+                if w_cur is not None:
+                    w_cur.request_stop()
+                return None
+            return inst._admin_client_provider()
+
+        def _on_snap(ev_gen: int, snap: dict[str, Any]) -> None:
+            inst = weak_self()
+            if inst is not None:
+                inst._on_stream_snapshot(ev_gen, snap)
+
+        def _on_ev(ev_gen: int, raw: dict[str, Any]) -> None:
+            inst = weak_self()
+            if inst is not None:
+                inst._on_stream_event(ev_gen, raw)
+
+        def _on_disc(ev_gen: int, _err: str) -> None:
+            inst = weak_self()
+            if inst is not None and ev_gen == inst._stream_generation and inst._backend_running:
+                # SSE stream drop while backend is running enters silent SSE reconnecting, NOT system connection loss!
+                inst._conn_tracker.set_sse_state("reconnecting")
+
+        def _on_done() -> None:
+            w_cur = holder[0]
+            inst = weak_self()
+            if w_cur is not None:
+                if inst is not None:
+                    inst._on_worker_finished_gui(w_cur)
+                else:
+                    _reap_stream_worker(w_cur)
+
+        worker = _AdminActivityStreamThread(_provider_proxy, generation=gen, parent=None)
+        holder[0] = worker
+        worker.snapshot_received.connect(_on_snap)
+        worker.event_received.connect(_on_ev)
+        worker.stream_disconnected.connect(_on_disc)
+        worker.finished.connect(_on_done)
+        with _ACTIVE_STREAM_WORKERS_LOCK:
+            _ACTIVE_STREAM_WORKERS.add(worker)
+        self._owned_workers.add(worker)
+        self._stream_worker = worker
+        worker.start()
+
+    def _stop_stream_worker(self, *, wait_ms: int = 2000) -> bool:
+        self._stream_generation += 1
+        workers = list(self._owned_workers)
+        if self._stream_worker is not None and self._stream_worker not in workers:
+            workers.append(self._stream_worker)
+        for worker in workers:
+            worker.request_stop()
+        deadline = time.monotonic() + (max(0, int(wait_ms)) / 1000.0)
+        all_stopped = True
+        for worker in workers:
+            if _worker_alive(worker):
+                rem_ms = max(0, int((deadline - time.monotonic()) * 1000.0))
+                if rem_ms > 0:
+                    try:
+                        worker.wait(rem_ms)
+                    except RuntimeError:
+                        pass
+            if not _worker_alive(worker):
+                self._owned_workers.discard(worker)
+                if self._stream_worker is worker:
+                    self._stream_worker = None
+                _reap_stream_worker(worker)
+            else:
+                all_stopped = False
+        with self._resync_threads_lock:
+            resync_list = list(self._resync_threads)
+        for rt in resync_list:
+            rem_s = max(0.0, deadline - time.monotonic())
+            if rem_s > 0:
+                rt.join(timeout=rem_s)
+            if not rt.is_alive():
+                with self._resync_threads_lock:
+                    self._resync_threads.discard(rt)
+            else:
+                all_stopped = False
+        return all_stopped
+
+    def _trigger_snapshot_resync(self, expected_gen: int) -> None:
+        """Perform a single-flight one-shot snapshot reconciliation on SSE sequence gap (zero polling)."""
+        if not self.enabled or expected_gen != self._stream_generation:
+            return
+        with self._resync_threads_lock:
+            if self._resync_in_flight:
+                return
+            self._resync_in_flight = True
+        weak_self = weakref.ref(self)
+
+        def _run_resync() -> None:
+            cur_t = threading.current_thread()
+            try:
+                inst = weak_self()
+                if inst is None or not inst.enabled or inst._stream_generation != expected_gen:
+                    return
+                client = inst._admin_client_provider()
+                if client is None or not hasattr(client, "activity_snapshot"):
+                    return
+                snap = client.activity_snapshot(timeout=2.5)
+                inst2 = weak_self()
+                if (
+                    inst2 is not None
+                    and inst2.enabled
+                    and inst2._stream_generation == expected_gen
+                    and isinstance(snap, dict)
+                ):
+                    inst2._resync_snapshot_ready.emit(expected_gen, snap)
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                inst3 = weak_self()
+                if inst3 is not None:
+                    with inst3._resync_threads_lock:
+                        inst3._resync_in_flight = False
+                        inst3._resync_threads.discard(cur_t)
+
+        t = threading.Thread(target=_run_resync, name="mcp-island-snapshot-resync", daemon=True)
+        with self._resync_threads_lock:
+            self._resync_threads.add(t)
+        t.start()
+
+    def _on_stream_snapshot(
+        self,
+        generation: int,
+        snap: dict[str, Any],
+        *,
+        authoritative_resync: bool = False,
+    ) -> None:
+        if generation != self._stream_generation or not self.enabled or not isinstance(snap, dict):
+            return
+        self._conn_tracker.set_sse_state("connected")
+        inst_id = str(snap.get("instance_id") or "").strip()
+        raw_seq = snap.get("seq")
+        snap_seq = int(raw_seq) if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else 0
+        if (
+            not authoritative_resync
+            and inst_id
+            and self._backend_instance_id
+            and inst_id == self._backend_instance_id
+            and snap_seq < self._last_backend_seq
+        ):
+            return
+        if inst_id:
+            self._backend_instance_id = inst_id
+        self._last_backend_seq = max(0, snap_seq)
+
+        raw_active = snap.get("active")
+        if isinstance(raw_active, list):
+            preserved: dict[str, ActivityEvent] = {}
+            old_orders: dict[str, int] = {}
+            for k, v in self._active_items.items():
+                old_orders[k] = v.seq
+                if (
+                    k in self._confirm_handlers
+                    or k in self._local_cancel_handlers
+                    or (k in self._gui_ext_event_ids and k not in self._backend_event_ids)
+                ):
+                    preserved[k] = v
+            self._active_items = preserved
+            self._backend_event_ids.clear()
+            for item in raw_active:
+                if isinstance(item, dict):
+                    try:
+                        ev = ActivityEvent.from_dict(item, redactor=self._redactor)
+                        if ev.state in ACTIVE_ITEM_STATES:
+                            if ev.event_id in old_orders:
+                                order_seq = old_orders[ev.event_id]
+                            else:
+                                self._ingest_seq += 1
+                                order_seq = self._ingest_seq
+                            self._active_items[ev.event_id] = replace(ev, seq=order_seq)
+                            self._backend_event_ids.add(ev.event_id)
+                    except ValueError:
+                        continue
+            self._schedule_refresh()
+
+    def _on_stream_event(self, generation: int, raw: dict[str, Any]) -> None:
+        if generation != self._stream_generation or not self.enabled or not isinstance(raw, dict):
+            return
+        self._conn_tracker.set_sse_state("connected")
+        raw_seq = raw.get("seq")
+        ev_seq = int(raw_seq) if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else 0
+        gap_detected = False
+        if ev_seq > 0:
+            if self._last_backend_seq > 0 and ev_seq <= self._last_backend_seq:
+                return
+            if self._last_backend_seq > 0 and ev_seq > self._last_backend_seq + 1:
+                gap_detected = True
+            else:
+                self._last_backend_seq = ev_seq
+        try:
+            ev = ActivityEvent.from_dict(raw, redactor=self._redactor)
+        except ValueError:
+            if gap_detected:
+                self._trigger_snapshot_resync(generation)
+            return
+        if ev.state in ACTIVE_ITEM_STATES:
+            self._backend_event_ids.add(ev.event_id)
+        else:
+            self._backend_event_ids.discard(ev.event_id)
+        self.ingest_event(ev)
+        if gap_detected:
+            self._trigger_snapshot_resync(generation)
+
+    def ingest_event_dict(self, raw: dict[str, Any]) -> None:
+        if not isinstance(raw, dict):
+            return
+        try:
+            ev = ActivityEvent.from_dict(raw, redactor=self._redactor)
+        except ValueError:
+            return
+        self.ingest_event(ev)
+
+    def ingest_extension_notification(self, ext_event: dict[str, Any]) -> None:
+        """Directly ingest validated SDK 1.6 extension notifications emitted in the GUI ExtensionManager."""
+        if not isinstance(ext_event, dict):
+            return
+        ext_id = str(ext_event.get("extension_id") or "").strip()
+        state = str(ext_event.get("state") or "").strip().lower()
+        if ext_id and state == "widget_updated":
+            wid = str(ext_event.get("widget_id") or "").strip()
+            if wid:
+                self.widget_updated.emit(ext_id, wid)
+            return
+        event_id = str(ext_event.get("event_id") or "").strip()
+        if not ext_id or not event_id:
+            return
+        if state == "extension_cleared":
+            self.set_extension_runtime_state(ext_id, "disabled")
+            self.clear_extension_events(ext_id)
+            self.extension_cleared.emit(ext_id)
+            return
+        if state == "running":
+            state = "background_task"
+        self.set_extension_runtime_state(ext_id, "error" if state == "error" else "running")
+        page_id = str(ext_event.get("page_id") or "").strip()
+        nav_page = f"ext:{ext_id}:{page_id}" if page_id else "extensions"
+        cancel_act = str(ext_event.get("cancel_action_id") or "").strip()
+        cancellable = bool(ext_event.get("cancellable", False)) and bool(cancel_act) and state in ACTIVE_ITEM_STATES
+        open_params = dict(ext_event.get("open_params") or {}) if isinstance(ext_event.get("open_params"), dict) else {}
+        sid = str(ext_event.get("session_id") or "").strip()
+        if sid and "session_id" not in open_params:
+            open_params["session_id"] = sid[:96]
+        prev = self._active_items.get(event_id)
+        raw_cat = str(ext_event.get("category") or "").strip().lower()
+        prev_cat = prev.category if prev is not None else ""
+        cat = "agents" if raw_cat == "agents" or state == "agent_working" or prev_cat == "agents" else "extensions"
+        now = time.time()
+        started_raw = ext_event.get("started_at")
+        started_at = (
+            float(started_raw)
+            if isinstance(started_raw, (int, float)) and started_raw > 0
+            else (prev.started_at if prev is not None and prev.started_at > 0 else (now if state in ACTIVE_ITEM_STATES else 0.0))
+        )
+        dur_raw = ext_event.get("duration_ms")
+        dur_ms = (
+            int(dur_raw)
+            if isinstance(dur_raw, int) and dur_raw >= 0
+            else (max(0, int((now - started_at) * 1000)) if state in TERMINAL_ITEM_STATES and started_at > 0 else None)
+        )
+        if state in ACTIVE_ITEM_STATES:
+            self._gui_ext_event_ids.add(event_id)
+        else:
+            self._gui_ext_event_ids.discard(event_id)
+        self.ingest_event_dict(
+            {
+                "seq": int(now * 1000) & 0x7FFFFFFF,
+                "event_id": event_id,
+                "category": cat,
+                "state": state,
+                "source": f"ext:{ext_id}",
+                "title": str(ext_event.get("title") or (prev.title if prev else ext_id)),
+                "titles": ext_event.get("titles") if isinstance(ext_event.get("titles"), dict) else (prev.titles if prev else {}),
+                "detail": str(ext_event.get("detail") or ""),
+                "details": ext_event.get("details") if isinstance(ext_event.get("details"), dict) else {},
+                "result_preview": str(ext_event.get("result_preview") or ""),
+                "icon": str(ext_event.get("icon") or ("bot" if cat == "agents" else "extensions")),
+                "started_at": started_at,
+                "updated_at": now,
+                "duration_ms": dur_ms,
+                "cancellable": cancellable,
+                "cancel_kind": "extension_action" if cancellable else "",
+                "cancel_target": (
+                    {"ext_id": ext_id, "action_id": cancel_act, "page_id": page_id, "event_id": event_id}
+                    if cancellable
+                    else {}
+                ),
+                "nav_page_id": nav_page,
+                "open_params": open_params,
+            }
+        )
+
+    def clear_extension_events(self, ext_id: str) -> None:
+        prefix = f"ext:{ext_id}"
+        removed = False
+        for eid in [k for k, v in self._active_items.items() if v.source == prefix or k.startswith(f"{prefix}:")]:
+            self._active_items.pop(eid, None)
+            self._gui_ext_event_ids.discard(eid)
+            self._backend_event_ids.discard(eid)
+            removed = True
+        if self._transient_event is not None and self._transient_event.source == prefix:
+            self._transient_event = None
+            self._transient_timer.stop()
+            removed = True
+        if removed and self.enabled:
+            self._schedule_refresh()
+
+    def request_local_confirmation(
+        self,
+        *,
+        event_id: str,
+        title: str,
+        detail: str = "",
+        category: str = "clients",
+        nav_page_id: str = "security",
+        on_approve: Callable[[], None],
+        on_reject: Callable[[], None],
+    ) -> ActivityEvent:
+        """Register a genuine Core owner authorization request backed by real callbacks."""
+        if not callable(on_approve) or not callable(on_reject):
+            raise ValueError("Real on_approve and on_reject authorization callbacks are required")
+        self._confirm_handlers[event_id] = _BoundConfirmation(on_approve=on_approve, on_reject=on_reject)
+        ev = ActivityEvent.from_dict(
+            {
+                "seq": int(time.time() * 1000) & 0x7FFFFFFF,
+                "event_id": event_id,
+                "category": category,
+                "state": "awaiting_confirmation",
+                "source": "local:owner_auth",
+                "title": title,
+                "detail": detail,
+                "icon": "shield",
+                "started_at": time.time(),
+                "nav_page_id": nav_page_id,
+            },
+            redactor=self._redactor,
+        )
+        ev = replace(ev, confirmation_supported=True)
+        self.ingest_event(ev)
+        return ev
+
+    def register_local_cancellable_task(
+        self,
+        *,
+        event_id: str,
+        title: str,
+        detail: str = "",
+        category: str = "tasks",
+        state: str = "background_task",
+        nav_page_id: str = "tasks",
+        on_cancel: Callable[[], None],
+    ) -> ActivityEvent:
+        self._local_cancel_handlers[event_id] = on_cancel
+        ev = ActivityEvent.from_dict(
+            {
+                "seq": int(time.time() * 1000) & 0x7FFFFFFF,
+                "event_id": event_id,
+                "category": category,
+                "state": state,
+                "source": "local:task",
+                "title": title,
+                "detail": detail,
+                "icon": "tasks",
+                "started_at": time.time(),
+                "cancellable": True,
+                "cancel_kind": "local_callback",
+                "cancel_target": {"event_id": event_id},
+                "nav_page_id": nav_page_id,
+            },
+            redactor=self._redactor,
+        )
+        self.ingest_event(ev)
+        return ev
+
+    def _record_recent_history(self, ev: ActivityEvent) -> None:
+        self._recent_history = deque(
+            [ev, *(x for x in self._recent_history if x.event_id != ev.event_id)][:6],
+            maxlen=6,
+        )
+
+    def ingest_event(self, ev: ActivityEvent) -> None:
+        if ev.source in ("codex", "claude_code", "antigravity"):
+            if ev.state in ACTIVE_ITEM_STATES:
+                self._conn_tracker.set_agent_state(ev.source, "active")
+            elif ev.state in TERMINAL_ITEM_STATES:
+                self._conn_tracker.set_agent_state(ev.source, "connected")
+
+        if ev.state == "clear":
+            self._active_items.pop(ev.event_id, None)
+            self._backend_event_ids.discard(ev.event_id)
+            self._gui_ext_event_ids.discard(ev.event_id)
+            self._confirm_handlers.pop(ev.event_id, None)
+            self._local_cancel_handlers.pop(ev.event_id, None)
+            if self._transient_event is not None and self._transient_event.event_id == ev.event_id:
+                self._transient_event = None
+                self._transient_timer.stop()
+            if self.enabled:
+                self._schedule_refresh()
+            return
+
+        if ev.state in ACTIVE_ITEM_STATES:
+            prev = self._active_items.get(ev.event_id)
+            if prev is not None:
+                order_seq = prev.seq
+                if ev.started_at <= 0 < prev.started_at:
+                    ev = replace(ev, started_at=prev.started_at)
+            else:
+                self._ingest_seq += 1
+                order_seq = self._ingest_seq
+            ev = replace(ev, seq=order_seq)
+            if ev.event_id in self._confirm_handlers:
+                ev = replace(ev, confirmation_supported=True)
+            self._active_items[ev.event_id] = ev
+            if ev.state in ("awaiting_confirmation", "connection_lost"):
+                self._maybe_play_sound(important=True)
+        elif ev.state in TERMINAL_ITEM_STATES:
+            prev = self._active_items.pop(ev.event_id, None)
+            self._backend_event_ids.discard(ev.event_id)
+            self._gui_ext_event_ids.discard(ev.event_id)
+            self._confirm_handlers.pop(ev.event_id, None)
+            self._local_cancel_handlers.pop(ev.event_id, None)
+            if prev is not None and ev.duration_ms is None and prev.started_at > 0:
+                ev = replace(ev, duration_ms=max(0, int((time.time() - prev.started_at) * 1000)))
+            if ev.category in self._enabled_categories():
+                self._record_recent_history(ev)
+                self._transient_event = ev
+                if self.enabled:
+                    hold_ms = 5500 if ev.state == "error" else 3200
+                    self._transient_timer.start(hold_ms)
+                self._maybe_play_sound(important=(ev.state == "error"))
+
+        if ev.state in ACTIVE_ITEM_STATES or ev.state in TERMINAL_ITEM_STATES:
+            self.event_ingested.emit(ev)
+
+        if self.enabled:
+            self._schedule_refresh()
+
+    def _clear_transient_event(self) -> None:
+        self._transient_event = None
+        if self.enabled:
+            self._refresh_ui_now()
+
+    def select_next_task(self) -> None:
+        items = self._visible_active_items()
+        if len(items) >= 2:
+            self._selected_index = (self._selected_index + 1) % len(items)
+            self._refresh_ui_now()
+
+    def select_previous_task(self) -> None:
+        items = self._visible_active_items()
+        if len(items) >= 2:
+            self._selected_index = (self._selected_index - 1) % len(items)
+            self._refresh_ui_now()
+
+    def _current_display_event(self) -> tuple[ActivityEvent | None, int, int]:
+        items = self._visible_active_items()
+        if items:
+            self._selected_index = max(0, min(self._selected_index, len(items) - 1))
+            return items[self._selected_index], len(items), self._selected_index
+        self._selected_index = 0
+        if self._transient_event is not None and self._transient_event.category in self._enabled_categories():
+            return self._transient_event, 0, 0
+        return None, 0, 0
+
+    def _schedule_refresh(self) -> None:
+        if self.enabled and not self._coalesce_timer.isActive():
+            self._coalesce_timer.start()
+
+    def _check_fullscreen_state(self) -> None:
+        if not self.enabled or not self._settings.island_hide_fullscreen:
+            if self._fullscreen_suppressed:
+                self._fullscreen_suppressed = False
+                self._refresh_ui_now()
+            return
+        scr = self.resolve_target_screen()
+        if self._fullscreen_checker is not None:
+            is_fs = bool(self._fullscreen_checker(scr))
+        else:
+            own_hwnds: set[int] = set()
+            pw = self._parent_window_ref() if self._parent_window_ref is not None else None
+            for w in (self.window, pw):
+                if w is not None:
+                    try:
+                        own_hwnds.add(int(w.winId()))
+                    except Exception:  # noqa: BLE001
+                        pass
+            is_fs = detect_win32_fullscreen_on_screen(scr, own_hwnds)
+        if is_fs != self._fullscreen_suppressed:
+            self._fullscreen_suppressed = is_fs
+            self._refresh_ui_now()
+
+    def _refresh_ui_now(self) -> None:
+        if not self.enabled:
+            self._stop_all_runtime()
+            return
+
+        cur_ev, active_count, active_idx = self._current_display_event()
+        has_timed_active = any(ev.started_at > 0 for ev in self._visible_active_items())
+        if has_timed_active:
+            if not self._elapsed_timer.isActive():
+                self._elapsed_timer.start()
+        else:
+            self._elapsed_timer.stop()
+
+        u_state = self.underlying_state
+        has_confirm = bool(cur_ev is not None and cur_ev.event_id in self._confirm_handlers)
+        conn_detail = self._connection_lost_reason or self._conn_tracker.reason
+        cats = self._enabled_categories()
+        visible_recent = [ev for ev in self._recent_history if ev.category in cats]
+
+        self.window.update_live_hub_panels(
+            server_facets={
+                "backend": self._conn_tracker.local_backend,
+                "tunnel": self._conn_tracker.public_tunnel,
+                "endpoint": self._conn_tracker.public_endpoint,
+                "sse": self._conn_tracker.sse_stream,
+                "uptime": self._server_uptime_text,
+                "mcp_calls": self._server_mcp_calls_text,
+                "telemetry": self._server_telemetry_text,
+            }
+        )
+        self.window.update_presentation(
+            underlying_state=u_state,
+            backend_running=self._backend_running,
+            current_event=cur_ev,
+            active_count=active_count,
+            active_index=active_idx,
+            has_real_confirm=has_confirm,
+            connection_state=self._conn_tracker.state,
+            connection_detail=conn_detail,
+            recent_events=visible_recent,
+        )
+
+        should_show = not self._fullscreen_suppressed and (
+            self._settings.island_display_mode == "always"
+            or u_state != "idle"
+            or self.window.is_expanded
+        )
+        if should_show:
+            if not self.window.isVisible():
+                self.window.setGeometry(self.window.compute_target_rect())
+                self.window.show()
+            self.window._sync_pulse_animation()
+        else:
+            if self.window.is_expanded:
+                self.window.set_expanded(False, animate=False)
+            self.window.hide()
+
+        v_state = self.visual_state
+        if v_state != self._last_emitted_state:
+            self._last_emitted_state = v_state
+            self.state_changed.emit(v_state)
+
+    def _on_window_expand_toggled(self, _expanded: bool) -> None:
+        v_state = self.visual_state
+        if v_state != self._last_emitted_state:
+            self._last_emitted_state = v_state
+            self.state_changed.emit(v_state)
+
+    def _on_recent_item_clicked(self, ev: object) -> None:
+        if isinstance(ev, ActivityEvent):
+            target = ev.nav_page_id or "home"
+            params = dict(ev.open_params)
+            self.window.set_expanded(False)
+            self.navigate_requested.emit(target, params)
+
+    def _on_open_clicked(self) -> None:
+        cur_ev, _, _ = self._current_display_event()
+        if cur_ev is not None and cur_ev.nav_page_id:
+            target = cur_ev.nav_page_id
+            params = dict(cur_ev.open_params)
+        elif self.underlying_state in ("connection_lost", "blocked", "degraded", "reconnecting", "connecting", "error"):
+            target = "connections"
+            params = {}
+        else:
+            target = "home"
+            params = {}
+        self.window.set_expanded(False)
+        self.navigate_requested.emit(target, params)
+
+    def _on_cancel_clicked(self) -> None:
+        cur_ev, _, _ = self._current_display_event()
+        if cur_ev is None or not cur_ev.cancellable:
+            return
+        if cur_ev.cancel_kind == "local_callback":
+            cb = self._local_cancel_handlers.pop(cur_ev.event_id, None)
+            if cb is not None:
+                cb()
+            self.ingest_event(
+                replace(
+                    cur_ev,
+                    state="completed",
+                    cancellable=False,
+                    detail="Cancelled",
+                )
+            )
+            return
+        if cur_ev.cancel_kind == "backend_task":
+            tid = str(cur_ev.cancel_target.get("task_id") or "").strip()
+            client = self._admin_client_provider()
+            if tid and client is not None:
+                threading.Thread(
+                    target=self._cancel_backend_task_bg,
+                    args=(client, tid),
+                    daemon=True,
+                ).start()
+            return
+        if cur_ev.cancel_kind == "extension_action" and self._extension_action_invoker is not None:
+            ext_id = str(cur_ev.cancel_target.get("ext_id") or "").strip()
+            act_id = str(cur_ev.cancel_target.get("action_id") or "").strip()
+            payload = dict(cur_ev.open_params)
+            payload["event_id"] = cur_ev.event_id
+            if ext_id and act_id:
+                threading.Thread(
+                    target=self._invoke_ext_cancel_bg,
+                    args=(ext_id, act_id, payload),
+                    daemon=True,
+                ).start()
+
+    def _cancel_backend_task_bg(self, client: Any, task_id: str) -> None:
+        try:
+            client.cancel_task(task_id, timeout=5.0)
+        except Exception as exc:  # noqa: BLE001
+            self.status_toast_requested.emit(self._redactor.redact_text(str(exc)), "error")
+
+    def _invoke_ext_cancel_bg(self, ext_id: str, action_id: str, payload: dict[str, Any]) -> None:
+        if self._extension_action_invoker is None:
+            return
+        try:
+            self._extension_action_invoker(ext_id, action_id, payload)
+        except Exception as exc:  # noqa: BLE001
+            self.status_toast_requested.emit(self._redactor.redact_text(str(exc)), "error")
+
+    def _on_confirm_clicked(self) -> None:
+        cur_ev, _, _ = self._current_display_event()
+        if cur_ev is None:
+            return
+        bound = self._confirm_handlers.pop(cur_ev.event_id, None)
+        if bound is None:
+            return
+        try:
+            bound.on_approve()
+            self.ingest_event(replace(cur_ev, state="completed", confirmation_supported=False))
+        except Exception as exc:  # noqa: BLE001
+            self.ingest_event(
+                replace(
+                    cur_ev,
+                    state="error",
+                    detail=self._redactor.redact_text(str(exc)),
+                    confirmation_supported=False,
+                )
+            )
+
+    def _on_reject_clicked(self) -> None:
+        cur_ev, _, _ = self._current_display_event()
+        if cur_ev is None:
+            return
+        bound = self._confirm_handlers.pop(cur_ev.event_id, None)
+        if bound is None:
+            return
+        try:
+            bound.on_reject()
+        finally:
+            self.ingest_event(
+                replace(
+                    cur_ev,
+                    state="error",
+                    detail=tr("island.action.reject"),
+                    confirmation_supported=False,
+                )
+            )
+
+    def _maybe_play_sound(self, *, important: bool) -> None:
+        if not self.enabled:
+            return
+        mode = self._settings.island_sound_mode
+        if mode == "off":
+            return
+        if mode == "important" and not important:
+            return
+        if self._sound_player is not None:
+            try:
+                self._sound_player("important" if important else "normal")
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        if sys.platform == "win32":
+            try:
+                import winsound
+
+                winsound.MessageBeep(
+                    winsound.MB_ICONEXCLAMATION if important else winsound.MB_OK
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+    def update_idle_metrics(
+        self,
+        *,
+        authorized_clients: int = 0,
+        active_tasks: int = 0,
+        last_result: str = "",
+        widget_summary: str = "",
+        unread_notifications: int = 0,
+        uptime_text: str = "",
+        mcp_calls_text: str = "",
+        telemetry_text: str = "",
+    ) -> None:
+        """Update factual idle & server metrics without triggering timers when island is disabled."""
+        if uptime_text:
+            self._server_uptime_text = str(uptime_text)
+        elif not self._backend_running:
+            self._server_uptime_text = "—"
+        if mcp_calls_text:
+            self._server_mcp_calls_text = str(mcp_calls_text)
+        if telemetry_text is not None:
+            self._server_telemetry_text = str(telemetry_text)
+        total_active = max(int(active_tasks), len(self._visible_active_items()))
+        self.window.update_idle_summary_data(
+            authorized_clients=authorized_clients,
+            active_tasks=total_active,
+            last_result=last_result,
+            widget_summary=widget_summary,
+            unread_notifications=unread_notifications,
+        )
+        if self.enabled:
+            self._schedule_refresh()
+
+    def update_live_hub_panels(
+        self,
+        *,
+        widget_cards: list[dict[str, Any]] | None = None,
+        agent_sessions: list[dict[str, Any]] | None = None,
+        agent_supports_resume: bool = False,
+        agent_provider_available: bool = False,
+        external_agents_summary: str = "",
+    ) -> None:
+        self.window.update_live_hub_panels(
+            widget_cards=widget_cards,
+            agent_sessions=agent_sessions,
+            agent_supports_resume=agent_supports_resume,
+            agent_provider_available=agent_provider_available,
+            external_agents_summary=external_agents_summary,
+        )
+
+    def apply_theme(self) -> None:
+        self.window.apply_theme()
+        if self.enabled:
+            self._refresh_ui_now()
+
+    def retranslate(self) -> None:
+        self.window.retranslate()
+        if self.enabled:
+            self._refresh_ui_now()

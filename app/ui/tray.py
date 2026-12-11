@@ -17,6 +17,7 @@ from app.ui.i18n import i18n, tr
 
 class TrayIcon(QSystemTrayIcon):
     show_requested = pyqtSignal()
+    activity_center_requested = pyqtSignal()
     quit_requested = pyqtSignal()
 
     def __init__(
@@ -43,6 +44,8 @@ class TrayIcon(QSystemTrayIcon):
         bold.setBold(True)
         self._act_open.setFont(bold)
         self._act_open.triggered.connect(lambda: self.show_requested.emit())
+        self._act_center = menu.addAction(tr("tray.activity_center"))
+        self._act_center.triggered.connect(lambda: self.activity_center_requested.emit())
         menu.addSeparator()
 
         self._act_status = menu.addAction("")
@@ -101,6 +104,7 @@ class TrayIcon(QSystemTrayIcon):
 
     def retranslate(self) -> None:
         self._act_open.setText(tr("tray.open"))
+        self._act_center.setText(tr("tray.activity_center"))
         self._act_copy.setText(tr("tray.copy"))
         self._act_quit.setText(tr("tray.quit"))
         self._update(self.manager.overall)

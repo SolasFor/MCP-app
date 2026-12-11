@@ -15,6 +15,7 @@ from backend.extensions.models import (
     ExtensionDashboardWidgetSpec,
     ExtensionManifest,
     ExtensionRuntimeStatus,
+    ExtensionSupportedActionSpec,
     ExtensionToolSpec,
     ExtensionUiPageSpec,
     InstalledExtension,
@@ -22,7 +23,9 @@ from backend.extensions.models import (
     migrate_extension_policy,
     normalize_disabled_tools,
     normalize_extension_access_mode,
+    supports_contributions_v15,
     supports_declarative_ui_v14,
+    supports_navigation_v16,
 )
 from backend.extensions.packaging import (
     PackageVerificationResult,
@@ -53,6 +56,7 @@ __all__ = [
     "ExtensionManifest",
     "ExtensionRuntimeStatus",
     "ExtensionStore",
+    "ExtensionSupportedActionSpec",
     "ExtensionToolSpec",
     "ExtensionTrustStoreError",
     "ExtensionUiPageSpec",
@@ -70,6 +74,8 @@ __all__ = [
     "normalize_extension_access_mode",
     "official_extensions_dir",
     "sign_extension_directory",
+    "supports_contributions_v15",
     "supports_declarative_ui_v14",
+    "supports_navigation_v16",
     "verify_extension_package",
 ]

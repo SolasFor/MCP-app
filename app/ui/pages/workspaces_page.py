@@ -53,6 +53,7 @@ from app.ui.components.management_layout import (
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
 from app.ui.components.table import DataTable
+from app.ui.deferred_manifest_reviews import DeferredManifestReviews
 from app.ui.i18n import LANG_EN, i18n, tr
 from app.ui.manifest_reapproval_dialog import ManifestReapprovalDialog
 from app.ui.pages.base import PageScaffold
@@ -71,7 +72,7 @@ from backend.servers.manager import ServerManager
 from backend.servers.models import ServerProfile
 from backend.servers.store import ServerConfigStore
 from backend.tasks.store import TaskStore
-from backend.workspaces.discovery import ManifestDriftError, verify_manifest_digests
+from backend.workspaces.discovery import ManifestDriftError, compute_registry_fingerprint, verify_manifest_digests
 from backend.workspaces.history import WorkspaceHistory
 from backend.workspaces.manager import WorkspaceManager
 from backend.workspaces.models import (
@@ -532,6 +533,7 @@ class WorkspacesPage(PageScaffold):
     config_changed = pyqtSignal()
     status_message = pyqtSignal(str, str)
     open_extension_page_requested = pyqtSignal(str)
+    deferred_reviews_changed = pyqtSignal()
     _op_finished = pyqtSignal(str, object, str, str)
 
     def __init__(
@@ -549,6 +551,7 @@ class WorkspacesPage(PageScaffold):
         redactor: SecretRedactor | None = None,
         admin_client_provider: Callable[[], LocalAdminClient | None] | None = None,
         backend_running_checker: Callable[[], bool] | None = None,
+        review_queue_enabled: Callable[[], bool] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(scroll=False, parent=parent)
@@ -563,6 +566,8 @@ class WorkspacesPage(PageScaffold):
         self._redactor = redactor or SecretRedactor()
         self._admin_client_provider = admin_client_provider
         self._backend_running_checker = backend_running_checker
+        self._review_queue_enabled = review_queue_enabled or (lambda: False)
+        self._deferred_reviews = DeferredManifestReviews()
 
         ws_secret_store = SecretStore(secrets_dir) if secrets_dir is not None else None
         srv_secret_store = SecretStore(servers_secrets_dir) if servers_secrets_dir is not None else None
@@ -881,6 +886,7 @@ class WorkspacesPage(PageScaffold):
             if self._snapshot is None:
                 self._profiles = {}
                 self._server_profiles = {}
+        self._reconcile_deferred_reviews()
         for secret in self.store.collect_secret_values():
             self._redactor.register(secret)
         for secret in self.server_store.collect_secret_values():
@@ -1315,19 +1321,91 @@ class WorkspacesPage(PageScaffold):
             self.save_profile(dlg.saved_profile)
             self.select_workspace(dlg.saved_profile.workspace_id)
 
-    def _reapprove_workspace_manifests(self, wid: str) -> bool:
-        try:
-            dlg = ManifestReapprovalDialog(self.coordinator, wid, parent=self)
-            if dlg.exec() and dlg.commit_result is not None:
-                updated = dlg.commit_result["workspace"]
-                self.config_changed.emit()
-                self.status_message.emit(
-                    tr("workspaces.toast.manifests_reapproved", name=updated.name), "ok"
-                )
-                self.reload()
-                self.select_workspace(wid)
-                return True
+    def _review_source_available(self) -> bool:
+        return bool(
+            not self._closing and self._review_queue_enabled() and self._snapshot is not None
+            and not self._config_error
+        )
+
+    def _reconcile_deferred_reviews(self) -> None:
+        if not self._deferred_reviews.active():
+            return
+        if not self._review_source_available():
+            self._deferred_reviews.clear()
+        else:
+            registry = compute_registry_fingerprint(self._profiles, self._server_profiles)
+            self._deferred_reviews.reconcile(registry)
+        self.deferred_reviews_changed.emit()
+
+    def deferred_review_rows(self) -> list[dict[str, Any]] | None:
+        """Only previously deferred owner reviews. Reading never scans manifests or runs tasks."""
+        if not self._review_source_available():
+            self._deferred_reviews.clear()
+            return None
+        return [
+            {
+                "request_id": key, "source_label": tr("nav.workspaces"),
+                "action_label": tr("island.approvals.manifest_action"),
+                "workspace_label": self._redactor.redact_text(review.workspace_id), "can_open": True,
+            }
+            for key, review in self._deferred_reviews.active().items()
+        ]
+
+    def _finish_manifest_review(self, dlg: ManifestReapprovalDialog, wid: str) -> bool:
+        if not dlg.exec() or dlg.commit_result is None:
             return False
+        updated = dlg.commit_result["workspace"]
+        self.config_changed.emit()
+        self.status_message.emit(tr("workspaces.toast.manifests_reapproved", name=updated.name), "ok")
+        self.reload()
+        self.select_workspace(wid)
+        return True
+
+    def open_deferred_review(self, key: str, *, before_show: Callable[[], None] | None = None) -> bool:
+        """Consume one local handle, verify live drift, then open (never approve) the native dialog."""
+        if not self._review_source_available():
+            self._deferred_reviews.clear()
+            return False
+        ticket = self._deferred_reviews.take(key)
+        if not ticket:
+            return False
+        self.deferred_reviews_changed.emit()
+        identity, expires = ticket
+        wid = identity.workspace_id
+        try:
+            profile = self.store.get_workspace(wid)
+            if profile is None or not profile.enabled:
+                return False
+            dlg = ManifestReapprovalDialog(self.coordinator, wid, parent=self)
+        except Exception:  # unreadable/revoked source: never open an unverified review
+            return False
+        try:
+            if dlg.review_identity != identity or time.monotonic() >= expires or not self._review_source_available():
+                return False
+            if before_show is not None:
+                before_show()
+            self._finish_manifest_review(dlg, wid)
+            return True  # shown, not necessarily approved; original task/server is never resumed
+        finally:
+            dlg.deleteLater()
+
+    def _reapprove_workspace_manifests(self, wid: str, *, operation_requested: bool = False) -> bool:
+        self._deferred_reviews.forget(wid)
+        self.deferred_reviews_changed.emit()
+        profile = self._profiles.get(wid)
+        allow_defer = bool(operation_requested and self._review_source_available() and profile and profile.enabled)
+        try:
+            dlg = ManifestReapprovalDialog(self.coordinator, wid, parent=self, allow_defer=allow_defer)
+            try:
+                if self._finish_manifest_review(dlg, wid):
+                    return True
+                identity = dlg.review_identity if dlg.deferred and allow_defer else None
+                if identity and identity.workspace_id == wid and self._review_source_available():
+                    self._deferred_reviews.defer(identity)
+                    self.deferred_reviews_changed.emit()
+                return False  # cancel and defer both abort the initiating operation
+            finally:
+                dlg.deleteLater()
         except Exception as exc:
             SilentMessageBox.warning(self, tr("workspaces.title"), str(exc))
             return False
@@ -1679,7 +1757,7 @@ class WorkspacesPage(PageScaffold):
             if not target_wid:
                 SilentMessageBox.warning(self, tr("servers.title"), str(exc))
                 return False
-            if not self._reapprove_workspace_manifests(target_wid):
+            if not self._reapprove_workspace_manifests(target_wid, operation_requested=True):
                 return False
             refreshed_srv = self.server_store.load_profiles(strict=False).get(name)
             if refreshed_srv is None:
@@ -1770,7 +1848,7 @@ class WorkspacesPage(PageScaffold):
                     check_unexpected_significant=True,
                 )
             except ManifestDriftError:
-                if not self._reapprove_workspace_manifests(wid):
+                if not self._reapprove_workspace_manifests(wid, operation_requested=True):
                     return False
                 prof = self._profiles.get(wid) or self.store.get_workspace(wid)
                 if prof is None:
@@ -1825,6 +1903,11 @@ class WorkspacesPage(PageScaffold):
         self.reload()
 
     def shutdown(self) -> None:
+        if self._closing:
+            return
+        self._review_queue_enabled = lambda: False
+        self._deferred_reviews.clear()
+        self.deferred_reviews_changed.emit()
         self._poll_timer.stop()
         self.wait_for_pending_ops(timeout=3.0)
         with self._pending_lock:

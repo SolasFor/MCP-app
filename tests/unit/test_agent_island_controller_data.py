@@ -172,3 +172,55 @@ class IslandProviderRoutingTests(unittest.TestCase):
             )
         self.assertFalse(result["available"])
         get.assert_not_called()
+
+    def test_review_palette_and_open_signal_never_treat_provider_data_as_approval(self):
+        island = self.win.dynamic_island
+        widget = island.window.approval_queue
+        self.assertTrue(widget.initialized)
+        self.assertEqual(widget._rows, {})
+        self.refresh()  # provider sessions can neither create nor approve a workspace review
+        self.assertEqual(widget._rows, {})
+        with patch.object(island.window, "focus_approval_queue") as focus, \
+             patch.object(self.win.workspaces_page, "open_deferred_review", wraps=self.win.workspaces_page.open_deferred_review) as open_review, \
+             patch.object(self.win, "open_from_island") as navigate:
+            action = next(a for a in self.win.build_palette_actions() if a.action_id == "hub.review_queue")
+            self.assertTrue(action.available)
+            action.callback()
+            focus.assert_called_once()
+            open_review.assert_not_called()
+            island.approval_open_requested.emit("invented-hook-token")
+            open_review.assert_called_once()
+            navigate.assert_not_called()
+            self.win.settings.island_categories = ["backend"]
+            self.win._publish_island_reviews()
+            self.assertIsNone(widget._rows)
+            disabled = next(a for a in self.win.build_palette_actions() if a.action_id == "hub.review_queue")
+            self.assertFalse(disabled.available)
+            action.callback()  # stale palette entry cannot bypass a category change
+            island.approval_open_requested.emit("invented-hook-token")
+            focus.assert_called_once()
+            open_review.assert_called_once()
+            navigate.assert_not_called()
+
+    def test_queued_session_cleanup_survives_native_worker_deletion(self):
+        import sys
+
+        from PyQt6 import sip
+        from PyQt6.QtCore import QCoreApplication, QEvent
+
+        self.refresh()
+        self.fallback = "pause"
+        self.win._refresh_live_hub_agents_async()
+        self.assertTrue(self.entered.wait(3))
+        worker, = self.win._live_hub_workers
+        self.released.set()
+        self.assertTrue(worker.wait(3000))  # finished is now queued, no GUI event has been pumped
+        errors = []
+        with patch.object(self.win, "_subsystems_shut_down", True), \
+             patch.object(sys, "excepthook", side_effect=lambda typ, err, tb: errors.append(type(err).__name__)):
+            # Qt parent destruction can delete a finished child before a queued Python callback runs.
+            sip.delete(worker)
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.MetaCall.value)
+        self.assertEqual(errors, [])
+        self.assertNotIn(worker, self.win._live_hub_workers)
+        self.assertFalse(self.win._agent_query_inflight)

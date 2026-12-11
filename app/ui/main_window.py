@@ -265,6 +265,7 @@ class MainWindow(QMainWindow):
             redactor=manager._redactor,
             admin_client_provider=manager.admin_client,
             backend_running_checker=manager.is_backend_running,
+            review_queue_enabled=self._island_agents_enabled,
         )
         self.extensions_page = ExtensionsPage(
             extensions_dir=manager.extensions_dir(),
@@ -428,6 +429,9 @@ class MainWindow(QMainWindow):
             redactor=manager._redactor,
             parent_window=self,
         )
+        self._island_review_cache: object = object()
+        self.dynamic_island.approval_open_requested.connect(self._on_island_approval_open)
+        self.workspaces_page.deferred_reviews_changed.connect(self._publish_island_reviews)
         self.dynamic_island.navigate_requested.connect(self.open_from_island)
         self.dynamic_island.status_toast_requested.connect(self._show_page_toast)
         self.dynamic_island.event_ingested.connect(self._on_island_event_ingested)
@@ -457,6 +461,8 @@ class MainWindow(QMainWindow):
         theme.manager().theme_changed.connect(self._on_theme_changed)
         i18n.language_changed.connect(self._on_language_changed)
         self._desktop_poll.timeout.connect(self._poll_agent_sessions)
+        self._desktop_poll.timeout.connect(self._publish_island_reviews)
+        self._publish_island_reviews()
         self._desktop_poll.start()
         QTimer.singleShot(
             0,
@@ -1003,11 +1009,11 @@ class MainWindow(QMainWindow):
             def _cleanup(w_ref: _AsyncExtCallWorker = worker) -> None:
                 if w_ref in self._home_widget_workers:
                     self._home_widget_workers.remove(w_ref)
-                w_ref.deleteLater()
 
             worker.finished_ok.connect(_on_ok)
             worker.finished_err.connect(_on_err)
             worker.finished.connect(_cleanup)
+            worker.finished.connect(worker.deleteLater)
             worker.start()
 
     def show_page(self, target: int | str) -> None:
@@ -1102,6 +1108,15 @@ class MainWindow(QMainWindow):
                     available=island_on,
                     unavailable_reason="" if island_on else tr("palette.reason.island_disabled"),
                     is_quick_action=True,
+                ),
+                PaletteAction(
+                    action_id="hub.review_queue",
+                    title=tr("island.approvals.title"),
+                    category=hub_cat,
+                    callback=self._focus_island_reviews,
+                    keywords="workspace manifest approval review later",
+                    available=self._island_agents_enabled(),
+                    unavailable_reason="" if self._island_agents_enabled() else tr("island.approvals.unavailable"),
                 ),
                 PaletteAction(
                     action_id="hub.activity_center",
@@ -1440,6 +1455,7 @@ class MainWindow(QMainWindow):
         self.toasts.reposition()
         if hasattr(self, "dynamic_island"):
             self.dynamic_island.retranslate()
+            self._publish_island_reviews()
 
     def _sync_topbar_alignment(self, collapsed: bool) -> None:
         if hasattr(self, "_topbar_layout"):
@@ -2312,6 +2328,7 @@ class MainWindow(QMainWindow):
         )
         self._sync_hotkey_status_ui(hk_status)
         self.dynamic_island.apply_settings(s)
+        self._publish_island_reviews()
         self._refresh_live_hub_idle_metrics()
         self._refresh_live_hub_agents_async()
         if s.island_enabled and s.island_idle_mode == "extension_widget":
@@ -2700,11 +2717,11 @@ class MainWindow(QMainWindow):
             def _cleanup(w_ref: _AsyncExtCallWorker = worker) -> None:
                 if w_ref in self._live_hub_workers:
                     self._live_hub_workers.remove(w_ref)
-                w_ref.deleteLater()
 
             worker.finished_ok.connect(_on_ok)
             worker.finished_err.connect(_on_err)
             worker.finished.connect(_cleanup)
+            worker.finished.connect(worker.deleteLater)
             worker.start()
 
     def _refresh_live_hub_idle_metrics(self) -> None:
@@ -2884,11 +2901,11 @@ class MainWindow(QMainWindow):
         def _cleanup(w_ref: _AsyncExtCallWorker = worker) -> None:
             if w_ref in self._live_hub_workers:
                 self._live_hub_workers.remove(w_ref)
-            w_ref.deleteLater()
 
         worker.finished_ok.connect(_done_ok)
         worker.finished_err.connect(_done_err)
         worker.finished.connect(_cleanup)
+        worker.finished.connect(worker.deleteLater)
         worker.start()
 
     def _has_approved_agent_provider(self) -> bool:
@@ -2958,6 +2975,30 @@ class MainWindow(QMainWindow):
 
     def _island_agents_enabled(self) -> bool:
         return self.settings.island_enabled and "agents" in self.settings.island_categories
+
+    def _publish_island_reviews(self) -> None:
+        # This only reads the bounded in-memory owner queue; idle polling cannot discover or create work.
+        rows = None if self._subsystems_shut_down else self.workspaces_page.deferred_review_rows()
+        if rows != self._island_review_cache:
+            self._island_review_cache = rows
+            self.dynamic_island.update_live_hub_panels(approval_requests=rows)
+
+    def _focus_island_reviews(self) -> None:
+        if not self._subsystems_shut_down and self._island_agents_enabled():
+            self._publish_island_reviews()
+            self.dynamic_island.window.focus_approval_queue()
+
+    def _on_island_approval_open(self, request_id: str) -> None:
+        if self._subsystems_shut_down or not self._island_agents_enabled():
+            return
+
+        def show_workspace_page() -> None:
+            self.dynamic_island.window.set_expanded(False)
+            self.open_from_island("workspaces")
+
+        # The page checks a current one-use local handle before navigation or opening a dialog.
+        self.workspaces_page.open_deferred_review(request_id, before_show=show_workspace_page)
+        self._publish_island_reviews()
 
     def _publish_agent_sessions(self) -> None:
         enabled = self._island_agents_enabled()
@@ -3059,13 +3100,13 @@ class MainWindow(QMainWindow):
             self._agent_query_inflight = False
             if worker in self._live_hub_workers:
                 self._live_hub_workers.remove(worker)
-            worker.deleteLater()
             if gen != self._live_hub_agent_gen and not self._subsystems_shut_down and self._island_agents_enabled():
                 self._refresh_live_hub_agents_async()
 
         worker.finished_ok.connect(_on_ok)
         worker.finished_err.connect(lambda g, _err: _on_ok(g, {}))  # unknown or policy error: fail closed
         worker.finished.connect(_cleanup)
+        worker.finished.connect(worker.deleteLater)
         worker.start()
 
     def _on_island_agent_session_open(self, session_id: str, page: str) -> None:
@@ -3095,12 +3136,12 @@ class MainWindow(QMainWindow):
             self._agent_pending_actions.discard(key)
             if worker in self._live_hub_workers:
                 self._live_hub_workers.remove(worker)
-            worker.deleteLater()
             self._refresh_live_hub_agents_async()
 
         worker.finished_err.connect(lambda _g, err: self._show_page_toast(self.manager.redact_text(err), "error")
                                     if not self._subsystems_shut_down and provider == self._island_provider_id() else None)
         worker.finished.connect(_done)
+        worker.finished.connect(worker.deleteLater)
         worker.start()
 
     def _on_island_agent_session_cancel(self, session_id: str) -> None:
@@ -3208,6 +3249,7 @@ class MainWindow(QMainWindow):
         if self._subsystems_shut_down:
             return
         self._subsystems_shut_down = True
+        self._publish_island_reviews()
         self._home_widget_gen += 1
         self._live_hub_widget_gen += 1
         self._live_hub_agent_gen += 1

@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
 
 from app.ui.components.cards import Badge, Divider
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
+from app.ui.deferred_manifest_reviews import ReviewIdentity
 from app.ui.i18n import tr
 from backend.workspaces.discovery import WizardStalePlanError, redact_discovery_text
 from backend.workspaces.manifest_policy import ManifestDriftError, ManifestReapprovalPreview
@@ -99,10 +100,13 @@ class ManifestReapprovalDialog(SilentDialog):
         workspace_id: str,
         *,
         parent: QWidget | None = None,
+        allow_defer: bool = False,
     ) -> None:
         super().__init__(parent)
         self._coordinator = coordinator
         self._workspace_id = workspace_id
+        self._allow_defer = allow_defer
+        self.deferred = False
         self._preview: ManifestReapprovalPreview | None = None
         self.commit_result: dict[str, Any] | None = None
 
@@ -148,6 +152,11 @@ class ManifestReapprovalDialog(SilentDialog):
         self.refresh_btn = QPushButton()
         self.refresh_btn.setObjectName("Ghost")
         self.refresh_btn.clicked.connect(self.refresh_preview)
+        self.defer_btn = QPushButton()
+        self.defer_btn.setObjectName("Ghost")
+        self.defer_btn.setAutoDefault(False)
+        self.defer_btn.setVisible(allow_defer)
+        self.defer_btn.clicked.connect(self._defer)
         self.cancel_btn = QPushButton()
         self.cancel_btn.setObjectName("Ghost")
         self.cancel_btn.clicked.connect(self.reject)
@@ -156,6 +165,7 @@ class ManifestReapprovalDialog(SilentDialog):
         self.approve_btn.clicked.connect(self.approve)
         footer.addWidget(self.refresh_btn)
         footer.addStretch(1)
+        footer.addWidget(self.defer_btn)
         footer.addWidget(self.cancel_btn)
         footer.addWidget(self.approve_btn)
         root.addLayout(footer)
@@ -163,7 +173,18 @@ class ManifestReapprovalDialog(SilentDialog):
         self.retranslate()
         self.refresh_preview()
 
+    @property
+    def review_identity(self) -> ReviewIdentity | None:
+        return ReviewIdentity.from_preview(self._preview)
+
+    def _defer(self) -> None:
+        if self._allow_defer and self.review_identity is not None:
+            self.deferred = True
+            self.reject()
+
     def retranslate(self) -> None:
+        self.defer_btn.setText(tr("island.approvals.defer"))
+        self.defer_btn.setToolTip(tr("island.approvals.defer_hint"))
         self.setWindowTitle(tr("workspaces.reapprove.title"))
         ws_label = self._preview.workspace_name if self._preview else self._workspace_id
         self._lead_lbl.setText(tr("workspaces.reapprove.lead", name=ws_label))
@@ -187,6 +208,7 @@ class ManifestReapprovalDialog(SilentDialog):
                 cb.setChecked(False)
 
     def refresh_preview(self) -> None:
+        self.defer_btn.setEnabled(False)
         try:
             preview = self._coordinator.prepare_manifest_reapproval(self._workspace_id)
         except Exception as exc:  # noqa: BLE001
@@ -209,6 +231,7 @@ class ManifestReapprovalDialog(SilentDialog):
             self._notice_lbl.setText(tr("workspaces.reapprove.blocked"))
             self.approve_btn.setEnabled(False)
             return
+        self.defer_btn.setEnabled(self._allow_defer and self.review_identity is not None)
         count = len(preview.manifest_changes)
         self.status_badge.setText(f"{count} Δ" if count else "OK")
         self.status_badge.set_variant("warn" if count else "ok")

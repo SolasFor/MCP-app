@@ -27,6 +27,7 @@ import socket
 import sys
 import threading
 import time
+from types import EllipsisType
 from typing import Any
 import weakref
 
@@ -69,6 +70,8 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLayout,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMenu,
     QPushButton,
     QSizePolicy,
@@ -1250,6 +1253,134 @@ class _AgentSessionRow(QFrame):
             button.setToolTip(tooltip)
 
 
+class _ApprovalReviewList(QWidget):
+    """Read-only projection; opening a native review does not make a decision."""
+
+    open_requested = pyqtSignal(str)
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.initialized = False
+        self._rows: dict[str, tuple[str, str, str, bool]] | None = None
+        self._armed = ""
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(3)
+        bar = QHBoxLayout()
+        self.title = QLabel(self)
+        self.title.setTextFormat(Qt.TextFormat.PlainText)
+        self.review_btn = QPushButton(self)
+        self.review_btn.setMinimumHeight(24)
+        self.review_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.review_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.review_btn.pressed.connect(self._arm)
+        self.review_btn.clicked.connect(self._request_open)
+        bar.addWidget(self.title, 1)
+        bar.addWidget(self.review_btn)
+        layout.addLayout(bar)
+        self.status = QLabel(self)
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        layout.addWidget(self.status)
+        self.items = QListWidget(self)
+        self.items.setUniformItemSizes(True)
+        self.items.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.items.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.items.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.items.currentRowChanged.connect(self._selection_changed)
+        layout.addWidget(self.items)
+        self.hide()
+
+    @property
+    def pending_count(self) -> int:
+        return len(self._rows or {})
+
+    @staticmethod
+    def _normalize(rows: list[dict[str, Any]] | None) -> dict[str, tuple[str, str, str, bool]] | None:
+        # Broker supplies localized/redacted labels. Only the display projection may enter Qt.
+        if not isinstance(rows, list) or len(rows) > 256:
+            return None
+        out: dict[str, tuple[str, str, str, bool]] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                return None
+            key, source, action = (row.get(k) for k in ("request_id", "source_label", "action_label"))
+            workspace = row.get("workspace_label") or ""
+            if not isinstance(key, str) or not key or len(key) > 256 or not key.isprintable():
+                return None
+            if not all(isinstance(v, str) and len(v) <= 256 for v in (source, action, workspace)):
+                return None
+            labels = tuple(" ".join(v.split()) for v in (source, action, workspace))
+            if not labels[0] or not labels[1]:
+                return None
+            item = (labels[0], labels[1], labels[2], row.get("can_open") is True)
+            if key in out and out[key] != item:
+                return None  # Duplicate with conflicting identity/authority is not an empty queue.
+            out[key] = item
+        return out
+
+    def set_requests(self, rows: list[dict[str, Any]] | None) -> None:
+        normalized = self._normalize(rows)
+        if self.initialized and self._rows == normalized:
+            return
+        self.initialized = True
+        old_key = self._selected_id()
+        held_focus = self.items.hasFocus() or self.review_btn.hasFocus()
+        self._armed = ""
+        self._rows = normalized
+        self.items.blockSignals(True)
+        try:
+            self.items.clear()
+            index = 0
+            for i, (key, (source, action, workspace, _)) in enumerate((normalized or {}).items()):
+                label = " · ".join(x for x in (source, action, workspace) if x)
+                item = QListWidgetItem(label, self.items)
+                item.setData(Qt.ItemDataRole.UserRole, key)
+                item.setData(Qt.ItemDataRole.AccessibleTextRole, label)
+                item.setToolTip(f"<qt>{escape(label)}</qt>")
+                if key == old_key:
+                    index = i
+            if self.pending_count:
+                self.items.setCurrentRow(index)
+        finally:
+            self.items.blockSignals(False)
+        self.items.setVisible(bool(self.pending_count))
+        if self.pending_count:
+            self.items.setFixedHeight(max(22, self.items.sizeHintForRow(0) + 2) * min(3, self.pending_count) + 3)
+        self.review_btn.setVisible(bool(self.pending_count))
+        self._selection_changed()
+        self.retranslate()
+        self.show()
+        if held_focus and not self.pending_count:
+            self.status.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def retranslate(self) -> None:
+        self.title.setText(tr("island.approvals.title"))
+        self.items.setAccessibleName(self.title.text())
+        self.review_btn.setText(tr("island.approvals.open"))
+        self.review_btn.setAccessibleName(self.review_btn.text())
+        self.status.setText(tr("island.approvals.unavailable" if self._rows is None else "island.approvals.empty"))
+        self.status.setVisible(not self.pending_count)
+
+    def _selected_id(self) -> str:
+        item = self.items.currentItem()
+        return str(item.data(Qt.ItemDataRole.UserRole)) if item is not None else ""
+
+    def _selection_changed(self) -> None:
+        self._armed = ""
+        key = self._selected_id()
+        entry = (self._rows or {}).get(key)
+        self.review_btn.setEnabled(bool(entry and entry[3]))
+
+    def _arm(self) -> None:
+        self._armed = self._selected_id() if self.review_btn.isEnabled() else ""
+
+    def _request_open(self) -> None:
+        key, self._armed = self._armed, ""
+        if key and key == self._selected_id() and self.review_btn.isEnabled() and key in (self._rows or {}):
+            self.open_requested.emit(key)
+
+
 class _RecentResultRow(QPushButton):
     """Compact 1-line clickable row inside Expanded panel showing a recent completed/error activity."""
 
@@ -1293,10 +1424,12 @@ class DynamicIslandWindow(QWidget):
     agent_session_cancel_requested = pyqtSignal(str)
     agent_session_resume_requested = pyqtSignal(str)
     inline_prompt_submitted = pyqtSignal(str)
+    approval_open_requested = pyqtSignal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         self._expanded = False
         self._interactive_input_active = False
+        self._approval_keyboard_active = False
         self._switching_window_flags = False
         super().__init__(None)
         self._owner_ref = weakref.ref(parent) if parent is not None else None
@@ -1647,6 +1780,10 @@ class DynamicIslandWindow(QWidget):
         ag_col.setContentsMargins(0, 0, 0, 0)
         ag_col.setSpacing(5)
 
+        self.approval_queue = _ApprovalReviewList(self.sec_agents_box)
+        self.approval_queue.open_requested.connect(self._open_approval_review)
+        ag_col.addWidget(self.approval_queue)
+
         self.agents_empty_label = QLabel(self.sec_agents_box)
         self.agents_empty_label.setTextFormat(Qt.TextFormat.PlainText)
         self.agents_empty_label.setWordWrap(True)
@@ -1846,13 +1983,30 @@ class DynamicIslandWindow(QWidget):
             self.update()
         self.hub_section_changed.emit(clean)
 
-    def set_interactive_input_mode(self, active: bool) -> None:
-        """Temporarily allow keyboard input focus on explicit request, then restore passive WS_EX_NOACTIVATE."""
+    def _open_approval_review(self, request_id: str) -> None:
+        self.set_expanded(False, animate=False)
+        self.approval_open_requested.emit(request_id)
+
+    def focus_approval_queue(self) -> None:
+        """Explicit command-palette entry; background updates never take focus."""
+        if not self.approval_queue.initialized:
+            self.approval_queue.set_requests(None)
+        self.set_hub_section("agents")
+        self.set_expanded(True, animate=False)
+        self.show()
+        self.set_interactive_input_mode(True, approvals=True)
+        # Changing native window flags rebuilds Qt's focus chain. Set order afterwards.
+        QWidget.setTabOrder(self.approval_queue.items, self.approval_queue.review_btn)
+
+    def set_interactive_input_mode(self, active: bool, *, approvals: bool = False) -> None:
+        """Temporarily accept keyboard focus for a user-selected tool, never asynchronously."""
         want = bool(active) and self._expanded
-        if want == self._interactive_input_active:
+        approvals = bool(want and approvals)
+        if want == self._interactive_input_active and approvals == self._approval_keyboard_active:
             return
         self._interactive_input_active = want
-        self.inline_prompt_row.setVisible(want)
+        self._approval_keyboard_active = approvals
+        self.inline_prompt_row.setVisible(want and not approvals)
         was_visible = self.isVisible()
         self._switching_window_flags = True
         try:
@@ -1867,7 +2021,8 @@ class DynamicIslandWindow(QWidget):
                     except Exception:  # noqa: BLE001
                         pass
                     self.activateWindow()
-                    self.inline_prompt_input.setFocus()
+                    target = (self.approval_queue.items if self.approval_queue.pending_count else self.approval_queue.status) if approvals else self.inline_prompt_input
+                    target.setFocus(Qt.FocusReason.ShortcutFocusReason)
             else:
                 self.inline_prompt_input.clearFocus()
                 self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -1885,7 +2040,7 @@ class DynamicIslandWindow(QWidget):
             self._relayout_geometry(animate=False)
 
     def _toggle_inline_prompt_mode(self) -> None:
-        self.set_interactive_input_mode(not self._interactive_input_active)
+        self.set_interactive_input_mode(not self._interactive_input_active or self._approval_keyboard_active)
 
     def _submit_inline_prompt(self) -> None:
         text = self.inline_prompt_input.text().strip()
@@ -2031,6 +2186,7 @@ class DynamicIslandWindow(QWidget):
         agent_supports_resume: bool = False,
         agent_provider_available: bool = False,
         external_agents_summary: str = "",
+        approval_requests: list[dict[str, Any]] | None | EllipsisType = ...,
         server_facets: dict[str, str] | None = None,
     ) -> None:
         if widget_cards is not None:
@@ -2056,9 +2212,13 @@ class DynamicIslandWindow(QWidget):
             self._render_agent_page()
             self.agent_inline_toggle_btn.setEnabled(self._agent_provider_available)
 
-        if external_agents_summary:
+        if approval_requests is not ...:
+            self.approval_queue.set_requests(approval_requests if isinstance(approval_requests, list) else None)
+
+        if agent_sessions is not None or external_agents_summary:
             self._external_agents_summary = external_agents_summary
             self.agents_external_label.setText(external_agents_summary)
+            self.agents_external_label.setVisible(bool(external_agents_summary))
 
         if server_facets is not None:
             self._server_facets.update(server_facets)
@@ -2256,9 +2416,21 @@ class DynamicIslandWindow(QWidget):
         source_tag = self._friendly_source_tag(current_event)
         compact_text = ""
         summary_description = ""
+        pending_reviews = self.approval_queue.pending_count if show_agent_counts else 0
         self._showing_agent_summary = bool(
-            show_agent_counts and underlying_state == "idle" and current_event is None and any(self._agent_counts)
+            show_agent_counts and underlying_state == "idle" and current_event is None
+            and (any(self._agent_counts) or pending_reviews)
         )
+        # A passive hint only. Safety, connection and confirmation events keep their original layout.
+        show_review_hint = bool(
+            pending_reviews and current_event is not None
+            and underlying_state in ("tool_running", "background_task", "agent_working", "parallel_tasks")
+            and current_event.state not in ("awaiting_confirmation", "blocked", "error", "connection_lost")
+            and current_event.category not in ("clients", "connections")
+        )
+        self.compact_sub_label.setText(f"◷ {pending_reviews}" if show_review_hint else "")
+        self.compact_sub_label.setAccessibleName(tr("island.approvals.compact", count=pending_reviews) if show_review_hint else "")
+        self.compact_sub_label.setVisible(show_review_hint)
 
         if current_event is not None:
             raw_title = current_event.localized_title(lang) or state_text
@@ -2308,9 +2480,14 @@ class DynamicIslandWindow(QWidget):
                 raw_detail = tr("island.idle.detail_running" if backend_running else "island.idle.detail_stopped")
                 if self._showing_agent_summary:
                     running, attention = self._agent_counts
-                    compact_text = f"▶ {running}   ⚠ {attention}"
-                    summary_description = tr("island.agents.counts", running=running, attention=attention)
-                    state_text = tr("island.hub.agents_sessions")
+                    if running or attention:
+                        compact_text = f"▶ {running}   ⚠ {attention}"
+                        summary_description = tr("island.agents.counts", running=running, attention=attention)
+                    if pending_reviews:
+                        reviews = tr("island.approvals.compact", count=pending_reviews)
+                        compact_text = f"{compact_text}   ◷ {pending_reviews}" if compact_text else reviews
+                        summary_description = " · ".join(filter(None, (summary_description, reviews)))
+                    state_text = tr("island.hub.agents_sessions" if any(self._agent_counts) else "island.approvals.title")
                 else:
                     compact_text = self._resolve_idle_compact_text()
                     if self._idle_pinned and compact_text:
@@ -2495,6 +2672,7 @@ class DynamicIslandWindow(QWidget):
             button.setToolTip(tr(key))
             button.setAccessibleName(tr(key))
         self._render_agent_page()
+        self.approval_queue.retranslate()
         self.inline_prompt_input.setPlaceholderText(tr("island.agents.quick_prompt_placeholder"))
         self.agents_empty_label.setText(
             tr("island.agents.empty" if self._agent_provider_available else "island.agents.unavailable")
@@ -2668,6 +2846,17 @@ class DynamicIslandWindow(QWidget):
 
         for button in (self.agent_prev_btn, self.agent_next_btn):
             button.setStyleSheet(mini_btn_qss)
+        queue = self.approval_queue
+        queue.title.setFont(bold_font)
+        queue.title.setStyleSheet(f"color: {p.text_primary}; background: transparent;")
+        queue.status.setFont(small_font)
+        queue.status.setStyleSheet(f"color: {p.text_secondary}; background: transparent;")
+        queue.review_btn.setStyleSheet(mini_btn_qss + f"QPushButton:focus {{ border-color: {p.cyan}; }} QPushButton:disabled {{ color: {p.idle_dot}; }}")
+        queue.items.setFont(small_font)
+        queue.items.setStyleSheet(
+            f"QListWidget {{ background: {p.elevated}; color: {p.text_primary}; border: 1px solid {p.hairline}; border-radius: 5px; }}"
+            f"QListWidget:focus {{ border-color: {p.cyan}; }} QListWidget::item:selected {{ background: #203348; color: {p.text_primary}; }}"
+        )
         for lbl in (
             self.agent_page_label,
             self.agents_empty_label,
@@ -2748,6 +2937,8 @@ class DynamicIslandWindow(QWidget):
             extra_w = 68 + (18 if not self.compact_wave.isHidden() else 0)
             if not self.compact_parallel_dots.isHidden():
                 extra_w += self.compact_parallel_dots.width() + 6
+            if not self.compact_sub_label.isHidden():
+                extra_w += self.compact_sub_label.sizeHint().width() + 6
             if not self.compact_count_badge.isHidden():
                 extra_w += fm.horizontalAdvance(self.compact_count_badge.text()) + 28
             if not self.compact_duration.isHidden():
@@ -2786,6 +2977,8 @@ class DynamicIslandWindow(QWidget):
                     for c in vis_cards:
                         h += 48 if not c.sub_lbl.isHidden() else 32
         elif sec == "agents":
+            if not self.approval_queue.isHidden():
+                h += self.approval_queue.sizeHint().height() + 6
             vis_ag = [r for r in self._agent_rows if not r.isHidden()]
             if vis_ag:
                 h += sum(max(32, row.sizeHint().height() + 5) for row in vis_ag) + 6
@@ -2793,9 +2986,10 @@ class DynamicIslandWindow(QWidget):
                     h += self.agent_pager.sizeHint().height() + 5
             else:
                 h += 34
-            h += 34  # external readiness line
+            if not self.agents_external_label.isHidden():
+                h += 34  # external readiness line
             h += 30  # action buttons
-            if self._interactive_input_active:
+            if self._interactive_input_active and not self._approval_keyboard_active:
                 h += 30
         elif sec == "server":
             h += 76
@@ -2806,6 +3000,9 @@ class DynamicIslandWindow(QWidget):
             vis_rows = sum(1 for r in self._recent_rows if not r.isHidden())
             h += 20 + (vis_rows * 26 if vis_rows > 0 else 28) + 6
 
+        if sec == 'agents' and not self.approval_queue.isHidden():
+            _, top, _, bottom = self._chrome_margins()
+            h = max(h, self.minimumSizeHint().height() - top - bottom)
         return QSize(w, min(max(168, h), max(200, avail.height() - 48)))
 
     def _window_rect_for_body_size(self, body_sz: QSize, avail: QRect) -> QRect:
@@ -3352,6 +3549,7 @@ class DynamicIslandController(QObject):
     """Central event-driven state machine for Dynamic Island."""
 
     state_changed = pyqtSignal(str)
+    approval_open_requested = pyqtSignal(str)
     connection_state_changed = pyqtSignal(str)
     navigate_requested = pyqtSignal(str, dict)
     status_toast_requested = pyqtSignal(str, str)
@@ -3386,6 +3584,7 @@ class DynamicIslandController(QObject):
         weak_self = weakref.ref(self)
 
         self.window = DynamicIslandWindow(parent_window)
+        self.window.approval_open_requested.connect(self.approval_open_requested.emit)
         self.window.expand_toggled.connect(
             lambda exp, ws=weak_self: (inst := ws()) is not None and inst._on_window_expand_toggled(exp)
         )
@@ -3646,6 +3845,8 @@ class DynamicIslandController(QObject):
 
     def apply_settings(self, settings: Settings) -> None:
         self._settings = settings
+        if "agents" not in self._enabled_categories() and self.window.approval_queue.initialized:
+            self.window.approval_queue.set_requests(None)
         if not settings.island_enabled or self._shutting_down:
             self._stop_all_runtime()
             return
@@ -3723,6 +3924,8 @@ class DynamicIslandController(QObject):
         self._stop_stream_worker()
         self._disconnect_screen_signals()
         self.window.stop_timers_and_animations()
+        if self.window.approval_queue.initialized:
+            self.window.approval_queue.set_requests(None)
         if self.window.is_expanded:
             self.window.set_expanded(False, animate=False)
         self.window.hide()
@@ -4469,7 +4672,7 @@ class DynamicIslandController(QObject):
         should_show = not self._fullscreen_suppressed and (
             self._settings.island_display_mode == "always"
             or u_state != "idle"
-            or ("agents" in cats and any(self.window._agent_counts))
+            or ("agents" in cats and (any(self.window._agent_counts) or self.window.approval_queue.pending_count))
             or self.window.is_expanded
         )
         if should_show:
@@ -4670,15 +4873,19 @@ class DynamicIslandController(QObject):
         agent_supports_resume: bool = False,
         agent_provider_available: bool = False,
         external_agents_summary: str = "",
+        approval_requests: list[dict[str, Any]] | None | EllipsisType = ...,
     ) -> None:
+        if approval_requests is not ... and (not self.enabled or "agents" not in self._enabled_categories()):
+            approval_requests = None
         self.window.update_live_hub_panels(
             widget_cards=widget_cards,
             agent_sessions=agent_sessions,
             agent_supports_resume=agent_supports_resume,
             agent_provider_available=agent_provider_available,
             external_agents_summary=external_agents_summary,
+            approval_requests=approval_requests,
         )
-        if self.enabled and agent_sessions is not None:
+        if self.enabled and (agent_sessions is not None or approval_requests is not ...):
             self._schedule_refresh()
 
     def apply_theme(self) -> None:

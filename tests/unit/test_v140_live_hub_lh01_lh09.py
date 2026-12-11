@@ -38,6 +38,10 @@ from backend.provider_telemetry import ProviderTelemetryService
 from backend.tool_permissions import _emit_tool_activity_end, _emit_tool_activity_start
 
 
+# A deliberately invalid, generated credential-shaped input for redaction and mock HTTP tests.
+_SYNTHETIC_GITHUB_PAT = "ghp_" + "0" * 36
+
+
 class _FakeHttpResponse:
     def __init__(self, status: int, body: bytes, headers: dict[str, str] | None = None) -> None:
         self.status = status
@@ -139,7 +143,7 @@ class LiveHubUnitAndSecurityTests(unittest.TestCase):
             ctrl.shutdown()
 
     def test_lh01_mcp_tool_activity_source_tagging_without_argument_or_secret_leakage(self) -> None:
-        secret_arg = "ghp_SuperSecretTokenValue1234567890"
+        secret_arg = _SYNTHETIC_GITHUB_PAT
         sensitive_cmd = "C:\\Users\\owner\\secrets\\id_rsa --password=topsecret"
         redactor = SecretRedactor([secret_arg])
         bus = ActivityEventBus(redactor=redactor)
@@ -393,7 +397,7 @@ class LiveHubUnitAndSecurityTests(unittest.TestCase):
 
     # ------------------------------------------------------------------ LH-05: Unified Activity & Notification Center
     def test_lh05_live_hub_store_dedup_redaction_truncation_quiet_mode_and_dialog(self) -> None:
-        secret = "ghp_SecretForCenterRedactionTest12345"
+        secret = _SYNTHETIC_GITHUB_PAT
         redactor = SecretRedactor([secret])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -552,7 +556,7 @@ class LiveHubUnitAndSecurityTests(unittest.TestCase):
 
     # ------------------------------------------------------------------ LH-07: GitHub Actions & Provider Telemetry
     def test_lh07_github_actions_etag_backoff_redaction_and_telemetry_honesty(self) -> None:
-        pat = "ghp_UnitTestSecretPatToken9876543210"
+        pat = _SYNTHETIC_GITHUB_PAT
         redactor = SecretRedactor([pat])
         monitor = GitHubActionsMonitor(redactor=redactor, min_interval_s=60.0)
 

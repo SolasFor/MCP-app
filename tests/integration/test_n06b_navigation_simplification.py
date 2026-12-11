@@ -391,11 +391,28 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         w.show_page("extensions")
         ext.collection_tabs.setCurrentIndex(1)
         self.app.processEvents()
-        self.assertTrue(ext.catalog_summary.isVisible())
+        def assert_active_summary(active, inactive):
+            from app.ui.components.management_layout import AdaptiveManagementSplit
+            pane = active.parentWidget().parentWidget().parentWidget()
+            self.assertIsInstance(pane, AdaptiveManagementSplit)
+            for _ in range(3):
+                self.app.processEvents()
+            self.assertFalse(active.isHidden())  # Correct tab's summary, even if its pane is collapsed.
+            self.assertFalse(inactive.isVisible())
+            self.assertTrue(pane.widget(0).isVisible())
+            self.assertEqual(pane.widget(1).isVisible(), active.has_selection())
+            self.assertEqual(active.isVisible(), active.has_selection())
+
+        assert_active_summary(ext.catalog_summary, ext.selection_summary)
         self.assertFalse(ext.detail_tabs.isVisible())
+        if ext.catalog_table.rowCount():
+            ext.catalog_table.selectRow(0)
+            assert_active_summary(ext.catalog_summary, ext.selection_summary)
+            self.assertTrue(ext.catalog_summary.isVisible())
+            self.assertFalse(ext.detail_tabs.isVisible())
         ext.collection_tabs.setCurrentIndex(0)
         self.app.processEvents()
-        self.assertTrue(ext.selection_summary.isVisible())
+        assert_active_summary(ext.selection_summary, ext.catalog_summary)
         if ext.selection_summary.table.rowCount() > 0:
             ext.selection_summary.table.selectRow(0)
             self.app.processEvents()
@@ -406,12 +423,11 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         w.show_page("workspaces")
         ws.collection_tabs.setCurrentIndex(1)
         self.app.processEvents()
-        self.assertTrue(ws.unlinked_summary.isVisible())
-        self.assertFalse(ws.selection_summary.isVisible())
+        assert_active_summary(ws.unlinked_summary, ws.selection_summary)
         self.assertIs(ws.detail_tabs.currentWidget(), ws.info_view.parentWidget())
         ws.collection_tabs.setCurrentIndex(0)
         self.app.processEvents()
-        self.assertTrue(ws.selection_summary.isVisible())
+        assert_active_summary(ws.selection_summary, ws.unlinked_summary)
         self.assertEqual(ws.detail_tabs.currentIndex(), 0)
 
     def test_reference_terminal_logs_and_compact_list(self) -> None:
@@ -555,6 +571,7 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
 
     def test_compact_nav_footer_and_current_endpoint(self) -> None:
         from PyQt6.QtCore import QPoint
+        from PyQt6.QtWidgets import QFrame
         from app.config import PROVIDER_CF_QUICK, PROVIDER_CF_NAMED, PROVIDER_NGROK, PROVIDER_NONE
         from app.ui.i18n import tr
 
@@ -563,15 +580,20 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         w.show()
         w.show_page("clients")
         self.app.processEvents()
+        self.assertIsNone(w.findChild(QFrame, "ReferenceFooter"))
+        self.assertEqual(w.centralWidget().layout().count(), 2)
         for lang in (LANG_RU, LANG_EN):
             w.set_language(lang)
             for mode in theme.THEME_MODES:
                 w.set_theme_mode(mode)
                 self.app.processEvents()
-                expected = lang.upper() + " · " + tr(f"settings.theme.{mode}")
+                selected = tr(f"settings.theme.{mode}")
+                self.assertEqual(w._theme_combo.currentText(), selected)
                 if mode == theme.THEME_SYSTEM:
-                    expected += " (" + tr(f"settings.theme.{theme.manager().resolved}") + ")"
-                self.assertEqual(w._footer_configuration.text(), expected)
+                    selected += " (" + tr(f"settings.theme.{theme.manager().resolved}") + ")"
+                context = tr("topbar.theme_context", language=lang.upper(), theme=selected)
+                self.assertIn(context, w._theme_combo.toolTip())
+                self.assertIn(context, w._theme_combo.accessibleDescription())
                 buttons = [w.sidebar.button(pid) for pid in w.sidebar._order]
                 self.assertEqual([b.height() for b in buttons], [34] * 11)
                 ys = [b.mapTo(w, QPoint()).y() for b in buttons]
@@ -663,8 +685,16 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         w.show_page("clients")
         self.assertFalse(hasattr(w.clients_page, "detail_tabs"))
         w.show_page("devices")
-        had_device_selection = w.devices_page.selection_summary.has_selection()
-        w.devices_page.detail_tabs.setVisible(True)
+        # The inspector only exists on screen for a real selection, not for a hidden,
+        # artificially forced tab bar. This disabled fixture never connects to a device.
+        from backend.remote.models import DeviceProfile
+
+        w.devices_page.store.upsert(DeviceProfile(device_id="tab_fit", name="Tab fit", host="192.0.2.12", enabled=False))
+        w.devices_page.refresh_all()
+        w.devices_page.table.selectRow(0)
+        for _ in range(3):
+            self.app.processEvents()
+        self.assertTrue(w.devices_page.detail_tabs.isVisible())
         bar = w.devices_page.detail_tabs.tabBar()
         bar.setStyleSheet("QTabBar::tab { font-size: 22px; padding: 8px 12px; }")
         self.app.processEvents()
@@ -674,7 +704,7 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
             QTest.mouseClick(bar, Qt.MouseButton.LeftButton, pos=rect.center())
             self.assertEqual(bar.currentIndex(), index)
         bar.setStyleSheet("")
-        w.devices_page.detail_tabs.setVisible(had_device_selection)
+        w.devices_page.table.clearSelection()
         w.show_page("connections")
         page = w.connections_page
         # Isolate the UI signal from the production provider-switch handler.

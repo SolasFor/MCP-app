@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from html import escape
 
-from PyQt6.QtCore import QModelIndex, QRect, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QModelIndex, QRect, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QFont, QPainter, QResizeEvent, QWheelEvent
 from PyQt6.QtWidgets import (
     QButtonGroup,
@@ -810,6 +810,7 @@ class SelectionSummary(QWidget):
             self.table.setMaximumHeight(16777215)
         self.table.updateGeometry()
         shown = sum(not self.table.isRowHidden(r) for r in range(self.table.rowCount()))
+        self.visible_row_count = shown
         self.record_count.setText(tr("management.reference.count", count=shown))
         self.record_count.setVisible(bool(shown) and self._list_spacer is not None and not self.table.isHidden())
         if self._list_spacer is not None:
@@ -958,26 +959,78 @@ class AdaptiveManagementSplit(QSplitter):
             tabs = inspector.findChild(ManagementTabs)
             if tabs is not None:
                 tabs.currentChanged.connect(lambda _index: self._fit_reference_inspector())
-            summary = inspector.findChild(SelectionSummary)
-            if summary is not None:
-                summary.table.itemSelectionChanged.connect(lambda: QTimer.singleShot(0, self._fit_reference_inspector))
+            self._summaries = inspector.findChildren(SelectionSummary)
+            self._selection_hint = QLabel(primary)
+            self._selection_hint.setObjectName("ManagementListHint")
+            self._selection_hint.setProperty("muted", True)
+            self._selection_hint.setWordWrap(True)
+            self._selection_hint.setTextFormat(Qt.TextFormat.PlainText)
+            self._selection_hint.hide()
+            primary_layout = primary.layout()
+            if isinstance(primary_layout, QVBoxLayout):
+                primary_layout.addWidget(self._selection_hint)
+            self._state_timer = QTimer(self)
+            self._state_timer.setSingleShot(True)
+            self._state_timer.timeout.connect(self._fit_reference_inspector)
+            for entry in self._summaries:
+                entry.selection_changed.connect(self._queue_inspector_fit)
+                entry.table.installEventFilter(self)
+            for collection in primary.findChildren(ManagementTabs):
+                collection.currentChanged.connect(self._queue_inspector_fit)
+            self._queue_inspector_fit()
         else:
             self.addWidget(inspector)
         self.setStretchFactor(0, 96)
         self.setStretchFactor(1, 145)
+        self._ratios: dict[Qt.Orientation, float] = {}
+        self.splitterMoved.connect(self._remember_ratio)
         self.setSizes([300, 220])
 
+    def _queue_inspector_fit(self, *_args: object) -> None:
+        self._state_timer.start(0)
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802, ANN001
+        if event.type() in (QEvent.Type.ShowToParent, QEvent.Type.HideToParent,
+                            QEvent.Type.Show, QEvent.Type.Hide):
+            self._queue_inspector_fit()
+        return super().eventFilter(watched, event)
+
+    def _remember_ratio(self, _position: int, _index: int) -> None:
+        sizes = self.sizes()
+        if len(sizes) == 2 and all(sizes):
+            self._ratios[self.orientation()] = sizes[0] / sum(sizes)
+
     def _fit_reference_inspector(self) -> None:
-        host = self._reference_host
-        if host is None:
+        if self._reference_host is None:
             return
-        shell = self.widget(1)
-        layout = shell.layout() if shell is not None else None
-        if layout is None or shell is None:
+        primary, shell = self.widget(0), self.widget(1)
+        # isVisibleTo(primary) ignores the window visibility, but respects inactive tabs
+        # and the collection's own empty/error view. Never replace that view's actions.
+        active = next((s for s in self._summaries if s.table.isVisibleTo(primary)), None)
+        selected = active is not None and active.has_selection()
+        if selected == shell.isHidden():
+            shell.setVisible(selected)
+            if selected:
+                self._size_panes()
+        hint = ""
+        if active is not None and not selected:
+            if active.visible_row_count:
+                hint = tr("management.select_item_hint")
+            elif active.table.rowCount():
+                hint = tr("management.filtered_empty")
+        self._selection_hint.setText(hint)
+        self._selection_hint.setVisible(bool(hint))
+
+    def _size_panes(self) -> None:
+        if self.widget(1).isHidden():
             return
-        host.setMinimumHeight(0)
-        host.setMaximumHeight(16777215)
-        layout.setAlignment(host, Qt.AlignmentFlag(0))
+        wide = self.orientation() == Qt.Orientation.Horizontal
+        extent = (self.width() if wide else self.height()) - self.handleWidth()
+        compact = self.window().width() <= 1000
+        default = (0.9 / 2.2 if compact else 0.96 / 2.41) if wide else 0.58
+        ratio = self._ratios.get(self.orientation(), default)
+        if extent > 0:
+            self.setSizes([round(extent * ratio), round(extent * (1 - ratio))])
 
     def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -992,9 +1045,7 @@ class AdaptiveManagementSplit(QSplitter):
         orientation = Qt.Orientation.Horizontal if wide else Qt.Orientation.Vertical
         if self.orientation() != orientation:
             self.setOrientation(orientation)
-        extent = (self.width() if wide else self.height()) - self.handleWidth()
-        ratio = (0.9 / 2.2 if compact else 0.96 / 2.41) if wide else 0.58
-        self.setSizes([int(extent * ratio), int(extent * (1 - ratio))])
+        self._size_panes()
         self._fit_reference_inspector()
 
 

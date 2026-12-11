@@ -102,6 +102,7 @@ class ClientsPage(PageScaffold):
         self.collection_toolbar.body.addWidget(self.filter_strip)
         tbl_lay.addWidget(self.table, 1)
         self.empty_state = EmptyState("clients")
+        self.empty_state.cta_button.clicked.connect(self.reload)
         self.selection_summary = SelectionSummary(self.table, 0, (1, 2, 3), (0, 1, 4), icon="clients")
         self.selection_summary.set_reference_fields(self._reference_client_fields)
         self.selection_summary.field_panel.hide()
@@ -450,6 +451,17 @@ class ClientsPage(PageScaffold):
             ),
         ]
 
+    def _show_client_load_error(self) -> None:
+        # A failed read is not an authoritative zero. Don't publish an empty-list update.
+        self._store = None
+        self._execution = None
+        self._entries = []
+        self.table.setRowCount(0)
+        self.table_card.hide()
+        self.empty_state.set_content(tr("clients.load_failed.title"), tr("clients.load_failed.desc"), tr("conn.recovery.retry"))
+        self.empty_state.show()
+        self._sync_selected_actions()
+
     def reload(self) -> None:
         self._store = None
         self._execution = None
@@ -467,9 +479,7 @@ class ClientsPage(PageScaffold):
 
         parts = urlsplit(self._public_url)
         if parts.scheme not in ("http", "https") or not parts.netloc:
-            self.table_card.hide()
-            self.empty_state.show()
-            self.clients_updated.emit([])
+            self._show_client_load_error()
             return
 
         issuer, resource_url = canonical_oauth_urls(self._public_url)
@@ -477,16 +487,9 @@ class ClientsPage(PageScaffold):
             self._store = OAuthStore(self._store_path_fn(), issuer, resource_url, read_only=True)
             def_prof = self._default_profile_fn() if self._default_profile_fn is not None else None
             self._execution = ExecutionApprovals(self._store, default_profile=def_prof, read_only=True)
-            clients = self._store.list_clients()
+            clients = self._store.list_clients(raise_on_read_error=True)
         except Exception:
-            self.table.setRowCount(0)
-            self.table_card.hide()
-            self.empty_state.set_content(
-                tr("clients.empty.none_title"),
-                tr("clients.empty.none_desc"),
-            )
-            self.empty_state.show()
-            self.clients_updated.emit([])
+            self._show_client_load_error()
             return
 
         if not clients:

@@ -345,10 +345,7 @@ class ConnectionsPage(PageScaffold):
         recovery_actions = FlowLayout(spacing=8)
         self.retry_button = _button()
         self.retry_button.clicked.connect(self.retry_requested.emit)
-        self.stop_button = _button()
-        self.stop_button.clicked.connect(self.stop_requested.emit)
-        for button in (self.retry_button, self.stop_button):
-            recovery_actions.addWidget(button)
+        recovery_actions.addWidget(self.retry_button)
         self.active_section.body.addLayout(recovery_actions)
 
         self.connection_columns = QBoxLayout(QBoxLayout.Direction.TopToBottom)
@@ -518,9 +515,10 @@ class ConnectionsPage(PageScaffold):
         self.endpoint.setToolTip(url)
         self.copy_endpoint.setEnabled(bool(url))
         self.retry_button.setVisible(state in ("blocked", "exhausted", "degraded", "offline", "unknown", "backoff"))
-        self.stop_button.setVisible(True)
-        self.stop_button.setEnabled(bool(snapshot.get("wanted")))
-        self.header_stop.setEnabled(bool(snapshot.get("wanted")))
+        self.header_stop.setVisible(bool(snapshot.get("wanted")))
+        endpoint_visible = bool(url) or state != "stopped"
+        for widget in (self.endpoint_label, self.endpoint, self.copy_endpoint):
+            widget.setVisible(endpoint_visible)
         self.retry_button.setEnabled(state in ("blocked", "exhausted", "degraded", "offline", "unknown", "backoff"))
         delay = snapshot.get("next_delay")
         reason = str(snapshot.get("reason") or "")
@@ -528,6 +526,7 @@ class ConnectionsPage(PageScaffold):
         max_attempts = int(snapshot.get("max_attempts", 5) or 5)
 
         self.friendly_status_lbl.setText(friendly_connection_summary(state, reason))
+        self.friendly_status_lbl.setVisible(state != "stopped")
         if state == "healthy":
             self.friendly_status_lbl.setStyleSheet(f"color: {theme.OK}; font-weight: 500;")
         elif state in ("blocked", "exhausted"):
@@ -567,18 +566,28 @@ class ConnectionsPage(PageScaffold):
                 return tr("conn.recovery.stale")
             return tr(f"conn.recovery.reason.{result}") if result else unknown
         local_url = str(snapshot.get("local_url") or "")
-        local_detail = observed("local") + (" · " + local_url if local_url else "")
-        values = {"local": local_detail, "tunnel": provider_name, "public": observed("public"),
-                  "auth": observed("auth"), "latency": f"{latency:.0f} ms / {uptime:.0f} s" if latency is not None and uptime is not None else unknown}
+        local_detail = "\n".join(part for part in (observed("local") if observations.get("local") else "", local_url) if part)
+        has_measurement = latency is not None or uptime is not None
+        latency_detail = f"{latency:.0f} ms" if latency is not None else "—"
+        uptime_detail = f"{uptime:.0f} s" if uptime is not None else "—"
+        values = {
+            "local": local_detail or unknown, "tunnel": provider_name,
+            "public": observed("public"), "auth": observed("auth"),
+            "latency": f"{latency_detail} / {uptime_detail}" if has_measurement else unknown,
+        }
+        present = {"local": bool(local_detail), "tunnel": bool(provider), "public": bool(observations.get("public")),
+                   "auth": bool(observations.get("auth")), "latency": has_measurement}
         for field, (key, val) in self.connection_fields.items():
+            key.parentWidget().setVisible(state != "stopped" or present[field])
             key.setText(tr(f"conn.reference.{field}"))
             val.setText(values[field])
+            if field == "local":
+                val.setToolTip(local_url)
 
         self.url_warning.setVisible(bool(snapshot.get("url_changed")))
         self.url_warning.setText(tr("conn.recovery.url_changed"))
         self.url_warning.setStyleSheet(f"color: {theme.WARN};")
         self.retry_button.setText(tr("conn.recovery.retry"))
-        self.stop_button.setText(tr("home.btn.stop"))
         self.copy_endpoint.setText(tr("conn.recovery.copy"))
 
     def refresh_transport_status(self, *, is_quick: bool, has_domain: bool) -> None:

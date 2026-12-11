@@ -3,12 +3,14 @@ from __future__ import annotations
 
 from typing import Any
 
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QCheckBox,
     QHBoxLayout,
     QLabel,
     QPlainTextEdit,
     QPushButton,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -91,6 +93,30 @@ def format_reapproval_preview_text(preview: ManifestReapprovalPreview) -> str:
     return redact_discovery_text("\n".join(lines))
 
 
+def _summary(preview: ManifestReapprovalPreview) -> str:
+    """Lead with decision-relevant changes, not hashes, paths or command bodies."""
+    def names(changes: dict) -> str:
+        shown = []
+        for name in sorted(changes)[:3]:
+            clean = " ".join("".join(c for c in redact_discovery_text(name) if c.isprintable()).split())
+            shown.append(clean[:40] + ("…" if len(clean) > 40 else ""))
+        if len(changes) > len(shown):
+            shown.append(tr("workspaces.reapprove.more", count=len(changes) - len(shown)))
+        return ", ".join(shown)
+
+    lines = []
+    if preview.manifest_changes:
+        lines.append(tr("workspaces.reapprove.manifests", count=len(preview.manifest_changes)))
+    for key, changes in (("added", preview.added_commands), ("changed", preview.changed_commands)):
+        if changes:
+            lines.append(tr(f"workspaces.reapprove.{key}", names=names(changes)))
+    for key, items in (("runtime", preview.runtime_changes), ("servers", preview.server_param_changes),
+                       ("warnings_count", preview.lifecycle_warnings)):
+        if items:
+            lines.append(tr(f"workspaces.reapprove.{key}", count=len(items)))
+    return "\n".join(lines) if lines else ("" if preview.blocking_errors else tr("workspaces.reapprove.none"))
+
+
 class ManifestReapprovalDialog(SilentDialog):
     """Modal preview & explicit snapshot-bound re-approval dialog for drifted Workspace manifests."""
 
@@ -110,8 +136,9 @@ class ManifestReapprovalDialog(SilentDialog):
         self._preview: ManifestReapprovalPreview | None = None
         self.commit_result: dict[str, Any] | None = None
 
-        self.setMinimumSize(620, 440)
-        self.resize(720, 500)
+        self.setMinimumSize(540, 266)
+        self.resize(680, 335)
+        self._collapsed_height = self.height()
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
@@ -121,16 +148,31 @@ class ManifestReapprovalDialog(SilentDialog):
         head_row.setSpacing(8)
         self._lead_lbl = QLabel()
         self._lead_lbl.setObjectName("Hint")
+        self._lead_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self._lead_lbl.setWordWrap(True)
         self.status_badge = Badge("…", variant="warn")
         head_row.addWidget(self._lead_lbl, 1)
         head_row.addWidget(self.status_badge)
         root.addLayout(head_row)
 
+        self.summary_label = QLabel()
+        self.summary_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.summary_label.setWordWrap(True)
+        root.addWidget(self.summary_label)
+
+        self.details_toggle = QToolButton()
+        self.details_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.details_toggle.setArrowType(Qt.ArrowType.RightArrow)
+        self.details_toggle.setCheckable(True)
+        self.details_toggle.setAutoRaise(True)
+        root.addWidget(self.details_toggle, 0, Qt.AlignmentFlag.AlignLeft)
         self.preview_view = QPlainTextEdit()
         self.preview_view.setObjectName("ConsoleLog")
         self.preview_view.setReadOnly(True)
+        self.preview_view.setTabChangesFocus(True)
+        self.preview_view.hide()
         root.addWidget(self.preview_view, 1)
+        self.details_toggle.toggled.connect(self._show_details)
 
         self.apply_commands_check = QCheckBox()
         self.apply_commands_check.setChecked(False)
@@ -143,6 +185,7 @@ class ManifestReapprovalDialog(SilentDialog):
 
         self._notice_lbl = QLabel()
         self._notice_lbl.setObjectName("Hint")
+        self._notice_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self._notice_lbl.setWordWrap(True)
         root.addWidget(self._notice_lbl)
 
@@ -182,7 +225,28 @@ class ManifestReapprovalDialog(SilentDialog):
             self.deferred = True
             self.reject()
 
+    def _show_details(self, expanded: bool) -> None:
+        if expanded:
+            self._collapsed_height = self.height()
+        self.preview_view.setVisible(expanded)
+        self.details_toggle.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
+        self.resize(self.width(), max(460, self.height()) if expanded else self._collapsed_height)
+
+    def _render_summary(self, preview: ManifestReapprovalPreview) -> None:
+        self.summary_label.setText(_summary(preview))
+        self.summary_label.setVisible(bool(self.summary_label.text()))
+        blocked = bool(preview.blocking_errors)
+        status = "blocked" if blocked else "review" if preview.has_changes else "unchanged"
+        self.status_badge.setText(tr(f"workspaces.reapprove.status.{status}"))
+        self.status_badge.set_variant("err" if blocked else "warn" if preview.has_changes else "ok")
+        self._notice_lbl.setText(tr("workspaces.reapprove.blocked") if blocked else "")
+        self._notice_lbl.setVisible(blocked)
+
     def retranslate(self) -> None:
+        self.details_toggle.setText(tr("workspaces.reapprove.details"))
+        self.details_toggle.setAccessibleName(tr("workspaces.reapprove.details"))
+        if self._preview is not None:
+            self._render_summary(self._preview)
         self.defer_btn.setText(tr("island.approvals.defer"))
         self.defer_btn.setToolTip(tr("island.approvals.defer_hint"))
         self.setWindowTitle(tr("workspaces.reapprove.title"))
@@ -214,10 +278,13 @@ class ManifestReapprovalDialog(SilentDialog):
         except Exception as exc:  # noqa: BLE001
             self._preview = None
             self.preview_view.setPlainText(redact_discovery_text(str(exc)))
-            self.status_badge.setText("error")
+            self.summary_label.clear()
+            self.summary_label.hide()
+            self.status_badge.setText(tr("workspaces.reapprove.status.error"))
             self.status_badge.set_variant("err")
             self.approve_btn.setEnabled(False)
-            self._notice_lbl.setText(redact_discovery_text(str(exc)))
+            self._notice_lbl.setText(tr("workspaces.reapprove.error"))
+            self._notice_lbl.show()
             return
 
         self._preview = preview
@@ -225,17 +292,11 @@ class ManifestReapprovalDialog(SilentDialog):
         self.preview_view.setPlainText(format_reapproval_preview_text(preview))
         self._sync_apply_checkboxes(preview)
 
+        self._render_summary(preview)
         if preview.blocking_errors:
-            self.status_badge.setText("blocked")
-            self.status_badge.set_variant("err")
-            self._notice_lbl.setText(tr("workspaces.reapprove.blocked"))
             self.approve_btn.setEnabled(False)
             return
         self.defer_btn.setEnabled(self._allow_defer and self.review_identity is not None)
-        count = len(preview.manifest_changes)
-        self.status_badge.setText(f"{count} Δ" if count else "OK")
-        self.status_badge.set_variant("warn" if count else "ok")
-        self._notice_lbl.setText("" if preview.has_changes else tr("workspaces.reapprove.none"))
         self.approve_btn.setEnabled(preview.snapshot is not None)
 
     def approve(self) -> None:
@@ -254,6 +315,7 @@ class ManifestReapprovalDialog(SilentDialog):
         except (WizardStalePlanError, ManifestDriftError):
             self.refresh_preview()
             self._notice_lbl.setText(tr("workspaces.reapprove.stale"))
+            self._notice_lbl.show()
             SilentMessageBox.warning(
                 self,
                 tr("workspaces.reapprove.title"),

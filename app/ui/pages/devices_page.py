@@ -379,15 +379,19 @@ class DevicesPage(PageScaffold):
         q = self.search_input.text().strip().lower()
         try:
             all_rows = self.manager.list_devices()["devices"]
-            self.corrupt_banner.hide()
+            read_failed = False
         except ValueError:
             all_rows = []
-            self.corrupt_banner.show()
+            read_failed = True
+        self.corrupt_banner.setVisible(read_failed)
         self._devices = [d for d in all_rows if self._matches_device_filter(d, q)]
-        self.empty_state.set_content(tr("devices.empty.title"), tr("devices.empty.desc"))
+        if all_rows and q and not self._devices:
+            self.empty_state.set_content(tr("management.filtered_empty"), "")
+        else:
+            self.empty_state.set_content(tr("devices.empty.title"), tr("devices.empty.desc"))
         has_rows = bool(self._devices)
         self.table.setVisible(has_rows)
-        self.empty_state.setVisible(not has_rows)
+        self.empty_state.setVisible(not has_rows and not read_failed)
         self.table.setRowCount(len(self._devices))
         for row, dev in enumerate(self._devices):
             enabled_perms = [k for k, v in dev["permissions"].items() if v]

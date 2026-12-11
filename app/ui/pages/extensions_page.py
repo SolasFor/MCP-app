@@ -10,7 +10,7 @@ import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QCloseEvent, QHideEvent
 from PyQt6.QtWidgets import (
     QApplication,
@@ -1021,6 +1021,9 @@ class ExtensionsPage(PageScaffold):
         )
         self.manager = ExtensionManager(self._store, catalog_dir=catalog_dir, redactor=self._redactor)
 
+        # Owner-local presentation only. Commands still go through the manager and its checks.
+        self._installed_snapshot: list[dict[str, Any]] = []
+        self._catalog_snapshot: list[dict[str, Any]] = []
         self._installed_cache: list[dict[str, Any]] = []
         self._catalog_cache: list[dict[str, Any]] = []
         self._selected_id: str | None = None
@@ -1065,7 +1068,11 @@ class ExtensionsPage(PageScaffold):
         self.search_input = QLineEdit()
         self.search_input.setObjectName("UiInput")
         self.search_input.setPlaceholderText(tr("extensions.search"))
-        self.search_input.textChanged.connect(self.refresh_all)
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(90)
+        self._search_timer.timeout.connect(self._apply_snapshot_filter)
+        self.search_input.textChanged.connect(lambda _text: self._search_timer.start())
 
         self.install_zip_btn = QPushButton(tr("extensions.btn.install_zip"))
         self.install_zip_btn.setObjectName("Accent")
@@ -1125,6 +1132,8 @@ class ExtensionsPage(PageScaffold):
         self.catalog_table.setMinimumHeight(88)
         self.catalog_table.set_row_menu_provider(self._build_catalog_row_menu)
         catalog_panel.body.addWidget(self.catalog_table, 1)
+        self.catalog_empty = EmptyState("extensions")
+        catalog_panel.body.addWidget(self.catalog_empty)
         self.collection_tabs.add_section(catalog_panel, "extensions.catalog.title", self._catalog_hdr)
 
         ui_panel = ManagementPanel()
@@ -1465,18 +1474,17 @@ class ExtensionsPage(PageScaffold):
         self._list_cancel = token
         self._list_gen += 1
         gen = self._list_gen
-        query = self.search_input.text().strip()
 
         def _job() -> None:
             if token.is_cancelled or self._shutting_down:
                 return
-            installed = self.manager.list_extensions(query=query)
+            installed = self.manager.list_extensions()
             if token.is_cancelled or self._shutting_down:
                 return
-            catalog = self.manager.list_catalog(query=query)
+            catalog = self.manager.list_catalog()
             if token.is_cancelled or self._shutting_down:
                 return
-            self._async_list_ready.emit(gen, query, installed, catalog)
+            self._async_list_ready.emit(gen, "", installed, catalog)
 
         self._submit_bg_job(_job)
 
@@ -1489,14 +1497,13 @@ class ExtensionsPage(PageScaffold):
     ) -> None:
         if self._shutting_down or gen != self._list_gen:
             return
-        if query != self.search_input.text().strip():
+        if query:  # Never accept partial search results as the canonical display snapshot.
             return
         self._list_loading = False
         self._has_loaded_once = True
-        self._installed_cache = list(installed_obj) if isinstance(installed_obj, list) else []
-        self._catalog_cache = list(catalog_obj) if isinstance(catalog_obj, list) else []
-        self._apply_tables_from_cache()
-        self._refresh_details()
+        self._installed_snapshot = list(installed_obj) if isinstance(installed_obj, list) else []
+        self._catalog_snapshot = list(catalog_obj) if isinstance(catalog_obj, list) else []
+        self._apply_snapshot_filter(refresh_details=True)
 
     def hideEvent(self, event: QHideEvent | None) -> None:  # noqa: N802
         self._detail_cancel.cancel()
@@ -1513,6 +1520,7 @@ class ExtensionsPage(PageScaffold):
 
     def apply_theme(self) -> None:
         self.empty_state.apply_theme()
+        self.catalog_empty.apply_theme()
         self.ext_tool_search_icon.setIcon(icons.vector_icon("search", theme.TEXT_MUTED, 15))
         self.ext_tool_policy_info.setPixmap(icons.vector_icon("info", theme.TEXT_MUTED, 14).pixmap(14, 14))
         self.ext_cap_info.setPixmap(icons.vector_icon("info", theme.TEXT_MUTED, 14).pixmap(14, 14))
@@ -1593,10 +1601,36 @@ class ExtensionsPage(PageScaffold):
         if self.installed_table.cellWidget(row, 6) is None:
             self.installed_table.set_row_actions_cell(row, 6, tooltip=tr("common.actions"))
 
+    def _apply_snapshot_filter(self, *, refresh_details: bool = False) -> None:
+        self._search_timer.stop()
+        query = self.search_input.text().strip().casefold()
+
+        def matches(item: dict[str, Any], fields: tuple[str, ...]) -> bool:
+            return not query or any(query in str(item.get(key) or "").casefold() for key in fields)
+
+        old_selection = self._selected_id
+        self._installed_cache = [r for r in self._installed_snapshot if matches(r, ("id", "name"))]
+        self._catalog_cache = [
+            r for r in self._catalog_snapshot if matches(r, ("id", "name", "description", "category", "publisher"))
+            or (query and query in extension_manifest_description(str(r.get("id") or ""), r).casefold())
+        ]
+        self._apply_tables_from_cache()
+        if refresh_details or old_selection != self._selected_id:
+            self._refresh_details()
+
     def _apply_tables_from_cache(self) -> None:
         has_inst = bool(self._installed_cache)
+        filtering = bool(self.search_input.text().strip())
         if not has_inst and not self._list_loading:
-            self.empty_state.set_content(tr("extensions.empty.title"), tr("extensions.empty.desc"))
+            if filtering and self._installed_snapshot:
+                self.empty_state.set_content(tr("management.filtered_empty"), "")
+            else:
+                self.empty_state.set_content(tr("extensions.empty.title"), tr("extensions.empty.desc"))
+        self.catalog_empty.set_content(
+            tr("management.filtered_empty" if filtering and self._catalog_snapshot else "extensions.catalog.empty"), ""
+        )
+        self.catalog_empty.setVisible(not self._catalog_cache)
+        self.catalog_table.setVisible(bool(self._catalog_cache))
         self.installed_table.setVisible(has_inst)
         self.empty_state.setVisible(not has_inst)
 
@@ -1627,7 +1661,8 @@ class ExtensionsPage(PageScaffold):
                 if self.installed_table.currentRow() != target_row:
                     self.installed_table.selectRow(target_row)
                 self._selected_id = prev_selected_id
-            elif self.installed_table.currentRow() >= len(new_inst_ids):
+            elif prev_selected_id or self.installed_table.currentRow() >= len(new_inst_ids):
+                self.installed_table.setCurrentCell(-1, -1)
                 self.installed_table.clearSelection()
                 self._selected_id = None
         finally:
@@ -1643,6 +1678,8 @@ class ExtensionsPage(PageScaffold):
             (self.catalog_table.item(r, 0).text() if self.catalog_table.item(r, 0) is not None else "")
             for r in range(self.catalog_table.rowCount())
         ]
+        current_cat_row = self.catalog_table.currentRow()
+        cat_id = existing_cat_ids[current_cat_row] if 0 <= current_cat_row < len(existing_cat_ids) else None
         new_cat_ids = [str(cat.get("id") or "") for cat in self._catalog_cache]
         cat_structure_changed = existing_cat_ids != new_cat_ids
 
@@ -1673,6 +1710,12 @@ class ExtensionsPage(PageScaffold):
                         existing.setText(text)
                 if cat_structure_changed or self.catalog_table.cellWidget(row, 5) is None:
                     self.catalog_table.set_row_actions_cell(row, 5, tooltip=tr("common.actions"))
+            if cat_structure_changed and cat_id:
+                if cat_id in new_cat_ids:
+                    self.catalog_table.selectRow(new_cat_ids.index(cat_id))
+                else:
+                    self.catalog_table.setCurrentCell(-1, -1)
+                    self.catalog_table.clearSelection()
         finally:
             self.catalog_table.blockSignals(False)
 
@@ -1686,11 +1729,9 @@ class ExtensionsPage(PageScaffold):
         self._list_gen += 1
         self._list_loading = False
         self._has_loaded_once = True
-        query = self.search_input.text().strip()
-        self._installed_cache = self.manager.list_extensions(query=query)
-        self._catalog_cache = self.manager.list_catalog(query=query)
-        self._apply_tables_from_cache()
-        self._refresh_details()
+        self._installed_snapshot = self.manager.list_extensions()
+        self._catalog_snapshot = self.manager.list_catalog()
+        self._apply_snapshot_filter(refresh_details=True)
 
     def _reference_extension_fields(self, row: int) -> list[tuple[str, str]]:
         item = self._installed_at(row)
@@ -2201,10 +2242,14 @@ class ExtensionsPage(PageScaffold):
 
     def _sync_cached_extension_record(self, updated: dict[str, Any]) -> None:
         ext_id = updated.get("id")
-        for idx, entry in enumerate(self._installed_cache):
-            if entry.get("id") == ext_id:
-                self._installed_cache[idx] = updated
-                break
+        # A full read that began before this confirmed mutation must not overwrite it.
+        self._list_cancel.cancel()
+        self._list_gen += 1
+        for rows in (self._installed_snapshot, self._installed_cache):
+            for idx, entry in enumerate(rows):
+                if entry.get("id") == ext_id:
+                    rows[idx] = updated
+                    break
 
     def _on_extension_tool_toggled(
         self,
@@ -3073,9 +3118,7 @@ class ExtensionsPage(PageScaffold):
                 if str(entry.get("id") or "") == ext_id:
                     ext_name = str(entry.get("name") or ext_id)
                     break
-            query = self.search_input.text().strip()
-            self._installed_cache = self.manager.list_extensions(query=query)
-            self._apply_tables_from_cache()
+            self.refresh_all()
 
         self.selection_summary.refresh()
         if self._selected_id == ext_id:
@@ -3277,6 +3320,7 @@ class ExtensionsPage(PageScaffold):
         if self._shutting_down:
             return
         self._shutting_down = True
+        self._search_timer.stop()
         self._page_cancel.cancel()
         self._list_cancel.cancel()
         self._detail_cancel.cancel()

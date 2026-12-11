@@ -868,7 +868,8 @@ class GatewayPage(PageScaffold):
                 status_text = tr(f"gateway.status.{st.health}")
                 tone = {"healthy": "ok", "degraded": "warn", "error": "err"}.get(st.health, "idle")
             else:
-                status_text = tr("gateway.status.stopped")
+                # An enabled remote endpoint may be healthy; no discovery result is not a stop.
+                status_text = tr("gateway.status.stopped" if prof.transport == TRANSPORT_STDIO else "gateway.reference.not_probed")
                 tone = "idle"
 
             tools_count = len(self._catalog_by_server.get(prof.server_id, ()))

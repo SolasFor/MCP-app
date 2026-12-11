@@ -526,12 +526,17 @@ class OAuthStore:
                 (int(time.time()), self.issuer, client_id),
             )
 
-    def list_clients(self) -> list[dict]:
+    def list_clients(self, *, raise_on_read_error: bool = False) -> list[dict]:
+        """List clients; strict read-only consumers can distinguish an unavailable store from an empty one."""
         if self._read_only and (self._db_missing or self._storage_error or self._cipher is None):
+            if raise_on_read_error and (self._storage_error or not self._db_missing):
+                raise RuntimeError("OAuth client storage is unavailable")
             return []
         try:
             with self._db() as db:
                 if not self._table_exists(db, "clients"):
+                    if raise_on_read_error:
+                        raise RuntimeError("OAuth client storage is not initialized")
                     return []
                 rows = db.execute(
                     """SELECT client_id, encrypted, registered_at, approved_at
@@ -540,7 +545,7 @@ class OAuthStore:
                     (self.issuer,),
                 ).fetchall()
         except sqlite3.Error:
-            if self._read_only:
+            if self._read_only and not raise_on_read_error:
                 return []
             raise
         out: list[dict] = []

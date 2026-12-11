@@ -1820,10 +1820,8 @@ class DynamicIslandWindow(QWidget):
         ag_btns = QHBoxLayout()
         ag_btns.setContentsMargins(0, 0, 0, 0)
         ag_btns.setSpacing(5)
-        self.agent_new_task_btn = self._make_btn("", self.quick_ai_requested.emit)
         self.agent_inline_toggle_btn = self._make_btn("⌨", self._toggle_inline_prompt_mode, fixed_w=28)
         self.agent_hooks_btn = self._make_btn("", self.hooks_setup_requested.emit)
-        ag_btns.addWidget(self.agent_new_task_btn)
         ag_btns.addWidget(self.agent_inline_toggle_btn)
         ag_btns.addStretch(1)
         ag_btns.addWidget(self.agent_hooks_btn)
@@ -1915,7 +1913,7 @@ class DynamicIslandWindow(QWidget):
         self.hub_center_btn = self._make_btn("", self._on_open_center_from_hub)
         self.hub_ai_btn = self._make_btn("", self._on_quick_ai_from_hub)
         self.hub_capture_btn = self._make_btn("⬚", self._on_capture_from_hub, fixed_w=28)
-        self.hub_palette_btn = self._make_btn("⌘K", self._on_palette_from_hub, fixed_w=34)
+        self.hub_palette_btn = self._make_btn("Ctrl+K", self._on_palette_from_hub, fixed_w=48)
         qb_lay.addWidget(self.hub_center_btn)
         qb_lay.addWidget(self.hub_ai_btn)
         qb_lay.addStretch(1)
@@ -2666,7 +2664,6 @@ class DynamicIslandWindow(QWidget):
         for sec, btn in self._hub_tab_btns.items():
             btn.setText(tr(f"island.hub.tab.{sec}"))
 
-        self.agent_new_task_btn.setText(tr("island.agents.new_task"))
         self.agent_hooks_btn.setText(tr("island.agents.hooks_setup"))
         for button, key in ((self.agent_prev_btn, "island.agents.prev_page"), (self.agent_next_btn, "island.agents.next_page")):
             button.setToolTip(tr(key))
@@ -2688,6 +2685,7 @@ class DynamicIslandWindow(QWidget):
         self.hub_ai_btn.setText(tr("island.hub.quick_ai"))
         self.hub_capture_btn.setToolTip(tr("island.hub.capture_ai"))
         self.hub_palette_btn.setToolTip(tr("island.hub.palette"))
+        self.hub_palette_btn.setAccessibleName(tr("island.hub.palette"))
 
     def apply_theme(self) -> None:
         p = ISLAND_PALETTE
@@ -2880,7 +2878,6 @@ class DynamicIslandWindow(QWidget):
         for btn in (
             self.open_btn,
             self.reject_btn,
-            self.agent_new_task_btn,
             self.agent_hooks_btn,
             self.srv_restart_btn,
             self.hub_center_btn,

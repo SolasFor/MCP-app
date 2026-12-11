@@ -132,6 +132,7 @@ class HomePage(PageScaffold):
         metrics_header.addWidget(self.metrics_title, 1)
         self.metrics_tag = QLabel()
         self.metrics_tag.setObjectName("Hint")
+        self.metrics_tag.setWordWrap(True)
         metrics_header.addWidget(self.metrics_tag)
         self.content.addLayout(metrics_header)
         self.metrics_strip = QFrame()
@@ -358,6 +359,9 @@ class HomePage(PageScaffold):
         snap = payload.get("snapshot")
         offline = payload.get("offline") or {}
         fetched_at = payload.get("fetched_at")
+        show_metrics = state in ("live", "stale") and isinstance(snap, dict)
+        for widget in (self.metrics_title, self.metrics_strip, self.activity_panel):
+            widget.setVisible(show_metrics)
 
         if state == "stale" and isinstance(snap, dict):
             ts_raw = float(fetched_at or snap.get("collected_at") or time.time())
@@ -588,9 +592,12 @@ class HomePage(PageScaffold):
         # Stopped or Starting (never show stale/zero server telemetry as live)
         is_starting = state == "starting"
         self.metrics_tag.setStyleSheet("")
-        self.metrics_tag.setText(
-            tr("home.telemetry.starting_tag" if is_starting else "home.telemetry.stopped_tag")
-        )
+        if state == "stopped":
+            self.metrics_tag.setText(tr("home.telemetry.after_start"))
+        elif is_starting:
+            self.metrics_tag.setText(tr("home.telemetry.waiting_server"))
+        else:
+            self.metrics_tag.setText(tr("home.telemetry.source_unavailable"))
         for key in ("cpu", "ram", "uptime", "requests"):
             self.metric_values[key].setText("—")
         self.metric_bars["cpu"].set_value(None)

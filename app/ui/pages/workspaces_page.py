@@ -689,6 +689,8 @@ class WorkspacesPage(PageScaffold):
         if isinstance(detail_layout, QVBoxLayout):
             detail_layout.insertWidget(1, self.unlinked_summary)
         self.unlinked_summary.hide()
+        self.unlinked_summary.selection_changed.connect(self._sync_active_inspector_detail)
+        self.selection_summary.selection_changed.connect(self._sync_active_inspector_detail)
         self.collection_tabs.currentChanged.connect(self._sync_collection_inspector)
         self.content.addWidget(management_split(collection_with_toolbar(self.collection_toolbar, list_panel), detail_host), 1)
 
@@ -901,7 +903,7 @@ class WorkspacesPage(PageScaffold):
         if not self._profiles:
             self.table.setRowCount(0)
             self.table_card.hide()
-            self.empty_state.show()
+            self.empty_state.setVisible(not self._config_error)
             return
         self.empty_state.hide()
         self.table_card.show()
@@ -936,7 +938,7 @@ class WorkspacesPage(PageScaffold):
         if not unlinked:
             self.unlinked_table.setRowCount(0)
             self.unlinked_table_card.hide()
-            self.unlinked_empty_state.show()
+            self.unlinked_empty_state.setVisible(not self._config_error)
             return
         self.unlinked_empty_state.hide()
         self.unlinked_table_card.show()
@@ -1035,11 +1037,22 @@ class WorkspacesPage(PageScaffold):
     def _sync_collection_inspector(self, index: int) -> None:
         self.selection_summary.setVisible(index == 0)
         self.unlinked_summary.setVisible(index == 1)
+        self._sync_active_inspector_detail()
         if index == 1:
             self._on_unlinked_server_selected()
             self.detail_tabs.setCurrentIndex(min(5, self.detail_tabs.count() - 1))
         elif self.detail_tabs.currentIndex() in (4, 5):
             self.detail_tabs.setCurrentIndex(0)
+
+    def _sync_active_inspector_detail(self, *_args: object) -> None:
+        summary = self.unlinked_summary if self.collection_tabs.currentIndex() == 1 else self.selection_summary
+        selected = summary.has_selection()
+        self.detail_tabs.setVisible(selected)
+        host = summary.parentWidget()
+        if host is not None:
+            spacer = host.findChild(QWidget, "ReferenceEmptySpacer")
+            if spacer is not None:
+                spacer.setVisible(not selected)
 
     def _on_unlinked_server_selected(self) -> None:
         if self.collection_tabs.currentIndex() != 1:

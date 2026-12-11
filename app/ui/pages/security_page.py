@@ -240,8 +240,12 @@ class SecurityPage(PageScaffold):
             row.setContentsMargins(0, 7, 0, 7)
             key, value = QLabel(), QLabel()
             key.setObjectName("Hint")
+            key.setWordWrap(True)
+            key.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             value.setTextFormat(Qt.TextFormat.PlainText)
-            value.setWordWrap(True)
+            # The status is a short, safety-relevant value: wrap the key, not the status.
+            value.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Preferred)
+            value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             row.addWidget(key, 1)
             row.addWidget(value)
             self.policy_section.body.addWidget(line)

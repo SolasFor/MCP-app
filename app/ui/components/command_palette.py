@@ -88,6 +88,8 @@ class CommandPaletteDialog(QDialog):
         box.addLayout(search_row)
 
         self.results_list = QListWidget()
+        self.results_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.results_list.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.results_list.setMinimumHeight(248)
         self.results_list.itemActivated.connect(self._on_item_activated)
         self.results_list.itemClicked.connect(self._on_item_clicked)
@@ -108,6 +110,9 @@ class CommandPaletteDialog(QDialog):
         self.status_hint_label.setObjectName("Hint")
         self.status_hint_label.setWordWrap(True)
         footer.addWidget(self.status_hint_label, 1)
+        self.shortcut_hint = QLabel()
+        self.shortcut_hint.setObjectName("Hint")
+        footer.addWidget(self.shortcut_hint)
 
         self.fav_btn = QPushButton("★")
         self.fav_btn.setObjectName("BtnGhost")
@@ -214,35 +219,23 @@ class CommandPaletteDialog(QDialog):
             if needle and needle not in hay:
                 continue
             self._filtered.append(action)
-            prefix = ""
-            if action.action_id in fav_set:
-                prefix = "★ "
-            elif action.is_quick_action and not needle:
-                prefix = "⚡ "
-            cat_label = (
-                f"{tr('palette.favorites')} · {action.category}"
-                if (action.action_id in fav_set and not needle)
-                else action.category
-            )
-            label = f"{prefix}[{cat_label}]  {action.title}"
-            if action.shortcut:
-                label += f"    ({action.shortcut})"
-            if not action.available:
-                badge = action.unavailable_reason or tr("palette.unavailable_badge")
-                label += f"  — [{badge}]"
+            prefix = "★ " if action.action_id in fav_set else ""
+            label = f"{prefix}{action.title} · {action.category}"
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, len(self._filtered) - 1)
+            item.setData(Qt.ItemDataRole.AccessibleTextRole, label)
             if not action.available:
                 item.setForeground(muted_color)
-            if action.description or action.unavailable_reason:
-                item.setToolTip(action.unavailable_reason or action.description)
+            extra = action.unavailable_reason or action.description
+            item.setToolTip("\n".join(part for part in (label, action.shortcut, extra) if part))
+            item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, " · ".join(part for part in (action.shortcut, extra) if part))
             self.results_list.addItem(item)
 
         has_items = bool(self._filtered)
         self.results_list.setVisible(has_items)
         self.empty_label.setVisible(not has_items)
         if has_items:
-            target_row = 0
+            target_row = next((i for i, action in enumerate(self._filtered) if action.available), 0)
             if preserve_action_id:
                 for idx, act in enumerate(self._filtered):
                     if act.action_id == preserve_action_id:
@@ -255,12 +248,16 @@ class CommandPaletteDialog(QDialog):
     def _on_current_row_changed(self, row: int) -> None:
         if row < 0 or row >= len(self._filtered):
             self.status_hint_label.setText("")
+            self.shortcut_hint.clear()
+            self.shortcut_hint.hide()
             self.run_btn.setEnabled(False)
             self.fav_btn.setEnabled(False)
             self.up_btn.setEnabled(False)
             self.down_btn.setEnabled(False)
             return
         action = self._filtered[row]
+        self.shortcut_hint.setText(action.shortcut)
+        self.shortcut_hint.setVisible(bool(action.shortcut))
         is_fav = action.action_id in self._favorite_ids
         self.fav_btn.setEnabled(True)
         self.fav_btn.setText("★" if is_fav else "☆")

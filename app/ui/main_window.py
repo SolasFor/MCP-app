@@ -215,17 +215,6 @@ class MainWindow(QMainWindow):
         self._topbar = self._build_topbar()
         window_layout.addWidget(self._topbar)
         window_layout.addWidget(body, 1)
-        self._reference_footer = QFrame()
-        self._reference_footer.setObjectName("ReferenceFooter")
-        self._reference_footer.setFixedHeight(26)
-        footer_row = QHBoxLayout(self._reference_footer)
-        footer_row.setContentsMargins(12, 0, 12, 0)
-        footer_row.addWidget(QLabel("MCP App"))
-        footer_row.addStretch(1)
-        self._footer_configuration = QLabel()
-        self._footer_configuration.setObjectName("FooterConfiguration")
-        footer_row.addWidget(self._footer_configuration)
-        window_layout.addWidget(self._reference_footer)
 
         self._stack = QStackedWidget()
         self.home_page = HomePage()
@@ -1306,7 +1295,6 @@ class MainWindow(QMainWindow):
         target_idx = self._theme_combo.findData(mode)
         if target_idx >= 0:
             self._theme_combo.setCurrentIndex(target_idx)
-        self._theme_combo.setToolTip(tr("topbar.theme.tooltip"))
         self._theme_combo.blockSignals(False)
         language = i18n.language.upper()
         if i18n.mode == "system":
@@ -1314,8 +1302,10 @@ class MainWindow(QMainWindow):
         selected = tr(f"settings.theme.{mode}")
         if mode == theme.THEME_SYSTEM:
             selected += " (" + tr(f"settings.theme.{theme.manager().resolved}") + ")"
-        self._footer_configuration.setText(f"{language} · {selected}")
-        self._footer_configuration.setToolTip(tr("footer.configuration"))
+        context = tr("topbar.theme_context", language=language, theme=selected)
+        self._theme_combo.setToolTip(f"{tr('topbar.theme.tooltip')}\n{context}")
+        self._theme_combo.setAccessibleName(tr("topbar.theme.tooltip"))
+        self._theme_combo.setAccessibleDescription(context)
 
     def _show_page_toast(self, message: str, variant: str = "info", *, toast_id: str = "") -> None:
         norm = normalize_toast_variant(variant)
@@ -1417,7 +1407,6 @@ class MainWindow(QMainWindow):
         tm = theme.manager()
         tm.apply_to_widget(self.sidebar)
         tm.apply_to_widget(self._topbar)
-        tm.apply_to_widget(self._reference_footer)
         if self.toasts._container.isVisible():
             self.toasts.apply_theme()
         self.sidebar.apply_theme()
@@ -2160,8 +2149,14 @@ class MainWindow(QMainWindow):
             state = "unknown"
         button = self._desktop_indicator_btn
         color = theme.ERR if state in ("active", "blocked") else theme.WARN if state == "control" else theme.OK if state == "view" else theme.TEXT_MUTED
-        button.setText(tr(f"topbar.desktop_{state}"))
-        button.setToolTip(tr(f"topbar.desktop_{state}_hint"))
+        label = tr(f"topbar.desktop_{state}")
+        detail = f"{tr(f'topbar.desktop_{state}_hint')}\n{tr('topbar.desktop_open_security')}"
+        if button.text() != label:
+            button.setText(label)
+            button.setAccessibleName(label)
+        if button.toolTip() != detail:
+            button.setToolTip(detail)
+            button.setAccessibleDescription(detail)
         button.setIcon(icons.vector_icon("shield", color, 15))
         if button.property("desktopState") != state:
             button.setProperty("desktopState", state)

@@ -206,9 +206,9 @@ class LiveHubUnitAndSecurityTests(unittest.TestCase):
         )
         try:
             iw = ctrl.window
-            self.assertEqual(HUB_SECTIONS, ("activity", "agents", "server", "history"))
+            self.assertEqual(HUB_SECTIONS, ("now", "history"))
 
-            # 1. Single-click vs Double-click discrimination: double-click opens MainWindow WITHOUT expanding
+            # 1. Single/double click remains inside the island; only the explicitly labelled footer escapes.
             iw._defer_single_click = True
             expanded_events: list[bool] = []
             open_main_calls: list[int] = []
@@ -233,16 +233,16 @@ class LiveHubUnitAndSecurityTests(unittest.TestCase):
             )
             iw.mousePressEvent(press)
             iw.mouseDoubleClickEvent(dbl)
-            self.assertEqual(len(open_main_calls), 1)
-            self.assertEqual(expanded_events, [])
-            self.assertFalse(iw.is_expanded)
+            self.assertFalse(open_main_calls)
+            self.assertEqual(expanded_events, [True])
+            self.assertTrue(iw.is_expanded)
 
-            # 2. Expand and switch across all 4 sections
+            # 2. Expand and switch across the two genuine sections
             iw.set_expanded(True, animate=False)
             for sec in HUB_SECTIONS:
                 iw.set_hub_section(sec)
                 self.assertEqual(iw.hub_section, sec)
-            iw.set_hub_section("activity")
+            iw.set_hub_section("now")
 
             # 3. Wheel switches parallel tasks ONLY over switcher area
             for idx in (1, 2):
@@ -291,7 +291,7 @@ class LiveHubUnitAndSecurityTests(unittest.TestCase):
             self.assertNotEqual(ctrl._current_display_event()[0].event_id, initial_ev.event_id)
 
             # 4. Interactive input mode temporarily enables focus and Escape restores passive mode & collapses
-            iw.set_hub_section("agents")
+            iw.set_hub_section("now")
             iw.set_interactive_input_mode(True)
             self.assertTrue(iw.interactive_input_active)
             iw.set_expanded(False, animate=False)

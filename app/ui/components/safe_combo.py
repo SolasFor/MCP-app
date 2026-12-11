@@ -2,29 +2,21 @@
 from __future__ import annotations
 
 from PyQt6.QtGui import QWheelEvent
-from PyQt6.QtWidgets import QComboBox, QWidget
+from PyQt6.QtWidgets import QComboBox
 
 
 class SafeComboBox(QComboBox):
     """QComboBox ignoring wheel events while closed so page scrolling never alters selections."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._popup_open = False
-
     def is_popup_open(self) -> bool:
+        # Escape, focus loss and native dismissal can close the popup without
+        # calling our Python hidePopup override. The view is the source of truth.
         view = self.view()
-        return self._popup_open or (view is not None and view.isVisible())
+        return view is not None and view.isVisible()
 
-    def showPopup(self) -> None:  # noqa: N802
-        self._popup_open = True
-        super().showPopup()
-
-    def hidePopup(self) -> None:  # noqa: N802
-        self._popup_open = False
-        super().hidePopup()
-
-    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+    def wheelEvent(self, event: QWheelEvent | None) -> None:  # noqa: N802
+        if event is None:
+            return
         if not self.is_popup_open():
             # Let parent scroll areas / tables handle wheel scrolling without altering selection.
             event.ignore()

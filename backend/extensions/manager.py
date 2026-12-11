@@ -3237,14 +3237,24 @@ class ExtensionManager:
         fallback: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None,
         timeout_seconds: float = 8.0,
         expected_provider_id: str | None = None,
+        expected_provider_generation: int | None = None,
     ) -> dict[str, Any]:
         """Execute an owner-approved service provider contract with automatic Core fallback."""
         def _invoke(ext_id: str, c_name: str, op_name: str, p: dict[str, Any]) -> dict[str, Any]:
             if expected_provider_id is not None and ext_id != expected_provider_id:
                 raise PermissionError("The selected service provider changed")
             clean = validate_extension_id(ext_id)
+
+            def check_grant() -> None:
+                if expected_provider_generation is not None and (
+                    self.providers.approval_generation(c_name) != expected_provider_generation
+                    or self.providers.active_provider_id(c_name) != clean
+                ):
+                    raise PermissionError("The selected owner grant changed")
+
             prepared_launch: tuple[ExtensionProcessHost, list[ExtensionProcessHost], str, bool, str] | None = None
             with self.store.lock(), self._lock:
+                check_grant()
                 ext = self.store.get(clean, strict=True)
                 if ext is None:
                     raise KeyError(f"Extension not installed: {clean}")
@@ -3281,6 +3291,8 @@ class ExtensionManager:
                     contextual=ctx_flag,
                     expected_api_version=api_ver,
                 )
+            # A host launch may block across an owner revoke/reapprove. Never repurpose the old request.
+            check_grant()
             try:
                 raw = host.request(
                     "provider.call",
@@ -3321,7 +3333,7 @@ class ExtensionManager:
             operation,
             params,
             invoker=_invoke,
-            fallback=fallback,
+            fallback=fallback, private_errors=expected_provider_generation is not None,
         )
 
     def describe_extension_status(

@@ -87,6 +87,9 @@ class IslandProviderRoutingTests(unittest.TestCase):
     def rows(self):
         return self.win.dynamic_island.window._agent_sessions_data
 
+    def key(self, sid):
+        return next(r["session_key"] for r in self.rows if r["session_id"] == sid)
+
     def refresh(self):
         self.win._refresh_live_hub_agents_async()
         self.pump(lambda: not self.win._live_hub_workers)
@@ -98,7 +101,7 @@ class IslandProviderRoutingTests(unittest.TestCase):
         self.fallback = "timeout"
         self.refresh()
         self.assertEqual([r["status"] for r in self.rows], ["disconnected"] * 4)
-        self.win._on_island_agent_session_cancel("one")
+        self.win._on_island_agent_session_cancel(self.key("one"))
         self.assertFalse(any(c[0] == "cancel_session" for c in self.calls))
         self.fallback = None
         self.refresh()
@@ -109,19 +112,20 @@ class IslandProviderRoutingTests(unittest.TestCase):
 
     def test_actions_are_pinned_to_provider_and_selected_session(self):
         self.refresh()
+        one, two = self.key("one"), self.key("two")
         with patch.object(self.win, "open_quick_ai_prompt"):
             self.win._on_island_agent_session_cancel("not-present")
-            self.win._on_island_agent_session_cancel("two")
-            self.win._on_island_agent_session_resume("one")
-            self.win._on_island_agent_session_cancel("one")
-            self.win._on_island_agent_session_resume("two")
+            self.win._on_island_agent_session_cancel(two)
+            self.win._on_island_agent_session_resume(one)
+            self.win._on_island_agent_session_cancel(one)
+            self.win._on_island_agent_session_resume(two)
         self.pump(lambda: not self.win._live_hub_workers)
         ops = [c for c in self.calls if c[0] in ("cancel_session", "resume_session")]
         self.assertCountEqual(ops, [("cancel_session", {"session_id": "one"}, "acp"),
                                     ("resume_session", {"session_id": "two"}, "acp")])
         # The registry changed after the row was painted, before another click.
         self.provider = "different"
-        self.win._on_island_agent_session_cancel("one")
+        self.win._on_island_agent_session_cancel(one)
         self.assertEqual([c for c in self.calls if c[0] in ("cancel_session", "resume_session")], ops)
 
     def test_refresh_requested_during_old_snapshot_is_replayed_once(self):

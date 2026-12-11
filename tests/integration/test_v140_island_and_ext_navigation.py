@@ -142,10 +142,10 @@ class V140IslandAndExtensionNavigationIntegrationTests(unittest.TestCase):
             _pump(20)
         self.win.set_language(LANG_EN)
         _pump(20)
-        self.assertEqual(w.open_btn.text(), "Open")
+        self.assertEqual(w.open_app_btn.text(), "Open application ↗")
         self.win.set_language(LANG_RU)
         _pump(20)
-        self.assertEqual(w.open_btn.text(), "Открыть")
+        self.assertEqual(w.open_app_btn.text(), "Открыть приложение ↗")
 
         # 6. Fullscreen auto-hide
         fs_state = {"active": True}
@@ -174,10 +174,13 @@ class V140IslandAndExtensionNavigationIntegrationTests(unittest.TestCase):
         )
         island._refresh_ui_now()
         w.set_expanded(True, animate=False)
-        w.open_requested.emit()
+        w.set_hub_section("history")
+        self.assertFalse(self.win.isVisible())
+        previous_page = self.win.current_page_id()
+        w.open_app_btn.click()
         _pump(30)
         self.assertTrue(self.win.isVisible())
-        self.assertEqual(self.win.current_page_id(), "tasks")
+        self.assertEqual(self.win.current_page_id(), previous_page)
 
         # 8. Disable Dynamic Island via Settings toggle -> 0 timers, hidden
         self.win.settings_page.island_enabled_toggle.setChecked(False)

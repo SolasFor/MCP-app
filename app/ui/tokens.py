@@ -1,7 +1,7 @@
 """Design tokens (Minimalist Graphite + Muted Emerald Desktop UI) for Dark and Light themes."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 FONT_UI = '"Segoe UI Variable Text", "Segoe UI", "Inter", sans-serif'
 FONT_MONO = '"Cascadia Mono", "JetBrains Mono", "Consolas", monospace'
@@ -35,6 +35,11 @@ CONTROL_HEIGHT = 32
 SETTING_ROW_HEIGHT = 38
 TABLE_ROW_HEIGHT = 34
 ICON_SIZE = 16
+SCROLLBAR_EXTENT = 14
+SCROLLBAR_THUMB_MIN = 30
+
+# Logical px relative to the chosen body size, shared by QSS and native painters.
+FONT_ROLE_OFFSETS = {"body": 0, "caption": -1, "section": 2, "title": 10, "mono": -1}
 
 
 @dataclass(frozen=True)
@@ -79,6 +84,16 @@ class ThemeTokens:
     err_soft_bg: str
     err_soft_border: str
     idle: str
+    focus_ring: str
+    scroll_thumb: str
+    scroll_thumb_hover: str
+    selection_text: str
+    disabled_text: str
+    forced_colors: bool = False
+
+    @property
+    def control_text(self) -> str:
+        return self.btn_emphasis_text if self.forced_colors else self.text_strong
 
 
 DARK_TOKENS = ThemeTokens(
@@ -122,6 +137,11 @@ DARK_TOKENS = ThemeTokens(
     err_soft_bg="#2C1C1D",
     err_soft_border="#542F31",
     idle="#8D9199",
+    focus_ring="#8BBEA9",
+    scroll_thumb="#767F89",
+    scroll_thumb_hover="#97A0A8",
+    selection_text="#F0F0F2",
+    disabled_text="#8D9199",
 )
 
 LIGHT_TOKENS = ThemeTokens(
@@ -165,6 +185,11 @@ LIGHT_TOKENS = ThemeTokens(
     err_soft_bg="#FDF1F1",
     err_soft_border="#F2C2C2",
     idle="#636871",
+    focus_ring="#286548",
+    scroll_thumb="#777F87",
+    scroll_thumb_hover="#616B74",
+    selection_text="#141517",
+    disabled_text="#636871",
 )
 
 
@@ -190,3 +215,25 @@ def contrast_ratio(fg_hex: str, bg_hex: str) -> float:
     l2 = relative_luminance(bg_hex)
     hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
     return (hi + 0.05) / (lo + 0.05)
+
+
+def system_contrast_tokens(colors: dict[str, str]) -> ThemeTokens:
+    """Map Windows Contrast Theme pairs without changing the saved application mode."""
+    window, text = colors["window"], colors["text"]
+    face, button = colors["control"], colors["control_text"]
+    select, selected = colors["highlight"], colors["highlight_text"]
+    base = LIGHT_TOKENS if relative_luminance(window) >= relative_luminance(text) else DARK_TOKENS
+    # Keep meaningful text at the OS foreground, even when its disabled colour is faint.
+    ring = max((text, select), key=lambda c: min(contrast_ratio(c, bg) for bg in (window, face)))
+    return replace(
+        base, forced_colors=True, bg=window, sidebar=window, surface=window, elevated=window,
+        input=window, control=face, control_hover=face, control_pressed=face, active=select,
+        hairline=button, border=button, border_strong=button, text_strong=text, text=text,
+        text_muted=text, text_faint=text, focus_ring=ring, scroll_thumb=text, scroll_thumb_hover=ring,
+        selection_text=selected, disabled_text=colors["disabled"], accent=colors["link"], accent_hover=select, accent_strong=select,
+        accent_pressed=select, accent_text=selected, accent_soft_bg=window, accent_soft_border=button,
+        btn_emphasis=face, btn_emphasis_hover=face, btn_emphasis_pressed=face, btn_emphasis_border=button,
+        btn_emphasis_text=button, link=colors["link"], ok=text, warn=text, err=text, idle=text,
+        ok_soft_bg=window, warn_soft_bg=window, err_soft_bg=window,
+        ok_soft_border=button, warn_soft_border=button, err_soft_border=button,
+    )

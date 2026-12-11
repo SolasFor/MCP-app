@@ -521,13 +521,17 @@ class DynamicIslandAllStatesTests(unittest.TestCase):
         )
         self.ctrl._refresh_ui_now()
         self.assertEqual(self.ctrl.visual_state, "completed")
-        self.assertIn("Found 3 matching modules", self.ctrl.window.exp_preview_label.text())
+        self.assertNotIn("Found 3 matching modules", self.ctrl.window.exp_preview_label.text())
+        self.assertTrue(self.ctrl.window.exp_preview_frame.isHidden())
 
-        # 11. Expanded interactive panel + Open target page with params
+        # An ordinary click never routes a hook's nav target or raw open_params into the main app.
         self.ctrl.window.set_expanded(True, animate=False)
         self.assertEqual(self.ctrl.visual_state, "expanded")
-        self.ctrl.window.open_requested.emit()
-        self.assertEqual(self.navigated[-1], ("ext:acp_connector:acp_hub", {"session_id": "sess-777"}))
+        self.ctrl.window.set_hub_section("history")
+        self.assertFalse(self.navigated)
+        self.assertTrue(self.ctrl.window.is_expanded)
+        self.ctrl.window.open_app_btn.click()
+        self.assertFalse(self.navigated)
         self.assertFalse(self.ctrl.window.is_expanded)
 
         # 9. Error state

@@ -6,12 +6,14 @@ from unittest.mock import Mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QApplication, QPushButton
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QKeySequence, QShortcut, QShortcutEvent
+from PyQt6.QtWidgets import QApplication, QPushButton, QWidget
 
 from app.ui.components.command_palette import CommandPaletteDialog, PaletteAction
 from app.ui.dynamic_island import DynamicIslandWindow
 from app.ui.i18n import LANG_EN, LANG_RU, i18n, tr
+from app.ui.main_window import MainWindow
 from app.ui.manifest_reapproval_dialog import ManifestReapprovalDialog
 from app.ui.pages.connections_page import ConnectionsPage
 from app.ui.pages.home_page import HomePage
@@ -112,14 +114,55 @@ class AuditDisplayTests(unittest.TestCase):
         self.assertEqual(dlg.current_action().action_id, "disabled")
         self.assertFalse(dlg.run_btn.isEnabled())
 
-    def test_island_has_one_prompt_launcher_and_shows_real_windows_shortcut(self):
-        island = DynamicIslandWindow()
-        self.addCleanup(island.close)
-        names = [btn.text() for btn in island.findChildren(QPushButton)]
-        self.assertNotIn(tr("island.agents.new_task"), names)
-        self.assertEqual(names.count(tr("island.hub.quick_ai")), 1)
-        self.assertEqual(island.hub_palette_btn.text(), "Ctrl+K")
-        self.assertIn("Ctrl+K", island.hub_palette_btn.accessibleName())
+    def test_island_has_one_explicit_exit_and_only_a_targeted_local_sender(self):
+        island = self.open_widget(DynamicIslandWindow())
+        island.set_expanded(True, animate=False)
+        exits, quick_ai, palette, sent = [], [], [], []
+        island.open_main_requested.connect(lambda: exits.append(True))
+        island.quick_ai_requested.connect(lambda: quick_ai.append(True))
+        island.command_palette_requested.connect(lambda: palette.append(True))
+        island.inline_prompt_submitted.connect(lambda key, msg: sent.append((key, msg)))
+        for view in ("now", "history"):
+            island.set_hub_section(view)
+            visible = [b for b in island.findChildren(QPushButton) if b.isVisibleTo(island)]
+            names = [b.text() for b in visible]
+            self.assertNotIn(tr("island.agents.new_task"), names)
+            self.assertNotIn(tr("island.hub.quick_ai"), names)
+            self.assertNotIn("Ctrl+K", names)
+            self.assertEqual([b for b in visible if b.text().endswith("↗")], [island.open_app_btn])
+            self.assertEqual(island.open_app_btn.text(), tr("island.workspace.open_app"))
+        island.set_hub_section("now")
+        self.assertFalse(island.compose_btn.isVisibleTo(island))
+        island.update_live_hub_panels(agent_provider_available=True, agent_sessions=[
+            dict(session_key="live-key", session_id="raw-id", agent_name="Fixture", title="Local run",
+                 status="running", can_send=True),
+        ])
+        island._agent_rows[0].title_btn.click()
+        self.assertTrue(island.compose_btn.isVisibleTo(island))
+        island.compose_btn.click()
+        island.inline_prompt_input.setText("Synthetic message")
+        island.inline_prompt_send_btn.click()
+        self.assertEqual(sent, [("live-key", "Synthetic message")])
+        self.assertTrue(island.is_expanded)
+        self.assertEqual((exits, quick_ai, palette), ([], [], []))
+        island.open_app_btn.click()
+        self.assertEqual((exits, quick_ai, palette), ([True], [], []))
+
+    def test_ctrl_k_is_the_real_shell_shortcut_not_an_island_alias(self):
+        class Shell(QWidget):
+            quit_requested = pyqtSignal()
+
+        shell = self.open_widget(Shell())
+        shell.open_command_palette, shell.open_activity_center = Mock(), Mock()
+        shell.sidebar, shell.show_page = Mock(), Mock()
+        MainWindow._install_shortcuts(shell)
+        chord = QKeySequence("Ctrl+K")
+        matches = [sc for sc in shell.findChildren(QShortcut) if sc.key() == chord]
+        self.assertEqual(len(matches), 1)
+        self.assertTrue(QApplication.sendEvent(matches[0], QShortcutEvent(chord, matches[0])))
+        shell.open_command_palette.assert_called_once_with()
+        shell.open_activity_center.assert_not_called()
+        shell.show_page.assert_not_called()
 
     def test_review_localizes_decision_summary_and_opens_full_private_details_only_on_request(self):
         coordinator = Mock()

@@ -300,9 +300,23 @@ class ExtensionServiceProviderRegistry:
         self._available: dict[str, list[ServiceProviderSpec]] = {}
         self._approved: dict[str, str] = {}
         self._last_errors: dict[str, str] = {}
+        self._grant_identity: dict[str, tuple[str, str, str]] = {}
+        self._grant_generation: dict[str, int] = {}
+
+    def _install_grants(self, current: dict[str, tuple[str, str, str]]) -> None:
+        for contract in set(self._grant_identity) | set(current):
+            if self._grant_identity.get(contract) != current.get(contract):
+                self._grant_generation[contract] = self._grant_generation.get(contract, 0) + 1
+        self._grant_identity = current
+
+    def approval_generation(self, contract: str) -> int:
+        """Process-local owner-grant epoch; unchanged syncs do not revoke a painted selection."""
+        with self._lock:
+            return self._grant_generation.get(contract, 0)
 
     def clear(self) -> None:
         with self._lock:
+            self._install_grants({})
             self._available.clear()
             self._approved.clear()
             self._last_errors.clear()
@@ -317,6 +331,7 @@ class ExtensionServiceProviderRegistry:
         with self._lock:
             avail: dict[str, list[ServiceProviderSpec]] = {}
             approved: dict[str, str] = {}
+            identity: dict[str, tuple[str, str, str]] = {}
             for ext in sorted(extensions, key=lambda e: e.manifest.id):
                 if not ext.enabled:
                     continue
@@ -338,6 +353,8 @@ class ExtensionServiceProviderRegistry:
                     avail.setdefault(spec.contract, []).append(spec)
                     if spec.contract in owner_approved and spec.contract not in approved:
                         approved[spec.contract] = spec.extension_id
+                        identity[spec.contract] = (spec.extension_id, ext.package_sha256, ext.manifest.version)
+            self._install_grants(identity)
             self._available = avail
             self._approved = approved
 
@@ -361,6 +378,7 @@ class ExtensionServiceProviderRegistry:
         *,
         invoker: Callable[[str, str, str, dict[str, Any]], dict[str, Any]],
         fallback: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None,
+        private_errors: bool = False,
     ) -> dict[str, Any]:
         """Invoke the owner-approved provider for `contract`, falling back to Core on error."""
         clean_params = dict(params or {})
@@ -378,12 +396,14 @@ class ExtensionServiceProviderRegistry:
             out.setdefault("source", ext_id)
             return out
         except Exception as exc:  # noqa: BLE001
+            # Provider error messages may echo owner prompts. Pinned Island calls expose only a class.
+            detail = type(exc).__name__ if private_errors else str(exc) or type(exc).__name__
             with self._lock:
-                self._last_errors[contract] = f"{ext_id}: {type(exc).__name__}: {exc}"
+                self._last_errors[contract] = f"{ext_id}: {detail}" if private_errors else f"{ext_id}: {type(exc).__name__}: {exc}"
             res_fb = fb(contract, operation, clean_params)
             if isinstance(res_fb, dict):
                 res_fb = dict(res_fb)
-                res_fb["fallback_reason"] = str(exc) or type(exc).__name__
+                res_fb["fallback_reason"] = detail
                 if contract == "workspace_agent_provider":
                     res_fb["transport_unavailable"] = isinstance(exc, (TimeoutError, ConnectionError))
             return res_fb

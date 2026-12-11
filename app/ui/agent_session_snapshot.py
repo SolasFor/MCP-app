@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections import Counter
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any
 
@@ -44,19 +45,27 @@ class AgentSessionSnapshot:
     def replace(
         self, provider: str, rows: list[Any], nav: str, redact: Callable[[str], str], *,
         supports_cancel: bool = True, supports_resume: bool = True, allowed_nav: set[str] | None = None,
+        ready_agents: frozenset[str] = frozenset(),
     ) -> list[dict[str, Any]]:
         self.provider = provider
         self.rows = []
         seen: set[str] = set()
-        for raw in rows[:_LIMIT] if provider else ():
+        candidates = rows[:_LIMIT] if provider else []
+        ids = Counter(r["session_id"] for r in candidates if isinstance(r, dict) and isinstance(r.get("session_id"), str))
+        for raw in candidates:
             if not isinstance(raw, dict):
                 continue
             sid = raw.get("session_id")
             if not isinstance(sid, str) or not sid or len(sid) > 128 or not sid.isprintable() or sid != sid.strip() or sid in seen:
                 continue
             seen.add(sid)
+            unique = ids[sid] == 1
             state = _state(raw.get("state") or raw.get("status"))
-            task = _state(raw.get("task_state"))
+            raw_task = raw.get("task_state")
+            task = _state(raw_task)
+            agent_id = raw.get("agent")
+            can_send = (unique and state in {"idle", "ready"} and isinstance(agent_id, str) and agent_id.casefold() in ready_agents
+                        and (raw_task in (None, "") or task in {"idle", "ready", "completed", "failed", "cancelled"}))
             # A live task may occupy a ready session. Finishing a turn does not end the session.
             if state in {"ready", "idle", "unknown"} and task in _ACTIVE | {"queued", "awaiting_confirmation"}:
                 state = task
@@ -68,11 +77,11 @@ class AgentSessionSnapshot:
                 "session_id": sid, "agent_name": _display(raw.get("agent"), redact, 48),
                 "title": _display(raw.get("title") or sid, redact, 100),
                 "project": project, "workspace": project, "status": state,
-                "result_preview": preview,
+                "result_preview": preview, "can_send": can_send, "task_status": task,
                 "last_event": _display(raw.get("last_event"), redact, 180) or preview or (task if task != "unknown" else ""),
                 "nav_page_id": route if state != "disconnected" else "",
-                "cancellable": supports_cancel and raw.get("cancellable") is True and state in _ACTIVE | {"queued", "awaiting_confirmation"},
-                "resumable": supports_resume and raw.get("resumable") is True and state in {
+                "cancellable": unique and supports_cancel and raw.get("cancellable") is True and state in _ACTIVE | {"queued", "awaiting_confirmation"},
+                "resumable": unique and supports_resume and raw.get("resumable") is True and state in {
                     "idle", "ready", "completed", "cancelled", "failed", "suspended",
                 },
             })
@@ -80,14 +89,14 @@ class AgentSessionSnapshot:
 
     def on_failure(self, provider: str) -> list[dict[str, Any]]:
         self.rows = [
-            dict(row, status="disconnected", cancellable=False, resumable=False, nav_page_id="")
+            dict(row, status="disconnected", cancellable=False, resumable=False, can_send=False, nav_page_id="")
             for row in self.rows
         ] if provider and provider == self.provider else []
         self.provider = provider
         return self.rows
 
     def action_row(self, provider: str, sid: str, key: str) -> dict[str, Any] | None:
-        if not provider or provider != self.provider or key not in {"cancellable", "resumable", "nav_page_id"}:
+        if not provider or provider != self.provider or key not in {"cancellable", "resumable", "nav_page_id", "can_send"}:
             return None
         return next((row for row in self.rows if row["session_id"] == sid and row[key]), None)
 
@@ -121,7 +130,8 @@ def external_session_rows(events: Iterable[LiveHubFeedItem], lang: str) -> list[
             "session_id": ev.event_id, "title": sid, "agent_name": _HOOK_NAMES[source],
             "workspace": "", "project": "", "status": state,
             "last_event": ev.localized_summary(lang)[:180] or ev.localized_title(lang)[:120],
-            "result_preview": "", "nav_page_id": "", "resumable": False, "cancellable": False,
+            "result_preview": "", "nav_page_id": "", "resumable": False, "cancellable": False, "can_send": False,
+            "observed_at": ev.timestamp,
         })
         if len(rows) == _LIMIT:
             break

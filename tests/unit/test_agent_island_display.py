@@ -32,7 +32,7 @@ class AgentIslandDisplayTests(unittest.TestCase):
 
     @staticmethod
     def session(sid, status="running", **extra):
-        return dict(session_id=sid, agent_name="Codex", title=sid, status=status, **extra)
+        return dict(session_id=sid, session_key=f"key:{sid}", agent_name="Codex", title=sid, status=status, **extra)
 
     def publish(self, rows, *, available=True):
         self.ctrl.update_live_hub_panels(agent_sessions=rows, agent_provider_available=available,
@@ -41,10 +41,11 @@ class AgentIslandDisplayTests(unittest.TestCase):
     def test_compact_counts_cover_all_pages_and_do_not_replace_connection_alerts(self):
         self.publish([self.session(str(n)) for n in range(4)] + [self.session("lost", "disconnected")])
         self.ctrl._refresh_ui_now()
-        self.assertEqual(self.win.compact_label.text(), "▶ 4   ⚠ 1")
+        self.assertEqual(self.win.compact_sub_label.text(), "Running: 4")
+        self.assertIn("Needs attention: 1", self.win.compact_label.text())
         self.assertEqual(self.win.compact_label.accessibleName(), tr("island.agents.counts", running=4, attention=1))
         self.win.set_expanded(True, animate=False)
-        self.assertEqual(self.win.hub_section, "agents")
+        self.assertEqual(self.win.hub_section, "now")
         self.win.set_expanded(False, animate=False)
         self.assertTrue(self.win.isVisible())  # Active-only includes live or attention-needing sessions.
         self.win.update_presentation(underlying_state="blocked", backend_running=True,
@@ -66,7 +67,7 @@ class AgentIslandDisplayTests(unittest.TestCase):
         self.assertIn("Atlas", labels())
         self.assertIn("Turn observed", labels())
         self.assertIn("Status unknown", labels())
-        self.assertFalse(row.title_btn.isEnabled())
+        self.assertTrue(row.title_btn.isEnabled())  # inspecting is local, not a provider capability
         self.assertTrue(row.cancel_btn.isHidden() and row.resume_btn.isHidden())
         i18n.set_language(LANG_RU)
         self.ctrl.retranslate()
@@ -76,24 +77,28 @@ class AgentIslandDisplayTests(unittest.TestCase):
         self.publish([self.session("one", nav_page_id="ext:acp:dashboard", cancellable=True),
                       self.session("two", "suspended", nav_page_id="ext:acp:dashboard", resumable=True)])
         row, second = self.win._agent_rows[:2]
-        self.assertFalse(row.cancel_btn.icon().isNull(), "Cancel needs a visible glyph at 22 px")
-        self.assertFalse(second.resume_btn.icon().isNull(), "Resume needs a visible glyph at 22 px")
         cancelled, resumed, opened = [], [], []
         self.win.agent_session_cancel_requested.connect(cancelled.append)
         self.win.agent_session_resume_requested.connect(resumed.append)
         self.win.agent_session_open_requested.connect(lambda sid, page: opened.append((sid, page)))
-        row.cancel_btn.click()
-        second.resume_btn.click()
+        self.win.set_expanded(True, animate=False)
         row.title_btn.click()
-        self.assertEqual((cancelled, resumed, opened), (["one"], ["two"], [("one", "ext:acp:dashboard")]))
+        self.win.detail_stop_btn.click()
+        self.assertFalse(cancelled)
+        self.win.detail_stop_btn.click()
+        self.win.detail_back_btn.click()
+        second.title_btn.click()
+        self.win.detail_resume_btn.click()
+        self.assertEqual((cancelled, resumed, opened), (["key:one"], ["key:two"], []))
         self.publish([self.session("one", "disconnected", cancellable=True, resumable=True,
                                    nav_page_id="ext:acp:dashboard")], available=False)
-        self.assertFalse(row.title_btn.isEnabled())
-        self.assertTrue(row.cancel_btn.isHidden() and row.resume_btn.isHidden())
+        self.win.detail_back_btn.click()
         row.title_btn.click()
-        row.resume_btn.click()
-        row.cancel_btn.click()
-        self.assertEqual((cancelled, resumed, len(opened)), (["one"], ["two"], 1))
+        self.assertTrue(self.win.detail_stop_btn.isHidden() and self.win.detail_resume_btn.isHidden())
+        self.assertTrue(self.win.is_expanded)
+        self.win._stop_detail()
+        self.win._resume_detail()
+        self.assertEqual((cancelled, resumed, opened), (["key:one"], ["key:two"], []))
 
     def test_unseen_session_is_reachable_and_page_clamps_after_refresh(self):
         self.publish([self.session(f"s{i}") for i in range(5)])

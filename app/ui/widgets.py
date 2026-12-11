@@ -6,9 +6,9 @@ from datetime import datetime
 from html import escape
 from typing import Callable
 
-from PyQt6.QtCore import QPointF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QPointF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QTextOption
-from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QSizePolicy, QStyle, QStyleOptionButton, QVBoxLayout, QWidget
 
 from app.core.logging_manager import parse_log_line
 from app.core.session_log_filter import SessionAuthNoiseFilter, split_legacy_prefix
@@ -147,6 +147,7 @@ class NavButton(QPushButton):
         self.setFixedHeight(34)
         self.setIconSize(QSize(17, 17))
         self.setAccessibleName(text)
+        self.setToolTip(text)
 
         self._badge = QLabel(self)
         self._badge.setObjectName("Badge")
@@ -167,9 +168,11 @@ class NavButton(QPushButton):
         self.refresh_theme()
 
     def set_label(self, text: str) -> None:
+        if self.toolTip() == self._full_text:
+            self.setToolTip(text)
         self._full_text = text
         self.setAccessibleName(text)
-        self.setText("" if self._collapsed else text)
+        self._sync_label()
 
     def set_icon_name(self, icon_name: str) -> None:
         if icon_name and icon_name != self._icon_name:
@@ -200,10 +203,9 @@ class NavButton(QPushButton):
     def set_collapsed(self, collapsed: bool) -> None:
         self._collapsed = collapsed
         self.setProperty("collapsed", collapsed)
-        self.setText("" if collapsed else self._full_text)
         self._tag.setVisible(bool(self._tag_text) and not collapsed)
         repolish(self)
-        self.setFixedHeight(34)
+        self._sync_height()
         self._place_decorations()
 
     def set_badge(self, count: int) -> None:
@@ -212,10 +214,10 @@ class NavButton(QPushButton):
         if count:
             self._badge.setText(str(count) if count < 100 else "99+")
             self._badge.adjustSize()
-            self._place_decorations()
+        self._place_decorations()
 
     def refresh_theme(self) -> None:
-        color = theme.TEXT_STRONG if self.isChecked() else theme.TEXT_MUTED
+        color = theme.manager().tokens.selection_text if self.isChecked() else theme.TEXT_MUTED
         self.setIcon(icons.vector_icon(self._icon_name, color, 17))
         if self._activity_state != "none" and self._badge_count == 0:
             dot_color = {
@@ -231,8 +233,35 @@ class NavButton(QPushButton):
         )
         if self.styleSheet() != desired_qss:
             self.setStyleSheet(desired_qss)
-        if self.height() != 34:
-            self.setFixedHeight(34)
+        self._sync_height()
+        self._sync_label()
+
+    def _sync_height(self) -> None:
+        height = max(34, self.fontMetrics().height() + 12)
+        if self.minimumHeight() != height or self.maximumHeight() != height:
+            self.setFixedHeight(height)
+
+    def _sync_label(self) -> None:
+        if self._collapsed:
+            shown = ""
+        else:
+            option = QStyleOptionButton()
+            self.initStyleOption(option)
+            content = self.style().subElementRect(QStyle.SubElement.SE_PushButtonContents, option, self)
+            trailing = max(
+                (badge.sizeHint().width() + 12 for badge in (self._badge, self._activity_dot) if not badge.isHidden()),
+                default=0,
+            )
+            width = max(0, content.width() - self.iconSize().width() - 8 - trailing)
+            shown = self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideRight, width)
+        if self.text() != shown:
+            self.setText(shown)
+
+    def changeEvent(self, event: QEvent | None) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event is not None and hasattr(self, "_tag") and event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self._sync_height()
+            self._sync_label()
 
     def showEvent(self, event) -> None:  # noqa: ANN001
         super().showEvent(event)
@@ -243,6 +272,7 @@ class NavButton(QPushButton):
         self._place_decorations()
 
     def _place_decorations(self) -> None:
+        self._sync_label()
         if not self._badge.isHidden():
             self._badge.adjustSize()
             hint = self._badge.sizeHint()

@@ -23,7 +23,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from PyQt6.QtCore import QRect, QRectF  # noqa: E402
-from PyQt6.QtGui import QImage, QPainter  # noqa: E402
+from PyQt6.QtGui import QColor, QImage, QPainter  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from app.config import (  # noqa: E402
@@ -36,6 +36,7 @@ from app.config import (  # noqa: E402
 from app.core.process import ProcState  # noqa: E402
 from app.core.service_manager import ServiceManager  # noqa: E402
 from app.ui import theme  # noqa: E402
+from app.ui.tokens import contrast_ratio  # noqa: E402
 from app.ui.dynamic_island import (  # noqa: E402
     ISLAND_CONNECTION_STATES,
     ISLAND_PALETTE,
@@ -363,16 +364,18 @@ class ConnectionModelAndNotchTests(unittest.TestCase):
     def test_notch_geometry_palette_neon_levels_and_idle_compactness(self) -> None:
         self.assertEqual(ISLAND_STYLES, ("notch", "capsule"))
         self.assertEqual(ISLAND_NEON_LEVELS, ("off", "soft", "expressive"))
-        self.assertEqual(ISLAND_PALETTE.bg, "#08090F")
-        self.assertEqual(ISLAND_PALETTE.elevated, "#11131C")
-        self.assertEqual(ISLAND_PALETTE.text_primary, "#F1F3FA")
-        self.assertEqual(ISLAND_PALETTE.text_secondary, "#969DB2")
-        self.assertEqual(ISLAND_PALETTE.cyan, "#45DFFF")
-        self.assertEqual(ISLAND_PALETTE.electric_blue, "#637BFF")
-        self.assertEqual(ISLAND_PALETTE.violet, "#A679FF")
-        self.assertEqual(ISLAND_PALETTE.success, "#35D5A0")
-        self.assertEqual(ISLAND_PALETTE.attention, "#FFC46B")
-        self.assertEqual(ISLAND_PALETTE.error, "#FF526E")
+        # Retain the approved charcoal/semantic accents and verify that both panel
+        # surfaces support legible text, independent of decorative neon intensity.
+        required = {
+            "bg": "#101414", "elevated": "#191E1F", "text_primary": "#EDF1EF",
+            "text_secondary": "#B3BEBA", "cyan": "#9DD6C2", "electric_blue": "#8CA7A8",
+            "violet": "#A6B4AF", "success": "#8BC6A7", "attention": "#FFC46B", "error": "#EE9096",
+        }
+        for role, expected in required.items():
+            self.assertEqual(getattr(ISLAND_PALETTE, role), expected, role)
+        for background in (ISLAND_PALETTE.bg, ISLAND_PALETTE.elevated):
+            for role in ("text_primary", "text_secondary", "cyan", "electric_blue", "violet", "success", "attention", "error"):
+                self.assertGreaterEqual(contrast_ratio(getattr(ISLAND_PALETTE, role), background), 4.5, role)
 
         body = QRectF(18.0, 0.0, 128.0, 30.0)
         notch_path = build_notch_painter_path(body, ear_radius=11.0, bottom_radius=15.0)
@@ -384,6 +387,7 @@ class ConnectionModelAndNotchTests(unittest.TestCase):
 
         # Render both Notch & Capsule across all 3 neon intensities without error
         for style_mode in ISLAND_STYLES:
+            rim_levels = {}
             for neon_lvl in ISLAND_NEON_LEVELS:
                 img = QImage(280, 64, QImage.Format.Format_ARGB32_Premultiplied)
                 img.fill(0)
@@ -399,6 +403,16 @@ class ConnectionModelAndNotchTests(unittest.TestCase):
                     pulse_phase=0.5,
                 )
                 p.end()
+                middle = img.pixelColor(140, 17)
+                bg = QColor(ISLAND_PALETTE.bg)
+                # Premultiplied alpha on the translucent capsule can round a channel by 1.
+                self.assertGreaterEqual(middle.alpha(), 245)
+                self.assertLessEqual(max(abs(x - y) for x, y in zip(middle.getRgb()[:3], bg.getRgb()[:3], strict=True)), 2)
+                self.assertEqual(img.pixelColor(0, 63).alpha(), 0)  # Outside the shape remains transparent.
+                self.assertEqual(img.pixelColor(10, 1).alpha() > 0, style_mode == "notch")  # Attached ear vs capsule.
+                rim_levels[neon_lvl] = img.pixelColor(140, 41).lightness()
+            self.assertEqual(len(set(rim_levels.values())), 3)
+            self.assertGreater(rim_levels["expressive"], rim_levels["soft"])
 
         # Minimalist Idle: compact notch width, zero verbose "Локальный сервер MCP не запущен" text, zero running animations
         settings = Settings(

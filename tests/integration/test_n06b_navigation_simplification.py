@@ -563,8 +563,8 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
                       {"name": "desktop_click", "status": "denied", "category": "desktop"}]})
         matrix = security.reference_access_table
         self.assertEqual(matrix.rowCount(), 4)
-        self.assertEqual(matrix.item(0, 2).text(), "1/2")
-        self.assertEqual(matrix.item(3, 2).text(), "0/1")
+        self.assertEqual([matrix.item(0, col).text() for col in (1, 2, 3)], ["0", "1", "1"])
+        self.assertEqual([matrix.item(3, col).text() for col in (1, 2, 3)], ["0", "0", "1"])
         security._render_reference_permissions(None)
         self.assertEqual(matrix.rowCount(), 0)
         self.assertFalse(security.reference_client_btn.isEnabled())
@@ -772,7 +772,7 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         )
         self.assertTrue(w.home_page.toggle_btn.icon().isNull())
         self.assertTrue(w.security_page.mode_badge.isHidden())
-        self.assertTrue(w.security_page.posture_badge.isHidden())
+        self.assertFalse(w.security_page.source_notice.isHidden())  # The source must precede policy values.
         self.assertFalse(hasattr(w.clients_page, "antigravity_config"))
 
     def test_themes_i18n_responsive_sizes_and_no_nested_cards(self) -> None:

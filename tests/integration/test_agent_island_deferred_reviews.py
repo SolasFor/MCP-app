@@ -159,7 +159,12 @@ class DeferredManifestReviewTests(unittest.TestCase):
             self.assertTrue(win.dynamic_island.window.is_expanded)
             modal, observed = self._modal("approve_btn")
             with modal, patch.object(page, "_spawn_op") as runner:
-                queue.review_btn.click()
+                queue.review_btn.click()  # local summary only, no decisions or navigation
+                self.assertEqual(observed, [])
+                self.assertNotEqual(win._current_page_id, "workspaces")
+                self.assertEqual(queue.pending_count, 1)
+                self.assertNotEqual(page.store.get_workspace("demo").manifest_digests["pyproject.toml"], expected_digest)
+                win.dynamic_island.window.open_app_btn.click()  # explicit, contextual Workspaces escape
                 win.dynamic_island.approval_open_requested.emit(token)  # already consumed
                 runner.assert_not_called()
             self.assertEqual(observed, [(False, False)])

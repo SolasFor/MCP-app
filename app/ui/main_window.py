@@ -1,6 +1,7 @@
 """Modular MainWindow in Linear + Docker Desktop style with Dark/Light/System themes and RU/EN i18n."""
 from __future__ import annotations
 
+import atexit
 import re
 import time
 from typing import Any
@@ -51,6 +52,7 @@ from app.core.service_manager import APP, Overall, ServiceManager
 from app.paths import user_data_dir
 from app.ui import icons, theme, tokens
 from app.ui.agent_session_snapshot import AgentSessionSnapshot, external_session_rows
+from app.ui.island_session_journal import ACTION_FLAGS, IslandSessionJournal, configured_agents, reply_state
 from app.ui.activity_center_dialog import ActivityCenterDialog, AgentHookSetupDialog
 from app.ui.components.command_palette import CommandPaletteDialog, PaletteAction
 from app.ui.components.extension_ui_renderer import HomeExtensionWidgetCard
@@ -143,6 +145,20 @@ PAGE_LOGS = PAGE_IDS.index("logs")
 PAGE_SETTINGS = PAGE_IDS.index("settings")
 
 _PAGE_NAV_KEY = {spec.page_id: spec.i18n_key for spec in NAV_SPECS}
+
+
+# RPCs have a bounded transport timeout but can outlive a closing GUI window.
+# Detached workers retain no actionable Island handle after shutdown.
+_RETIRING_HUB_WORKERS: set[_AsyncExtCallWorker] = set()
+
+
+@atexit.register
+def _drain_hub_workers() -> None:
+    for worker in tuple(_RETIRING_HUB_WORKERS):
+        try:
+            worker.wait()  # interpreter exit only; never block a running GUI waiting for a provider
+        except RuntimeError:
+            pass  # native Qt may already have deleted the finished thread
 
 
 class MainWindow(QMainWindow):
@@ -387,7 +403,8 @@ class MainWindow(QMainWindow):
         self._agent_query_inflight = False
         self._agent_available = self._agent_supports_resume = False
         self._agent_integrations: dict[str, dict[str, Any]] | None = None
-        self._agent_pending_actions: set[tuple[str, str, str]] = set()
+        self._island_journal = IslandSessionJournal()
+        self._agent_grant_generation = 0
         self._next_agent_poll = 0.0
         self._cached_island_widgets: dict[str, dict[str, Any]] = {}
         self._cached_active_tasks_count: int = 0
@@ -2018,13 +2035,8 @@ class MainWindow(QMainWindow):
             if mode == "full":
                 answer = SilentMessageBox.warning(
                     self,
-                    "Полный доступ без подтверждений",
-                    "OAuth-клиенты без индивидуального режима смогут сразу выполнять "
-                    "произвольные Windows-команды на этом компьютере и SSH-команды "
-                    "на доверенных хостах без подтверждения каждого действия. "
-                    "Команды работают с правами текущего пользователя. "
-                    "Это высокий риск при доступе через интернет.\n\n"
-                    "Включить полный доступ?",
+                    tr("security.profile.confirm_full_title"),
+                    tr("security.profile.confirm_full_body"),
                     SilentMessageBox.StandardButton.Yes | SilentMessageBox.StandardButton.No,
                     SilentMessageBox.StandardButton.No,
                 )
@@ -2502,9 +2514,6 @@ class MainWindow(QMainWindow):
         iw.widget_action_requested.connect(
             lambda ext_id, act_id, params, ww=weak_win: (w := ww()) is not None and w._on_island_widget_action(str(ext_id), str(act_id), dict(params or {}))
         )
-        iw.agent_session_open_requested.connect(
-            lambda sid, nav_id, ww=weak_win: (w := ww()) is not None and w._on_island_agent_session_open(str(sid), str(nav_id))
-        )
         iw.agent_session_cancel_requested.connect(
             lambda sid, ww=weak_win: (w := ww()) is not None and w._on_island_agent_session_cancel(str(sid))
         )
@@ -2512,7 +2521,7 @@ class MainWindow(QMainWindow):
             lambda sid, ww=weak_win: (w := ww()) is not None and w._on_island_agent_session_resume(str(sid))
         )
         iw.inline_prompt_submitted.connect(
-            lambda text, ww=weak_win: (w := ww()) is not None and w._on_island_inline_prompt(str(text))
+            lambda key, text, ww=weak_win: (w := ww()) is not None and w._on_island_inline_prompt(str(key), str(text))
         )
 
     def mousePressEvent(self, event: QMouseEvent | None) -> None:  # noqa: N802
@@ -2778,7 +2787,7 @@ class MainWindow(QMainWindow):
         if expanded and self.settings.island_enabled:
             self._refresh_live_hub_idle_metrics()
             self._refresh_live_hub_widgets_async()
-            if self.dynamic_island.window.hub_section == "agents":
+            if self.dynamic_island.window.hub_section in {"now", "agents"}:
                 self._refresh_live_hub_agents_async()
 
     def _on_island_hub_section_changed(self, section: str) -> None:
@@ -2786,7 +2795,7 @@ class MainWindow(QMainWindow):
             return
         if section == "activity":
             self._refresh_live_hub_widgets_async()
-        elif section == "agents":
+        elif section in {"now", "agents"}:
             self._refresh_live_hub_agents_async()
         elif section == "server":
             self._refresh_live_hub_idle_metrics()
@@ -2942,6 +2951,7 @@ class MainWindow(QMainWindow):
 
     def _call_workspace_agent_provider(
         self, operation: str, params: dict[str, Any] | None = None, *, expected_provider_id: str | None = None,
+        expected_provider_generation: int | None = None,
     ) -> dict[str, Any]:
         res = self.extensions_page.manager.call_service_provider(
             "workspace_agent_provider",
@@ -2950,11 +2960,11 @@ class MainWindow(QMainWindow):
             locale=i18n.language,
             theme_mode=theme.manager().resolved,
             timeout_seconds=30.0 if operation == "send_prompt" else 6.0,
-            expected_provider_id=expected_provider_id,
+            expected_provider_id=expected_provider_id, expected_provider_generation=expected_provider_generation,
         )
         if operation == "describe_capabilities" and expected_provider_id is None:
             return self._enrich_agent_capabilities(res)
-        if operation == "send_prompt" and isinstance(res.get("usage"), dict):
+        if operation == "send_prompt" and expected_provider_id is None and isinstance(res.get("usage"), dict):
             u = res["usage"]
             self.provider_telemetry.record_acp_turn_usage(
                 str(res.get("agent") or (params or {}).get("agent") or "opencode"),
@@ -2967,6 +2977,9 @@ class MainWindow(QMainWindow):
 
     def _island_provider_id(self) -> str:
         return str(self.extensions_page.manager.providers.active_provider_id("workspace_agent_provider") or "")
+
+    def _island_grant_generation(self) -> int:
+        return self.extensions_page.manager.providers.approval_generation("workspace_agent_provider")
 
     def _island_agents_enabled(self) -> bool:
         return self.settings.island_enabled and "agents" in self.settings.island_categories
@@ -2996,16 +3009,22 @@ class MainWindow(QMainWindow):
         self._publish_island_reviews()
 
     def _publish_agent_sessions(self) -> None:
-        enabled = self._island_agents_enabled()
+        enabled = self._island_agents_enabled() and not self._subsystems_shut_down
+        if not enabled:
+            self._island_journal.clear()
+        provider = self._island_provider_id() if enabled else ""
+        grant = self._island_grant_generation() if enabled else 0
+        authorized = bool(provider) and (provider, grant) == (self._agent_snapshot.provider, self._agent_grant_generation)
         external = external_session_rows(self.live_hub_store.query_activity(category="agents"), i18n.language) if enabled else []
         ext_summary = " \u00b7 ".join(
             f"{meta['display_name']}: {tr('island.agent_state.' + meta['readiness_state'])}"
             for meta in (self._agent_integrations or {}).values()
         ) if enabled else ""
         self.dynamic_island.update_live_hub_panels(
-            agent_sessions=[*self._agent_snapshot.rows, *external] if enabled else [],
-            agent_supports_resume=self._agent_supports_resume and enabled,
-            agent_provider_available=self._agent_available and enabled,
+            agent_sessions=self._island_journal.project(provider, grant, self._agent_snapshot.rows if authorized else [], external),
+            history_items=self._island_journal.history(), action_feedback=dict(self._island_journal.feedback),
+            agent_supports_resume=self._agent_supports_resume and authorized,
+            agent_provider_available=self._agent_available and authorized,
             external_agents_summary=ext_summary,
         )
 
@@ -3021,7 +3040,9 @@ class MainWindow(QMainWindow):
         self._next_agent_poll = time.monotonic() + 5
         enabled = self._island_agents_enabled()
         provider = self._island_provider_id() if enabled else ""
-        if self._agent_snapshot.provider != provider or not enabled:
+        grant = self._island_grant_generation() if enabled else 0
+        if (self._agent_snapshot.provider, self._agent_grant_generation) != (provider, grant) or not enabled:
+            self._agent_grant_generation = grant
             self._live_hub_agent_gen += 1
             self._agent_snapshot.replace(provider, [], "", str)
             self._agent_available = self._agent_supports_resume = False
@@ -3047,10 +3068,10 @@ class MainWindow(QMainWindow):
             integrations = describe_agent_integrations() if need_integrations else None
             try:
                 caps = self._call_workspace_agent_provider(
-                    "describe_capabilities", {}, expected_provider_id=provider
+                    "describe_capabilities", {}, expected_provider_id=provider, expected_provider_generation=grant
                 ) if provider else {}
                 sessions = self._call_workspace_agent_provider(
-                    "list_sessions", {}, expected_provider_id=provider
+                    "list_sessions", {}, expected_provider_id=provider, expected_provider_generation=grant
                 ) if caps.get("available") is True else {}
             except (TimeoutError, ConnectionError):
                 return {"integrations": integrations, "transport_unavailable": True}
@@ -3068,7 +3089,7 @@ class MainWindow(QMainWindow):
         def _on_ok(g: int, data: dict[str, Any]) -> None:
             if g != self._live_hub_agent_gen or self._subsystems_shut_down:
                 return
-            if not self._island_agents_enabled() or provider != self._island_provider_id():
+            if not self._island_agents_enabled() or (provider, grant) != (self._island_provider_id(), self._island_grant_generation()):
                 self._refresh_live_hub_agents_async()  # immediately clear the former provider
                 return
             if isinstance(data.get("integrations"), dict):
@@ -3082,12 +3103,15 @@ class MainWindow(QMainWindow):
             if data.get("transport_unavailable") is True:
                 self._agent_snapshot.on_failure(provider)
             else:
+                if not self._agent_available:
+                    self._island_journal.clear_provider()  # policy denial is not retained as readable history
                 nav = sessions.get("nav_page_id") or caps.get("nav_page_id") or ""
                 routes = {pid for pid, meta in self._ext_page_meta.items() if meta.get("extension_id") == provider}
                 self._agent_snapshot.replace(
                     provider, sessions["sessions"] if self._agent_available else [], nav if nav in routes else "",
                     self.manager.redact_text, allowed_nav=routes,
                     supports_resume=self._agent_supports_resume, supports_cancel=caps.get("supports_cancel") is True,
+                    ready_agents=configured_agents(caps),
                 )
             self._publish_agent_sessions()
 
@@ -3104,49 +3128,80 @@ class MainWindow(QMainWindow):
         worker.finished.connect(worker.deleteLater)
         worker.start()
 
-    def _on_island_agent_session_open(self, session_id: str, page: str) -> None:
-        row = self._agent_snapshot.action_row(self._island_provider_id(), session_id, "nav_page_id")
-        if (not self._subsystems_shut_down and self._island_agents_enabled() and row and page == row["nav_page_id"]
-            and self._ext_page_meta.get(page, {}).get("extension_id") == self._agent_snapshot.provider):
-            self.open_from_island(page, {"session_id": session_id})
-
-    def _run_island_session_action(self, session_id: str, action: str, flag: str) -> None:
-        provider = self._island_provider_id()
-        key = (provider, session_id, action)
-        if (self._subsystems_shut_down or not self._island_agents_enabled() or key in self._agent_pending_actions
-            or not self._agent_snapshot.action_row(provider, session_id, flag)):
+    def _run_island_session_action(self, key: str, action: str, prompt: str = "") -> None:
+        if self._subsystems_shut_down or not self._island_agents_enabled():
             return
-        self._agent_pending_actions.add(key)
+        provider, grant = self._island_provider_id(), self._island_grant_generation()
+        handle = self._island_journal.begin(key, action, provider, grant)
+        if handle is None:
+            self._publish_agent_sessions()  # discard a stale UI intent, never switch to another target
+            return
+        params = {"session_id": handle.sid}
+        if action == "send_prompt":
+            params["prompt"] = prompt
+        self._publish_agent_sessions()
+
+        def call(operation: str, data: dict[str, Any]) -> dict[str, Any]:
+            return self._call_workspace_agent_provider(operation, data, expected_provider_id=provider,
+                                                       expected_provider_generation=grant)
 
         def _invoke() -> dict[str, Any]:
-            res = self._call_workspace_agent_provider(action, {"session_id": session_id}, expected_provider_id=provider)
-            if res.get("available") is False or res.get("ok") is False:
-                raise RuntimeError(tr("island.agents.unavailable"))
-            return res
+            # Never treat a painted row as permission. Re-read the same live owner-granted route;
+            # only the current provider can atomically validate its session when receiving the call.
+            try:
+                if handle.retired.is_set():
+                    return {"state": "unavailable"}
+                caps = call("describe_capabilities", {})
+                if caps.get("available") is not True:
+                    return {"state": "unavailable"}
+                data = call("list_sessions", {})
+                if data.get("available") is not True or not isinstance(data.get("sessions"), list):
+                    return {"state": "unavailable"}
+                fresh = AgentSessionSnapshot()
+                fresh.replace(provider, data["sessions"], "", self.manager.redact_text,
+                              supports_cancel=caps.get("supports_cancel") is True,
+                              supports_resume=caps.get("supports_resume") is True, ready_agents=configured_agents(caps))
+                row = fresh.action_row(provider, handle.sid, ACTION_FLAGS[action])
+                if (row is None or (row["agent_name"], row["project"]) != handle.identity or handle.retired.is_set()
+                        or provider != self._island_provider_id() or grant != self._island_grant_generation()):
+                    return {"state": "unavailable"}
+                return {"state": reply_state(action, handle.sid, call(action, params))}
+            finally:
+                params.pop("prompt", None)  # no draft captured in history, logs, or long-lived worker callbacks
 
         worker = _AsyncExtCallWorker(0, _invoke, self)
         self._live_hub_workers.append(worker)
 
+        def _result(state: str) -> None:
+            if self._subsystems_shut_down:
+                return
+            if not self._island_agents_enabled() or (provider, grant) != (self._island_provider_id(), self._island_grant_generation()):
+                self._refresh_live_hub_agents_async()
+                return
+            self._island_journal.finish(handle, action, state)
+            self._publish_agent_sessions()
+
         def _done() -> None:
-            self._agent_pending_actions.discard(key)
             if worker in self._live_hub_workers:
                 self._live_hub_workers.remove(worker)
-            self._refresh_live_hub_agents_async()
+            if not self._subsystems_shut_down:
+                self._refresh_live_hub_agents_async()
 
-        worker.finished_err.connect(lambda _g, err: self._show_page_toast(self.manager.redact_text(err), "error")
-                                    if not self._subsystems_shut_down and provider == self._island_provider_id() else None)
+        worker.finished_ok.connect(lambda _g, data: _result(data["state"]))
+        worker.finished_err.connect(lambda _g, _err: _result("unknown"))  # failure after dispatch may have an effect
         worker.finished.connect(_done)
         worker.finished.connect(worker.deleteLater)
         worker.start()
 
-    def _on_island_agent_session_cancel(self, session_id: str) -> None:
-        self._run_island_session_action(session_id, "cancel_session", "cancellable")
+    def _on_island_agent_session_cancel(self, key: str) -> None:
+        self._run_island_session_action(key, "cancel_session")
 
-    def _on_island_agent_session_resume(self, session_id: str) -> None:
-        self._run_island_session_action(session_id, "resume_session", "resumable")
+    def _on_island_agent_session_resume(self, key: str) -> None:
+        self._run_island_session_action(key, "resume_session")
 
-    def _on_island_inline_prompt(self, text: str) -> None:
-        self.open_quick_ai_prompt(initial_prompt=text)
+    def _on_island_inline_prompt(self, key: str, text: str) -> None:
+        if isinstance(text, str) and len(text) <= 16000 and text.strip():
+            self._run_island_session_action(key, "send_prompt", text.strip())
 
     def open_activity_center(self, initial_tab: str = "activity") -> None:
         if not self.isVisible() or self.isMinimized():
@@ -3244,6 +3299,7 @@ class MainWindow(QMainWindow):
         if self._subsystems_shut_down:
             return
         self._subsystems_shut_down = True
+        self._island_journal.clear()
         self._publish_island_reviews()
         self._home_widget_gen += 1
         self._live_hub_widget_gen += 1
@@ -3273,8 +3329,12 @@ class MainWindow(QMainWindow):
                 worker.wait(1500)
         self._home_widget_workers.clear()
         for worker in list(self._live_hub_workers):
-            if worker.isRunning():
-                worker.wait(1500)
+            if worker.isRunning() and not worker.wait(1500):
+                worker.setParent(None)  # destroying the window must not destroy a running native QThread
+                _RETIRING_HUB_WORKERS.add(worker)
+                worker.finished.connect(lambda w=worker: _RETIRING_HUB_WORKERS.discard(w), Qt.ConnectionType.QueuedConnection)
+                if worker.isFinished():  # finished between wait timeout and registering the cleanup
+                    _RETIRING_HUB_WORKERS.discard(worker)
         self._live_hub_workers.clear()
         self.devices_page.shutdown()
         self.security_page.shutdown()

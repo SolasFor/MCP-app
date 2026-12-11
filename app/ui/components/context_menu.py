@@ -6,7 +6,7 @@ from typing import Callable
 
 from PyQt6.QtCore import QPoint, QRect, QSize, Qt
 from PyQt6.QtGui import QAction, QColor, QGuiApplication, QPainter, QPaintEvent
-from PyQt6.QtWidgets import QMenu, QPushButton, QStyle, QStyleOptionMenuItem, QWidget
+from PyQt6.QtWidgets import QMenu, QPushButton, QWidget
 
 from app.ui import icons, theme
 
@@ -48,40 +48,8 @@ class AppContextMenu(QMenu):
         self.apply_theme()
 
     def apply_theme(self) -> None:
-        menu_font_px = max(11, theme.manager().ui_font_size - 1)
-        self.setStyleSheet(
-            f"""
-            QMenu {{
-                background: {theme.ELEVATED};
-                color: {theme.TEXT_STRONG};
-                border: 1px solid {theme.BORDER_STRONG};
-                border-radius: 8px;
-                padding: 4px;
-            }}
-            QMenu::item {{
-                padding: 6px 20px 6px 10px;
-                border-radius: 5px;
-                font-size: {menu_font_px}px;
-                color: {theme.TEXT_STRONG};
-            }}
-            QMenu::item:selected {{
-                background: {theme.ACTIVE};
-                color: {theme.TEXT_STRONG};
-            }}
-            QMenu::item:disabled {{
-                color: {theme.TEXT_FAINT};
-                background: transparent;
-            }}
-            QMenu::separator {{
-                height: 1px;
-                background: {theme.HAIRLINE};
-                margin: 4px 6px;
-            }}
-            QMenu::icon {{
-                padding-left: 4px;
-            }}
-            """
-        )
+        # Menus use the same cached font/selection/disabled roles as the tray and other Qt popups.
+        theme.apply_to_widget(self)
 
     def add_specs(self, specs: list[MenuActionSpec] | tuple[MenuActionSpec, ...]) -> None:
         self._danger_actions.clear()
@@ -140,43 +108,14 @@ class AppContextMenu(QMenu):
         if not self._danger_actions or event is None:
             return
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        active = self.activeAction()
-        for act in self._danger_actions:
-            if not act.isVisible() or not act.isEnabled():
-                continue
-            rect = self.actionGeometry(act)
-            if not rect.isValid():
-                continue
-            is_selected = act is active
-            bg = QColor(theme.ERR_SOFT_BG if is_selected else theme.ELEVATED)
-            painter.fillRect(rect.adjusted(2, 1, -2, -1), bg)
-            if is_selected:
-                painter.setPen(QColor(theme.ERR_SOFT_BORDER))
-                painter.drawRoundedRect(rect.adjusted(2, 1, -3, -2), 5, 5)
-            opt = QStyleOptionMenuItem()
-            self.initStyleOption(opt, act)
-            icon_rect = rect.adjusted(10, 0, 0, 0)
-            icon_rect.setWidth(14)
-            if not act.icon().isNull():
-                act.icon().paint(painter, icon_rect, Qt.AlignmentFlag.AlignCenter)
-            text_left = 30 if not act.icon().isNull() else 12
-            text_rect = rect.adjusted(text_left, 0, -12, 0)
-            painter.setPen(QColor(theme.ERR))
-            painter.setFont(self.font())
-            painter.drawText(
-                text_rect,
-                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextShowMnemonic,
-                act.text(),
-            )
-            if act.shortcut().toString():
-                sc_rect = rect.adjusted(text_left, 0, -10, 0)
-                painter.setPen(QColor(theme.TEXT_FAINT))
-                painter.drawText(
-                    sc_rect,
-                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
-                    act.shortcut().toString(QStyle.StandardPixmap.SP_CustomBase if False else None),  # type: ignore[arg-type]
-                )
+        # Qt owns the complete item: selected text, disabled contrast, mnemonics, shortcuts and icons.
+        # Mark danger without painting over the user's Windows selection or replacing the label.
+        for action in self._danger_actions:
+            if action.isVisible() and action.isEnabled():
+                rect = self.actionGeometry(action)
+                if rect.isValid() and rect.height() > 8:
+                    painter.fillRect(QRect(rect.left() + 4, rect.top() + 4, 2, rect.height() - 8),
+                                     QColor(theme.manager().tokens.err))
         painter.end()
 
 

@@ -1,16 +1,18 @@
 """Silent custom modal dialogs replacing QMessageBox so Windows never plays system alert sounds."""
 from __future__ import annotations
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QSize, Qt
 from PyQt6.QtGui import QShowEvent
 from PyQt6.QtWidgets import (
     QDialog,
     QBoxLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -51,6 +53,18 @@ class SilentDialog(QDialog):
         theme.apply_to_widget(self)
         theme.apply_window_titlebar(self)
 
+    def content_bounds(self) -> QSize:
+        """Usable logical pixels in the active work area and a normal visible owner."""
+        screen = self.screen()
+        size = screen.availableGeometry().size() if screen is not None else QSize(960, 720)
+        size -= QSize(24, 56)  # leave the frame/title bar reachable
+        parent = self.parentWidget()
+        if parent is not None:
+            owner = parent.window()
+            if owner.isVisible() and owner.width() >= 420 and owner.height() >= 320:
+                size = size.boundedTo(owner.size() - QSize(16, 30))
+        return size.expandedTo(QSize(120, 120))
+
 
     def showEvent(self, event: QShowEvent | None) -> None:  # noqa: N802
         # Keep dialog shell spacing consistent without touching field-level layouts,
@@ -64,6 +78,21 @@ class SilentDialog(QDialog):
                 layout.setSpacing(10)
         install_tab_wheel_guard(self)
         super().showEvent(event)
+
+
+class _MessageScroll(QScrollArea):
+    """Compact for short confirmations, scroll only the body for long ones."""
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        body = self.widget()
+        if body is None or body.layout() is None:
+            return super().sizeHint()
+        width = max(336, min(500, body.sizeHint().width()))
+        height = body.layout().heightForWidth(width)
+        return QSize(width, min(360, height if height >= 0 else body.sizeHint().height()))
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(1, 1)
 
 
 class SilentMessageBox(SilentDialog):
@@ -86,8 +115,10 @@ class SilentMessageBox(SilentDialog):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setObjectName("ReferenceConfirmation")
-        self.setMinimumWidth(380)
-        self.setMaximumWidth(560)
+        bounds = self.content_bounds()
+        self.setMinimumWidth(min(380, bounds.width()))
+        self.setMaximumWidth(min(560, bounds.width()))
+        self.setMaximumHeight(bounds.height())
         self.setModal(True)
         self._clicked_button: StandardButton = StandardButton.NoButton
         self._buttons_map: dict[StandardButton, QPushButton] = {}
@@ -97,6 +128,14 @@ class SilentMessageBox(SilentDialog):
         root.setContentsMargins(18, 16, 18, 14)
         root.setSpacing(12)
 
+        scroll = _MessageScroll(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        content = QWidget()
+        detail_layout = QVBoxLayout(content)
+        detail_layout.setContentsMargins(0, 0, 0, 0)
+        detail_layout.setSpacing(10)
+        detail_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         body = QHBoxLayout()
         body.setSpacing(12)
         body.setAlignment(Qt.AlignmentFlag.AlignTop)
@@ -135,7 +174,7 @@ class SilentMessageBox(SilentDialog):
             self.info_label = None
 
         body.addLayout(text_col, 1)
-        root.addLayout(body)
+        detail_layout.addLayout(body)
 
         self.details_edit: QPlainTextEdit | None = None
         if detailed_text:
@@ -148,8 +187,11 @@ class SilentMessageBox(SilentDialog):
             details.setPlainText(detailed_text)
             details.setMaximumHeight(160)
             sec.content_layout.addWidget(details)
-            root.addWidget(sec)
+            detail_layout.addWidget(sec)
             self.details_edit = details
+
+        scroll.setWidget(content)
+        root.addWidget(scroll, 1)
 
         from app.ui.components.cards import Divider
         root.addWidget(Divider())

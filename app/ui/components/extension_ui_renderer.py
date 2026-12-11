@@ -6,7 +6,7 @@ from functools import partial
 from typing import Any
 
 from PyQt6.QtCore import QPointF, QRectF, QSignalBlocker, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPaintEvent, QPen
+from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPainterPath, QPaintEvent, QPen
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
@@ -179,16 +179,39 @@ class _ClickableListRow(QFrame):
     clicked = pyqtSignal()
     context_requested = pyqtSignal(object)
 
-    def __init__(self, *, interactive: bool = False, parent: QWidget | None = None) -> None:
+    def __init__(self, *, has_action: bool, has_menu: bool, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._interactive = interactive
+        self._has_action = has_action
+        self._has_menu = has_menu
         self._press_pos = None
+        interactive = has_action or has_menu
         self.setProperty("interactive", interactive)
-        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.customContextMenuRequested.connect(self.context_requested.emit)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus if interactive else Qt.FocusPolicy.NoFocus)
+        if has_menu:
+            self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            self.customContextMenuRequested.connect(self.context_requested.emit)
+
+    def keyPressEvent(self, event: QKeyEvent | None) -> None:  # noqa: N802
+        if event is not None and self.isEnabled():
+            key = event.key()
+            mods = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+            primary = self._has_action and not mods and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space)
+            menu = self._has_menu and (
+                (key == Qt.Key.Key_Menu and not mods)
+                or (key == Qt.Key.Key_F10 and mods == Qt.KeyboardModifier.ShiftModifier)
+            )
+            if primary or menu:
+                if not event.isAutoRepeat():
+                    if primary:
+                        self.clicked.emit()
+                    else:
+                        self.context_requested.emit(self.rect().center())
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent | None) -> None:  # noqa: N802
-        if event is not None and event.button() == Qt.MouseButton.LeftButton and self._interactive:
+        if event is not None and event.button() == Qt.MouseButton.LeftButton and self._has_action:
             self._press_pos = event.position()
             event.accept()
             return
@@ -198,7 +221,7 @@ class _ClickableListRow(QFrame):
         if (
             event is not None
             and event.button() == Qt.MouseButton.LeftButton
-            and self._interactive
+            and self._has_action
             and self._press_pos is not None
             and self.rect().contains(event.position().toPoint())
         ):
@@ -502,7 +525,7 @@ class ExtensionUiRenderer(QWidget):
             aid = str(item.get("action_id") or "").strip()
             apayload = dict(item.get("action_payload") or {})
             menu_actions = list(item.get("menu_actions") or [])
-            row = _ClickableListRow(interactive=bool(aid or menu_actions), parent=host)
+            row = _ClickableListRow(has_action=bool(aid), has_menu=bool(menu_actions), parent=host)
             row.setObjectName("ExtUiPlainRow" if variant == "plain" else "ExtUiCardRow")
             row.setProperty("selected", bool(item.get("selected", False)))
             row_lay = QHBoxLayout(row)
@@ -520,7 +543,9 @@ class ExtensionUiRenderer(QWidget):
             text_col.setSpacing(2)
             title_lbl = _plain_label(str(item.get("title") or ""), "SettingTitle")
             text_col.addWidget(title_lbl)
+            row.setAccessibleName(title_lbl.text())
             sub_txt = str(item.get("subtitle") or "").strip()
+            row.setAccessibleDescription(sub_txt)
             if sub_txt:
                 text_col.addWidget(_plain_label(sub_txt, "Hint"))
             meta_txt = str(item.get("meta") or "").strip()
@@ -1176,29 +1201,32 @@ class ExtensionDeclarativeDialog(SilentDialog):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        self._header_host = QWidget(self)
+        self._scroll = QScrollArea(self)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(0)
+        self._header_host = QWidget(content)
         self._header_layout = QVBoxLayout(self._header_host)
         self._header_layout.setContentsMargins(20, 16, 20, 8)
         self._header_layout.setSpacing(0)
-        root.addWidget(self._header_host)
-
-        self._notice_lbl = QLabel("", self)
+        content_layout.addWidget(self._header_host)
+        self._notice_lbl = QLabel("", content)
         self._notice_lbl.setObjectName("Caption")
         self._notice_lbl.setWordWrap(True)
         self._notice_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self._notice_lbl.setContentsMargins(20, 8, 20, 4)
         self._notice_lbl.setVisible(False)
-        root.addWidget(self._notice_lbl)
-
-        self._scroll = QScrollArea(self)
-        self._scroll.setWidgetResizable(True)
-        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.renderer = ExtensionUiRenderer(parent=self)
+        content_layout.addWidget(self._notice_lbl)
+        self.renderer = ExtensionUiRenderer(parent=content)
         self.renderer.setContentsMargins(20, 8, 20, 12)
         self.renderer.action_triggered.connect(self._on_action_triggered)
         self.renderer.copy_feedback.connect(self._on_copy_feedback)
-        self._scroll.setWidget(self.renderer)
+        content_layout.addWidget(self.renderer, 1)
+        self._scroll.setWidget(content)
         root.addWidget(self._scroll, 1)
 
         footer = ModalFooter(primary_text=tr("ext.host.close"), parent=self)
@@ -1213,9 +1241,10 @@ class ExtensionDeclarativeDialog(SilentDialog):
         title = str(dialog_spec.get("title") or "")
         self.setWindowTitle(title or "Extension")
         width = max(420, min(760, int(dialog_spec.get("width") or 560)))
-        self.setMinimumWidth(width)
-        self.setMaximumWidth(min(860, width + 120))
-        self.setMaximumHeight(720)
+        bounds = self.content_bounds()
+        self.setMinimumWidth(min(width, bounds.width()))
+        self.setMaximumWidth(min(860, width + 120, bounds.width()))
+        self.setMaximumHeight(min(720, bounds.height()))
 
         while self._header_layout.count():
             item = self._header_layout.takeAt(0)

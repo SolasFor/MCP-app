@@ -745,11 +745,11 @@ class StructuredInfoDialog(SilentDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.setMinimumWidth(460)
-        self.setMaximumWidth(640)
-        screen = self.screen()
-        max_h = screen.availableGeometry().height() - 80 if screen is not None else 680
-        self.resize(520, min(620, max(320, max_h)))
+        bounds = self.content_bounds()
+        self.setMinimumWidth(min(460, bounds.width()))
+        self.setMaximumWidth(min(640, bounds.width()))
+        self.setMaximumHeight(bounds.height())
+        self.resize(min(520, bounds.width()), min(620, bounds.height()))
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(18, 16, 18, 14)
@@ -763,9 +763,6 @@ class StructuredInfoDialog(SilentDialog):
             badge_variant=badge_variant,
             parent=self,
         )
-        outer.addWidget(self.header_bar)
-        outer.addWidget(Divider(self))
-
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -775,6 +772,8 @@ class StructuredInfoDialog(SilentDialog):
         body.setContentsMargins(0, 0, 4, 0)
         body.setSpacing(10)
 
+        body.addWidget(self.header_bar)
+        body.addWidget(Divider(body_w))
         self.param_list = StructuredParameterList(body_w)
         for label, value, copyable in rows:
             self.param_list.add_row(

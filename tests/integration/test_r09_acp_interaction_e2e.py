@@ -766,8 +766,6 @@ class R09AcpInteractionE2ETests(unittest.TestCase):
                     live = reg.get(sid, owner_scope=OWNER_UI_SCOPE, caller_profile="full")
                     child = live.transport.proc
                     self.assertTrue(child.pid and child.poll() is None and Path(child.args[0]).name.lower() == "opencode.exe")
-                    tid = reg.submit(sid, "ISLAND_FIRST", owner_scope=OWNER_UI_SCOPE, caller_profile="full")["task_id"]
-                    until(entered.is_set, "isolated OpenCode model request")
                     notify("PreToolUse")
                     hook_id = "agent:claude_code:second"
 
@@ -776,11 +774,29 @@ class R09AcpInteractionE2ETests(unittest.TestCase):
                         until(lambda: not win._live_hub_workers, "island refresh")
 
                     refresh()
-                    self.assertEqual(panel._agent_counts, (2, 0))
+                    panel.set_expanded(True)
                     controls = {r._session_id: r for r in panel._agent_rows if r._session_id}
-                    self.assertFalse(controls[hook_id].cancel_btn.isEnabled())
-                    self.assertTrue(controls[sid].cancel_btn.isEnabled())
-                    controls[sid].cancel_btn.click()
+                    controls[hook_id].title_btn.click()
+                    self.assertTrue(panel.compose_btn.isHidden() and panel.detail_stop_btn.isHidden())
+                    panel.detail_back_btn.click()
+                    controls[sid].title_btn.click()
+                    self.assertFalse(panel.compose_btn.isHidden())
+                    self.assertFalse(win.isVisible())
+                    with patch.object(win, "show_and_raise") as raised, patch.object(win, "open_quick_ai_prompt") as modal:
+                        panel.compose_btn.click()
+                        panel.inline_prompt_input.setText("ISLAND_FIRST")
+                        panel.inline_prompt_send_btn.click()
+                        until(entered.is_set, "real OpenCode dispatch from the selected Island composer")
+                        until(lambda: not win._live_hub_workers, "provider receipt and refresh")
+                        self.assertFalse(raised.called or modal.called)
+                    tid = live.task_id
+                    self.assertTrue(tid)
+                    self.assertFalse(win.isVisible())
+                    self.assertEqual(panel._agent_counts, (2, 0))
+                    self.assertFalse(panel.detail_stop_btn.isHidden())
+                    panel.detail_stop_btn.click()
+                    self.assertEqual(live.status(tid)["state"], "running")
+                    panel.detail_stop_btn.click()
                     until(lambda: live.status(tid)["state"] in ("cancelling", "cancelled", "terminating", "terminated"),
                           "selected OpenCode session cancellation")
                     # Close only the temporary process's transport, not the connector/other source.

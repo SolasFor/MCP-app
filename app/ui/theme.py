@@ -1,9 +1,11 @@
 """ThemeManager (Dark / Light / System) and QSS styling in minimalist graphite desktop style."""
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import sys
+from functools import lru_cache
 from pathlib import Path
 from string import Template
 
@@ -123,7 +125,7 @@ def _sync_globals(active: tok.ThemeTokens) -> None:
     BTN_EMPHASIS_BORDER = active.btn_emphasis_border
     BTN_EMPHASIS_TEXT = active.btn_emphasis_text
     LINK = active.link
-    REFERENCE_BLUE = "#98B5D9" if active.name == "dark" else "#315C91"
+    REFERENCE_BLUE = active.link if active.forced_colors else ("#98B5D9" if active.name == "dark" else "#315C91")
     OK = active.ok
     OK_SOFT_BG = active.ok_soft_bg
     OK_SOFT_BORDER = active.ok_soft_border
@@ -243,17 +245,63 @@ def detect_system_theme() -> str:
     return THEME_DARK
 
 
+def _windows_contrast_colors() -> dict[str, str] | None:
+    """Read only the active Win32 contrast colours (never change OS preferences)."""
+    if sys.platform != "win32" or os.environ.get("QT_QPA_PLATFORM") in ("offscreen", "minimal"):
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class HighContrast(ctypes.Structure):
+        _fields_ = [("size", wintypes.UINT), ("flags", wintypes.DWORD), ("scheme", wintypes.LPWSTR)]
+
+    try:
+        api = ctypes.windll.user32
+        data = HighContrast()
+        data.size = ctypes.sizeof(data)
+        if not api.SystemParametersInfoW(0x0042, data.size, ctypes.byref(data), 0) or not (data.flags & 1):
+            return None
+        roles = {"window": 5, "text": 8, "control": 15, "control_text": 18,
+                 "highlight": 13, "highlight_text": 14, "disabled": 17, "link": 26}
+        colors = {}
+        for name, index in roles.items():
+            color = int(api.GetSysColor(index))
+            colors[name] = f"#{color & 255:02x}{color >> 8 & 255:02x}{color >> 16 & 255:02x}"
+        return colors
+    except (AttributeError, OSError):
+        return None
+
+
 def resolve_tokens(mode: str) -> tuple[str, tok.ThemeTokens]:
+    if colors := _windows_contrast_colors():
+        active = tok.system_contrast_tokens(colors)
+        return active.name, active
     resolved = detect_system_theme() if mode == THEME_SYSTEM else (
         THEME_LIGHT if mode == THEME_LIGHT else THEME_DARK
     )
     return resolved, (tok.LIGHT_TOKENS if resolved == THEME_LIGHT else tok.DARK_TOKENS)
 
 
+# All profiles include the same scrollbar rules. Keep the 14+ logical-pixel
+# hit area; narrow the painted handle with transparent borders, not its geometry.
+_SHARED_SCROLL_QSS = """
+QScrollBar:vertical { background: transparent; width: $SCROLL_EXTENT; margin: 2px 0; }
+QScrollBar:horizontal { background: transparent; height: $SCROLL_EXTENT; margin: 0 2px; }
+QScrollBar::handle:vertical { background: $SCROLL_THUMB; border: 3px solid transparent;
+    background-clip: padding; border-radius: 6px; min-height: $SCROLL_THUMB_MIN; }
+QScrollBar::handle:horizontal { background: $SCROLL_THUMB; border: 3px solid transparent;
+    background-clip: padding; border-radius: 6px; min-width: $SCROLL_THUMB_MIN; }
+QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover,
+QScrollBar::handle:vertical:pressed, QScrollBar::handle:horizontal:pressed { background: $SCROLL_THUMB_HOVER; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
+QScrollBar::add-page, QScrollBar::sub-page { background: none; }
+"""
+
+
 def _build_qss() -> Template:
     return Template("""
 * { outline: none; }
-QWidget { color: $TEXT; font-family: $FONT_UI; font-weight: $FONT_UI_WEIGHT; font-style: $FONT_UI_STYLE; font-size: 13px; }
+QWidget { color: $TEXT; font-family: $FONT_UI; font-weight: $FONT_UI_WEIGHT; font-style: $FONT_UI_STYLE; font-size: $SIZE_BODY; }
 QMainWindow, QDialog, QWidget#Canvas { background: $BG; }
 QScrollArea#Page, QScrollArea#Page > QWidget, QScrollArea#Page > QWidget > QWidget {
     background: $BG;
@@ -303,11 +351,11 @@ QPushButton#Nav:pressed {
     background: $CONTROL_PRESSED;
 }
 QPushButton#Nav:focus {
-    border: 1px solid $BORDER_STRONG;
+    border: 2px solid $FOCUS_RING;
 }
 QPushButton#Nav:checked {
     background: $ACTIVE;
-    color: $TEXT_STRONG;
+    color: $SELECTION_TEXT;
     font-weight: $FONT_SECTION_WEIGHT;
 }
 QPushButton#Nav[collapsed="true"] {
@@ -328,8 +376,8 @@ QPushButton#ExtNavChild {
 }
 QPushButton#ExtNavChild:hover { background: $CONTROL; color: $TEXT_STRONG; }
 QPushButton#ExtNavChild:pressed { background: $CONTROL_PRESSED; }
-QPushButton#ExtNavChild:focus { border: 1px solid $BORDER_STRONG; }
-QPushButton#ExtNavChild:checked { background: $ACTIVE; color: $TEXT_STRONG; font-weight: $FONT_SECTION_WEIGHT; }
+QPushButton#ExtNavChild:focus { border: 2px solid $FOCUS_RING; }
+QPushButton#ExtNavChild:checked { background: $ACTIVE; color: $SELECTION_TEXT; font-weight: $FONT_SECTION_WEIGHT; }
 QPushButton#ExtNavExpand {
     background: transparent;
     border: none;
@@ -341,7 +389,7 @@ QPushButton#ExtNavExpand {
     max-height: 22px;
 }
 QPushButton#ExtNavExpand:hover { background: $CONTROL; }
-QPushButton#ExtNavExpand:focus { border: 1px solid $BORDER_STRONG; }
+QPushButton#ExtNavExpand:focus { border: 2px solid $FOCUS_RING; }
 QFrame#SidebarFooter {
     background: transparent;
     border: none;
@@ -355,9 +403,9 @@ QPushButton#SettingsCategory {
     border-radius: 6px;
     color: $TEXT_MUTED;
 }
-QPushButton#SettingsCategory:checked { background: $ACTIVE; color: $TEXT_STRONG; font-weight: $FONT_SECTION_WEIGHT; }
+QPushButton#SettingsCategory:checked { background: $ACTIVE; color: $SELECTION_TEXT; font-weight: $FONT_SECTION_WEIGHT; }
 QPushButton#SettingsCategory:hover { background: $CONTROL_HOVER; }
-QPushButton#SettingsCategory:focus { border-color: $BORDER_STRONG; }
+QPushButton#SettingsCategory:focus { border: 2px solid $FOCUS_RING; }
 QLabel#NavGroup { color: $TEXT_MUTED; font-size: 10px; font-weight: 400; }
 QLabel#SidebarStatus {
     color: $TEXT_MUTED;
@@ -379,7 +427,7 @@ QPushButton#ReferenceQuickLink {
     color: $TEXT; text-align: left; padding: 10px 0; border-radius: 0;
 }
 QPushButton#ReferenceQuickLink:hover { background: $CONTROL; }
-QPushButton#ReferenceQuickLink:focus { border: 1px solid $BORDER_STRONG; }
+QPushButton#ReferenceQuickLink:focus { border: 2px solid $FOCUS_RING; }
 QLabel#ReferenceHeroIcon { background: $ACTIVE; border-radius: 17px; }
 QLabel#ReferenceMetricValue { font-size: 25px; font-weight: $FONT_TITLE_WEIGHT; color: $TEXT_STRONG; }
 QLabel#ReferenceEmptyChart { color: $TEXT_MUTED; border-top: 1px solid $HAIRLINE; border-bottom: 1px solid $HAIRLINE; }
@@ -387,10 +435,10 @@ QPushButton#ReferenceFilterButton { background: $CONTROL; border: 1px solid $BOR
 QWidget#ReferenceFilterStrip { border-bottom: 1px solid $HAIRLINE; }
 QPushButton#ReferenceFilterTab { background: transparent; border: none; border-bottom: 2px solid transparent; border-radius: 0; padding: 8px 0; color: $TEXT_MUTED; font-size: 12px; }
 QPushButton#ReferenceFilterTab:checked { border-bottom-color: $TEXT_STRONG; color: $TEXT_STRONG; font-weight: $FONT_SECTION_WEIGHT; }
-QPushButton#ReferenceFilterTab:focus { border: 1px solid $BORDER_STRONG; }
+QPushButton#ReferenceFilterTab:focus { border: 2px solid $FOCUS_RING; }
 QLabel#ReferenceAvatar { background: $ACTIVE; border-radius: 7px; }
 QPushButton#ReferenceInspectorMenu { border: none; background: transparent; padding: 0; }
-QPushButton#ReferenceInspectorMenu:focus { border: 1px solid $BORDER_STRONG; }
+QPushButton#ReferenceInspectorMenu:focus { border: 2px solid $FOCUS_RING; }
 QLabel#ReferenceInspectorTitle { font-size: 16px; font-weight: $FONT_SECTION_WEIGHT; color: $TEXT_STRONG; }
 QLabel#ReferenceValue { font-size: 12.5px; color: $TEXT; }
 QWidget#ReferenceKV { border-bottom: 1px solid $HAIRLINE; }
@@ -416,18 +464,18 @@ QTableWidget[referenceCompact="true"] QHeaderView::section { background: $INPUT;
 /* ---------- typography ---------- */
 QLabel#PageTitle {
     color: $TEXT_STRONG;
-    font-size: 23px;
+    font-size: $SIZE_TITLE;
     font-weight: $FONT_TITLE_WEIGHT;
 }
 QLabel#PageLead { color: $TEXT_MUTED; font-size: 12px; }
-QLabel#SectionTitle { color: $TEXT_STRONG; font-size: 14px; font-weight: $FONT_SECTION_WEIGHT; }
+QLabel#SectionTitle { color: $TEXT_STRONG; font-size: $SIZE_SECTION; font-weight: $FONT_SECTION_WEIGHT; }
 QLabel#HeroStatusTitle { color: $TEXT_STRONG; font-size: 19px; font-weight: $FONT_TITLE_WEIGHT; }
 QLabel#FieldLabel { color: $TEXT; font-size: 12px; font-weight: $FONT_SECTION_WEIGHT; }
 QLabel#SettingTitle { color: $TEXT; font-size: 13px; font-weight: $FONT_SECTION_WEIGHT; }
 QLabel#Hint { color: $TEXT_MUTED; font-size: 12px; }
-QLabel#Caption { color: $TEXT_FAINT; font-size: 11px; }
+QLabel#Caption { color: $TEXT_FAINT; font-size: $SIZE_CAPTION; }
 QLabel#Error { color: $ERR; font-size: 12px; font-weight: $FONT_EMPHASIS_WEIGHT; }
-QLabel#Mono { font-family: $FONT_MONO; font-weight: $FONT_MONO_WEIGHT; font-style: $FONT_MONO_STYLE; font-size: 12px; color: $TEXT_STRONG; }
+QLabel#Mono { font-family: $FONT_MONO; font-weight: $FONT_MONO_WEIGHT; font-style: $FONT_MONO_STYLE; font-size: $SIZE_MONO; color: $TEXT_STRONG; }
 QLabel#ServiceName { color: $TEXT; font-weight: $FONT_EMPHASIS_WEIGHT; font-size: 13px; }
 QLabel#ServiceDetail { color: $TEXT_MUTED; font-size: 12px; font-family: $FONT_MONO; font-weight: $FONT_MONO_WEIGHT; font-style: $FONT_MONO_STYLE; }
 QLabel#ServiceState { color: $TEXT; font-size: 12px; font-weight: $FONT_EMPHASIS_WEIGHT; }
@@ -481,7 +529,7 @@ QFrame#LogToolbar {
 QFrame#ProviderRow { background: transparent; border: 1px solid transparent; border-bottom: 1px solid $HAIRLINE; border-radius: 5px; }
 QFrame#ProviderRow:hover { background: $CONTROL; }
 QFrame#ProviderRow[selected="true"] { background: $ACTIVE; border: 1px solid $BORDER; }
-QFrame#ProviderRow:focus { border: 1px solid $TEXT_MUTED; }
+QFrame#ProviderRow:focus { border: 2px solid $FOCUS_RING; }
 QLabel#ProviderName { color: $TEXT_STRONG; font-size: 13px; font-weight: 600; }
 QLabel#ReferenceCallout { background: $INPUT; border: 1px solid $HAIRLINE; border-left: 2px solid $BORDER_STRONG; border-radius: 5px; padding: 8px 11px; color: $TEXT_MUTED; font-size: 11.5px; }
 QLabel#ProviderStatus { background: transparent; border: none; color: $OK; font-size: 11px; padding: 0; }
@@ -497,7 +545,7 @@ QLineEdit#OwnerTokenInput, QLineEdit#LogFilterInput, QComboBox#LogFilterCombo {
 }
 QLineEdit#LogFilterInput { font-family: $FONT_UI; }
 QLineEdit#OwnerTokenInput:focus, QLineEdit#LogFilterInput:focus, QComboBox#LogFilterCombo:focus {
-    border-color: $TEXT_MUTED;
+    border: 2px solid $FOCUS_RING;
 }
 QPushButton#OwnerTokenIcon, QPushButton#LogAction, QPushButton#LogClearAction {
     background: transparent;
@@ -515,7 +563,7 @@ QPushButton#OwnerTokenIcon:hover, QPushButton#LogAction:hover, QPushButton#LogCl
     border-color: $BORDER_STRONG;
 }
 QPushButton#OwnerTokenIcon:focus, QPushButton#LogAction:focus, QPushButton#LogClearAction:focus,
-QPushButton#ProviderMenu:focus, QPushButton#ProviderSelect:focus { border-color: $TEXT_MUTED; }
+QPushButton#ProviderMenu:focus, QPushButton#ProviderSelect:focus { border: 2px solid $FOCUS_RING; }
 QPushButton#ManagementAction, QPushButton#ManagementPrimary {
     background: $CONTROL;
     border: 1px solid $BORDER;
@@ -526,13 +574,13 @@ QPushButton#ManagementAction, QPushButton#ManagementPrimary {
     min-height: 0;
     min-width: 0;
 }
-QPushButton#ManagementPrimary { color: $TEXT_STRONG; border-color: $BORDER; background: $CONTROL; font-weight: 600; }
+QPushButton#ManagementPrimary { color: $CONTROL_TEXT; border-color: $BORDER; background: $CONTROL; font-weight: 600; }
 QPushButton#ManagementAction:hover, QPushButton#ManagementPrimary:hover { background: $CONTROL_HOVER; border-color: $BORDER_STRONG; }
-QPushButton#ManagementAction:focus, QPushButton#ManagementPrimary:focus { border-color: $TEXT_MUTED; }
-QPushButton#ManagementAction:disabled, QPushButton#ManagementPrimary:disabled { color: $TEXT_FAINT; border-color: $HAIRLINE; background: transparent; }
+QPushButton#ManagementAction:focus, QPushButton#ManagementPrimary:focus { border: 2px solid $FOCUS_RING; }
+QPushButton#ManagementAction:disabled, QPushButton#ManagementPrimary:disabled { color: $DISABLED_TEXT; border-color: $HAIRLINE; background: transparent; }
 QPushButton#ProviderSelect { background: transparent; border: 1px solid $TEXT_MUTED; border-radius: 7px; padding: 0; min-width: 0; min-height: 0; }
 QPushButton#ProviderSelect:checked { background: $TEXT_STRONG; border: 4px solid $CONTROL; }
-QPushButton#ProviderSelect:focus { border-color: $TEXT_STRONG; }
+QPushButton#ProviderSelect:focus { border: 2px solid $FOCUS_RING; }
 QPushButton#ProviderMenu {
     background: transparent;
     border: 1px solid transparent;
@@ -608,10 +656,10 @@ QPushButton#CopyFieldBtn:pressed {
     background: $CONTROL_PRESSED;
 }
 QPushButton#CopyFieldBtn:focus {
-    border-color: $TEXT_MUTED;
+    border: 2px solid $FOCUS_RING;
 }
 QPushButton#CopyFieldBtn:disabled {
-    color: $TEXT_FAINT;
+    color: $DISABLED_TEXT;
     background: $SURFACE;
     border-color: $HAIRLINE;
 }
@@ -683,7 +731,7 @@ QFrame#Divider {
 /* ---------- buttons ---------- */
 QPushButton {
     background: $CONTROL;
-    color: $TEXT_STRONG;
+    color: $CONTROL_TEXT;
     border: 1px solid $BORDER;
     border-radius: 6px;
     padding: 5px 12px;
@@ -696,9 +744,9 @@ QPushButton:hover {
     border-color: $BORDER_STRONG;
 }
 QPushButton:pressed { background: $CONTROL_PRESSED; }
-QPushButton:focus { border-color: $TEXT_MUTED; }
+QPushButton:focus { border: 2px solid $FOCUS_RING; }
 QPushButton:disabled {
-    color: $TEXT_FAINT;
+    color: $DISABLED_TEXT;
     background: $SURFACE;
     border-color: $HAIRLINE;
 }
@@ -723,12 +771,12 @@ QPushButton#Primary:pressed {
     border-color: $ACCENT_PRESSED;
 }
 QPushButton#Primary:focus {
-    border-color: $TEXT_STRONG;
+    border: 2px solid $FOCUS_RING;
 }
 QPushButton#Primary:disabled {
     background: $CONTROL;
     border-color: $HAIRLINE;
-    color: $TEXT_FAINT;
+    color: $DISABLED_TEXT;
 }
 
 /* Accent button: crisp neutral high-emphasis for Save/Add/Confirm actions */
@@ -748,12 +796,12 @@ QPushButton#Accent:pressed {
     background: $BTN_EMPHASIS_PRESSED;
 }
 QPushButton#Accent:focus {
-    border-color: $TEXT_MUTED;
+    border: 2px solid $FOCUS_RING;
 }
 QPushButton#Accent:disabled {
     background: $SURFACE;
     border-color: $HAIRLINE;
-    color: $TEXT_FAINT;
+    color: $DISABLED_TEXT;
 }
 
 QPushButton#Danger {
@@ -764,6 +812,11 @@ QPushButton#Danger {
     padding: 5px 12px;
     font-weight: 500;
 }
+QPushButton#Danger:focus, QPushButton#RowMenuBtn:focus, QPushButton#RangeChip:focus,
+QPushButton#FilterPill:focus, QPushButton#ExtUiIconBtn:focus, QPushButton#Segment:focus,
+QListWidget:focus, QTreeView:focus, QTableView#ReferenceLogTable:focus {
+    border: 2px solid $FOCUS_RING;
+}
 QPushButton#Danger:hover {
     border-color: $ERR;
 }
@@ -773,7 +826,7 @@ QPushButton#Danger:pressed {
 QPushButton#Danger:disabled {
     background: $SURFACE;
     border-color: $HAIRLINE;
-    color: $TEXT_FAINT;
+    color: $DISABLED_TEXT;
 }
 
 QPushButton#Ghost {
@@ -791,17 +844,17 @@ QPushButton#Ghost:pressed {
     background: $CONTROL_PRESSED;
 }
 QPushButton#Ghost:focus {
-    border-color: $TEXT_MUTED;
+    border: 2px solid $FOCUS_RING;
 }
 QPushButton#Ghost:disabled {
-    color: $TEXT_FAINT;
+    color: $DISABLED_TEXT;
     background: transparent;
 }
 
 QPushButton#SidebarCollapse { background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 0; min-width: 33px; max-width: 33px; min-height: 26px; max-height: 26px; }
 QPushButton#SidebarCollapse:hover { background: $CONTROL; border-color: $HAIRLINE; }
 QPushButton#SidebarCollapse:pressed { background: $CONTROL_PRESSED; }
-QPushButton#SidebarCollapse:focus { border-color: $TEXT_MUTED; }
+QPushButton#SidebarCollapse:focus { border: 2px solid $FOCUS_RING; }
 QPushButton#IconBtn {
     background: transparent;
     border: 1px solid transparent;
@@ -817,7 +870,7 @@ QPushButton#IconBtn:pressed {
     background: $CONTROL_PRESSED;
 }
 QPushButton#IconBtn:focus {
-    border-color: $TEXT_MUTED;
+    border: 2px solid $FOCUS_RING;
 }
 
 QPushButton#Link {
@@ -833,6 +886,7 @@ QPushButton#Link:hover {
     text-decoration: underline;
 }
 QPushButton#Link:focus {
+    border-bottom: 2px solid $FOCUS_RING;
     color: $TEXT_STRONG;
     text-decoration: underline;
 }
@@ -856,7 +910,7 @@ QPushButton#SubtleLink:pressed {
     background: $CONTROL_PRESSED;
 }
 QPushButton#SubtleLink:focus {
-    border-color: $TEXT_MUTED;
+    border: 2px solid $FOCUS_RING;
 }
 
 QFrame#SegmentGroup {
@@ -877,7 +931,7 @@ QPushButton#Segment:hover { color: $TEXT_STRONG; }
 QPushButton#Segment:checked {
     background: $ACTIVE;
     border-color: $BORDER;
-    color: $TEXT_STRONG;
+    color: $SELECTION_TEXT;
     font-weight: 500;
 }
 
@@ -898,7 +952,7 @@ QPushButton#FilterPill:hover {
 QPushButton#FilterPill:checked {
     background: $ACTIVE;
     border-color: $BORDER_STRONG;
-    color: $TEXT_STRONG;
+    color: $SELECTION_TEXT;
 }
 
 /* ---------- inputs, spinboxes & combos ---------- */
@@ -913,20 +967,23 @@ QLineEdit, QTextEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox {
     selection-background-color: $ACCENT_STRONG;
     selection-color: $ACCENT_TEXT;
 }
-QLineEdit { font-family: $FONT_MONO; }
+QLineEdit { font-family: $FONT_UI; }
+QLineEdit#OwnerTokenInput, QLineEdit[fontRole="mono"] {
+    font-family: $FONT_MONO; font-weight: $FONT_MONO_WEIGHT; font-style: $FONT_MONO_STYLE;
+}
 QLineEdit#UiInput { font-family: $FONT_UI; font-size: 13px; }
 QLineEdit:hover, QTextEdit:hover, QPlainTextEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover {
     border-color: $BORDER_STRONG;
 }
 QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {
-    border-color: $TEXT_MUTED;
+    border: 2px solid $FOCUS_RING;
 }
 QLineEdit:read-only, QTextEdit[readOnly="true"], QPlainTextEdit[readOnly="true"] { color: $TEXT_MUTED; }
 QLineEdit:read-only:hover, QTextEdit[readOnly="true"]:hover, QPlainTextEdit[readOnly="true"]:hover {
     border-color: $BORDER;
 }
 QTextEdit[readOnly="true"]:focus, QPlainTextEdit[readOnly="true"]:focus {
-    border-color: $BORDER;
+    border: 2px solid $FOCUS_RING;
 }
 QPlainTextEdit#Log:hover, QTextEdit#Log:hover {
     border-color: $HAIRLINE;
@@ -957,8 +1014,8 @@ QComboBox {
     font-weight: 500;
 }
 QComboBox:hover { border-color: $BORDER_STRONG; }
-QComboBox:focus, QComboBox:on { border-color: $TEXT_MUTED; }
-QComboBox:disabled { color: $TEXT_FAINT; background: $SURFACE; border-color: $HAIRLINE; }
+QComboBox:focus, QComboBox:on { border: 2px solid $FOCUS_RING; }
+QComboBox:disabled { color: $DISABLED_TEXT; background: $SURFACE; border-color: $HAIRLINE; }
 QComboBox::drop-down {
     subcontrol-origin: border;
     subcontrol-position: center right;
@@ -1002,7 +1059,7 @@ QComboBox QAbstractItemView {
     border-radius: 6px;
     padding: 4px;
     selection-background-color: $ACTIVE;
-    selection-color: $TEXT_STRONG;
+    selection-color: $SELECTION_TEXT;
 }
 
 QComboBox#ThemeCombo {
@@ -1021,7 +1078,7 @@ QComboBox#ThemeCombo:hover {
     color: $TEXT_STRONG;
 }
 QComboBox#ThemeCombo:focus {
-    border-color: $TEXT_MUTED;
+    border: 2px solid $FOCUS_RING;
 }
 QComboBox#ThemeCombo::drop-down { width: 20px; }
 
@@ -1050,8 +1107,9 @@ QTabBar::tab:selected {
     font-weight: 600;
     border-bottom: 2px solid $TEXT_STRONG;
 }
-QTabBar::tab:focus {
+QTabBar::tab:selected:focus {
     color: $TEXT_STRONG;
+    border-bottom: 2px solid $FOCUS_RING;
 }
 QSplitter::handle {
     background: transparent;
@@ -1070,7 +1128,7 @@ QWidget#ReferenceLogFooter { background: $INPUT; border-top: 1px solid $HAIRLINE
 QPlainTextEdit#ReferenceLogDetail { background: transparent; border: none; padding: 0; font-family: $FONT_MONO; font-weight: $FONT_MONO_WEIGHT; font-style: $FONT_MONO_STYLE; font-size: 11.5px; }
 QTableView#ReferenceLogTable {
     background: $SURFACE; border: none; border-radius: 0;
-    color: $TEXT; selection-background-color: $ACTIVE; selection-color: $TEXT_STRONG;
+    color: $TEXT; selection-background-color: $ACTIVE; selection-color: $SELECTION_TEXT;
 }
 QTableView#ReferenceLogTable::item { padding: 6px 12px; border-bottom: 1px solid $HAIRLINE; }
 QTableWidget {
@@ -1080,10 +1138,10 @@ QTableWidget {
     border-radius: 8px;
     gridline-color: $HAIRLINE;
     selection-background-color: $ACTIVE;
-    selection-color: $TEXT_STRONG;
+    selection-color: $SELECTION_TEXT;
 }
 QTableWidget:focus {
-    border-color: $BORDER_STRONG;
+    border: 2px solid $FOCUS_RING;
 }
 QTableWidget::item {
     padding: 5px 10px;
@@ -1091,7 +1149,7 @@ QTableWidget::item {
 }
 QTableWidget::item:selected {
     background: $ACTIVE;
-    color: $TEXT_STRONG;
+    color: $SELECTION_TEXT;
 }
 QHeaderView::section {
     background: $BG;
@@ -1116,12 +1174,12 @@ QListWidget::item {
 QListWidget::item:hover { background: $CONTROL; }
 QListWidget::item:selected {
     background: $ACTIVE;
-    color: $TEXT_STRONG;
+    color: $SELECTION_TEXT;
 }
 
 /* ---------- toggles & checkboxes ---------- */
 QCheckBox { spacing: 8px; padding: 3px 0; color: $TEXT; font-size: 13px; }
-QCheckBox:disabled { color: $TEXT_FAINT; }
+QCheckBox:disabled { color: $DISABLED_TEXT; }
 QCheckBox::indicator { width: 32px; height: 18px; image: url("$TOGGLE_OFF"); }
 QCheckBox::indicator:checked { image: url("$TOGGLE_ON"); }
 QCheckBox::indicator:disabled { image: url("$TOGGLE_OFF_DISABLED"); }
@@ -1135,7 +1193,7 @@ QRadioButton#ExtModeRadio {
     font-size: 13px;
     font-weight: 500;
 }
-QRadioButton#ExtModeRadio:disabled { color: $TEXT_FAINT; }
+QRadioButton#ExtModeRadio:disabled { color: $DISABLED_TEXT; }
 QRadioButton#ExtModeRadio::indicator {
     width: 16px;
     height: 16px;
@@ -1154,8 +1212,9 @@ QCheckBox#ExtCheckItem {
     font-size: 13px;
 }
 QCheckBox#ExtCheckItem:hover { background: $CONTROL; }
-QCheckBox#ExtCheckItem:focus { background: $ACTIVE; }
-QCheckBox#ExtCheckItem:disabled { color: $TEXT_FAINT; }
+QCheckBox:focus, QRadioButton:focus { border: 2px solid $FOCUS_RING; }
+QCheckBox#ExtCheckItem:focus { border: 2px solid $FOCUS_RING; }
+QCheckBox#ExtCheckItem:disabled { color: $DISABLED_TEXT; }
 QCheckBox#ExtCheckItem::indicator {
     width: 16px;
     height: 16px;
@@ -1181,7 +1240,7 @@ QLineEdit#ExtSearchInput {
     font-size: 12px;
 }
 QLineEdit#ExtSearchInput:hover { border-color: $BORDER_STRONG; }
-QLineEdit#ExtSearchInput:focus { border-color: $LINK; }
+QLineEdit#ExtSearchInput:focus { border: 2px solid $FOCUS_RING; }
 
 QPushButton#ExtPillBtn {
     background: $CONTROL;
@@ -1199,9 +1258,9 @@ QPushButton#ExtPillBtn:hover {
     color: $TEXT_STRONG;
 }
 QPushButton#ExtPillBtn:pressed { background: $CONTROL_PRESSED; }
-QPushButton#ExtPillBtn:focus { border-color: $LINK; }
+QPushButton#ExtPillBtn:focus { border: 2px solid $FOCUS_RING; }
 QPushButton#ExtPillBtn:disabled {
-    color: $TEXT_FAINT;
+    color: $DISABLED_TEXT;
     background: $SURFACE;
     border-color: $HAIRLINE;
 }
@@ -1288,13 +1347,7 @@ QPlainTextEdit#Log {
     selection-color: $ACCENT_TEXT;
 }
 
-QScrollBar:vertical { background: transparent; width: 9px; margin: 3px 2px; }
-QScrollBar::handle:vertical { background: $BORDER; border-radius: 3px; min-height: 24px; }
-QScrollBar::handle:vertical:hover { background: $BORDER_STRONG; }
-QScrollBar:horizontal { background: transparent; height: 9px; margin: 2px 3px; }
-QScrollBar::handle:horizontal { background: $BORDER; border-radius: 3px; min-width: 24px; }
-QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
-QScrollBar::add-page, QScrollBar::sub-page { background: none; }
+""" + _SHARED_SCROLL_QSS + """
 
 /* ---------- progress & menus ---------- */
 QProgressBar {
@@ -1328,8 +1381,8 @@ QMenu {
     padding: 4px;
 }
 QMenu::item { padding: 6px 18px 6px 12px; border-radius: 5px; font-size: 12px; }
-QMenu::item:selected { background: $ACTIVE; color: $TEXT_STRONG; }
-QMenu::item:disabled { color: $TEXT_FAINT; }
+QMenu::item:selected { background: $ACTIVE; color: $SELECTION_TEXT; }
+QMenu::item:disabled { color: $DISABLED_TEXT; }
 QMenu::separator { height: 1px; background: $HAIRLINE; margin: 4px 6px; }
 QMessageBox { background: $SURFACE; }
 QMessageBox QLabel { color: $TEXT; }
@@ -1366,6 +1419,13 @@ QFrame#ExtUiCardRow[interactive="true"]:hover {
 QFrame#ExtUiCardRow[selected="true"] {
     background: $ACTIVE;
     border-color: $BORDER_STRONG;
+}
+/* Only transparent text roles inherit the selection foreground; don't recolour status badges. */
+QFrame#ExtUiCardRow[selected="true"] QLabel#SettingTitle,
+QFrame#ExtUiCardRow[selected="true"] QLabel#Hint,
+QFrame#ExtUiCardRow[selected="true"] QLabel#Caption { color: $SELECTION_TEXT; }
+QFrame#ExtUiPlainRow[interactive="true"]:focus, QFrame#ExtUiCardRow[interactive="true"]:focus {
+    border: 2px solid $FOCUS_RING;
 }
 QFrame#ExtUiTurnItem {
     background: $INPUT;
@@ -1500,9 +1560,9 @@ QFrame#ExtStatusDepRow {
 
 
 def _build_shell_qss() -> Template:
-    return Template("""
+    return Template(_SHARED_SCROLL_QSS + """
 * { outline: none; }
-QWidget { color: $TEXT; font-family: $FONT_UI; font-weight: $FONT_UI_WEIGHT; font-style: $FONT_UI_STYLE; font-size: 13px; }
+QWidget { color: $TEXT; font-family: $FONT_UI; font-weight: $FONT_UI_WEIGHT; font-style: $FONT_UI_STYLE; font-size: $SIZE_BODY; }
 QMainWindow, QWidget#ShellRoot { background: $BG; }
 QFrame#Sidebar {
     background: $SIDEBAR;
@@ -1535,8 +1595,8 @@ QPushButton#Nav {
 }
 QPushButton#Nav:hover { background: $CONTROL; color: $TEXT_STRONG; }
 QPushButton#Nav:pressed { background: $CONTROL_PRESSED; }
-QPushButton#Nav:focus { border: 1px solid $BORDER_STRONG; }
-QPushButton#Nav:checked { background: $ACTIVE; color: $TEXT_STRONG; font-weight: $FONT_SECTION_WEIGHT; }
+QPushButton#Nav:focus { border: 2px solid $FOCUS_RING; }
+QPushButton#Nav:checked { background: $ACTIVE; color: $SELECTION_TEXT; font-weight: $FONT_SECTION_WEIGHT; }
 QPushButton#Nav[collapsed="true"] { padding: 0; min-height: 34px; text-align: center; }
 QPushButton#ExtNavChild {
     background: transparent;
@@ -1551,8 +1611,8 @@ QPushButton#ExtNavChild {
 }
 QPushButton#ExtNavChild:hover { background: $CONTROL; color: $TEXT_STRONG; }
 QPushButton#ExtNavChild:pressed { background: $CONTROL_PRESSED; }
-QPushButton#ExtNavChild:focus { border: 1px solid $BORDER_STRONG; }
-QPushButton#ExtNavChild:checked { background: $ACTIVE; color: $TEXT_STRONG; font-weight: $FONT_SECTION_WEIGHT; }
+QPushButton#ExtNavChild:focus { border: 2px solid $FOCUS_RING; }
+QPushButton#ExtNavChild:checked { background: $ACTIVE; color: $SELECTION_TEXT; font-weight: $FONT_SECTION_WEIGHT; }
 QPushButton#ExtNavExpand {
     background: transparent;
     border: none;
@@ -1564,7 +1624,7 @@ QPushButton#ExtNavExpand {
     max-height: 22px;
 }
 QPushButton#ExtNavExpand:hover { background: $CONTROL; }
-QPushButton#ExtNavExpand:focus { border: 1px solid $BORDER_STRONG; }
+QPushButton#ExtNavExpand:focus { border: 2px solid $FOCUS_RING; }
 QFrame#SidebarFooter { background: transparent; border: none; }
 QLabel#NavGroup { color: $TEXT_MUTED; font-size: 10px; font-weight: 400; }
 QLabel#SidebarStatus { color: $TEXT_MUTED; font-size: 12px; font-weight: 400; }
@@ -1589,7 +1649,7 @@ QLabel#Pill {
 QPushButton#SidebarCollapse { background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 0; min-width: 33px; max-width: 33px; min-height: 26px; max-height: 26px; }
 QPushButton#SidebarCollapse:hover { background: $CONTROL; border-color: $HAIRLINE; }
 QPushButton#SidebarCollapse:pressed { background: $CONTROL_PRESSED; }
-QPushButton#SidebarCollapse:focus { border-color: $TEXT_MUTED; }
+QPushButton#SidebarCollapse:focus { border: 2px solid $FOCUS_RING; }
 QPushButton#IconBtn {
     background: transparent;
     border: 1px solid transparent;
@@ -1599,7 +1659,7 @@ QPushButton#IconBtn {
 }
 QPushButton#IconBtn:hover { background: $CONTROL; border-color: $HAIRLINE; }
 QPushButton#IconBtn:pressed { background: $CONTROL_PRESSED; }
-QPushButton#IconBtn:focus { border-color: $TEXT_MUTED; }
+QPushButton#IconBtn:focus { border: 2px solid $FOCUS_RING; }
 QComboBox#ThemeCombo {
     background: transparent;
     border: 1px solid $HAIRLINE;
@@ -1611,7 +1671,7 @@ QComboBox#ThemeCombo {
     color: $TEXT_MUTED;
 }
 QComboBox#ThemeCombo:hover { background: $CONTROL; border-color: $BORDER; color: $TEXT_STRONG; }
-QComboBox#ThemeCombo:focus { border-color: $TEXT_MUTED; }
+QComboBox#ThemeCombo:focus { border: 2px solid $FOCUS_RING; }
 QComboBox#ThemeCombo::drop-down { subcontrol-origin: border; subcontrol-position: center right; width: 20px; border: none; background: transparent; }
 QComboBox#ThemeCombo::down-arrow { image: url("$CHEVRON_DOWN"); width: 12px; height: 12px; }
 QComboBox#ThemeCombo QAbstractItemView {
@@ -1621,7 +1681,7 @@ QComboBox#ThemeCombo QAbstractItemView {
     border-radius: 6px;
     padding: 4px;
     selection-background-color: $ACTIVE;
-    selection-color: $TEXT_STRONG;
+    selection-color: $SELECTION_TEXT;
 }
 QFrame#Toast {
     background: $ELEVATED;
@@ -1725,7 +1785,7 @@ QLineEdit#ModalInput:hover, QComboBox#ModalCombo:hover, QSpinBox#ModalSpin:hover
     border-color: $BORDER_STRONG;
 }
 QLineEdit#ModalInput:focus, QComboBox#ModalCombo:focus, QSpinBox#ModalSpin:focus, QDoubleSpinBox#ModalSpin:focus {
-    border-color: $TEXT_MUTED;
+    border: 2px solid $FOCUS_RING;
 }
 QLineEdit#ModalInput:read-only {
     color: $TEXT_MUTED;
@@ -1747,10 +1807,10 @@ QPushButton#ModalSegmentBtn:hover {
 QPushButton#ModalSegmentBtn:checked {
     background: $ACTIVE;
     border-color: $BORDER;
-    color: $TEXT_STRONG;
+    color: $SELECTION_TEXT;
 }
 QPushButton#ModalSegmentBtn:focus {
-    border-color: $BORDER_STRONG;
+    border: 2px solid $FOCUS_RING;
 }
 QPushButton#ModalCollapsibleBtn {
     background: transparent;
@@ -1768,7 +1828,7 @@ QPushButton#ModalCollapsibleBtn:hover {
     background: $CONTROL;
 }
 QPushButton#ModalCollapsibleBtn:focus {
-    border-color: $BORDER_STRONG;
+    border: 2px solid $FOCUS_RING;
 }
 QPushButton#ModalPrimary {
     background: $TEXT_STRONG;
@@ -1789,16 +1849,16 @@ QPushButton#ModalPrimary:pressed {
     border-color: $TEXT_MUTED;
 }
 QPushButton#ModalPrimary:focus {
-    border-color: $LINK;
+    border: 2px solid $FOCUS_RING;
 }
 QPushButton#ModalPrimary:disabled {
     background: $CONTROL;
     border-color: $HAIRLINE;
-    color: $TEXT_FAINT;
+    color: $DISABLED_TEXT;
 }
 QPushButton#ModalSecondary {
     background: $CONTROL;
-    color: $TEXT_STRONG;
+    color: $CONTROL_TEXT;
     border: 1px solid $BORDER;
     border-radius: 6px;
     padding: 6px 14px;
@@ -1814,12 +1874,12 @@ QPushButton#ModalSecondary:pressed {
     background: $CONTROL_PRESSED;
 }
 QPushButton#ModalSecondary:focus {
-    border-color: $TEXT_MUTED;
+    border: 2px solid $FOCUS_RING;
 }
 QPushButton#ModalSecondary:disabled {
     background: $SURFACE;
     border-color: $HAIRLINE;
-    color: $TEXT_FAINT;
+    color: $DISABLED_TEXT;
 }
 QPushButton#ModalGhostBtn {
     background: transparent;
@@ -1837,7 +1897,7 @@ QPushButton#ModalGhostBtn:hover {
     color: $TEXT_STRONG;
 }
 QPushButton#ModalGhostBtn:focus {
-    border-color: $TEXT_MUTED;
+    border: 2px solid $FOCUS_RING;
 }
 QFrame#ModalDropZone {
     background: $INPUT;
@@ -1929,7 +1989,7 @@ QCheckBox#ModalCheck {
     color: $TEXT_STRONG;
     font-size: 13px;
 }
-QCheckBox#ModalCheck:disabled { color: $TEXT_FAINT; }
+QCheckBox#ModalCheck:disabled { color: $DISABLED_TEXT; }
 QCheckBox#ModalCheck::indicator {
     width: 16px;
     height: 16px;
@@ -1998,6 +2058,7 @@ QPushButton#ModalFilterPill {
     font-size: 11.5px;
     font-weight: 500;
 }
+QPushButton#ModalFilterPill:focus { border: 2px solid $FOCUS_RING; }
 QPushButton#ModalFilterPill:hover {
     background: $CONTROL;
     color: $TEXT_STRONG;
@@ -2005,7 +2066,7 @@ QPushButton#ModalFilterPill:hover {
 QPushButton#ModalFilterPill:checked {
     background: $ACTIVE;
     border-color: $BORDER_STRONG;
-    color: $TEXT_STRONG;
+    color: $SELECTION_TEXT;
 }
 """)
 
@@ -2112,7 +2173,7 @@ def _draw_ext_check(checked: bool, scale: int, disabled: bool, active: tok.Theme
 
 _TOGGLE_CACHE: dict[tuple[str, str], dict[str, str]] = {}
 _QSS_CACHE: dict[tuple[str, str, str, str, str, str, str, int], str] = {}
-_PALETTE_CACHE: dict[str, QPalette] = {}
+_PALETTE_CACHE: dict[tok.ThemeTokens, QPalette] = {}
 _FONT_SIZE_RE = re.compile(r"font-size:\s*(\d+(?:\.\d+)?)px")
 
 _STYLE_WEIGHT_HINTS: tuple[tuple[str, int], ...] = (
@@ -2325,6 +2386,9 @@ def _toggle_images(active: tok.ThemeTokens) -> dict[str, str]:
 
     folder = user_data_dir() / "ui"
     suffix = active.name
+    if active.forced_colors:
+        # Indicator PNGs and QSS URLs must not be reused across custom OS palettes.
+        suffix += "-contrast-" + hashlib.sha256(repr(active).encode("ascii")).hexdigest()[:16]
     cache_key = (str(folder), f"v3_{suffix}")
     cached = _TOGGLE_CACHE.get(cache_key)
     if cached is not None and all(Path(p).exists() for p in cached.values()):
@@ -2388,6 +2452,16 @@ def _template_values(current: tok.ThemeTokens, toggle_paths: dict[str, str]) -> 
     title_w = max(700, min(900, ui_w + 200))
     values = {
         "BG": current.bg,
+        "FOCUS_RING": current.focus_ring,
+        "SELECTION_TEXT": current.selection_text,
+        "DISABLED_TEXT": current.disabled_text,
+        "CONTROL_TEXT": current.control_text,
+        "SCROLL_THUMB": current.scroll_thumb,
+        "SCROLL_THUMB_HOVER": current.scroll_thumb_hover,
+        "SCROLL_EXTENT": f"{tok.SCROLLBAR_EXTENT + max(0, mgr.font_size_delta // 2)}px",
+        "SCROLL_THUMB_MIN": f"{tok.SCROLLBAR_THUMB_MIN}px",
+        **{f"SIZE_{role.upper()}": f"{DEFAULT_UI_FONT_SIZE + offset}px"
+           for role, offset in tok.FONT_ROLE_OFFSETS.items()},
         "SIDEBAR": current.sidebar,
         "SURFACE": current.surface,
         "ELEVATED": current.elevated,
@@ -2521,7 +2595,7 @@ def stylesheet(active: tok.ThemeTokens | None = None) -> str:
 
 
 def _palette(active: tok.ThemeTokens) -> QPalette:
-    cached = _PALETTE_CACHE.get(active.name)
+    cached = _PALETTE_CACHE.get(active)
     if cached is not None:
         return cached
     pal = QPalette()
@@ -2532,7 +2606,7 @@ def _palette(active: tok.ThemeTokens) -> QPalette:
         QPalette.ColorRole.AlternateBase: active.surface,
         QPalette.ColorRole.Text: active.text,
         QPalette.ColorRole.Button: active.control,
-        QPalette.ColorRole.ButtonText: active.text_strong,
+        QPalette.ColorRole.ButtonText: active.control_text,
         QPalette.ColorRole.Highlight: active.accent_strong,
         QPalette.ColorRole.HighlightedText: active.accent_text,
         QPalette.ColorRole.ToolTipBase: active.elevated,
@@ -2547,9 +2621,37 @@ def _palette(active: tok.ThemeTokens) -> QPalette:
         pal.setColor(role, QColor(color))
     disabled = QPalette.ColorGroup.Disabled
     for role in (QPalette.ColorRole.WindowText, QPalette.ColorRole.Text, QPalette.ColorRole.ButtonText):
-        pal.setColor(disabled, role, QColor(active.text_faint))
-    _PALETTE_CACHE[active.name] = pal
+        pal.setColor(disabled, role, QColor(active.disabled_text))
+    _PALETTE_CACHE[active] = pal
     return pal
+
+
+@lru_cache(maxsize=32)
+def _painter_font_style(family: str, style: str, mono: bool) -> tuple[str, int, bool]:
+    # QFontDatabase font/style enumeration must not run on every cell paint.
+    return resolve_font_style(family, style, mono=mono)
+
+
+def role_font(role: str, base: QFont | None = None) -> QFont:
+    """Return an independent QFont for native painting, matching the live QSS role."""
+    offset = tok.FONT_ROLE_OFFSETS[role]
+    mgr = manager()
+    mono = role == "mono"
+    family = mgr.mono_font_family if mono else mgr.ui_font_family
+    style = mgr.mono_font_style if mono else mgr.ui_font_style
+    families = tuple(dict.fromkeys(x for x in (family, *tok.MONO_FAMILIES) if x)) if mono else build_ui_families(family)
+    font = QFont(base) if base is not None else QFont()
+    font.setFamilies(list(families))
+    font.setPixelSize(max(9, mgr.ui_font_size + offset))
+    _, weight, italic = _painter_font_style(family, style, mono)
+    if role == "section":
+        weight = min(900, max(600, weight + 150))
+    elif role == "title":
+        weight = min(900, max(700, weight + 200))
+    font.setStyleName("")  # A styleName would override the semantic weight in Qt.
+    font.setWeight(QFont.Weight(weight))
+    font.setItalic(italic)
+    return font
 
 
 def serif_font(pixel_size: int) -> QFont:
@@ -2567,7 +2669,9 @@ def apply_window_titlebar(widget: QWidget, resolved: str | None = None) -> None:
     try:
         import ctypes
 
-        active = tok.LIGHT_TOKENS if (resolved or manager().resolved) == THEME_LIGHT else tok.DARK_TOKENS
+        active = manager().tokens if resolved is None else (
+            tok.LIGHT_TOKENS if resolved == THEME_LIGHT else tok.DARK_TOKENS
+        )
         hwnd = int(widget.winId())
         dwm = ctypes.windll.dwmapi
         dark = ctypes.c_int(0 if active.name == THEME_LIGHT else 1)
@@ -2775,8 +2879,17 @@ class ThemeManager(QObject):
         try:
             hints = app.styleHints()
             hints.colorSchemeChanged.connect(lambda *_: self._on_system_changed())
+            # Optional on older supported Qt releases; never change the OS setting.
+            accessibility = getattr(hints, "accessibility", lambda: None)()
+            if accessibility is not None:
+                accessibility.contrastPreferenceChanged.connect(lambda *_: self._on_contrast_changed())
         except AttributeError:
             pass
+
+    def _on_contrast_changed(self) -> None:
+        app: QApplication | None = QApplication.instance()
+        if isinstance(app, QApplication):
+            self.apply(app, self._mode)
 
     def _on_system_changed(self) -> None:
         if self._mode == THEME_SYSTEM:
@@ -2791,7 +2904,7 @@ class ThemeManager(QObject):
             self.apply(target_app, normalized)
         else:
             resolved, active = resolve_tokens(normalized)
-            if self._applied_mode == normalized and self._applied_resolved == resolved:
+            if self._applied_mode == normalized and self._tokens == active:
                 return self._mode
             self._mode = normalized
             self._resolved = resolved
@@ -2814,7 +2927,7 @@ class ThemeManager(QObject):
         if (
             self._style_initialized
             and self._applied_mode == self._mode
-            and self._applied_resolved == resolved
+            and self._tokens == active
         ):
             return
         self._resolved = resolved

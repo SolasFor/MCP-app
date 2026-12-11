@@ -50,6 +50,7 @@ from app.core.process import ProcState
 from app.core.service_manager import APP, Overall, ServiceManager
 from app.paths import user_data_dir
 from app.ui import icons, theme, tokens
+from app.ui.agent_session_snapshot import AgentSessionSnapshot, external_session_rows
 from app.ui.activity_center_dialog import ActivityCenterDialog, AgentHookSetupDialog
 from app.ui.components.command_palette import CommandPaletteDialog, PaletteAction
 from app.ui.components.extension_ui_renderer import HomeExtensionWidgetCard
@@ -392,6 +393,12 @@ class MainWindow(QMainWindow):
         self._live_hub_workers: list[_AsyncExtCallWorker] = []
         self._live_hub_widget_gen: int = 0
         self._live_hub_agent_gen: int = 0
+        self._agent_snapshot = AgentSessionSnapshot()
+        self._agent_query_inflight = False
+        self._agent_available = self._agent_supports_resume = False
+        self._agent_integrations: dict[str, dict[str, Any]] | None = None
+        self._agent_pending_actions: set[tuple[str, str, str]] = set()
+        self._next_agent_poll = 0.0
         self._cached_island_widgets: dict[str, dict[str, Any]] = {}
         self._cached_active_tasks_count: int = 0
         self._cached_authorized_clients_count: int = 0
@@ -449,6 +456,7 @@ class MainWindow(QMainWindow):
 
         theme.manager().theme_changed.connect(self._on_theme_changed)
         i18n.language_changed.connect(self._on_language_changed)
+        self._desktop_poll.timeout.connect(self._poll_agent_sessions)
         self._desktop_poll.start()
         QTimer.singleShot(
             0,
@@ -730,6 +738,8 @@ class MainWindow(QMainWindow):
             self._sync_extension_integrations()
             self._refresh_home_extension_widgets()
         self._sync_available_island_widget_options()
+        if hasattr(self, "dynamic_island"):
+            self._refresh_live_hub_agents_async()
         if hasattr(self, "dynamic_island") and self.settings.island_enabled:
             if self.dynamic_island.window.is_expanded or self.settings.island_idle_mode == "extension_widget":
                 self._refresh_live_hub_widgets_async()
@@ -2303,6 +2313,7 @@ class MainWindow(QMainWindow):
         self._sync_hotkey_status_ui(hk_status)
         self.dynamic_island.apply_settings(s)
         self._refresh_live_hub_idle_metrics()
+        self._refresh_live_hub_agents_async()
         if s.island_enabled and s.island_idle_mode == "extension_widget":
             self._refresh_live_hub_widgets_async()
 
@@ -2480,7 +2491,7 @@ class MainWindow(QMainWindow):
             lambda ext_id, act_id, params, ww=weak_win: (w := ww()) is not None and w._on_island_widget_action(str(ext_id), str(act_id), dict(params or {}))
         )
         iw.agent_session_open_requested.connect(
-            lambda sid, nav_id, ww=weak_win: (w := ww()) is not None and w.open_from_island(str(nav_id or "extensions"), {"session_id": str(sid)})
+            lambda sid, nav_id, ww=weak_win: (w := ww()) is not None and w._on_island_agent_session_open(str(sid), str(nav_id))
         )
         iw.agent_session_cancel_requested.connect(
             lambda sid, ww=weak_win: (w := ww()) is not None and w._on_island_agent_session_cancel(str(sid))
@@ -2531,6 +2542,8 @@ class MainWindow(QMainWindow):
     def _on_island_event_ingested(self, ev: Any) -> None:
         if hasattr(self, "live_hub_store") and ev is not None:
             self.live_hub_store.ingest_activity_event(ev)
+            if ev.category == "agents" and self._island_agents_enabled():
+                self._publish_agent_sessions()
 
     def _on_home_telemetry_for_live_hub(self, state: dict[str, Any]) -> None:
         if not isinstance(state, dict):
@@ -2915,7 +2928,9 @@ class MainWindow(QMainWindow):
                 out["workspaces"] = []
         return out
 
-    def _call_workspace_agent_provider(self, operation: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _call_workspace_agent_provider(
+        self, operation: str, params: dict[str, Any] | None = None, *, expected_provider_id: str | None = None,
+    ) -> dict[str, Any]:
         res = self.extensions_page.manager.call_service_provider(
             "workspace_agent_provider",
             operation,
@@ -2923,8 +2938,9 @@ class MainWindow(QMainWindow):
             locale=i18n.language,
             theme_mode=theme.manager().resolved,
             timeout_seconds=30.0 if operation == "send_prompt" else 6.0,
+            expected_provider_id=expected_provider_id,
         )
-        if operation == "describe_capabilities":
+        if operation == "describe_capabilities" and expected_provider_id is None:
             return self._enrich_agent_capabilities(res)
         if operation == "send_prompt" and isinstance(res.get("usage"), dict):
             u = res["usage"]
@@ -2937,24 +2953,78 @@ class MainWindow(QMainWindow):
             )
         return res
 
-    def _refresh_live_hub_agents_async(self) -> None:
-        if not self.settings.island_enabled or self._subsystems_shut_down:
-            return
-        ext_info = describe_agent_integrations()
-        ext_parts: list[str] = []
-        for k in ("codex", "claude_code", "antigravity"):
-            e = ext_info.get(k) or {}
-            st = tr(f"island.agent_state.{e.get('readiness_state', 'unavailable')}")
-            ext_parts.append(f"{e.get('display_name', k)}: {st}")
-        ext_summary = " · ".join(ext_parts)
+    def _island_provider_id(self) -> str:
+        return str(self.extensions_page.manager.providers.active_provider_id("workspace_agent_provider") or "")
 
+    def _island_agents_enabled(self) -> bool:
+        return self.settings.island_enabled and "agents" in self.settings.island_categories
+
+    def _publish_agent_sessions(self) -> None:
+        enabled = self._island_agents_enabled()
+        external = external_session_rows(self.live_hub_store.query_activity(category="agents"), i18n.language) if enabled else []
+        ext_summary = " \u00b7 ".join(
+            f"{meta['display_name']}: {tr('island.agent_state.' + meta['readiness_state'])}"
+            for meta in (self._agent_integrations or {}).values()
+        ) if enabled else ""
+        self.dynamic_island.update_live_hub_panels(
+            agent_sessions=[*self._agent_snapshot.rows, *external] if enabled else [],
+            agent_supports_resume=self._agent_supports_resume and enabled,
+            agent_provider_available=self._agent_available and enabled,
+            external_agents_summary=ext_summary,
+        )
+
+    def _poll_agent_sessions(self) -> None:
+        # A periodic tick is not a new observation and must not invalidate a slow read.
+        if (not self._subsystems_shut_down and not self._agent_query_inflight and self._island_agents_enabled()
+                and time.monotonic() >= self._next_agent_poll):
+            self._refresh_live_hub_agents_async()
+
+    def _refresh_live_hub_agents_async(self) -> None:
+        if self._subsystems_shut_down:
+            return
+        self._next_agent_poll = time.monotonic() + 5
+        enabled = self._island_agents_enabled()
+        provider = self._island_provider_id() if enabled else ""
+        if self._agent_snapshot.provider != provider or not enabled:
+            self._live_hub_agent_gen += 1
+            self._agent_snapshot.replace(provider, [], "", str)
+            self._agent_available = self._agent_supports_resume = False
+            self._publish_agent_sessions()
+        # One query at a time even if settings or providers change while the worker is running.
+        if not enabled:
+            return
+        if self._agent_query_inflight:
+            # A command or source change may postdate the in-flight snapshot. Its
+            # completion must discard stale data and replay one read, not lose the change.
+            self._live_hub_agent_gen += 1
+            return
+        if not provider and self._agent_integrations is not None:
+            # Hook-only sessions have no live transport; do not leave old events showing as running.
+            self._publish_agent_sessions()
+            return
         self._live_hub_agent_gen += 1
         gen = self._live_hub_agent_gen
+        self._agent_query_inflight = True
+        need_integrations = self._agent_integrations is None
 
         def _query() -> dict[str, Any]:
-            caps = self._call_workspace_agent_provider("describe_capabilities", {})
-            sess = self._call_workspace_agent_provider("list_sessions", {}) if caps.get("available") else {"sessions": []}
-            return {"caps": caps, "sessions": sess}
+            integrations = describe_agent_integrations() if need_integrations else None
+            try:
+                caps = self._call_workspace_agent_provider(
+                    "describe_capabilities", {}, expected_provider_id=provider
+                ) if provider else {}
+                sessions = self._call_workspace_agent_provider(
+                    "list_sessions", {}, expected_provider_id=provider
+                ) if caps.get("available") is True else {}
+            except (TimeoutError, ConnectionError):
+                return {"integrations": integrations, "transport_unavailable": True}
+            return {
+                "integrations": integrations, "caps": caps, "sessions": sessions,
+                "transport_unavailable": any(
+                    r.get("source") == "core" and r.get("transport_unavailable") is True
+                    for r in (caps, sessions)
+                ),
+            }
 
         worker = _AsyncExtCallWorker(gen, _query, self)
         self._live_hub_workers.append(worker)
@@ -2962,79 +3032,82 @@ class MainWindow(QMainWindow):
         def _on_ok(g: int, data: dict[str, Any]) -> None:
             if g != self._live_hub_agent_gen or self._subsystems_shut_down:
                 return
-            caps = data.get("caps") if isinstance(data.get("caps"), dict) else {}
-            s_wrap = data.get("sessions") if isinstance(data.get("sessions"), dict) else {}
-            raw_list = s_wrap.get("sessions") if isinstance(s_wrap.get("sessions"), list) else []
-            prov_ext = str(self.extensions_page.manager.providers.active_provider_id("workspace_agent_provider") or "")
-            def_nav = next(
-                (nid for nid, m in self._ext_page_meta.items() if m.get("extension_id") == prov_ext),
-                "extensions",
-            )
-            norm_sessions: list[dict[str, Any]] = []
-            for item in raw_list[:3]:
-                if not isinstance(item, dict):
-                    continue
-                st_raw = str(item.get("state") or item.get("status") or "idle").lower()
-                mapped_st = "running" if st_raw in ("running", "busy", "starting") else ("completed" if st_raw in ("ready", "completed") else st_raw)
-                norm_sessions.append(
-                    {
-                        "session_id": str(item.get("session_id") or ""),
-                        "agent_name": str(item.get("agent") or "Agent"),
-                        "title": str(item.get("title") or item.get("workspace_id") or item.get("session_id") or ""),
-                        "status": mapped_st,
-                        "result_preview": str(item.get("last_preview") or ""),
-                        "cancellable": bool(item.get("cancellable", mapped_st == "running")),
-                        "resumable": bool(item.get("resumable", st_raw == "ready")),
-                        "nav_page_id": def_nav,
-                    }
-                )
-            self.dynamic_island.update_live_hub_panels(
-                agent_sessions=norm_sessions,
-                agent_supports_resume=bool(caps.get("supports_resume", False)),
-                agent_provider_available=bool(caps.get("available", False)),
-                external_agents_summary=ext_summary,
-            )
-
-        def _on_err(g: int, _err: str) -> None:
-            if g != self._live_hub_agent_gen or self._subsystems_shut_down:
+            if not self._island_agents_enabled() or provider != self._island_provider_id():
+                self._refresh_live_hub_agents_async()  # immediately clear the former provider
                 return
-            self.dynamic_island.update_live_hub_panels(
-                agent_sessions=[],
-                agent_supports_resume=False,
-                agent_provider_available=False,
-                external_agents_summary=ext_summary,
+            if isinstance(data.get("integrations"), dict):
+                self._agent_integrations = data["integrations"]
+            caps, sessions = data.get("caps", {}), data.get("sessions", {})
+            self._agent_available = (
+                bool(provider) and caps.get("available") is True and sessions.get("available") is True
+                and isinstance(sessions.get("sessions"), list)
             )
+            self._agent_supports_resume = self._agent_available and caps.get("supports_resume") is True
+            if data.get("transport_unavailable") is True:
+                self._agent_snapshot.on_failure(provider)
+            else:
+                nav = sessions.get("nav_page_id") or caps.get("nav_page_id") or ""
+                routes = {pid for pid, meta in self._ext_page_meta.items() if meta.get("extension_id") == provider}
+                self._agent_snapshot.replace(
+                    provider, sessions["sessions"] if self._agent_available else [], nav if nav in routes else "",
+                    self.manager.redact_text, allowed_nav=routes,
+                    supports_resume=self._agent_supports_resume, supports_cancel=caps.get("supports_cancel") is True,
+                )
+            self._publish_agent_sessions()
 
-        def _cleanup(w_ref: _AsyncExtCallWorker = worker) -> None:
-            if w_ref in self._live_hub_workers:
-                self._live_hub_workers.remove(w_ref)
-            w_ref.deleteLater()
+        def _cleanup() -> None:
+            self._agent_query_inflight = False
+            if worker in self._live_hub_workers:
+                self._live_hub_workers.remove(worker)
+            worker.deleteLater()
+            if gen != self._live_hub_agent_gen and not self._subsystems_shut_down and self._island_agents_enabled():
+                self._refresh_live_hub_agents_async()
 
         worker.finished_ok.connect(_on_ok)
-        worker.finished_err.connect(_on_err)
+        worker.finished_err.connect(lambda g, _err: _on_ok(g, {}))  # unknown or policy error: fail closed
         worker.finished.connect(_cleanup)
         worker.start()
 
-    def _on_island_agent_session_cancel(self, session_id: str) -> None:
-        if not session_id:
+    def _on_island_agent_session_open(self, session_id: str, page: str) -> None:
+        row = self._agent_snapshot.action_row(self._island_provider_id(), session_id, "nav_page_id")
+        if (not self._subsystems_shut_down and self._island_agents_enabled() and row and page == row["nav_page_id"]
+            and self._ext_page_meta.get(page, {}).get("extension_id") == self._agent_snapshot.provider):
+            self.open_from_island(page, {"session_id": session_id})
+
+    def _run_island_session_action(self, session_id: str, action: str, flag: str) -> None:
+        provider = self._island_provider_id()
+        key = (provider, session_id, action)
+        if (self._subsystems_shut_down or not self._island_agents_enabled() or key in self._agent_pending_actions
+            or not self._agent_snapshot.action_row(provider, session_id, flag)):
             return
-        worker = _AsyncExtCallWorker(
-            0,
-            lambda: self._call_workspace_agent_provider("cancel_session", {"session_id": session_id}),
-            self,
-        )
+        self._agent_pending_actions.add(key)
+
+        def _invoke() -> dict[str, Any]:
+            res = self._call_workspace_agent_provider(action, {"session_id": session_id}, expected_provider_id=provider)
+            if res.get("available") is False or res.get("ok") is False:
+                raise RuntimeError(tr("island.agents.unavailable"))
+            return res
+
+        worker = _AsyncExtCallWorker(0, _invoke, self)
         self._live_hub_workers.append(worker)
-        worker.finished_ok.connect(lambda _g, _r: self._refresh_live_hub_agents_async())
-        worker.finished_err.connect(lambda _g, err: self._show_page_toast(self.manager.redact_text(err), "error"))
-        worker.finished.connect(
-            lambda w=worker: (self._live_hub_workers.remove(w) if w in self._live_hub_workers else None, w.deleteLater())
-        )
+
+        def _done() -> None:
+            self._agent_pending_actions.discard(key)
+            if worker in self._live_hub_workers:
+                self._live_hub_workers.remove(worker)
+            worker.deleteLater()
+            self._refresh_live_hub_agents_async()
+
+        worker.finished_err.connect(lambda _g, err: self._show_page_toast(self.manager.redact_text(err), "error")
+                                    if not self._subsystems_shut_down and provider == self._island_provider_id() else None)
+        worker.finished.connect(_done)
         worker.start()
 
+    def _on_island_agent_session_cancel(self, session_id: str) -> None:
+        self._run_island_session_action(session_id, "cancel_session", "cancellable")
+
     def _on_island_agent_session_resume(self, session_id: str) -> None:
-        if not session_id:
-            return
-        self.open_quick_ai_prompt(resume_session_id=session_id)
+        self._run_island_session_action(session_id, "resume_session", "resumable")
 
     def _on_island_inline_prompt(self, text: str) -> None:
         self.open_quick_ai_prompt(initial_prompt=text)

@@ -1,6 +1,8 @@
 """R09 end-to-end integration tests: ACP single-page UI, Settings/Workspaces mounts, OAuth client lifecycle, and real opencode.exe loopback verification."""
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import contextmanager
 import json
 import os
 import tempfile
@@ -53,6 +55,8 @@ class _OpenAiLoopbackHandler(BaseHTTPRequestHandler):
             return
         size = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(size)) if size > 0 else {}
+        if self.server.before_reply is not None and self.server.before_reply(body) is False:  # type: ignore[attr-defined]
+            return  # client deliberately closed the transport while the request was held
         self.server.calls.append(body)  # type: ignore[attr-defined]
         reply = f"LOOPBACK_PLAN_OK call#{len(self.server.calls)}"  # type: ignore[attr-defined]
         if body.get("stream"):
@@ -95,6 +99,7 @@ class _LoopbackOpenAiServer(ThreadingHTTPServer):
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), _OpenAiLoopbackHandler)
         self.calls: list[dict] = []
+        self.before_reply: Callable[[dict], bool | None] | None = None
 
 
 class R09AcpInteractionE2ETests(unittest.TestCase):
@@ -481,7 +486,8 @@ class R09AcpInteractionE2ETests(unittest.TestCase):
         self.assertEqual(win.workspaces_page.detail_tabs.count(), 6)
         self.assertEqual(win.tasks_page.collection_tabs.count(), 1)
 
-    def test_r09_real_opencode_loopback_mcp_lifecycle(self) -> None:
+    @contextmanager
+    def _isolated_opencode_fixture(self):
         import sys
 
         acp_root = os.environ.get("MCPAPP_TEST_ACP_ROOT", r"D:\Coding\ACP Connector")
@@ -491,7 +497,6 @@ class R09AcpInteractionE2ETests(unittest.TestCase):
         from acp_connector.opencode import isolated_environment, isolated_profile, restricted_config
         from acp_connector.policy import binary_hash
         from acp_connector.registry import Registry
-        from backend.extensions.sdk import ExtensionApp
 
         oc_bin = oc_binary()
         if oc_bin is None:
@@ -545,6 +550,12 @@ class R09AcpInteractionE2ETests(unittest.TestCase):
             env = isolated_environment(prof_dir)
             env["OPENCODE_CONFIG_CONTENT"] = json.dumps(cfg)
             env["ACP_FIXTURE_KEY"] = "loopback-fixture-key"
+            env.update({
+                "OPENCODE_DISABLE_AUTOUPDATE": "true", "OPENCODE_DISABLE_MODELS_FETCH": "true",
+                "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true", "OPENCODE_DISABLE_CLAUDE_CODE": "true",
+                "HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9",
+                "NO_PROXY": "127.0.0.1,localhost",
+            })
 
             # Wire Registry launching real opencode.exe against local loopback fixture (NO external LLM calls)
             reg = Registry(oc_data_dir, Path(acp_root) / "acp_connector" / "mock_agent.py")
@@ -588,85 +599,212 @@ class R09AcpInteractionE2ETests(unittest.TestCase):
                     "execution_mode": "plan_only",
                 },
             ):
-                import acp_connector.policy as acp_pol  # noqa: E402
+                try:
+                    yield reg, srv, oc_data_dir
+                finally:
+                    reg.shutdown()
 
-                self.assertIsNotNone(acp_pol)
-                scope = "1" * 64
-                created = reg.create(
-                    "auto",
-                    "demo",
-                    owner_scope=scope,
-                    caller_profile="allowlist",
-                    model="acp-fixture/text",
-                    execution_mode="plan_only",
-                    reuse_existing=True,
-                )
-                self.assertEqual(created["agent"], "opencode")
-                sid = created["session_id"]
+    def test_r09_real_opencode_loopback_mcp_lifecycle(self) -> None:
+        with self._isolated_opencode_fixture() as (reg, srv, _):
+            scope = "1" * 64
+            created = reg.create(
+                "auto",
+                "demo",
+                owner_scope=scope,
+                caller_profile="allowlist",
+                model="acp-fixture/text",
+                execution_mode="plan_only",
+                reuse_existing=True,
+            )
+            self.assertEqual(created["agent"], "opencode")
+            sid = created["session_id"]
 
-                deadline = time.monotonic() + 20.0
-                while time.monotonic() < deadline:
-                    info = reg.info(sid, owner_scope=scope)
-                    if info["state"] == "ready":
-                        break
-                    time.sleep(0.1)
-                self.assertEqual(reg.info(sid, owner_scope=scope)["state"], "ready")
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                info = reg.info(sid, owner_scope=scope)
+                if info["state"] == "ready":
+                    break
+                time.sleep(0.1)
+            self.assertEqual(reg.info(sid, owner_scope=scope)["state"], "ready")
 
-                # Reusing idle session returns same session_id without duplicate spawn
-                reused = reg.create(
-                    "auto",
-                    "demo",
-                    owner_scope=scope,
-                    caller_profile="allowlist",
-                    model="acp-fixture/text",
-                    execution_mode="plan_only",
-                    reuse_existing=True,
-                )
-                self.assertEqual(reused["session_id"], sid)
-                self.assertTrue(reused["reused"])
+            # Reusing idle session returns same session_id without duplicate spawn
+            reused = reg.create(
+                "auto",
+                "demo",
+                owner_scope=scope,
+                caller_profile="allowlist",
+                model="acp-fixture/text",
+                execution_mode="plan_only",
+                reuse_existing=True,
+            )
+            self.assertEqual(reused["session_id"], sid)
+            self.assertTrue(reused["reused"])
 
-                # Submit task -> verify loopback completion -> suspend -> resume -> follow-up -> close
-                t1 = reg.submit(sid, "Reply succinctly for Plan verification.", owner_scope=scope, caller_profile="allowlist")
-                deadline = time.monotonic() + 25.0
-                final = None
-                while time.monotonic() < deadline:
-                    st = reg.get(sid, owner_scope=scope, caller_profile="allowlist").status(t1["task_id"])
-                    if st["state"] in ("completed", "failed", "cancelled", "terminated"):
-                        final = st
-                        break
-                    time.sleep(0.1)
-                self.assertIsNotNone(final)
-                self.assertEqual(final["state"], "completed")  # type: ignore[index]
-                self.assertIn("LOOPBACK_PLAN_OK", "".join(final["events"]))  # type: ignore[index]
+            # Submit task -> verify loopback completion -> suspend -> resume -> follow-up -> close
+            t1 = reg.submit(sid, "Reply succinctly for Plan verification.", owner_scope=scope, caller_profile="allowlist")
+            deadline = time.monotonic() + 25.0
+            final = None
+            while time.monotonic() < deadline:
+                st = reg.get(sid, owner_scope=scope, caller_profile="allowlist").status(t1["task_id"])
+                if st["state"] in ("completed", "failed", "cancelled", "terminated"):
+                    final = st
+                    break
+                time.sleep(0.1)
+            self.assertIsNotNone(final)
+            self.assertEqual(final["state"], "completed")  # type: ignore[index]
+            self.assertIn("LOOPBACK_PLAN_OK", "".join(final["events"]))  # type: ignore[index]
 
-                susp = reg.suspend(sid, owner_scope=scope, caller_profile="allowlist")
-                self.assertTrue(susp["suspended"])
-                resumed = reg.resume(sid, owner_scope=scope, caller_profile="allowlist")
-                self.assertEqual(resumed["session_id"], sid)
-                deadline = time.monotonic() + 20.0
-                while time.monotonic() < deadline:
-                    info = reg.info(sid, owner_scope=scope)
-                    if info["state"] == "ready":
-                        break
-                    time.sleep(0.1)
-                self.assertEqual(reg.info(sid, owner_scope=scope)["state"], "ready")
+            susp = reg.suspend(sid, owner_scope=scope, caller_profile="allowlist")
+            self.assertTrue(susp["suspended"])
+            resumed = reg.resume(sid, owner_scope=scope, caller_profile="allowlist")
+            self.assertEqual(resumed["session_id"], sid)
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                info = reg.info(sid, owner_scope=scope)
+                if info["state"] == "ready":
+                    break
+                time.sleep(0.1)
+            self.assertEqual(reg.info(sid, owner_scope=scope)["state"], "ready")
 
-                t2 = reg.submit(sid, "Second turn after resume.", owner_scope=scope, caller_profile="allowlist")
-                deadline = time.monotonic() + 25.0
-                final2 = None
-                while time.monotonic() < deadline:
-                    st2 = reg.get(sid, owner_scope=scope, caller_profile="allowlist").status(t2["task_id"])
-                    if st2["state"] in ("completed", "failed", "cancelled", "terminated"):
-                        final2 = st2
-                        break
-                    time.sleep(0.1)
-                self.assertIsNotNone(final2)
-                self.assertEqual(final2["state"], "completed")  # type: ignore[index]
-                self.assertIn("LOOPBACK_PLAN_OK", "".join(final2["events"]))  # type: ignore[index]
-                self.assertGreaterEqual(len(srv.calls), 2)
-                self.assertIsNotNone(ExtensionApp)
+            t2 = reg.submit(sid, "Second turn after resume.", owner_scope=scope, caller_profile="allowlist")
+            deadline = time.monotonic() + 25.0
+            final2 = None
+            while time.monotonic() < deadline:
+                st2 = reg.get(sid, owner_scope=scope, caller_profile="allowlist").status(t2["task_id"])
+                if st2["state"] in ("completed", "failed", "cancelled", "terminated"):
+                    final2 = st2
+                    break
+                time.sleep(0.1)
+            self.assertIsNotNone(final2)
+            self.assertEqual(final2["state"], "completed")  # type: ignore[index]
+            self.assertIn("LOOPBACK_PLAN_OK", "".join(final2["events"]))  # type: ignore[index]
+            self.assertGreaterEqual(len(srv.calls), 2)
 
-                reg.close(sid, owner_scope=scope)
+            reg.close(sid, owner_scope=scope)
+
+    def test_agent_island_real_opencode_cancel_preserves_external_hook_session(self) -> None:
+        """Real OpenCode + fixture hook, no external inference; ACP's single live-session cap remains enforced."""
+        with self._isolated_opencode_fixture() as (reg, srv, data_dir), patch.dict(os.environ, {
+            "APPDATA": str(self.root / "roaming"), "LOCALAPPDATA": str(self.root / "local"),
+        }):
+            from acp_connector import integrations, policy
+            from acp_connector.ui import OWNER_UI_SCOPE
+            from starlette.testclient import TestClient
+
+            from backend.activity_bus import ActivityEventBus
+            from backend.admin_api import build_admin_app
+            from backend.agent_adapters import parse_agent_hook_payload
+            from backend.extensions.providers import validate_workspace_agent_capabilities, validate_workspace_agent_sessions
+            from backend.extensions.sdk import ExtensionApp, OwnerUiContext
+
+            sdk = ExtensionApp("acp_connector", "0.3.0-dev", api_version="1.6")
+            integrations.register_acp_integrations(sdk, lambda: reg, lambda: data_dir, lambda *_: "")
+            ctx = OwnerUiContext("owner_local", "en", "dark", "", OWNER_UI_SCOPE)
+            entered, release = threading.Event(), threading.Event()
+
+            def hold(body):
+                if "ISLAND_FIRST" in json.dumps(body.get("messages", [])):
+                    entered.set()
+                    release.wait(45)
+                    return False
+                return None
+
+            registry_snapshots = []
+
+            def rpc(contract, op, params, **kwargs):
+                self.assertEqual((contract, kwargs.get("expected_provider_id")), ("workspace_agent_provider", "acp_connector"))
+                result = sdk._service_providers[contract](ctx, op, params)
+                if op == "describe_capabilities":
+                    return validate_workspace_agent_capabilities(result)
+                if op == "list_sessions":
+                    registry_snapshots.append([(r.get("state"), r.get("task_state")) for r in result["sessions"]])
+                    return validate_workspace_agent_sessions(result)
+                return result
+
+            def until(predicate, description):
+                end = time.monotonic() + 25
+                while time.monotonic() < end:
+                    self.app.processEvents()
+                    if predicate():
+                        return
+                    time.sleep(0.01)
+                self.fail(f"Timed out waiting for {description}")
+
+            bus = ActivityEventBus()
+            def ingest(body):
+                parsed = parse_agent_hook_payload(body)
+                parsed.pop("updated_at")
+                return {"accepted": True, "event": bus.publish(**parsed).to_dict()}
+
+            admin = build_admin_app(admin_tokens={"isolated-hook": frozenset({"activity:hook"})}, activity_agent_hook_fn=ingest)
+            client = TestClient(admin, base_url="http://127.0.0.1:19999", client=("127.0.0.1", 50000))
+            settings = Settings(island_enabled=True, island_animations_enabled=False, global_palette_hotkey_enabled=False)
+            svc = ServiceManager(settings)
+            self.win = win = MainWindow(svc, settings, tray_available=True)
+            panel = win.dynamic_island.window
+            core = win.extensions_page.manager
+            srv.before_reply = hold
+
+            def notify(phase):
+                response = client.post("/api/v1/activity/agent-hook", headers={"Authorization": "Bearer isolated-hook"},
+                                       json={"agent": "claude_code", "hook_event_name": phase, "session_id": "second"})
+                self.assertEqual(response.status_code, 200, response.text)
+                win.dynamic_island.ingest_event_dict(response.json()["event"])
+
+            try:
+                with patch.object(core.providers, "active_provider_id", return_value="acp_connector"), \
+                     patch.object(core, "call_service_provider", side_effect=rpc), \
+                     patch.object(integrations, "opencode_status_summary", policy.opencode_status_summary), \
+                     patch.object(integrations, "antigravity_status_summary", return_value={}), \
+                     patch.object(integrations, "agy_binary", return_value=None):
+                    args = {"owner_scope": OWNER_UI_SCOPE, "caller_profile": "full", "model": "acp-fixture/text",
+                            "execution_mode": "plan_only", "reuse_existing": False}
+                    sid = reg.create("opencode", "demo", title="first", **args)["session_id"]
+                    until(lambda: reg.info(sid, owner_scope=OWNER_UI_SCOPE)["state"] == "ready", "real ACP handshake")
+                    with self.assertRaisesRegex(ValueError, "Only one live session supported"):
+                        reg.create("opencode", "demo", title="not allowed", **args)
+                    live = reg.get(sid, owner_scope=OWNER_UI_SCOPE, caller_profile="full")
+                    child = live.transport.proc
+                    self.assertTrue(child.pid and child.poll() is None and Path(child.args[0]).name.lower() == "opencode.exe")
+                    tid = reg.submit(sid, "ISLAND_FIRST", owner_scope=OWNER_UI_SCOPE, caller_profile="full")["task_id"]
+                    until(entered.is_set, "isolated OpenCode model request")
+                    notify("PreToolUse")
+                    hook_id = "agent:claude_code:second"
+
+                    def refresh():
+                        win._refresh_live_hub_agents_async()
+                        until(lambda: not win._live_hub_workers, "island refresh")
+
+                    refresh()
+                    self.assertEqual(panel._agent_counts, (2, 0))
+                    controls = {r._session_id: r for r in panel._agent_rows if r._session_id}
+                    self.assertFalse(controls[hook_id].cancel_btn.isEnabled())
+                    self.assertTrue(controls[sid].cancel_btn.isEnabled())
+                    controls[sid].cancel_btn.click()
+                    until(lambda: live.status(tid)["state"] in ("cancelling", "cancelled", "terminating", "terminated"),
+                          "selected OpenCode session cancellation")
+                    # Close only the temporary process's transport, not the connector/other source.
+                    live.transport.close()
+                    release.set()
+                    refresh()
+                    rows = {r["session_id"]: r for r in panel._agent_sessions_data}
+                    self.assertEqual(
+                        (rows[sid]["status"], rows[hook_id]["status"]), ("disconnected", "running"),
+                        f"transport closed={live.transport.closed.is_set()}, generation={win._live_hub_agent_gen}, "
+                        f"provider snapshots (state/task_state)={registry_snapshots}",
+                    )
+                    self.assertFalse(rows[sid]["cancellable"] or rows[sid]["resumable"] or rows[sid]["nav_page_id"])
+                    self.assertEqual(panel._agent_counts, (1, 1))
+                    notify("PostToolUse")
+                    self.assertEqual(next(r for r in panel._agent_sessions_data if r["session_id"] == hook_id)["status"],
+                                     "observed")  # tool success is not session completion
+            finally:
+                srv.before_reply = None
+                release.set()
+                client.close()
+                reg.shutdown()
+                win.shutdown_subsystems()
+                svc.stop_all()
 
 
 if __name__ == "__main__":

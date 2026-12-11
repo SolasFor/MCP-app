@@ -19,6 +19,7 @@ from collections.abc import Callable
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, replace
+from html import escape
 import json
 import math
 import _socket
@@ -70,6 +71,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QMenu,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -87,6 +89,7 @@ from app.config import (
 from app.core.admin_client import AdminApiError, AdminBackendUnavailableError
 from app.core.redaction import SecretRedactor
 from app.ui import icons, theme
+from app.ui.agent_session_snapshot import agent_session_counts
 from app.ui.i18n import i18n, tr
 from backend.activity_bus import (
     ACTIVE_ITEM_STATES,
@@ -1155,48 +1158,96 @@ class _AgentSessionRow(QFrame):
         self.title_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.title_btn.clicked.connect(lambda _c=False: self._session_id and self.open_clicked.emit(self._session_id, self._nav_page_id))
 
-        self.resume_btn = QPushButton("↻", self)
+        self.resume_btn = QPushButton(self)
         self.resume_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.resume_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.resume_btn.setFixedSize(22, 20)
         self.resume_btn.clicked.connect(lambda _c=False: self._session_id and self.resume_clicked.emit(self._session_id))
         self.resume_btn.hide()
 
-        self.cancel_btn = QPushButton("✕", self)
+        self.cancel_btn = QPushButton(self)
         self.cancel_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.cancel_btn.setFixedSize(22, 20)
         self.cancel_btn.clicked.connect(lambda _c=False: self._session_id and self.cancel_clicked.emit(self._session_id))
         self.cancel_btn.hide()
 
+        self.status_lbl = QLabel(self)
+        self.status_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.detail_lbl = QLabel(self)
+        self.detail_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        for widget in (self.title_btn, self.detail_lbl):
+            widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            widget.setMinimumWidth(0)
+
+        heading = QHBoxLayout()
+        heading.setSpacing(4)
+        heading.addWidget(self.title_btn, 1)
+        heading.addWidget(self.status_lbl)
+        text = QVBoxLayout()
+        text.setSpacing(1)
+        text.addLayout(heading)
+        text.addWidget(self.detail_lbl)
         row.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignVCenter)
-        row.addWidget(self.title_btn, 1, Qt.AlignmentFlag.AlignVCenter)
+        row.addLayout(text, 1)
         row.addWidget(self.resume_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         row.addWidget(self.cancel_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
-    def bind_session(self, sess: dict[str, Any], *, supports_resume: bool = False) -> None:
+    def bind_session(self, sess: dict[str, Any], *, provider_available: bool, supports_resume: bool) -> None:
         p = ISLAND_PALETTE
-        self._session_id = str(sess.get("session_id") or "").strip()
-        self._nav_page_id = str(sess.get("nav_page_id") or "extensions").strip()
-        status = str(sess.get("status") or "idle").strip().lower()
-        agent = str(sess.get("agent_name") or sess.get("agent_id") or "Agent").strip()
-        title = str(sess.get("title") or self._session_id).strip()
-        st_colors = {
-            "running": p.cyan,
-            "starting": p.cyan,
-            "awaiting_confirmation": p.attention,
-            "completed": p.success,
-            "failed": p.error,
-            "cancelled": p.idle_dot,
+        self._session_id = str(sess.get("session_id") or "")
+        self._nav_page_id = str(sess.get("nav_page_id") or "").strip()
+        status = str(sess.get("status") or "unknown")
+        key = {
+            "starting": "servers.status.starting",
+            "running": "tasks.status.running",
+            "queued": "tasks.status.queued",
+            "awaiting_confirmation": "island.state.awaiting_confirmation",
+            "completed": "island.state.completed",
+            "cancelled": "tasks.status.cancelled",
+            "failed": "tasks.status.failed",
+            "disconnected": "island.conn.disconnected",
+            "idle": "island.agents.status.idle",
+            "ready": "island.agents.status.ready",
+            "suspended": "island.agents.status.suspended",
+        }.get(status, "island.agents.status.unknown")
+        colors = {
+            "running": p.cyan, "starting": p.cyan,
+            "awaiting_confirmation": p.attention, "disconnected": p.attention,
+            "completed": p.success, "failed": p.error,
         }
-        self.dot.setStyleSheet(f"background-color: {st_colors.get(status, p.idle_dot)}; border-radius: 3px;")
+        color = colors.get(status, p.idle_dot)
+        self.dot.setStyleSheet(f"background-color: {color}; border-radius: 3px;")
+        self.status_lbl.setText(tr(key))
+
+        agent = str(sess.get("agent_name") or sess.get("agent_id") or "")
+        title = str(sess.get("title") or self._session_id)
+        label = " · ".join(filter(None, (agent, title)))
+        detail = " · ".join(str(x) for x in (sess.get("project") or sess.get("workspace"), sess.get("last_event")) if x)
         fm = QFontMetrics(self.title_btn.font())
-        label = f"{agent} · {title}"
-        self.title_btn.setText(fm.elidedText(label, Qt.TextElideMode.ElideRight, 250))
-        preview = str(sess.get("result_preview") or "").strip()
-        self.title_btn.setToolTip(preview or label)
-        self.cancel_btn.setVisible(bool(sess.get("cancellable")) and status in ("running", "starting"))
-        self.resume_btn.setVisible(bool(supports_resume and sess.get("resumable") and status not in ("running", "starting")))
+        self.title_btn.setText(fm.elidedText(label, Qt.TextElideMode.ElideRight, 220).replace("&", "&&"))
+        self.title_btn.setAccessibleName(label)
+        self.detail_lbl.setText(QFontMetrics(self.detail_lbl.font()).elidedText(detail, Qt.TextElideMode.ElideRight, 295))
+        self.detail_lbl.setVisible(bool(detail))
+        self.detail_lbl.setAccessibleName(detail)
+        # Tooltip text can contain untrusted markup; never pass provider strings as rich text.
+        self.setToolTip("<qt>" + "<br>".join(escape(x) for x in (label, tr(key), detail) if x) + "</qt>")
+
+        available = bool(provider_available and self._session_id and status not in ("disconnected", "observed"))
+        can_open = bool(available and self._nav_page_id)
+        self.title_btn.setEnabled(can_open)
+        self.title_btn.setCursor(Qt.CursorShape.PointingHandCursor if can_open else Qt.CursorShape.ArrowCursor)
+        can_cancel = available and sess.get("cancellable") is True and status in ("running", "starting")
+        can_resume = (available and supports_resume and sess.get("resumable") is True
+                      and status in ("idle", "ready", "suspended", "completed", "failed", "cancelled"))
+        for button, enabled, tooltip in (
+            (self.cancel_btn, can_cancel, tr("island.action.cancel")),
+            (self.resume_btn, can_resume, tr("island.hub.agent_resume")),
+        ):
+            button.setEnabled(enabled)
+            button.setVisible(enabled)
+            button.setAccessibleName(tooltip)
+            button.setToolTip(tooltip)
 
 
 class _RecentResultRow(QPushButton):
@@ -1292,6 +1343,9 @@ class DynamicIslandWindow(QWidget):
         }
         self._widget_cards_data: list[dict[str, Any]] = []
         self._agent_sessions_data: list[dict[str, Any]] = []
+        self._agent_page = 0
+        self._agent_counts = (0, 0)
+        self._showing_agent_summary = False
         self._agent_supports_resume = False
         self._agent_provider_available = False
         self._external_agents_summary = ""
@@ -1608,6 +1662,19 @@ class DynamicIslandWindow(QWidget):
             ag_col.addWidget(ar)
             self._agent_rows.append(ar)
 
+        self.agent_pager = QWidget(self.sec_agents_box)
+        pager = QHBoxLayout(self.agent_pager)
+        pager.setContentsMargins(0, 0, 0, 0)
+        self.agent_page_label = QLabel(self.agent_pager)
+        self.agent_prev_btn = self._make_btn("‹", lambda: self._render_agent_page(-1), fixed_w=26)
+        self.agent_next_btn = self._make_btn("›", lambda: self._render_agent_page(1), fixed_w=26)
+        pager.addStretch(1)
+        pager.addWidget(self.agent_prev_btn)
+        pager.addWidget(self.agent_page_label)
+        pager.addWidget(self.agent_next_btn)
+        self.agent_pager.hide()
+        ag_col.addWidget(self.agent_pager)
+
         self.agents_external_label = QLabel(self.sec_agents_box)
         self.agents_external_label.setTextFormat(Qt.TextFormat.PlainText)
         self.agents_external_label.setWordWrap(True)
@@ -1917,6 +1984,8 @@ class DynamicIslandWindow(QWidget):
         self._single_click_timer.stop()
         if not new_val and self._interactive_input_active:
             self.set_interactive_input_mode(False)
+        if new_val and self._showing_agent_summary and self._hub_section != "agents":
+            self.set_hub_section("agents")
         self._expanded = new_val
         self.compact_host.setVisible(not new_val)
         self.expanded_host.setVisible(new_val)
@@ -1980,27 +2049,11 @@ class DynamicIslandWindow(QWidget):
                 self.exp_widgets_box.hide()
 
         if agent_sessions is not None:
-            self._agent_sessions_data = list(agent_sessions[:3])
+            self._agent_sessions_data = list(agent_sessions)
+            self._agent_counts = agent_session_counts(self._agent_sessions_data)
             self._agent_supports_resume = bool(agent_supports_resume)
             self._agent_provider_available = bool(agent_provider_available)
-            if self._agent_sessions_data:
-                self.agents_empty_label.hide()
-                for idx, ar in enumerate(self._agent_rows):
-                    if idx < len(self._agent_sessions_data):
-                        ar.bind_session(
-                            self._agent_sessions_data[idx],
-                            supports_resume=self._agent_supports_resume,
-                        )
-                        ar.show()
-                    else:
-                        ar.hide()
-            else:
-                for ar in self._agent_rows:
-                    ar.hide()
-                self.agents_empty_label.setText(
-                    tr("island.agents.empty" if self._agent_provider_available else "island.agents.unavailable")
-                )
-                self.agents_empty_label.show()
+            self._render_agent_page()
             self.agent_inline_toggle_btn.setEnabled(self._agent_provider_available)
 
         if external_agents_summary:
@@ -2014,6 +2067,25 @@ class DynamicIslandWindow(QWidget):
         if self._expanded and self.isVisible():
             self._relayout_geometry(animate=False)
             self.update()
+
+    def _render_agent_page(self, step: int = 0) -> None:
+        size, total = len(self._agent_rows), len(self._agent_sessions_data)
+        last = max(0, (total - 1) // size)
+        self._agent_page = min(last, max(0, self._agent_page + step))
+        start = self._agent_page * size
+        for i, row in enumerate(self._agent_rows, start):
+            data = self._agent_sessions_data[i] if i < total else {}
+            row.bind_session(data, provider_available=self._agent_provider_available,
+                             supports_resume=self._agent_supports_resume)
+            row.setVisible(i < total)
+        self.agents_empty_label.setText(tr("island.agents.empty" if self._agent_provider_available else "island.agents.unavailable"))
+        self.agents_empty_label.setVisible(not total)
+        self.agent_pager.setVisible(last > 0)
+        self.agent_prev_btn.setEnabled(self._agent_page > 0)
+        self.agent_next_btn.setEnabled(self._agent_page < last)
+        self.agent_page_label.setText(f"{self._agent_page + 1} / {last + 1}")
+        if step and self._expanded and self.isVisible():
+            self._relayout_geometry(animate=False)
 
     def _refresh_server_section_labels(self) -> None:
         sf = self._server_facets
@@ -2148,6 +2220,7 @@ class DynamicIslandWindow(QWidget):
         has_real_confirm: bool,
         connection_state: str = "",
         connection_detail: str = "",
+        show_agent_counts: bool = True,
         recent_events: list[ActivityEvent] | None = None,
         now: float | None = None,
     ) -> None:
@@ -2182,6 +2255,10 @@ class DynamicIslandWindow(QWidget):
         dur_txt = ""
         source_tag = self._friendly_source_tag(current_event)
         compact_text = ""
+        summary_description = ""
+        self._showing_agent_summary = bool(
+            show_agent_counts and underlying_state == "idle" and current_event is None and any(self._agent_counts)
+        )
 
         if current_event is not None:
             raw_title = current_event.localized_title(lang) or state_text
@@ -2229,12 +2306,20 @@ class DynamicIslandWindow(QWidget):
             else:
                 raw_title = tr("island.state.idle" if backend_running else "island.state.idle_stopped")
                 raw_detail = tr("island.idle.detail_running" if backend_running else "island.idle.detail_stopped")
-                compact_text = self._resolve_idle_compact_text()
-                if self._idle_pinned and compact_text:
-                    compact_text = f"📌 {compact_text}"
+                if self._showing_agent_summary:
+                    running, attention = self._agent_counts
+                    compact_text = f"▶ {running}   ⚠ {attention}"
+                    summary_description = tr("island.agents.counts", running=running, attention=attention)
+                    state_text = tr("island.hub.agents_sessions")
+                else:
+                    compact_text = self._resolve_idle_compact_text()
+                    if self._idle_pinned and compact_text:
+                        compact_text = f"📌 {compact_text}"
                 source_tag = "MCP APP"
 
         fm = QFontMetrics(self.compact_label.font())
+        self.compact_label.setAccessibleName(summary_description or compact_text)
+        self.compact_label.setToolTip(summary_description)
         if compact_text:
             self._compact_idle_spacer.hide()
             elide_px = 250 if (underlying_state == "idle" and current_event is None) else 215
@@ -2406,6 +2491,10 @@ class DynamicIslandWindow(QWidget):
 
         self.agent_new_task_btn.setText(tr("island.agents.new_task"))
         self.agent_hooks_btn.setText(tr("island.agents.hooks_setup"))
+        for button, key in ((self.agent_prev_btn, "island.agents.prev_page"), (self.agent_next_btn, "island.agents.next_page")):
+            button.setToolTip(tr(key))
+            button.setAccessibleName(tr(key))
+        self._render_agent_page()
         self.inline_prompt_input.setPlaceholderText(tr("island.agents.quick_prompt_placeholder"))
         self.agents_empty_label.setText(
             tr("island.agents.empty" if self._agent_provider_available else "island.agents.unavailable")
@@ -2565,12 +2654,22 @@ class DynamicIslandWindow(QWidget):
             )
             ar.title_btn.setFont(small_font)
             ar.title_btn.setStyleSheet(flat_title_qss)
+            for label in (ar.status_lbl, ar.detail_lbl):
+                label.setFont(small_font)
+                label.setStyleSheet(f"color: {p.text_secondary}; background: transparent; border: none;")
             ar.resume_btn.setFont(small_font)
-            ar.resume_btn.setStyleSheet(mini_btn_qss)
+            ar.resume_btn.setIcon(icons.vector_icon("refresh", p.cyan, 12))
+            ar.resume_btn.setIconSize(QSize(12, 12))
+            ar.resume_btn.setStyleSheet(mini_btn_qss + "QPushButton { padding: 0; }")
             ar.cancel_btn.setFont(small_font)
-            ar.cancel_btn.setStyleSheet(danger_qss)
+            ar.cancel_btn.setIcon(icons.vector_icon("close", p.error, 12))
+            ar.cancel_btn.setIconSize(QSize(12, 12))
+            ar.cancel_btn.setStyleSheet(danger_qss + "QPushButton { padding: 0; }")
 
+        for button in (self.agent_prev_btn, self.agent_next_btn):
+            button.setStyleSheet(mini_btn_qss)
         for lbl in (
+            self.agent_page_label,
             self.agents_empty_label,
             self.agents_external_label,
             self.srv_facets_label,
@@ -2689,7 +2788,9 @@ class DynamicIslandWindow(QWidget):
         elif sec == "agents":
             vis_ag = [r for r in self._agent_rows if not r.isHidden()]
             if vis_ag:
-                h += len(vis_ag) * 32 + 6
+                h += sum(max(32, row.sizeHint().height() + 5) for row in vis_ag) + 6
+                if not self.agent_pager.isHidden():
+                    h += self.agent_pager.sizeHint().height() + 5
             else:
                 h += 34
             h += 34  # external readiness line
@@ -4361,12 +4462,14 @@ class DynamicIslandController(QObject):
             has_real_confirm=has_confirm,
             connection_state=self._conn_tracker.state,
             connection_detail=conn_detail,
+            show_agent_counts="agents" in cats,
             recent_events=visible_recent,
         )
 
         should_show = not self._fullscreen_suppressed and (
             self._settings.island_display_mode == "always"
             or u_state != "idle"
+            or ("agents" in cats and any(self.window._agent_counts))
             or self.window.is_expanded
         )
         if should_show:
@@ -4575,6 +4678,8 @@ class DynamicIslandController(QObject):
             agent_provider_available=agent_provider_available,
             external_agents_summary=external_agents_summary,
         )
+        if self.enabled and agent_sessions is not None:
+            self._schedule_refresh()
 
     def apply_theme(self) -> None:
         self.window.apply_theme()

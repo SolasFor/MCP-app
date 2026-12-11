@@ -3236,9 +3236,12 @@ class ExtensionManager:
         theme_mode: str = "dark",
         fallback: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None,
         timeout_seconds: float = 8.0,
+        expected_provider_id: str | None = None,
     ) -> dict[str, Any]:
         """Execute an owner-approved service provider contract with automatic Core fallback."""
         def _invoke(ext_id: str, c_name: str, op_name: str, p: dict[str, Any]) -> dict[str, Any]:
+            if expected_provider_id is not None and ext_id != expected_provider_id:
+                raise PermissionError("The selected service provider changed")
             clean = validate_extension_id(ext_id)
             prepared_launch: tuple[ExtensionProcessHost, list[ExtensionProcessHost], str, bool, str] | None = None
             with self.store.lock(), self._lock:
@@ -3278,22 +3281,30 @@ class ExtensionManager:
                     contextual=ctx_flag,
                     expected_api_version=api_ver,
                 )
-            raw = host.request(
-                "provider.call",
-                {
-                    "contract": c_name,
-                    "operation": op_name,
-                    "params": p,
-                    "ui_context": {
-                        "origin": "owner_local",
-                        "locale": locale,
-                        "theme": theme_mode,
-                        "page_id": "",
-                        "owner_scope": owner_scope,
+            try:
+                raw = host.request(
+                    "provider.call",
+                    {
+                        "contract": c_name,
+                        "operation": op_name,
+                        "params": p,
+                        "ui_context": {
+                            "origin": "owner_local",
+                            "locale": locale,
+                            "theme": theme_mode,
+                            "page_id": "",
+                            "owner_scope": owner_scope,
+                        },
                     },
-                },
-                timeout_seconds=timeout_seconds,
-            )
+                    timeout_seconds=timeout_seconds,
+                )
+            except RuntimeError as exc:
+                # Worker exit/broken IPC is unlike a policy or provider-declared RPC error.
+                if c_name == "workspace_agent_provider" and (
+                    not host.is_alive() or isinstance(exc.__cause__, ConnectionError)
+                ):
+                    raise ConnectionError("Service provider transport closed") from exc
+                raise
             redacted = _redact_json_values(raw, self._redactor)
             out = redacted if isinstance(redacted, dict) else {"value": redacted}
             if c_name == "diagnostics_provider" and op_name == "connection_supplement":

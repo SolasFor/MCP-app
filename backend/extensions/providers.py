@@ -140,7 +140,7 @@ def validate_workspace_agent_capabilities(payload: Any) -> dict[str, Any]:
     )
     return {
         "source": str(payload.get("source") or "provider")[:64],
-        "available": bool(payload.get("available", True)),
+        "available": payload.get("available", True) is True,
         "provider_title": str(payload.get("provider_title") or "Agent Provider")[:80],
         "nav_page_id": str(payload.get("nav_page_id") or "")[:96],
         "default_agent": str(payload.get("default_agent") or "auto")[:48],
@@ -149,8 +149,8 @@ def validate_workspace_agent_capabilities(payload: Any) -> dict[str, Any]:
         "allowed_modes": allowed_modes or ["plan_only"],
         "agents": agents,
         "workspaces": workspaces,
-        "supports_cancel": bool(payload.get("supports_cancel", False)),
-        "supports_resume": bool(payload.get("supports_resume", False)),
+        "supports_cancel": payload.get("supports_cancel") is True,
+        "supports_resume": payload.get("supports_resume") is True,
         "supports_image_attachments": bool(payload.get("supports_image_attachments", False)),
         "policy_summary": str(payload.get("policy_summary") or "")[:240],
     }
@@ -167,8 +167,8 @@ def validate_workspace_agent_sessions(payload: Any) -> dict[str, Any]:
     for item in raw_list[:32]:
         if not isinstance(item, dict):
             continue
-        sid = str(item.get("session_id") or "").strip()[:128]
-        if not sid:
+        sid = item.get("session_id")
+        if not isinstance(sid, str) or not sid or len(sid) > 128 or not sid.isprintable() or sid != sid.strip():
             continue
         sessions.append({
             "session_id": sid,
@@ -177,17 +177,17 @@ def validate_workspace_agent_sessions(payload: Any) -> dict[str, Any]:
             "model": str(item.get("model") or "").strip()[:128],
             "project_id": str(item.get("project_id") or "").strip()[:128],
             "execution_mode": str(item.get("execution_mode") or "plan_only").strip()[:48],
-            "state": str(item.get("state") or "ready").strip().lower()[:32],
+            "state": str(item.get("state") or "unknown").strip().lower()[:32],
             "task_state": str(item.get("task_state") or "").strip().lower()[:32],
             "result_preview": str(item.get("result_preview") or "").strip()[:240],
-            "cancellable": bool(item.get("cancellable", False)),
-            "resumable": bool(item.get("resumable", False)),
+            "cancellable": item.get("cancellable") is True,
+            "resumable": item.get("resumable") is True,
             "updated_at": float(item.get("updated_at") or 0.0) if isinstance(item.get("updated_at"), (int, float)) else 0.0,
             "nav_page_id": str(item.get("nav_page_id") or "")[:96],
         })
     return {
         "source": str(payload.get("source") or "provider")[:64],
-        "available": bool(payload.get("available", True)),
+        "available": payload.get("available", True) is True,
         "nav_page_id": str(payload.get("nav_page_id") or "")[:96],
         "sessions": sessions,
     }
@@ -384,4 +384,6 @@ class ExtensionServiceProviderRegistry:
             if isinstance(res_fb, dict):
                 res_fb = dict(res_fb)
                 res_fb["fallback_reason"] = str(exc) or type(exc).__name__
+                if contract == "workspace_agent_provider":
+                    res_fb["transport_unavailable"] = isinstance(exc, (TimeoutError, ConnectionError))
             return res_fb

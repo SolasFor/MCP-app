@@ -286,7 +286,8 @@ class IslandTimeline(QWidget):
                 continue
             valid.add(key)
             when = event_clock(row.get("occurred_at"))
-            description = " · ".join(filter(None, (title, self._key_label(row), plain(row.get("duration")))))
+            subject = plain(row.get("reference")) or self._key_label(row)
+            description = " · ".join(filter(None, (title, subject, plain(row.get("duration")))))
             label = "    ".join(filter(None, (when, description)))
             item = QListWidgetItem(label, self.items)
             item.setData(Qt.ItemDataRole.UserRole, key)
@@ -307,7 +308,7 @@ class IslandTimeline(QWidget):
 
     def _show_detail(self, row: dict[str, Any]) -> None:
         stamp = event_clock(row.get("occurred_at"), full=True)
-        metadata = " · ".join(filter(None, (stamp, self._key_label(row), plain(row.get("duration")))))
+        metadata = " · ".join(filter(None, (stamp, self._key_label(row), plain(row.get("reference")), plain(row.get("duration")))))
         pieces = (plain(row.get("title")), metadata, plain(row.get("summary"), 260) or tr("island.workspace.history_safety"))
         self.detail.setText("\n".join(dict.fromkeys(v for v in pieces if v)))
         self.detail.show()

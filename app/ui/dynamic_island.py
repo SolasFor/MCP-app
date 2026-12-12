@@ -96,6 +96,7 @@ from app.core.admin_client import AdminApiError, AdminBackendUnavailableError
 from app.core.redaction import SecretRedactor
 from app.ui import icons, theme
 from app.ui.agent_session_snapshot import agent_session_counts
+from app.ui.components.island_attention import AttentionEntry, AttentionIndex, IslandAttention
 from app.ui.components.island_workspace import (
     IslandPanelText, IslandPromptEdit, IslandSearchEdit, IslandTimeline, SessionSelectButton,
     event_clock, plain, terminal_history_row,
@@ -1567,6 +1568,8 @@ class DynamicIslandWindow(QWidget):
         self._current_event: ActivityEvent | None = None
         self._recent_events: list[ActivityEvent] = []
         self._observed_counts = (0, 0)
+        self._attention_index = AttentionIndex()
+        self._display_live = True
         self._active_count = 0
         self._active_index = 0
         self._has_real_confirm = False
@@ -1875,6 +1878,10 @@ class DynamicIslandWindow(QWidget):
         ag_col.setSpacing(6)
         self.now_summary = IslandPanelText(self.sec_agents_box)
         ag_col.addWidget(self.now_summary)
+        self.attention = IslandAttention()
+        self.attention.changed.connect(self._attention_resized)
+        self.attention.expired.connect(self._attention_expired)
+        ag_col.addWidget(self.attention)
 
         self.approval_queue = _ApprovalReviewList(self.sec_agents_box)
         self.approval_queue.open_requested.connect(self._open_approval_review)
@@ -2034,12 +2041,30 @@ class DynamicIslandWindow(QWidget):
         self._root_layout.addWidget(self.compact_host)
         self._root_layout.addWidget(self.expanded_host)
 
+    def _attention_resized(self) -> None:
+        if self._expanded and self._hub_section == "now" and self.isVisible() and not self._detail_kind:
+            self._relayout_geometry(animate=self._morphing)
+
+    def _attention_expired(self) -> None:
+        self._refresh_timeline()
+        self._attention_resized()
+
     def _refresh_timeline(self) -> None:
+        if not self._display_live:
+            return
         extra = {"turn_completed", "turn_failed", "turn_cancelled", "send_accepted", "cancel_accepted",
                  "resume_accepted", "action_failed", "outcome_unknown", "observed"}
         states = {"unknown", "idle", "ready", "running", "starting", "queued", "awaiting_confirmation",
                   "completed", "failed", "cancelled", "suspended", "disconnected"}
         visible: list[dict[str, Any]] = []
+        now = time.time()
+        index = self._attention_index
+        attention = [
+            AttentionEntry(f"owner:{seq}", tr("island.attention.owner", number=seq), tr("island.state.awaiting_confirmation"),
+                           stamp, tr("island.attention.owner_note"), priority=0)
+            for seq, stamp in index.waiting
+        ]
+        seen_sessions: set[str] = set()
         for item in self._published_history:
             if not isinstance(item, dict):
                 continue
@@ -2052,8 +2077,19 @@ class DynamicIslandWindow(QWidget):
                 caption = tr("island.workspace.scope_num", label=ordinal)
             title = tr("island.workspace." + st if st in extra else _AgentSessionRow.status_key(st))
             note = "feedback.accepted" if st.endswith("_accepted") else "history_state"
+            source = history_source_label(item.get("source_label"))
+            if sid not in seen_sessions and st == "awaiting_confirmation" and self._agent_provider_available:
+                current = self._lookup_session(sid)
+                stamp = item.get("occurred_at")
+                if (caption and current.get("source_kind") == "provider" and current.get("status") == st
+                        and current.get("session_label") == ordinal and isinstance(stamp, (int, float))
+                        and not isinstance(stamp, bool) and 0 < stamp <= now):
+                    attention.append(AttentionEntry("s:" + key, source + " · " + caption, title, stamp,
+                                                    tr("island.attention.provider_note"), priority=0))
+            if st in states:  # A turn or RPC receipt is not a change of the session's state.
+                seen_sessions.add(sid)
             visible.append({"event_id": "s:" + key, "session_key": sid, "title": title,
-                            "source_label": history_source_label(item.get("source_label")), "session_label": caption,
+                            "source_label": source, "session_label": caption,
                             "is_error": st in ("turn_failed", "action_failed", "failed", "disconnected"),
                             "summary": tr("island.workspace." + note), "occurred_at": item.get("occurred_at")})
         for seq, kind, state, ts in self._local_history_items:
@@ -2069,7 +2105,13 @@ class DynamicIslandWindow(QWidget):
             duration = format_factual_duration(duration_ms=ms) if type(ms) is int and ms >= 0 else ""
             row = terminal_history_row(event, duration)
             if row is not None:
+                if reference := index.reference(event):
+                    row["reference"] = reference
+                    row["event_id"] += ":" + str(index.number(event))
                 visible.append(row)
+                if result_entry := index.result(event, row, now):
+                    attention.append(result_entry)
+        self.attention.set_entries(attention, now)
         visible.sort(key=lambda it: it["occurred_at"] if isinstance(it["occurred_at"], (int, float)) else 0, reverse=True)
         self.timeline.set_rows(visible[:128])
         tasks, calls = self._observed_counts
@@ -2079,13 +2121,13 @@ class DynamicIslandWindow(QWidget):
         if calls:
             parts.append(tr("island.workspace.now_calls", count=calls))
         latest = next((r for r in visible if r["event_id"].startswith("m:")), None)
-        if latest and (stamp := event_clock(latest["occurred_at"])):
+        if latest and not any(e.key == latest["event_id"] for e in attention) and (stamp := event_clock(latest["occurred_at"])):
             result = latest["title"]
             if result in (tr("island.state.error"), tr("island.state.completed")):
                 result = latest["source_label"] + ": " + result
             parts.append(tr("island.workspace.now_result", time=stamp, result=result))
         self.now_summary.setText(" · ".join(parts) or tr("island.workspace.now_hint"))
-        self.now_summary.setVisible(bool(parts) or not (self._agent_sessions_data or self._agent_provider_available))
+        self.now_summary.setVisible(bool(parts) or not (attention or self._agent_sessions_data or self._agent_provider_available))
 
     def _timeline_resized(self) -> None:
         if self._expanded and self._hub_section == "history" and self.isVisible():
@@ -2262,6 +2304,8 @@ class DynamicIslandWindow(QWidget):
             self.set_hub_section("now")
             self.history_for_btn.setFocus(Qt.FocusReason.OtherFocusReason)
             return True
+        if not self._detail_kind and self.attention.back():
+            return True
         if self._armed_cancel:
             self._keep_session()
             return True
@@ -2346,6 +2390,8 @@ class DynamicIslandWindow(QWidget):
             self._show_detail(self._return_session, self._detail_key)
             self.hub_section_changed.emit("now")
             return
+        if section != "now":
+            self.attention.back()
         self._hub_section = "history" if section == "history" else "now"
         self._detail_kind = "server" if section == "server" else ""
         self._detail_key = self._return_session = self._armed_cancel = ""
@@ -2512,6 +2558,14 @@ class DynamicIslandWindow(QWidget):
     def stop_timers_and_animations(self) -> None:
         self._hover_exit_timer.stop()
         self._hover_timer.stop()
+        self._display_live = False
+        self.attention.set_entries([], time.time())
+        self._attention_index = AttentionIndex()
+        self._recent_events.clear()
+        self._observed_counts = (0, 0)
+        self.timeline.set_rows([])
+        self.now_summary.clear()
+        self.now_summary.hide()
         for anim in (self._anim, self._glow_anim, self._pulse_anim):
             if anim.state() == QVariantAnimation.State.Running:
                 anim.stop()
@@ -2519,7 +2573,7 @@ class DynamicIslandWindow(QWidget):
 
     def active_timer_count(self) -> int:
         count = 0
-        for t in (self._hover_timer, self._hover_exit_timer):
+        for t in (self._hover_timer, self._hover_exit_timer, self.attention._expiry):
             try:
                 if t.isActive():
                     count += 1
@@ -2586,6 +2640,7 @@ class DynamicIslandWindow(QWidget):
         if not new_val and self._interactive_input_active:
             self.set_interactive_input_mode(False)
         if not new_val:
+            self.attention.back()
             self._detail_kind = self._detail_key = self._return_session = self._armed_cancel = ""
             self._bind_draft("")
             self._hub_section = "now"
@@ -2904,6 +2959,11 @@ class DynamicIslandWindow(QWidget):
         lang = i18n.language
         dur_txt = ""
         source_tag = self._friendly_source_tag(current_event)
+        if (current_event and current_event.state == "awaiting_confirmation" and has_real_confirm
+                and current_event.source == "local:owner_auth"):
+            source_tag = tr("island.attention.owner", number=current_event.seq)
+        elif current_event and (reference := self._attention_index.reference(current_event)):
+            source_tag += " · " + reference
         compact_text = ""
         summary_description = ""
         pending_reviews = self.approval_queue.pending_count if show_agent_counts else 0
@@ -3250,6 +3310,8 @@ class DynamicIslandWindow(QWidget):
         for btn, key in ((self.prev_btn, "island.action.prev"), (self.next_btn, "island.action.next")):
             btn.setAccessibleName(tr(key))
         self.approval_queue.fit_rows()
+        if self.attention.isVisible():
+            self.attention.sync_style()
         self._render_agent_page()
         for widget, data in zip(self._widget_cards, self._widget_cards_data, strict=False):
             widget.bind_card(data)
@@ -4908,18 +4970,35 @@ class DynamicIslandController(QObject):
         self._local_timeline.appendleft((self._local_timeline_seq, kind, status, time.time()))
 
     def _record_recent_history(self, ev: ActivityEvent) -> None:
+        previous = next((e for e in self._recent_history if e.event_id == ev.event_id), None)
         self._recent_history = deque(
             [ev, *(x for x in self._recent_history if x.event_id != ev.event_id)][:6],
             maxlen=6,
         )
+        self.window._attention_index.note_terminal(ev, previous, self._recent_history)
 
     def ingest_event(self, ev: ActivityEvent) -> None:
+        if ev.state in TERMINAL_ITEM_STATES and ev.category in ("tasks", "mcp_tools"):
+            # Reject a replay before it can retire a more recent job or poison its history slot.
+            if not 0 <= ev.updated_at <= time.time():
+                return
+            previous = self._active_items.get(ev.event_id) or next(
+                (e for e in self._recent_history if e.event_id == ev.event_id), None
+            )
+            if previous and previous.source == ev.source and previous.category == ev.category:
+                if previous.updated_at > ev.updated_at > 0:
+                    return
+                if (previous.state == ev.state == "error" and previous.started_at == ev.started_at
+                        and ev.source == "task_manager" and 0 < ev.seq <= previous.seq):
+                    return
         if ev.source in ("codex", "claude_code", "antigravity"):
             if ev.state in ACTIVE_ITEM_STATES:
                 self._conn_tracker.set_agent_state(ev.source, "active")
             elif ev.state in TERMINAL_ITEM_STATES:
                 self._conn_tracker.set_agent_state(ev.source, "connected")
 
+        if ev.state == "clear" or ev.state in ACTIVE_ITEM_STATES:
+            self.window._attention_index.forget(ev.event_id)
         if ev.state == "clear":
             self._active_items.pop(ev.event_id, None)
             self._backend_event_ids.discard(ev.event_id)
@@ -5043,6 +5122,8 @@ class DynamicIslandController(QObject):
         conn_detail = self._connection_lost_reason or self._conn_tracker.reason
         cats = self._enabled_categories()
         visible_recent = [ev for ev in self._recent_history if ev.category in cats]
+        self.window._display_live = True
+        self.window._attention_index.sync(active, visible_recent, self._confirm_handlers)
         self.window._local_history_items = [r for r in self._local_timeline if ("agents" if r[1] == "review" else "connections") in cats]
 
         self.window.update_live_hub_panels(

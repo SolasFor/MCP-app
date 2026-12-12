@@ -68,7 +68,8 @@ class AgentIslandDisplayTests(unittest.TestCase):
         self.assertIn("Turn observed", labels())
         self.assertIn("Status unknown", labels())
         self.assertTrue(row.title_btn.isEnabled())  # inspecting is local, not a provider capability
-        self.assertTrue(row.cancel_btn.isHidden() and row.resume_btn.isHidden())
+        from PyQt6.QtWidgets import QPushButton
+        self.assertEqual(row.findChildren(QPushButton), [row.title_btn])
         i18n.set_language(LANG_RU)
         self.ctrl.retranslate()
         self.assertIn("Статус неизвестен", labels())

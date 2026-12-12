@@ -307,6 +307,8 @@ QScrollArea#Page, QScrollArea#Page > QWidget, QScrollArea#Page > QWidget > QWidg
     background: $BG;
     border: none;
 }
+QWidget#Canvas[workspaceBackdrop="true"], QScrollArea#Page[workspaceBackdrop="true"],
+QScrollArea#Page[workspaceBackdrop="true"] > QWidget, QScrollArea#Page[workspaceBackdrop="true"] > QWidget > QWidget,
 QScrollArea#NavScroll, QScrollArea#NavScroll > QWidget, QScrollArea#NavScroll > QWidget > QWidget {
     background: transparent;
     border: none;
@@ -314,12 +316,12 @@ QScrollArea#NavScroll, QScrollArea#NavScroll > QWidget, QScrollArea#NavScroll > 
 
 /* ---------- sidebar & utility topbar ---------- */
 QFrame#Sidebar {
-    background: $SIDEBAR;
+    background: transparent;
     border: none;
     border-right: 1px solid $HAIRLINE;
 }
 QFrame#TopBar {
-    background: $SIDEBAR;
+    background: transparent;
     border: none;
     border-bottom: 1px solid $HAIRLINE;
 }
@@ -416,7 +418,7 @@ QLabel#SidebarStatus {
 /* Reference layout surfaces: actual native widgets, not embedded HTML. */
 QWidget#ReferencePageHeader { border-bottom: 1px solid $HAIRLINE; }
 QFrame#ReferenceInspector, QWidget#ReferenceSection {
-    background: $SURFACE; border: 1px solid $BORDER; border-radius: 8px;
+    background: $WORKSPACE_PANEL; border: 1px solid $WORKSPACE_OUTLINE; border-radius: 8px;
 }
 QFrame#ReferenceInspector[flatPanel="true"], QWidget#ReferenceSection[flatPanel="true"] {
     background: transparent; border: none; border-radius: 0;
@@ -459,7 +461,7 @@ QLabel#ReferenceDetailCode { background: $INPUT; border: 1px solid $HAIRLINE; bo
 QLabel#ReferenceRecordCount { font-size: 11px; color: $TEXT_MUTED; padding: 0 2px; }
 QFrame#ReferenceInspector QTabBar::tab { padding: 8px 4px; margin-right: 8px; font-size: 12px; font-weight: $FONT_UI_WEIGHT; min-width: 0; }
 QFrame#ReferenceInspector QTabBar::tab:selected { font-weight: $FONT_SECTION_WEIGHT; }
-QScrollArea#ReferenceOverview, QScrollArea#ReferenceOverview > QWidget, QScrollArea#ReferenceOverview > QWidget > QWidget { background: $SURFACE; border: none; }
+QScrollArea#ReferenceOverview, QScrollArea#ReferenceOverview > QWidget, QScrollArea#ReferenceOverview > QWidget > QWidget { background: transparent; border: none; }
 QTableWidget[referenceCompact="true"] QHeaderView::section { background: $INPUT; font-weight: $FONT_UI_WEIGHT; }
 /* ---------- typography ---------- */
 QLabel#PageTitle {
@@ -593,8 +595,8 @@ QPushButton#ProviderMenu {
 QPushButton#ProviderMenu:hover { background: $CONTROL; border-color: $BORDER; }
 QPushButton#ProviderMenu::menu-indicator { image: none; width: 0px; }
 QFrame#Card {
-    background: $SURFACE;
-    border: 1px solid $HAIRLINE;
+    background: $WORKSPACE_PANEL;
+    border: 1px solid $WORKSPACE_OUTLINE;
     border-radius: 8px;
 }
 QFrame#Card[flatPanel="true"] {
@@ -603,8 +605,8 @@ QFrame#Card[flatPanel="true"] {
     border-radius: 0;
 }
 QFrame#HomeKpiRow, QFrame#HomeExtWidgetStrip {
-    background: $SURFACE;
-    border: 1px solid $HAIRLINE;
+    background: $WORKSPACE_PANEL;
+    border: 1px solid $WORKSPACE_OUTLINE;
     border-radius: 8px;
 }
 QWidget#HomeMetricTile {
@@ -664,8 +666,8 @@ QPushButton#CopyFieldBtn:disabled {
     border-color: $HAIRLINE;
 }
 QFrame#EmptyState {
-    background: $SURFACE;
-    border: 1px solid $HAIRLINE;
+    background: $WORKSPACE_PANEL;
+    border: 1px solid $WORKSPACE_OUTLINE;
     border-radius: 8px;
 }
 QFrame#ErrorBanner {
@@ -1389,8 +1391,8 @@ QMessageBox QLabel { color: $TEXT; }
 
 /* ---------- Extension SDK 1.4 declarative native UI ---------- */
 QFrame#ExtUiSection {
-    background: $SURFACE;
-    border: 1px solid $HAIRLINE;
+    background: $WORKSPACE_PANEL;
+    border: 1px solid $WORKSPACE_OUTLINE;
     border-radius: 8px;
 }
 QFrame#ExtUiSection[flat="true"] {
@@ -1408,13 +1410,13 @@ QFrame#ExtUiPlainRow[interactive="true"]:hover {
     border-color: $HAIRLINE;
 }
 QFrame#ExtUiCardRow {
-    background: $SURFACE;
-    border: 1px solid $HAIRLINE;
+    background: $WORKSPACE_PANEL;
+    border: 1px solid $WORKSPACE_OUTLINE;
     border-radius: 8px;
 }
 QFrame#ExtUiCardRow[interactive="true"]:hover {
     border-color: $BORDER_STRONG;
-    background: $ELEVATED;
+    background: $CONTROL_HOVER;
 }
 QFrame#ExtUiCardRow[selected="true"] {
     background: $ACTIVE;
@@ -1520,8 +1522,8 @@ QPushButton#RangeChip:checked {
     font-weight: 600;
 }
 QFrame#InspectorGroupCard {
-    background: $INPUT;
-    border: 1px solid $HAIRLINE;
+    background: $WORKSPACE_PANEL;
+    border: 1px solid $WORKSPACE_OUTLINE;
     border-radius: 8px;
 }
 QLabel#InspectorSectionHeading {
@@ -1564,13 +1566,16 @@ def _build_shell_qss() -> Template:
 * { outline: none; }
 QWidget { color: $TEXT; font-family: $FONT_UI; font-weight: $FONT_UI_WEIGHT; font-style: $FONT_UI_STYLE; font-size: $SIZE_BODY; }
 QMainWindow, QWidget#ShellRoot { background: $BG; }
+QScrollArea#NavScroll, QScrollArea#NavScroll > QWidget, QScrollArea#NavScroll > QWidget > QWidget {
+    background: transparent; border: none;
+}
 QFrame#Sidebar {
-    background: $SIDEBAR;
+    background: transparent;
     border: none;
     border-right: 1px solid $HAIRLINE;
 }
 QFrame#TopBar {
-    background: $SIDEBAR;
+    background: transparent;
     border: none;
     border-bottom: 1px solid $HAIRLINE;
 }
@@ -2452,6 +2457,8 @@ def _template_values(current: tok.ThemeTokens, toggle_paths: dict[str, str]) -> 
     title_w = max(700, min(900, ui_w + 200))
     values = {
         "BG": current.bg,
+        "WORKSPACE_PANEL": current.workspace_panel,
+        "WORKSPACE_OUTLINE": current.workspace_outline,
         "FOCUS_RING": current.focus_ring,
         "SELECTION_TEXT": current.selection_text,
         "DISABLED_TEXT": current.disabled_text,

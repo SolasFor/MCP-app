@@ -128,6 +128,8 @@ class Sidebar(QFrame):
 
         nav_col.addStretch(1)
         scroll.setWidget(nav_host)
+        scroll.viewport().setAutoFillBackground(False)
+        nav_host.setAutoFillBackground(False)
         root.addWidget(scroll, 1)
 
         # Clean hairline + bottom server status row

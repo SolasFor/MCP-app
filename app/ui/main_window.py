@@ -86,6 +86,7 @@ from app.ui.pages import (
     TasksPage,
     WorkspacesPage,
 )
+from app.ui.pages.base import WorkspaceCanvas
 from app.ui.pages.extension_host_page import ExtensionHostPage, _AsyncExtCallWorker
 from app.ui.update_controller import UpdateUiController
 from app.ui.widgets import StatusRow, repolish
@@ -201,8 +202,7 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(tokens.WINDOW_MIN_W, tokens.WINDOW_MIN_H)
         self._restore_geometry()
 
-        root = QWidget()
-        root.setObjectName("Canvas")
+        root = WorkspaceCanvas()
         window_layout = QVBoxLayout(root)
         window_layout.setContentsMargins(0, 0, 0, 0)
         window_layout.setSpacing(0)
@@ -223,7 +223,7 @@ class MainWindow(QMainWindow):
         shell.addWidget(self.sidebar)
 
         right_col = QWidget()
-        right_col.setObjectName("Canvas")
+        right_col.setObjectName("WorkspaceBody")
         right_box = QVBoxLayout(right_col)
         right_box.setContentsMargins(0, 0, 0, 0)
         right_box.setSpacing(0)
@@ -1422,6 +1422,7 @@ class MainWindow(QMainWindow):
     def _apply_theme(self) -> None:
         theme.apply_window_titlebar(self)
         tm = theme.manager()
+        self.centralWidget().update()  # repaint the one backdrop, without repolishing every route
         tm.apply_to_widget(self.sidebar)
         tm.apply_to_widget(self._topbar)
         if self.toasts._container.isVisible():

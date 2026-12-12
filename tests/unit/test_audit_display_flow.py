@@ -132,15 +132,14 @@ class AuditDisplayTests(unittest.TestCase):
             self.assertEqual([b for b in visible if b.text().endswith("↗")], [island.open_app_btn])
             self.assertEqual(island.open_app_btn.text(), tr("island.workspace.open_app"))
         island.set_hub_section("now")
-        self.assertFalse(island.compose_btn.isVisibleTo(island))
+        self.assertFalse(island.inline_prompt_row.isVisibleTo(island))
         island.update_live_hub_panels(agent_provider_available=True, agent_sessions=[
             dict(session_key="live-key", session_id="raw-id", agent_name="Fixture", title="Local run",
-                 status="running", can_send=True),
+                 status="ready", can_send=True),
         ])
         island._agent_rows[0].title_btn.click()
-        self.assertTrue(island.compose_btn.isVisibleTo(island))
-        island.compose_btn.click()
-        island.inline_prompt_input.setText("Synthetic message")
+        self.assertTrue(island.inline_prompt_row.isVisibleTo(island))
+        island.inline_prompt_input.setPlainText("Synthetic message")
         island.inline_prompt_send_btn.click()
         self.assertEqual(sent, [("live-key", "Synthetic message")])
         self.assertTrue(island.is_expanded)

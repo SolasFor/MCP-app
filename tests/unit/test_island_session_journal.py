@@ -18,7 +18,9 @@ class IslandScopeTests(unittest.TestCase):
                      "title": "private title", "last_event": "private text"}, **kwargs)
 
     def test_duplicate_provider_and_hook_ids_are_distinct_with_no_hook_action_under_any_flag(self):
-        p, ext = self.j.project("A", 1, [self.row("ready")], [self.row("running", observed_at=123.0)])
+        p, ext = self.j.project("A", 1, [self.row("ready", source_kind="hook")],
+                                [self.row("running", source_kind="provider", observed_at=123.0)])
+        self.assertEqual((p["source_kind"], ext["source_kind"]), ("provider", "hook"))
         self.assertNotEqual(p["session_key"], ext["session_key"])
         for op in ("send_prompt", "cancel_session", "resume_session"):
             self.assertIsNone(self.j.begin(ext["session_key"], op, "A", 1))

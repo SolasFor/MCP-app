@@ -21,6 +21,7 @@ from ctypes import wintypes
 from dataclasses import dataclass, replace
 from html import escape
 import json
+from functools import partial
 import math
 import _socket
 import socket
@@ -35,6 +36,7 @@ from PyQt6.QtCore import (
     QEasingCurve,
     QEvent,
     QObject,
+    QSignalBlocker,
     QPointF,
     QRect,
     QRectF,
@@ -69,7 +71,6 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLayout,
-    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMenu,
@@ -94,7 +95,7 @@ from app.core.admin_client import AdminApiError, AdminBackendUnavailableError
 from app.core.redaction import SecretRedactor
 from app.ui import icons, theme
 from app.ui.agent_session_snapshot import agent_session_counts
-from app.ui.components.island_workspace import IslandTimeline, plain
+from app.ui.components.island_workspace import IslandPromptEdit, IslandSearchEdit, IslandTimeline, SessionSelectButton, plain
 from app.ui.i18n import i18n, tr
 from backend.activity_bus import (
     ACTIVE_ITEM_STATES,
@@ -1145,8 +1146,6 @@ class _AgentSessionRow(QFrame):
     """Compact live workspace_agent_provider session row inside Live Hub Agents tab (LH-03)."""
 
     open_clicked = pyqtSignal(str, str)
-    cancel_clicked = pyqtSignal(str)
-    resume_clicked = pyqtSignal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1154,52 +1153,34 @@ class _AgentSessionRow(QFrame):
         self._row_key = ""
         self._nav_page_id = ""
         row = QHBoxLayout(self)
-        row.setContentsMargins(7, 4, 7, 4)
-        row.setSpacing(5)
-
-        self.dot = QLabel(self)
-        self.dot.setFixedSize(6, 6)
-        self.title_btn = QPushButton(self)
-        self.title_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.title_btn = SessionSelectButton(self)
+        self.title_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.title_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._pressed_key = ""
         self.title_btn.pressed.connect(lambda: setattr(self, "_pressed_key", self._row_key))
         self.title_btn.clicked.connect(self._select_current)
-
-        self.resume_btn = QPushButton(self)
-        self.resume_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.resume_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.resume_btn.setFixedSize(22, 20)
-        self.resume_btn.clicked.connect(lambda _c=False: self._session_id and self.resume_clicked.emit(self._session_id))
-        self.resume_btn.hide()
-
-        self.cancel_btn = QPushButton(self)
-        self.cancel_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.cancel_btn.setFixedSize(22, 20)
-        self.cancel_btn.clicked.connect(lambda _c=False: self._session_id and self.cancel_clicked.emit(self._session_id))
-        self.cancel_btn.hide()
-
-        self.status_lbl = QLabel(self)
-        self.status_lbl.setTextFormat(Qt.TextFormat.PlainText)
-        self.detail_lbl = QLabel(self)
-        self.detail_lbl.setTextFormat(Qt.TextFormat.PlainText)
-        for widget in (self.title_btn, self.detail_lbl):
-            widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-            widget.setMinimumWidth(0)
-
-        heading = QHBoxLayout()
-        heading.setSpacing(4)
-        heading.addWidget(self.title_btn, 1)
-        heading.addWidget(self.status_lbl)
+        row.addWidget(self.title_btn)
+        content = QHBoxLayout(self.title_btn)
+        content.setContentsMargins(9, 6, 9, 6)
+        content.setSpacing(8)
+        self.dot = QLabel(self.title_btn)
+        self.dot.setFixedSize(6, 6)
+        self.caption_lbl = QLabel(self.title_btn)
+        self.status_lbl = QLabel(self.title_btn)
+        self.detail_lbl = QLabel(self.title_btn)
+        for label in (self.dot, self.caption_lbl, self.status_lbl, self.detail_lbl):
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         text = QVBoxLayout()
         text.setSpacing(1)
-        text.addLayout(heading)
-        text.addWidget(self.detail_lbl)
-        row.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignVCenter)
-        row.addLayout(text, 1)
-        row.addWidget(self.resume_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-        row.addWidget(self.cancel_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        for label in (self.caption_lbl, self.detail_lbl):
+            label.setMinimumWidth(0)
+            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            text.addWidget(label)
+        content.addWidget(self.dot)
+        content.addLayout(text, 1)
+        content.addWidget(self.status_lbl)
 
     def _select_current(self) -> None:
         armed, self._pressed_key = self._pressed_key, ""
@@ -1246,8 +1227,10 @@ class _AgentSessionRow(QFrame):
         detail = " · ".join(str(x) for x in (sess.get("project") or sess.get("workspace"), sess.get("last_event")) if x)
         fm = QFontMetrics(self.title_btn.font())
         self.title_btn.setText(fm.elidedText(label, Qt.TextElideMode.ElideRight, 220).replace("&", "&&"))
-        self.title_btn.setAccessibleName(label)
+        self.caption_lbl.setText(fm.elidedText(label, Qt.TextElideMode.ElideRight, 265))
+        self.title_btn.setAccessibleName(label + " · " + tr(key))
         self.detail_lbl.setText(QFontMetrics(self.detail_lbl.font()).elidedText(detail, Qt.TextElideMode.ElideRight, 295))
+        self.title_btn.setAccessibleDescription(detail)
         self.detail_lbl.setVisible(bool(detail))
         self.detail_lbl.setAccessibleName(detail)
         # Tooltip text can contain untrusted markup; never pass provider strings as rich text.
@@ -1255,10 +1238,7 @@ class _AgentSessionRow(QFrame):
 
         self.title_btn.setEnabled(bool(self._row_key))
         self.title_btn.setCursor(Qt.CursorShape.PointingHandCursor if self._row_key else Qt.CursorShape.ArrowCursor)
-        # Destructive/resume controls live in the selected detail, not in fast-rebinding display rows.
-        for button in (self.cancel_btn, self.resume_btn):
-            button.setEnabled(False)
-            button.hide()
+
 
 
 class _ApprovalReviewList(QWidget):
@@ -1464,6 +1444,9 @@ class DynamicIslandWindow(QWidget):
         self._local_history_items: list[tuple[int, str, str, float]] = []
         self._action_feedback: dict[str, str] = {}
         self._composing = ""
+        self._drafts: dict[str, str] = {}  # Current authorized lifecycles only; never serialized.
+        self._send_armed = ""
+        self._control_armed: tuple[str, str, bool] | None = None
         self._external_armed: tuple[str, str] | None = None
         self._underlying_state = "idle"
         self._connection_state = "stopped"
@@ -1700,32 +1683,32 @@ class DynamicIslandWindow(QWidget):
 
         self.collapse_btn = self._make_btn("", lambda: self.set_expanded(False), fixed_w=24)
 
-        hdr.addWidget(self.exp_dot, 0, Qt.AlignmentFlag.AlignVCenter)
-        hdr.addWidget(self.exp_icon, 0, Qt.AlignmentFlag.AlignVCenter)
-        hdr.addWidget(self.exp_state_label, 1, Qt.AlignmentFlag.AlignVCenter)
-        hdr.addWidget(self.exp_duration, 0, Qt.AlignmentFlag.AlignVCenter)
-        hdr.addWidget(self.switch_box, 0, Qt.AlignmentFlag.AlignVCenter)
-        hdr.addWidget(self.collapse_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-        self._exp_layout.addLayout(hdr)
-
-        # 4-section Live Hub pill switcher: Активность | Агенты | Сервер | История
-        self.hub_tabs_bar = QWidget(self.expanded_host)
-        tabs_lay = QHBoxLayout(self.hub_tabs_bar)
-        tabs_lay.setContentsMargins(0, 0, 0, 0)
-        tabs_lay.setSpacing(4)
         self._hub_tab_btns: dict[str, QPushButton] = {}
+        self.server_status_btn = self._make_btn("", self._show_server)
         for sec in HUB_SECTIONS:
-            tb = QPushButton("", self.hub_tabs_bar)
+            tb = self._make_btn("", partial(self.set_hub_section, sec))
             tb.setCheckable(True)
-            tb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            tb.setCursor(Qt.CursorShape.PointingHandCursor)
-            tb.setFixedHeight(22)
-            tb.clicked.connect(lambda _c=False, s=sec: self.set_hub_section(s))
-            tabs_lay.addWidget(tb)
             self._hub_tab_btns[sec] = tb
-        self._hub_tab_btns["now"].setChecked(True)
-        tabs_lay.addStretch(1)
-        self._exp_layout.addWidget(self.hub_tabs_bar)
+        self.history_for_btn = self._hub_tab_btns["history"]
+        hdr.addWidget(self.exp_dot)
+        hdr.addWidget(self.server_status_btn)
+        hdr.addWidget(self.exp_state_label)
+        hdr.addStretch(1)
+        hdr.addWidget(self.exp_duration)
+        hdr.addWidget(self.switch_box)
+        hdr.addWidget(self._hub_tab_btns["now"])
+        hdr.addWidget(self.history_for_btn)
+        hdr.addWidget(self.collapse_btn)
+        self._exp_layout.addLayout(hdr)
+        self.exp_icon.hide()
+
+        self.session_search = IslandSearchEdit()
+        self.session_search.setMaxLength(160)
+        self.session_search.setClearButtonEnabled(True)
+        self.session_search.edit_requested.connect(self._open_session_search)
+        self.session_search.textChanged.connect(self._filter_sessions)
+        self.session_search.returnPressed.connect(self._choose_search_result)
+        self._exp_layout.addWidget(self.session_search)
         self.body_scroll = QScrollArea(self.expanded_host)
         self.body_scroll.setWidgetResizable(True)
         self.body_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -1830,8 +1813,6 @@ class DynamicIslandWindow(QWidget):
         for _ in range(3):
             ar = _AgentSessionRow(self.sec_agents_box)
             ar.open_clicked.connect(self._on_agent_session_open)
-            ar.cancel_clicked.connect(self.agent_session_cancel_requested.emit)
-            ar.resume_clicked.connect(self.agent_session_resume_requested.emit)
             ar.hide()
             ag_col.addWidget(ar)
             self._agent_rows.append(ar)
@@ -1900,36 +1881,53 @@ class DynamicIslandWindow(QWidget):
 
         self.detail_box = QWidget()
         dl = QVBoxLayout(self.detail_box)
-        dl.setContentsMargins(3, 2, 3, 2)
-        dl.setSpacing(7)
+        dl.setContentsMargins(5, 2, 5, 2)
+        dl.setSpacing(6)
         self.detail_back_btn = self._make_btn("", self._back_inline)
-        dl.addWidget(self.detail_back_btn, 0, Qt.AlignmentFlag.AlignLeft)
-        self.detail_title = QLabel()
         self.detail_source = QLabel()
+        self.detail_title = QLabel()
         self.detail_text = QLabel()
-        for label in (self.detail_source, self.detail_title, self.detail_text):
+        self.detail_status = QLabel()
+        self.detail_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.preview_caption = QLabel()
+        self.result_preview = QLabel()
+        for label in (self.detail_title, self.detail_source, self.detail_text, self.preview_caption, self.result_preview):
             label.setTextFormat(Qt.TextFormat.PlainText)
             label.setWordWrap(True)
+        context = QHBoxLayout()
+        self.detail_back_btn.setFixedWidth(27)
+        context.addWidget(self.detail_back_btn)
+        context.addWidget(self.detail_source, 1)
+        dl.addLayout(context)
+        headline = QHBoxLayout()
+        headline.addWidget(self.detail_title, 1)
+        headline.addWidget(self.detail_status)
+        dl.addLayout(headline)
+        for label in (self.detail_text, self.preview_caption, self.result_preview):
             dl.addWidget(label)
         self.detail_actions = QHBoxLayout()
-        self.history_for_btn = self._make_btn("", self._history_for_session)
-        self.detail_stop_btn = self._make_btn("", self._stop_detail)
-        self.detail_resume_btn = self._make_btn("", self._resume_detail)
+        self.detail_stop_btn = self._make_btn("", lambda: self._activate_session_control("cancel"))
+        self.detail_resume_btn = self._make_btn("", lambda: self._activate_session_control("resume"))
+        self.detail_stop_btn.pressed.connect(lambda: self._arm_session_control("cancel"))
+        self.detail_resume_btn.pressed.connect(lambda: self._arm_session_control("resume"))
         self.detail_keep_btn = self._make_btn("", self._keep_session)
-        self.compose_btn = self._make_btn("", self._start_compose)
-        for b in (self.history_for_btn, self.compose_btn, self.detail_stop_btn, self.detail_resume_btn, self.detail_keep_btn):
+        for b in (self.detail_stop_btn, self.detail_resume_btn, self.detail_keep_btn):
             self.detail_actions.addWidget(b)
         self.detail_actions.addStretch(1)
         dl.addLayout(self.detail_actions)
         self.inline_prompt_row = QWidget()
         inline = QHBoxLayout(self.inline_prompt_row)
         inline.setContentsMargins(0, 0, 0, 0)
-        self.inline_prompt_input = QLineEdit()
-        self.inline_prompt_input.setMaxLength(65536)
-        self.inline_prompt_input.returnPressed.connect(self._submit_inline_prompt)
-        self.inline_prompt_send_btn = self._make_btn("", self._submit_inline_prompt)
+        inline.setSpacing(6)
+        self.inline_prompt_input = IslandPromptEdit()
+        self.inline_prompt_input.edit_requested.connect(lambda: self._focus_input(self.inline_prompt_input))
+        self.inline_prompt_input.textChanged.connect(self._draft_changed)
+        self.inline_prompt_input.limit_reached.connect(self._prompt_limit)
+        self.inline_prompt_input.submit_requested.connect(self._submit_inline_prompt)
+        self.inline_prompt_send_btn = self._make_btn("↑", self._submit_armed_prompt)
+        self.inline_prompt_send_btn.pressed.connect(lambda: setattr(self, "_send_armed", self._composing))
         inline.addWidget(self.inline_prompt_input, 1)
-        inline.addWidget(self.inline_prompt_send_btn)
+        inline.addWidget(self.inline_prompt_send_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self.inline_prompt_row.hide()
         dl.addWidget(self.inline_prompt_row)
         self.body_layout.addWidget(self.detail_box)
@@ -1942,10 +1940,8 @@ class DynamicIslandWindow(QWidget):
 
         foot = QHBoxLayout()
         foot.setContentsMargins(2, 4, 2, 0)
-        self.server_status_btn = self._make_btn("", self._show_server)
         self.open_app_btn = self._make_btn("", self._open_explicit)
         self.open_app_btn.pressed.connect(self._arm_external)
-        foot.addWidget(self.server_status_btn)
         foot.addStretch(1)
         foot.addWidget(self.open_app_btn)
         self._exp_layout.addLayout(foot)
@@ -2023,15 +2019,16 @@ class DynamicIslandWindow(QWidget):
             self._show_detail("server", "")
 
     def _show_detail(self, kind: str, key: str) -> None:
+        self._control_armed = None
         self._detail_kind, self._detail_key = kind, key
         self._armed_cancel = ""
-        self._composing = ""
-        self.inline_prompt_input.clear()
+        self._bind_draft("")
         self._return_session = ""
         self._hub_section = "now"
         self._pin_open()
         self._sync_views()
-        self.detail_back_btn.setFocus(Qt.FocusReason.OtherFocusReason)
+        focus = self.inline_prompt_input if self._interactive_input_active and self._composing else self.detail_back_btn
+        focus.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _history_for_session(self) -> None:
         if self._detail_kind not in ("session", "review", "server"):
@@ -2048,11 +2045,23 @@ class DynamicIslandWindow(QWidget):
         self.timeline.combo.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _can_control(self, row: dict[str, Any], action: str) -> bool:
-        if not row or not self._agent_provider_available or not self._session_key(row):
+        if not row or row.get("source_kind") == "hook" or not self._agent_provider_available or not self._session_key(row):
             return False
         states = (("running", "starting", "queued", "awaiting_confirmation") if action == "cancel" else ("idle", "ready", "suspended", "completed", "failed", "cancelled"))
         return (row.get("status") in states and row.get("cancellable" if action == "cancel" else "resumable") is True
                 and (action == "cancel" or self._agent_supports_resume))
+
+    def _arm_session_control(self, operation: str) -> None:
+        self._control_armed = (operation, self._detail_key, bool(self._armed_cancel))
+
+    def _activate_session_control(self, operation: str) -> None:
+        expected, self._control_armed = self._control_armed, None
+        if self._detail_kind != "session" or expected != (operation, self._detail_key, bool(self._armed_cancel)):
+            return
+        if operation == "cancel":
+            self._stop_detail()
+        elif operation == "resume":
+            self._resume_detail()
 
     def _stop_detail(self) -> None:
         key = self._detail_key
@@ -2083,16 +2092,18 @@ class DynamicIslandWindow(QWidget):
 
     def _render_detail(self) -> None:
         kind, key = self._detail_kind, self._detail_key
-        source = title = message = ""
+        source = title = message = preview = state = ""
         row = self._lookup_session(key) if kind == "session" else {}
         if kind == "session":
             title = plain(row.get("title")) or tr("island.workspace.session")
             source = " · ".join(filter(None, (plain(row.get("agent_name")), plain(row.get("project") or row.get("workspace")))))
             if row:
-                status = _AgentSessionRow.status_key(str(row.get("status") or "unknown"))
-                message = "\n".join(dict.fromkeys(v for v in (tr(status), plain(row.get("last_event"), 220)) if v))
-                if row.get("status") == "observed":
-                    message = tr("island.workspace.observe_only")
+                state = str(row.get("status") or "unknown")
+                if row.get("source_kind") != "hook" and row.get("status") != "disconnected":
+                    preview = plain(row.get("result_preview"), 180)
+                last = plain(row.get("last_event"), 180)
+                reason = tr("island.workspace.hook_only") if row.get("source_kind") == "hook" or row.get("status") == "observed" else ""
+                message = "\n".join(dict.fromkeys(v for v in (last if last != preview else "", reason) if v))
             else:
                 message = tr("island.workspace.session_gone")
         elif kind == "review":
@@ -2119,17 +2130,26 @@ class DynamicIslandWindow(QWidget):
         for label, text in ((self.detail_title, title), (self.detail_source, source), (self.detail_text, message)):
             label.setText(text)
             label.setVisible(bool(text))
+        self.detail_status.setText(tr(_AgentSessionRow.status_key(state)) if state else "")
+        self.detail_status.setVisible(bool(state))
+        colors = {"ready": ISLAND_PALETTE.success, "running": ISLAND_PALETTE.cyan, "failed": ISLAND_PALETTE.error,
+                  "awaiting_confirmation": ISLAND_PALETTE.attention, "disconnected": ISLAND_PALETTE.attention}
+        status_style = f"color:{colors.get(state, ISLAND_PALETTE.text_secondary)};"
+        if self.detail_status.styleSheet() != status_style:
+            self.detail_status.setStyleSheet(status_style)
         review = (self.approval_queue._rows or {}).get(key) if kind == "review" and self._hub_section == "now" else None
         self.open_app_btn.setText(tr("island.workspace.review_external" if review and review[3] else "island.workspace.open_app"))
         pending = bool(key and (self._action_pending == key or row.get("action_pending") is True))
-        can_send = bool(row and row.get("can_send") is True and row.get("status") not in ("disconnected", "observed") and self._agent_provider_available)
-        self.compose_btn.setVisible(kind == "session" and can_send and not pending and self._composing != key)
-        self.inline_prompt_row.setVisible(kind == "session" and can_send and not pending and self._composing == key)
-        if self._composing and self.inline_prompt_row.isHidden():
-            self._composing = ""
-            self.inline_prompt_input.clear()
-        self.history_for_btn.setText(tr({"review": "island.workspace.history_review", "server": "island.workspace.history_server"}.get(kind, "island.workspace.history_for")))
-        self.history_for_btn.setVisible(kind in ("review", "server") or (kind == "session" and self._armed_cancel != key and bool(key)))
+        can_send = bool(kind == "session" and self._agent_provider_available and not pending and self._input_ready(row))
+        self._bind_draft(key if can_send and self._hub_section == "now" else "")
+        self.inline_prompt_row.setVisible(can_send and self._hub_section == "now")
+        self.result_preview.setText(preview)
+        self.result_preview.setVisible(bool(preview))
+        self.preview_caption.setVisible(bool(preview))
+        if can_send:
+            agent_caption = plain(row.get("agent_name"), 48) or tr("island.workspace.session")
+            self.inline_prompt_input.setPlaceholderText(tr("island.workspace.message_for", agent=agent_caption))
+            self.inline_prompt_input.setAccessibleName(self.inline_prompt_input.placeholderText())
         self.detail_stop_btn.setVisible(kind == "session" and self._can_control(row, "cancel") and not pending)
         self.detail_stop_btn.setText(tr("island.workspace.stop_yes" if self._armed_cancel and self._armed_cancel == key else "island.workspace.stop"))
         self.detail_resume_btn.setVisible(kind == "session" and self._can_control(row, "resume") and not pending)
@@ -2143,11 +2163,8 @@ class DynamicIslandWindow(QWidget):
                 self._show_detail(self._return_session, self._detail_key)
                 self.history_for_btn.setFocus(Qt.FocusReason.OtherFocusReason)
                 return True
-        if self._composing:
-            self._composing = ""
-            self.inline_prompt_input.clear()
-            self._render_detail()
-            self.compose_btn.setFocus(Qt.FocusReason.OtherFocusReason)
+            self.set_hub_section("now")
+            self.history_for_btn.setFocus(Qt.FocusReason.OtherFocusReason)
             return True
         if self._armed_cancel:
             self._keep_session()
@@ -2210,6 +2227,10 @@ class DynamicIslandWindow(QWidget):
         self.sec_agents_box.setVisible(overview)
         self.sec_server_box.setVisible(now and self._detail_kind == "server")
         self.detail_box.setVisible(now and bool(self._detail_kind))
+        self._hub_tab_btns["now"].setVisible(not now)
+        self.history_for_btn.setVisible(now)
+        self.exp_state_label.setVisible(alert)
+        self.session_search.setVisible(now and bool(self._agent_sessions_data or self.session_search.text()))
         self.timeline.setVisible(not now)
         self._render_detail()
         if self._expanded and self.isVisible():
@@ -2217,10 +2238,19 @@ class DynamicIslandWindow(QWidget):
             self.update()
 
     def set_hub_section(self, section: str) -> None:
+        if section == "history" and self._hub_section == "now" and self._detail_kind in ("session", "review", "server"):
+            self._history_for_session()
+            self.hub_section_changed.emit("history")
+            return
+        if (section == "now" and self._hub_section == "history" and self._return_session and
+                (self._return_session != "session" or self._lookup_session(self._detail_key))):
+            self._show_detail(self._return_session, self._detail_key)
+            self.hub_section_changed.emit("now")
+            return
         self._hub_section = "history" if section == "history" else "now"
         self._detail_kind = "server" if section == "server" else ""
-        self._detail_key = self._return_session = self._armed_cancel = self._composing = ""
-        self.inline_prompt_input.clear()
+        self._detail_key = self._return_session = self._armed_cancel = ""
+        self._bind_draft("")
         if self._hub_section == "history":
             self.timeline.select_scope()
         self._sync_views()
@@ -2265,7 +2295,8 @@ class DynamicIslandWindow(QWidget):
                         pass
                     self.activateWindow()
                     target = ((self.approval_queue.items if self.approval_queue.pending_count else self.approval_queue.status)
-                              if approvals else (self.inline_prompt_input if self._composing else self._hub_tab_btns[self._hub_section]))
+                              if approvals else (self.inline_prompt_input if self._composing else (self.timeline.combo if self._hub_section == "history"
+                                   else (self.session_search if self.session_search.isVisible() else self.server_status_btn))))
                     target.setFocus(Qt.FocusReason.ShortcutFocusReason)
             else:
                 self.inline_prompt_input.clearFocus()
@@ -2283,31 +2314,79 @@ class DynamicIslandWindow(QWidget):
         if self._expanded and self.isVisible():
             self._relayout_geometry(animate=False)
 
-    def _start_compose(self) -> None:
-        row = self._lookup_session(self._detail_key)
-        if not (self._detail_kind == "session" and self._agent_provider_available and row.get("can_send") is True
-                and row.get("action_pending") is not True and row.get("status") not in ("observed", "disconnected")):
+
+    def _focus_input(self, target: QWidget) -> None:
+        if self._expanded and target.isVisible():
+            self._pin_open()
+            self.set_interactive_input_mode(True)
+            target.setFocus(Qt.FocusReason.MouseFocusReason)
+
+    def _open_session_search(self) -> None:
+        if self._detail_kind:
+            self.set_hub_section("now")
+        self._focus_input(self.session_search)
+
+    def _filter_sessions(self, _text: str) -> None:
+        self._agent_page = 0
+        if self._detail_kind:
+            self.set_hub_section("now")
+        self._render_agent_page()
+        if self._expanded and self.isVisible():
+            self._relayout_geometry(animate=False)
+
+    def _choose_search_result(self) -> None:
+        visible = [r for r in self._agent_rows if r.isVisible() and r._row_key]
+        if visible:
+            visible[0].title_btn.setFocus(Qt.FocusReason.OtherFocusReason)
+            visible[0].title_btn.click()
+
+    @staticmethod
+    def _input_ready(row: dict[str, Any]) -> bool:
+        return (bool(row) and row.get("source_kind") != "hook" and row.get("can_send") is True
+                and row.get("status") in ("idle", "ready") and row.get("action_pending") is not True)
+
+    def _bind_draft(self, key: str) -> None:
+        if self._composing == key:
             return
-        self._composing = self._detail_key
-        self._render_detail()
-        self.set_interactive_input_mode(True)
-        self.inline_prompt_input.setFocus(Qt.FocusReason.OtherFocusReason)
+        self._composing = key
+        self._send_armed = ""
+        # Clear both the document and its undo stack before painting a different target.
+        with QSignalBlocker(self.inline_prompt_input):
+            self.inline_prompt_input.setPlainText(self._drafts.get(key, ""))
+        self._draft_changed()
+
+    def _draft_changed(self) -> None:
+        key, value = self._composing, self.inline_prompt_input.toPlainText()
+        if key and self._agent_provider_available and self._input_ready(self._lookup_session(key)):
+            if value and len(value) <= self.inline_prompt_input.LIMIT:
+                self._drafts[key] = value
+            else:
+                self._drafts.pop(key, None)
+        self.inline_prompt_send_btn.setEnabled(bool(key and value.strip() and len(value) <= self.inline_prompt_input.LIMIT))
+        if key and len(value) > self.inline_prompt_input.LIMIT:
+            self._prompt_limit()
+
+    def _prompt_limit(self) -> None:
+        self.detail_text.setText(tr("island.workspace.prompt_limit"))
+        self.detail_text.show()
+
+    def _submit_armed_prompt(self) -> None:
+        armed, self._send_armed = self._send_armed, ""
+        if armed and armed == self._composing:
+            self._submit_inline_prompt()
 
     def _submit_inline_prompt(self) -> None:
-        row = self._lookup_session(self._detail_key)
-        if (self._detail_kind != "session" or not self._composing or self._composing != self._detail_key
-                or row.get("can_send") is not True or not self._agent_provider_available
-                or row.get("status") in ("observed", "disconnected") or row.get("action_pending") is True):
-            return
-        text = self.inline_prompt_input.text()
-        if not text.strip() or len(text) > 16000:
-            self.detail_text.setText(tr("island.workspace.prompt_limit"))
-            self.detail_text.show()
-            return
         key = self._composing
-        self._composing = ""
+        if (not key or key != self._detail_key or self._detail_kind != "session" or self._hub_section != "now"
+                or self._action_pending == key or not self._agent_provider_available or not self._input_ready(self._lookup_session(key))):
+            return
+        text = self.inline_prompt_input.toPlainText()
+        if not text.strip() or len(text) > self.inline_prompt_input.LIMIT:
+            self._prompt_limit()
+            return
+        self._drafts.pop(key, None)
         self._action_pending = key
-        self.inline_prompt_input.clear()
+        self._bind_draft("")
         self._render_detail()
         self.inline_prompt_submitted.emit(key, text)
 
@@ -2405,8 +2484,8 @@ class DynamicIslandWindow(QWidget):
         if not new_val and self._interactive_input_active:
             self.set_interactive_input_mode(False)
         if not new_val:
-            self._detail_kind = self._detail_key = self._composing = self._return_session = self._armed_cancel = ""
-            self.inline_prompt_input.clear()
+            self._detail_kind = self._detail_key = self._return_session = self._armed_cancel = ""
+            self._bind_draft("")
             self._hub_section = "now"
         self._hover_exit_timer.stop()
         self._hover_anchor = QRect(self.geometry()) if new_val else QRect()
@@ -2468,9 +2547,15 @@ class DynamicIslandWindow(QWidget):
 
         if agent_sessions is not None:
             self._agent_sessions_data = list(agent_sessions)
+            if not self._agent_sessions_data:
+                with QSignalBlocker(self.session_search):
+                    self.session_search.clear()
+                self._agent_page = 0
             self._agent_counts = agent_session_counts(self._agent_sessions_data)
             self._agent_supports_resume = bool(agent_supports_resume)
             self._agent_provider_available = bool(agent_provider_available)
+            self._drafts = {k: v for k, v in self._drafts.items()
+                            if self._agent_provider_available and self._input_ready(self._lookup_session(k))}
             self._render_agent_page()
             if self._armed_cancel and not self._can_control(self._lookup_session(self._armed_cancel), "cancel"):
                 self._armed_cancel = ""
@@ -2503,16 +2588,22 @@ class DynamicIslandWindow(QWidget):
         self._sync_views()
 
     def _render_agent_page(self, step: int = 0) -> None:
-        size, total = len(self._agent_rows), len(self._agent_sessions_data)
+        query = self.session_search.text().strip().casefold()
+        rows = self._agent_sessions_data
+        if query:
+            rows = [r for r in rows if query in " ".join((plain(r.get("title")), plain(r.get("agent_name")),
+                    plain(r.get("project") or r.get("workspace")), tr(_AgentSessionRow.status_key(str(r.get("status")))))).casefold()]
+        size, total = len(self._agent_rows), len(rows)
         last = max(0, (total - 1) // size)
         self._agent_page = min(last, max(0, self._agent_page + step))
         start = self._agent_page * size
         for i, row in enumerate(self._agent_rows, start):
-            data = self._agent_sessions_data[i] if i < total else {}
+            data = rows[i] if i < total else {}
             row.bind_session(data, provider_available=self._agent_provider_available,
                              supports_resume=self._agent_supports_resume)
             row.setVisible(i < total)
-        self.agents_empty_label.setText(tr("island.agents.empty" if self._agent_provider_available else "island.agents.unavailable"))
+        empty = "island.workspace.no_sessions_match" if query else ("island.agents.empty" if self._agent_provider_available else "island.agents.unavailable")
+        self.agents_empty_label.setText(tr(empty))
         self.agents_title.setText(f"{tr('island.workspace.sessions')} · {total}" if total else tr("island.workspace.sessions"))
         self.agents_empty_label.setVisible(not total)
         self.agent_pager.setVisible(last > 0)
@@ -2933,12 +3024,17 @@ class DynamicIslandWindow(QWidget):
         for button, key in ((self.agent_prev_btn, "island.agents.prev_page"), (self.agent_next_btn, "island.agents.next_page")):
             button.setToolTip(tr(key))
             button.setAccessibleName(tr(key))
-        self.detail_back_btn.setText(tr("island.workspace.back"))
-        self.history_for_btn.setText(tr("island.workspace.history_for"))
+        self.detail_back_btn.setText("‹")
+        self.detail_back_btn.setToolTip(tr("island.workspace.back"))
+        self.detail_back_btn.setAccessibleName(tr("island.workspace.back"))
+        self.session_search.setPlaceholderText(tr("island.workspace.search_sessions"))
+        self.session_search.setAccessibleName(self.session_search.placeholderText())
+        self.preview_caption.setText(tr("island.workspace.preview_caption"))
         self.detail_keep_btn.setText(tr("island.workspace.keep"))
         self.detail_resume_btn.setText(tr("island.hub.agent_resume"))
-        self.compose_btn.setText(tr("island.workspace.compose"))
-        self.inline_prompt_send_btn.setText(tr("island.workspace.send"))
+        self.inline_prompt_send_btn.setAccessibleName(tr("island.workspace.send"))
+        self.inline_prompt_send_btn.setToolTip(tr("island.workspace.send_shortcut"))
+        self.inline_prompt_input.setToolTip(tr("island.workspace.send_shortcut"))
         self.inline_prompt_input.setAccessibleName(tr("island.workspace.compose"))
         self._render_agent_page()
         self.approval_queue.retranslate()
@@ -2991,8 +3087,19 @@ class DynamicIslandWindow(QWidget):
             btn.setStyleSheet(f"QPushButton {{border: 0; padding: 3px; color: {p.text_secondary};}} QPushButton:focus {{border: 1px solid {p.cyan};}}")
         for btn in (self.cancel_btn, self.detail_stop_btn, self.srv_stop_btn):
             btn.setStyleSheet(f"QPushButton {{color: {p.error};}}")
+        self.session_search.setStyleSheet(f"QLineEdit {{ background:{p.elevated}; color:{p.text_primary}; border:1px solid {p.hairline}; border-radius:7px; padding:5px 9px; }} QLineEdit:focus {{border-color:{p.cyan};}}")
+        self.inline_prompt_input.setStyleSheet(f"QPlainTextEdit {{background:{p.elevated}; color:{p.text_primary}; border:1px solid {p.hairline}; border-radius:8px; padding:4px 6px;}} QPlainTextEdit:focus {{border-color:{p.cyan};}}")
+        self.inline_prompt_input.setFixedHeight(max(55, 2 * QFontMetrics(base).height() + 20))
+        self.inline_prompt_send_btn.setFixedSize(max(34, QFontMetrics(base).height() + 12), max(34, QFontMetrics(base).height() + 12))
+        self.inline_prompt_send_btn.setStyleSheet(f"QPushButton {{background:{p.cyan}; color:{p.bg}; border:1px solid {p.cyan}; border-radius:7px; font-weight:700;}} QPushButton:disabled {{background:{p.elevated};color:{p.text_secondary};border-color:{p.hairline};}} QPushButton:focus {{border:2px solid {p.text_primary};}}")
+        headline = QFont(strong)
+        headline.setPixelSize(base.pixelSize() + 6)
+        self.detail_title.setFont(headline)
+        self.preview_caption.setStyleSheet(f"color:{p.text_secondary};")
+        self.detail_source.setStyleSheet(f"color:{p.text_secondary};")
         for row in self._agent_rows:
-            row.title_btn.setStyleSheet(f"QPushButton {{text-align: left; font-weight: 600; border: 0; color:{p.text_primary};}} QPushButton:focus {{border: 1px solid {p.cyan};}}")
+            row.title_btn.setStyleSheet(f"QPushButton {{background:transparent;border:1px solid transparent;border-radius:7px; padding:0;}} QPushButton:hover {{background:{p.elevated_hover};}} QPushButton:focus {{border:1px solid {p.cyan};}}")
+            row.caption_lbl.setFont(strong)
             row.detail_lbl.setStyleSheet(f"color:{p.text_secondary};")
         for btn, key in ((self.collapse_btn, "island.action.collapse"),
                          (self.prev_btn, "island.action.prev"), (self.next_btn, "island.action.next")):
@@ -3041,7 +3148,7 @@ class DynamicIslandWindow(QWidget):
             w = max(min_w, min(max_w, text_w + extra_w, max(200, avail.width() - 64)))
             return QSize(w, h)
 
-        target_w = 478 if self._density == "comfortable" else 444
+        target_w = 538 if self._density == "comfortable" else 506
         left, top, right, bottom = self._chrome_margins()
         width = max(100, min(target_w, avail.width() - left - right - 12))
         self.body_layout.activate()
@@ -3123,6 +3230,11 @@ class DynamicIslandWindow(QWidget):
             self.set_interactive_input_mode(False)
         if self._pulse_anim.state() == QVariantAnimation.State.Running:
             self._pulse_anim.stop()
+
+    def closeEvent(self, event: Any) -> None:  # noqa: N802
+        self._drafts.clear()
+        self._bind_draft("")
+        super().closeEvent(event)
 
     def changeEvent(self, event: QEvent | None) -> None:  # noqa: N802
         super().changeEvent(event)

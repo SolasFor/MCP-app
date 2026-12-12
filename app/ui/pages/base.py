@@ -2,8 +2,38 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QResizeEvent
+from PyQt6.QtGui import QBrush, QColor, QGradient, QLinearGradient, QPainter, QPaintEvent, QResizeEvent
 from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget
+
+from app.ui import theme
+
+
+class WorkspaceCanvas(QWidget):
+    """Paint one window-space backdrop; scrollable children only reveal it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("WorkspaceCanvas")
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        self._stops: tuple[str, str, str] | None = None
+        self._brush = QBrush()
+
+    def paintEvent(self, event: QPaintEvent | None) -> None:  # noqa: N802
+        stops = theme.manager().tokens.workspace_stops
+        if stops != self._stops:
+            if stops[0] == stops[1] == stops[2]:
+                self._brush = QBrush(QColor(stops[0]))
+            else:
+                gradient = QLinearGradient(0.0, 0.0, 1.0, 1.0)
+                gradient.setCoordinateMode(QGradient.CoordinateMode.ObjectBoundingMode)
+                for at, color in zip((0.0, 0.55, 1.0), stops, strict=True):
+                    gradient.setColorAt(at, QColor(color))
+                self._brush = QBrush(gradient)
+            self._stops = stops
+        painter = QPainter(self)
+        # The paint-event clip limits work; the full rect anchors the colours even on a partial repaint.
+        painter.fillRect(self.rect(), self._brush)
+        painter.end()
 
 
 class PageScaffold(QWidget):
@@ -12,6 +42,7 @@ class PageScaffold(QWidget):
     def __init__(self, *, scroll: bool = True, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("Canvas")
+        self.setProperty("workspaceBackdrop", True)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -53,6 +84,7 @@ class PageScaffold(QWidget):
 
         canvas = QWidget()
         canvas.setObjectName("Canvas")
+        canvas.setProperty("workspaceBackdrop", True)
         row = QHBoxLayout(canvas)
         self.canvas_layout = row
         row.setContentsMargins(24, 0, 24, 0)
@@ -63,10 +95,14 @@ class PageScaffold(QWidget):
             area = QScrollArea()
             self._reference_scroll = area
             area.setObjectName("Page")
+            area.setProperty("workspaceBackdrop", True)
             area.setWidgetResizable(True)
             area.setFrameShape(QFrame.Shape.NoFrame)
             area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             area.setWidget(canvas)
+            # setWidget enables an opaque auto-fill. Nothing here should restamp a local gradient.
+            area.viewport().setAutoFillBackground(False)
+            canvas.setAutoFillBackground(False)
             area.verticalScrollBar().rangeChanged.connect(lambda _lo, _hi: self._sync_canvas_margin())
             outer.addWidget(area)
         else:

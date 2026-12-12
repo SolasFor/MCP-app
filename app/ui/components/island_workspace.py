@@ -4,8 +4,12 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from PyQt6.QtCore import QSignalBlocker, Qt, pyqtSignal
-from PyQt6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QVBoxLayout, QWidget
+from PyQt6.QtCore import QMimeData, QSignalBlocker, QSize, Qt, pyqtSignal
+from PyQt6.QtGui import QKeyEvent, QMouseEvent, QPaintEvent
+from PyQt6.QtWidgets import (
+    QComboBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit,
+    QPushButton, QStyle, QStyleOptionButton, QStylePainter, QVBoxLayout, QWidget,
+)
 
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.i18n import tr
@@ -16,6 +20,79 @@ def plain(value: object, limit: int = 200) -> str:
     if not isinstance(value, str):
         return ""
     return " ".join(value.split())[:limit]
+
+
+class SessionSelectButton(QPushButton):
+    """A single keyboard/mouse target for its full native row, including status and caption."""
+    def paintEvent(self, event: QPaintEvent | None) -> None:  # noqa: N802
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        option.text = ""  # The three child labels lay out the same accessible content.
+        painter = QStylePainter(self)
+        painter.drawControl(QStyle.ControlElement.CE_PushButton, option)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        layout = self.layout()
+        return layout.sizeHint() if layout is not None else super().sizeHint()
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(0, self.sizeHint().height())
+
+    def keyPressEvent(self, event: QKeyEvent | None) -> None:  # noqa: N802
+        if event and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if not event.isAutoRepeat():
+                self.click()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+class IslandSearchEdit(QLineEdit):
+    edit_requested = pyqtSignal(arguments=[])
+
+    def mousePressEvent(self, event: QMouseEvent | None) -> None:  # noqa: N802
+        if event and event.button() == Qt.MouseButton.LeftButton:
+            self.edit_requested.emit()
+        super().mousePressEvent(event)
+
+
+class IslandPromptEdit(QPlainTextEdit):
+    """Local plain-text draft. Only an explicit Ctrl+Enter or the send button submits."""
+    edit_requested = pyqtSignal(arguments=[])
+    submit_requested = pyqtSignal(arguments=[])
+    limit_reached = pyqtSignal(arguments=[])
+    LIMIT = 16000
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setInputMethodHints(Qt.InputMethodHint.ImhSensitiveData | Qt.InputMethodHint.ImhNoPredictiveText)
+        self.setUndoRedoEnabled(False)  # Undo must not cross sessions.
+        self.setTabChangesFocus(True)
+        self.setAcceptDrops(False)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+    def mousePressEvent(self, event: QMouseEvent | None) -> None:  # noqa: N802
+        if event and event.button() == Qt.MouseButton.LeftButton:
+            self.edit_requested.emit()
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent | None) -> None:  # noqa: N802
+        if event and event.modifiers() == Qt.KeyboardModifier.ControlModifier and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if not event.isAutoRepeat():
+                self.submit_requested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def insertFromMimeData(self, source: QMimeData | None) -> None:  # noqa: N802
+        if source is None:
+            return
+        cursor = self.textCursor()
+        length = len(self.toPlainText()) - len(cursor.selectedText()) + len(source.text())
+        if length > self.LIMIT:
+            self.limit_reached.emit()
+            return
+        super().insertFromMimeData(source)
 
 
 class IslandTimeline(QWidget):

@@ -77,6 +77,7 @@ class IslandWorkspaceInteractionTests(unittest.TestCase):
         self.win.agent_session_cancel_requested.connect(cancelled.append)
         rows = [self.fixture_row("same", "k-a", cancellable=True, can_send=True),
                 self.fixture_row("same", "k-b", can_send=False)]
+        rows[0].update(status="ready", cancellable=False)
         self.win.update_live_hub_panels(agent_sessions=rows, agent_provider_available=True,
             history_items=[dict(event_id="1",session_key="k-a",source_label="OpenCode",session_label="1",
                 status="turn_completed",occurred_at=1000,raw_prompt="DO-NOT-DISPLAY"),
@@ -93,13 +94,15 @@ class IslandWorkspaceInteractionTests(unittest.TestCase):
         self.assertTrue(self.win._back_inline())
         self.assertTrue(self.win._back_inline())
         self.assertEqual(self.win._detail_key, "k-a")
-        self.win.compose_btn.click()
-        self.win.inline_prompt_input.setText("Test only")
+        self.assertTrue(self.win.inline_prompt_input.isVisible())
+        self.win.inline_prompt_input.setPlainText("Test only")
         self.win.inline_prompt_send_btn.click()
         self.assertEqual(sent, [("k-a", "Test only")])
         self.assertNotIn("Test only", self.win.timeline.detail.text())
         self.win.update_live_hub_panels(action_feedback={"session_key":"k-a","action":"send_prompt","state":"accepted"})
         self.assertEqual(self.win._action_pending, "")
+        rows[0].update(status="running", can_send=False, cancellable=True)
+        self.win.update_live_hub_panels(agent_sessions=rows, agent_provider_available=True)
         self.win.detail_stop_btn.click()
         self.assertFalse(cancelled)
         self.win.detail_keep_btn.click()
@@ -122,13 +125,13 @@ class IslandWorkspaceInteractionTests(unittest.TestCase):
         self.assertEqual(self.win._detail_key, "")
         row.title_btn.click()
         self.assertEqual(self.win._detail_key,"b")
-        self.assertTrue(self.win.compose_btn.isHidden() and self.win.detail_stop_btn.isHidden())
+        self.assertTrue(self.win.inline_prompt_row.isHidden() and self.win.detail_stop_btn.isHidden())
         self.win._submit_inline_prompt()
         self.win._stop_detail()
         self.assertFalse(signals)
         self.win.update_live_hub_panels(agent_sessions=[],agent_provider_available=False)
         self.assertFalse(self.win._lookup_session("b"))
-        self.assertTrue(self.win.compose_btn.isHidden())
+        self.assertTrue(self.win.inline_prompt_row.isHidden())
 
     def test_external_review_requires_a_separate_explicit_click_and_current_id(self):
         events, decisions, apps = [], [], []

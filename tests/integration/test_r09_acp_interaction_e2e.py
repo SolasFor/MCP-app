@@ -777,14 +777,13 @@ class R09AcpInteractionE2ETests(unittest.TestCase):
                     panel.set_expanded(True)
                     controls = {r._session_id: r for r in panel._agent_rows if r._session_id}
                     controls[hook_id].title_btn.click()
-                    self.assertTrue(panel.compose_btn.isHidden() and panel.detail_stop_btn.isHidden())
+                    self.assertTrue(panel.inline_prompt_row.isHidden() and panel.detail_stop_btn.isHidden())
                     panel.detail_back_btn.click()
                     controls[sid].title_btn.click()
-                    self.assertFalse(panel.compose_btn.isHidden())
+                    self.assertFalse(panel.inline_prompt_row.isHidden())
                     self.assertFalse(win.isVisible())
                     with patch.object(win, "show_and_raise") as raised, patch.object(win, "open_quick_ai_prompt") as modal:
-                        panel.compose_btn.click()
-                        panel.inline_prompt_input.setText("ISLAND_FIRST")
+                        panel.inline_prompt_input.setPlainText("ISLAND_FIRST")
                         panel.inline_prompt_send_btn.click()
                         until(entered.is_set, "real OpenCode dispatch from the selected Island composer")
                         until(lambda: not win._live_hub_workers, "provider receipt and refresh")

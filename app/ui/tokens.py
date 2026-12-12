@@ -89,6 +89,9 @@ class ThemeTokens:
     scroll_thumb_hover: str
     selection_text: str
     disabled_text: str
+    workspace_stops: tuple[str, str, str]
+    workspace_panel: str
+    workspace_outline: str
     forced_colors: bool = False
 
     @property
@@ -142,6 +145,9 @@ DARK_TOKENS = ThemeTokens(
     scroll_thumb_hover="#97A0A8",
     selection_text="#F0F0F2",
     disabled_text="#8D9199",
+    workspace_stops=("#1E2830", "#1A1F27", "#231F28"),
+    workspace_panel="#232B34",
+    workspace_outline="#34404A",
 )
 
 LIGHT_TOKENS = ThemeTokens(
@@ -190,6 +196,9 @@ LIGHT_TOKENS = ThemeTokens(
     scroll_thumb_hover="#616B74",
     selection_text="#141517",
     disabled_text="#636871",
+    workspace_stops=("#EDF2F5", "#F4F4F6", "#F3EFF4"),
+    workspace_panel="#FBFCFD",
+    workspace_outline="#D9E0E6",
 )
 
 
@@ -227,6 +236,7 @@ def system_contrast_tokens(colors: dict[str, str]) -> ThemeTokens:
     ring = max((text, select), key=lambda c: min(contrast_ratio(c, bg) for bg in (window, face)))
     return replace(
         base, forced_colors=True, bg=window, sidebar=window, surface=window, elevated=window,
+        workspace_stops=(window, window, window), workspace_panel=window, workspace_outline=button,
         input=window, control=face, control_hover=face, control_pressed=face, active=select,
         hairline=button, border=button, border_strong=button, text_strong=text, text=text,
         text_muted=text, text_faint=text, focus_ring=ring, scroll_thumb=text, scroll_thumb_hover=ring,

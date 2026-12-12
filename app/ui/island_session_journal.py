@@ -146,7 +146,8 @@ class IslandSessionJournal:
                 h.state, h.task, h.observed_at = state, task, stamp
                 h.flags = frozenset(flag for flag in ACTION_FLAGS.values() if is_provider and not h.retired.is_set() and row.get(flag) is True)
                 # A read-only source never inherits capabilities even when a remote ID collides with a provider's.
-                out.append(dict(row, session_key=h.key, session_label=h.label, action_pending=bool(h.pending),
+                out.append(dict(row, source_kind="provider" if is_provider else "hook", session_key=h.key,
+                                session_label=h.label, action_pending=bool(h.pending),
                                 **{flag: flag in h.flags and not h.pending for flag in ACTION_FLAGS.values()}))
         for slot in set(self._rows) - seen:
             self._rows.pop(slot).retired.set()

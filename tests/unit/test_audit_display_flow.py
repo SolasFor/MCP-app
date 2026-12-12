@@ -129,8 +129,9 @@ class AuditDisplayTests(unittest.TestCase):
             self.assertNotIn(tr("island.agents.new_task"), names)
             self.assertNotIn(tr("island.hub.quick_ai"), names)
             self.assertNotIn("Ctrl+K", names)
-            self.assertEqual([b for b in visible if b.text().endswith("↗")], [island.open_app_btn])
-            self.assertEqual(island.open_app_btn.text(), tr("island.workspace.open_app"))
+            self.assertFalse([b for b in visible if b.text().endswith("↗")])
+            self.assertNotIn(tr("island.workspace.open_app"), names)
+            self.assertIn(island.open_app_action, island.build_context_menu().actions())
         island.set_hub_section("now")
         self.assertFalse(island.inline_prompt_row.isVisibleTo(island))
         island.update_live_hub_panels(agent_provider_available=True, agent_sessions=[
@@ -144,7 +145,7 @@ class AuditDisplayTests(unittest.TestCase):
         self.assertEqual(sent, [("live-key", "Synthetic message")])
         self.assertTrue(island.is_expanded)
         self.assertEqual((exits, quick_ai, palette), ([], [], []))
-        island.open_app_btn.click()
+        island.open_app_action.trigger()
         self.assertEqual((exits, quick_ai, palette), ([True], [], []))
 
     def test_ctrl_k_is_the_real_shell_shortcut_not_an_island_alias(self):

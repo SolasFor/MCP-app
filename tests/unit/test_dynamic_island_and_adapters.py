@@ -530,7 +530,7 @@ class DynamicIslandAllStatesTests(unittest.TestCase):
         self.ctrl.window.set_hub_section("history")
         self.assertFalse(self.navigated)
         self.assertTrue(self.ctrl.window.is_expanded)
-        self.ctrl.window.open_app_btn.click()
+        self.ctrl.window.open_app_action.trigger()
         self.assertFalse(self.navigated)
         self.assertFalse(self.ctrl.window.is_expanded)
 

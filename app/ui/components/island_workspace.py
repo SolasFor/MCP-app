@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import (
 
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.i18n import tr
+from backend.activity_bus import ActivityEvent
 
 
 def plain(value: object, limit: int = 200) -> str:
@@ -20,6 +21,64 @@ def plain(value: object, limit: int = 200) -> str:
     if not isinstance(value, str):
         return ""
     return " ".join(value.split())[:limit]
+
+
+def event_clock(ts: object, *, full: bool = False) -> str:
+    """Use local event time, never the current clock as a substitute for missing data."""
+    try:
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0:
+            observed = datetime.fromtimestamp(ts)
+        elif isinstance(ts, str):
+            observed = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone()
+        else:
+            return ""
+    except (ValueError, OSError, OverflowError):
+        return ""
+    if full:
+        return observed.strftime("%d.%m.%Y %H:%M:%S")
+    return observed.strftime("%H:%M:%S" if observed.date() == datetime.now().date() else "%d.%m %H:%M:%S")
+
+
+def terminal_history_row(event: ActivityEvent, duration: str) -> dict[str, Any] | None:
+    """The bus uses 'completed' even for cancelled tasks. Match known receipts, never display the payload."""
+    cat, source, failure = event.category, event.source, event.state == "error"
+    if event.state not in ("completed", "error") or cat not in (
+        "tasks", "mcp_tools", "devices", "extensions", "clients", "connections", "notifications",
+    ):
+        return None  # Agent history comes from the separate session journal.
+    label = cat
+    title = tr("island.state.error" if failure else "island.state.completed")
+    if cat == "tasks":
+        cancelled = not failure and (source, event.detail) in (
+            ("task_manager", "Task cancelled"), ("local:task", "Cancelled"),
+        )
+        outcome = "cancelled" if cancelled else "failed" if failure else "ok"
+        title = tr("island.workspace.history_task_" + outcome)
+    elif cat == "mcp_tools":
+        label = {"mcp_gateway": "gateway", "remote_devices": "devices", "task_manager": "tasks",
+                 "extensions": "extensions"}.get(source, "extensions" if source.startswith("ext:") else "mcp_tools")
+        title = tr("island.workspace.history_call_failed" if failure else "island.workspace.history_call_ok")
+    elif cat == "clients" and source == "oauth":
+        receipt = {
+            ("completed", "MCP session active"): "connected",
+            ("completed", "OAuth access approved"): "approved",
+            ("error", "OAuth consent denied"): "denied",
+        }.get((event.state, event.detail))
+        if receipt:
+            title = tr("island.workspace.history_client_" + receipt)
+    elif cat == "devices" and failure and source == "remote_devices":
+        title = tr("island.workspace.history_ssh_failed")
+    if label == "mcp_tools":
+        caption = "MCP"
+    elif label == "notifications":
+        caption = tr("island.workspace.history_notification")
+    else:
+        caption = tr("nav." + label)
+    return {
+        "event_id": f"m:{cat}:{event.seq}:{event.updated_at}", "source_key": "m:" + label,
+        "source_label": caption, "title": title, "occurred_at": event.updated_at,
+        "duration": duration, "is_error": failure,
+    }
 
 
 class IslandPanelText(QLabel):
@@ -187,13 +246,13 @@ class IslandTimeline(QWidget):
     def _rebuild(self, chosen: str | None = None) -> None:
         if chosen is None:
             chosen = str(self.combo.currentData() or "")
-        opts = {"": tr("island.workspace.all")}
-        if self._forced_scope[0]:
-            opts[self._forced_scope[0]] = self._forced_scope[1] or tr("island.workspace.filter_session")
+        opts = {"": tr("island.workspace.all"), "group:errors": tr("island.workspace.history_filter_errors")}
         for row in self._rows or ():
             key, caption = self._key(row), self._key_label(row)
             if key and caption:
                 opts.setdefault(key, caption)
+        if self._forced_scope[0]:
+            opts.setdefault(self._forced_scope[0], self._forced_scope[1] or tr("island.workspace.filter_session"))
         with QSignalBlocker(self.combo):
             self.combo.clear()
             for key, label in opts.items():
@@ -207,7 +266,11 @@ class IslandTimeline(QWidget):
 
     def _paint_rows(self) -> None:
         scope = str(self.combo.currentData() or "")
-        rows = [r for r in self._rows or () if not scope or self._key(r) == scope]
+        rows = self._rows or []
+        if scope == "group:errors":
+            rows = [r for r in rows if r.get("is_error") is True]
+        elif scope:
+            rows = [r for r in rows if self._key(r) == scope]
         current = self.items.currentItem()
         selected = current.data(Qt.ItemDataRole.UserRole) if current else self._open_id
         self.items.clear()
@@ -222,19 +285,9 @@ class IslandTimeline(QWidget):
             if not title:
                 continue
             valid.add(key)
-            ts = row.get("occurred_at")
-            when = ""
-            if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0:
-                try:
-                    when = datetime.fromtimestamp(ts).strftime("%H:%M")
-                except (OverflowError, OSError, ValueError):
-                    pass
-            elif isinstance(ts, str):
-                try:
-                    when = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().strftime("%H:%M")
-                except (ValueError, OSError, OverflowError):
-                    pass
-            label = " · ".join(filter(None, (when, title, self._key_label(row))))
+            when = event_clock(row.get("occurred_at"))
+            description = " · ".join(filter(None, (title, self._key_label(row), plain(row.get("duration")))))
+            label = "    ".join(filter(None, (when, description)))
             item = QListWidgetItem(label, self.items)
             item.setData(Qt.ItemDataRole.UserRole, key)
             item.setData(Qt.ItemDataRole.AccessibleTextRole, label)
@@ -253,7 +306,9 @@ class IslandTimeline(QWidget):
         self.changed.emit()
 
     def _show_detail(self, row: dict[str, Any]) -> None:
-        pieces = (plain(row.get("title")), self._key_label(row), plain(row.get("summary"), 260))
+        stamp = event_clock(row.get("occurred_at"), full=True)
+        metadata = " · ".join(filter(None, (stamp, self._key_label(row), plain(row.get("duration")))))
+        pieces = (plain(row.get("title")), metadata, plain(row.get("summary"), 260) or tr("island.workspace.history_safety"))
         self.detail.setText("\n".join(dict.fromkeys(v for v in pieces if v)))
         self.detail.show()
 

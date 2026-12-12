@@ -53,6 +53,7 @@ from PyQt6.QtGui import (
     QContextMenuEvent,
     QCursor,
     QEnterEvent,
+    QFocusEvent,
     QFont,
     QFontMetrics,
     QGuiApplication,
@@ -96,9 +97,11 @@ from app.core.redaction import SecretRedactor
 from app.ui import icons, theme
 from app.ui.agent_session_snapshot import agent_session_counts
 from app.ui.components.island_workspace import (
-    IslandPanelText, IslandPromptEdit, IslandSearchEdit, IslandTimeline, SessionSelectButton, plain,
+    IslandPanelText, IslandPromptEdit, IslandSearchEdit, IslandTimeline, SessionSelectButton,
+    event_clock, plain, terminal_history_row,
 )
 from app.ui.i18n import i18n, tr
+from app.ui.island_session_journal import history_source_label
 from backend.activity_bus import (
     ACTIVE_ITEM_STATES,
     TERMINAL_ITEM_STATES,
@@ -501,6 +504,28 @@ def resolve_state_neon_colors(
     return quiet, quiet, quiet, False
 
 
+def _island_edge_light(
+    painter: QPainter, shape: QPainterPath, rect: QRectF, *, strength: float, compact: bool,
+) -> None:
+    """Static, tapered exterior light. The opaque workspace covers the inner half."""
+    glow = QLinearGradient(rect.topLeft(), rect.bottomRight())
+    glow.setColorAt(0, QColor("#68BAFF"))
+    glow.setColorAt(0.52, QColor("#8099FF"))
+    glow.setColorAt(1, QColor("#AC87FF"))
+    painter.save()
+    # Stock vector strokes keep this in the existing paint pass. Never sample
+    # the desktop, blur the conversation or start a separate glow timer.
+    spread = 1.45 if compact else 2.0
+    if rect.top() > 0:
+        spread = min(spread, rect.top() / 5)  # Floating: fit the fixed upper inset.
+    for radius, opacity in ((10, 0.018), (8, 0.035), (6, 0.065), (4, 0.095), (2.5, 0.13), (1.25, 0.16)):
+        painter.setOpacity(opacity * strength)
+        pen = QPen(glow, radius * spread)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.strokePath(shape, pen)
+    painter.restore()
+
+
 def paint_island_chrome(
     painter: QPainter,
     *,
@@ -514,7 +539,7 @@ def paint_island_chrome(
     glow_override: QColor | None = None,
     minimal_idle: bool = False,
 ) -> QPainterPath:
-    """Render Notch or Capsule obsidian body, depth shadow, and controlled neon rim/halo."""
+    """Render the compact indicator or an app-themed workspace with soft exterior light."""
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
@@ -525,21 +550,21 @@ def paint_island_chrome(
         return shape_path
 
     ear_r = 12.0 if expanded else (10.0 if body_rect.height() <= 34.0 else 11.5)
-    bot_r = 18.0 if expanded else min(16.0, body_rect.height() * 0.46)
+    bot_r = 22.0 if expanded else min(16.0, body_rect.height() * 0.46)
 
     if is_notch and docked_top:
         shape_path = build_notch_painter_path(body_rect, ear_radius=ear_r, bottom_radius=bot_r)
     else:
         shape_path = QPainterPath()
-        rad = 16.0 if expanded else min(body_rect.height() * 0.5, 19.0)
+        rad = min(22.0, body_rect.height() * 0.5) if expanded else min(body_rect.height() * 0.5, 19.0)
         shape_path.addRoundedRect(body_rect, rad, rad)
 
-    c1, c2, c3, neon_active = resolve_state_neon_colors(underlying_state, expanded=expanded)
-    if glow_override is not None and glow_override.isValid():
-        c1 = glow_override
-
+    tokens = theme.manager().tokens
     level = neon_level if neon_level in ISLAND_NEON_LEVELS else "soft"
-    pulse_boost = 0.85 + 0.15 * math.sin(pulse_phase * math.pi * 2.0) if neon_active else 1.0
+    if tokens.forced_colors:
+        level = "off"
+    _, _, _, neon_active = resolve_state_neon_colors(underlying_state)
+    pulse_boost = 0.85 + 0.15 * math.sin(pulse_phase * math.pi * 2.0) if neon_active and not expanded else 1.0
 
     # 1. Soft depth drop-shadow (lightweight 2-pass vector halo, zero desktop blur capture)
     for step, alpha in ((4.0, 26), (2.0, 48)):
@@ -551,59 +576,31 @@ def paint_island_chrome(
             sh_path.addRoundedRect(sh_rect, bot_r + step * 0.4, bot_r + step * 0.4)
         painter.fillPath(sh_path, QColor(2, 3, 8, alpha))
 
-    # Only compact notification states use the independent activity rim. The open
-    # workspace shares the application's actual gradient and system contrast fallback.
+    # Keep semantic colour on status glyphs. The exterior reflects intensity,
+    # not severity, and the open panel never pulses or changes its fill.
+    if (expanded or neon_active) and level != "off":
+        _island_edge_light(painter, shape_path, body_rect, strength=pulse_boost * (1.6 if level == "expressive" else 1.0),
+                           compact=not expanded)
     if expanded:
-        tokens = theme.manager().tokens
         painter.fillPath(shape_path, theme.workspace_brush(tokens))
         painter.strokePath(shape_path, QPen(QColor(tokens.text_strong if tokens.forced_colors else tokens.workspace_outline), 1.0))
         painter.restore()
         return shape_path
-
-    # 2. Controlled outer neon aura (only when state is active/alert and neon != "off")
-    if neon_active and level != "off":
-        base_aura_alpha = 7 if level == "soft" else 32
-        aura_alpha = max(8, min(90, int(round(base_aura_alpha * pulse_boost))))
-        aura_grad = QLinearGradient(body_rect.topLeft(), body_rect.bottomRight())
-        ac1, ac2, ac3 = QColor(c1), QColor(c2), QColor(c3)
-        ac1.setAlpha(aura_alpha)
-        ac2.setAlpha(aura_alpha)
-        ac3.setAlpha(aura_alpha)
-        aura_grad.setColorAt(0.0, ac1)
-        aura_grad.setColorAt(0.52, ac2)
-        aura_grad.setColorAt(1.0, ac3)
-        aura_spread = 2.4 if level == "soft" else 3.8
-        aura_pen = QPen(aura_grad, aura_spread)
-        aura_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(aura_pen)
-        painter.drawPath(shape_path)
 
     # 3. Main activity surface
     fill = QColor(ISLAND_PALETTE.bg)
     fill.setAlpha(252 if is_notch else 248)
     painter.fillPath(shape_path, fill)
 
-    # 4. Crisp border / neon rim (omitting top horizontal stroke when docked as a physical notch)
+    # Neutral finish over the exterior light; reserve state colours for the
+    # compact status symbol and activity wave, not a bright focus-like ring.
     if neon_active and level != "off":
-        rim_alpha = int(round((88 if level == "soft" else 168) * pulse_boost))
-        rim_w = 1.15 if level == "soft" else 1.55
-        rim_grad = QLinearGradient(body_rect.left(), body_rect.top(), body_rect.right(), body_rect.bottom())
-        rc1, rc2, rc3 = QColor(c1), QColor(c2), QColor(c3)
-        rc1.setAlpha(rim_alpha)
-        rc2.setAlpha(rim_alpha)
-        rc3.setAlpha(rim_alpha)
-        rim_grad.setColorAt(0.0, rc1)
-        rim_grad.setColorAt(0.5, rc2)
-        rim_grad.setColorAt(1.0, rc3)
-        rim_pen = QPen(rim_grad, rim_w)
-    elif neon_active and level == "off":
-        muted_rim = QColor(c1)
-        muted_rim.setAlpha(125)
-        rim_pen = QPen(muted_rim, 1.0)
+        edge = QColor(glow_override) if glow_override is not None else QColor("#94A9F5")
+        edge.setAlpha(round((90 if level == "soft" else 164) * pulse_boost))
     else:
-        quiet_c = QColor(ISLAND_PALETTE.hairline)
-        quiet_c.setAlpha(155 if expanded else 115)
-        rim_pen = QPen(quiet_c, 1.0)
+        edge = QColor(ISLAND_PALETTE.hairline)
+        edge.setAlpha(115)
+    rim_pen = QPen(edge, 1.0)
 
     painter.setPen(rim_pen)
     if is_notch and docked_top:
@@ -1562,6 +1559,7 @@ class DynamicIslandWindow(QWidget):
         self._target_screen: QScreen | None = None
         self._current_event: ActivityEvent | None = None
         self._recent_events: list[ActivityEvent] = []
+        self._observed_counts = (0, 0)
         self._active_count = 0
         self._active_index = 0
         self._has_real_confirm = False
@@ -1569,12 +1567,6 @@ class DynamicIslandWindow(QWidget):
         self._pulse_phase: float = 0.0
         self._current_glow_color = QColor(ISLAND_PALETTE.hairline)
         self._target_glow_color = QColor(ISLAND_PALETTE.hairline)
-
-        self._defer_single_click: bool = (QGuiApplication.platformName() or "").lower() != "offscreen"
-        self._single_click_timer = QTimer(self)
-        self._single_click_timer.setSingleShot(True)
-        self._single_click_timer.setInterval(185)
-        self._single_click_timer.timeout.connect(self._on_single_click_timeout)
 
         self._hover_timer = QTimer(self)
         self._hover_timer.setSingleShot(True)
@@ -1585,7 +1577,7 @@ class DynamicIslandWindow(QWidget):
         self._hover_exit_timer.setInterval(440)
         self._hover_exit_timer.timeout.connect(self._verify_hover_exit)
         self._hover_anchor = QRect()
-        self._hover_pinned = False
+        self._keyboard_navigation = False
         self._hover_menu = False
 
         # Cohesive 180-320 ms motion system (Stage 3.5 & LH-09)
@@ -1649,10 +1641,12 @@ class DynamicIslandWindow(QWidget):
 
     def _chrome_margins(self) -> tuple[int, int, int, int]:
         """Return (left, top, right, bottom) transparent padding around body_rect for ears + shadow."""
+        # The top and side insets are anchors, so keep them unchanged when
+        # toggling. Only a flush notch needs extra clearance under its halo.
         if self._style_mode == "notch":
-            ear_pad = 18
-            top_pad = 0 if self._is_docked_notch() else 5
-            return (ear_pad, top_pad, ear_pad, 8)
+            if self._is_docked_notch():
+                return (18, 0, 18, 11 if self._expanded else 8)
+            return (18, 5, 18, 8)
         return (8, 5, 8, 8)
 
     def _build_ui(self) -> None:
@@ -1753,8 +1747,6 @@ class DynamicIslandWindow(QWidget):
         sw_lay.addWidget(self.switch_label)
         sw_lay.addWidget(self.next_btn)
 
-        self.collapse_btn = self._make_btn("", lambda: self.set_expanded(False), fixed_w=24)
-
         self._hub_tab_btns: dict[str, QPushButton] = {}
         self.server_status_btn = self._make_btn("", self._show_server)
         for sec in HUB_SECTIONS:
@@ -1767,7 +1759,6 @@ class DynamicIslandWindow(QWidget):
         hdr.addStretch(1)
         hdr.addWidget(self._hub_tab_btns["now"])
         hdr.addWidget(self.history_for_btn)
-        hdr.addWidget(self.collapse_btn)
         self._exp_layout.addLayout(hdr)
         self.exp_icon.hide()
 
@@ -1777,7 +1768,10 @@ class DynamicIslandWindow(QWidget):
         self.session_search.edit_requested.connect(self._open_session_search)
         self.session_search.textChanged.connect(self._filter_sessions)
         self.session_search.returnPressed.connect(self._choose_search_result)
-        self._exp_layout.addWidget(self.session_search)
+        # One working rail: connection, optional search, navigation. Leave
+        # the full viewport below it for session rows, not a separate search row.
+        self.session_search.setMaximumWidth(306)
+        hdr.insertWidget(3, self.session_search, 2)
         self.body_scroll = QScrollArea(self.expanded_host)
         self.body_scroll.setWidgetResizable(True)
         self.body_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -1872,6 +1866,8 @@ class DynamicIslandWindow(QWidget):
         ag_col = QVBoxLayout(self.sec_agents_box)
         ag_col.setContentsMargins(0, 0, 0, 0)
         ag_col.setSpacing(6)
+        self.now_summary = IslandPanelText(self.sec_agents_box)
+        ag_col.addWidget(self.now_summary)
 
         self.approval_queue = _ApprovalReviewList(self.sec_agents_box)
         self.approval_queue.open_requested.connect(self._open_approval_review)
@@ -1879,7 +1875,9 @@ class DynamicIslandWindow(QWidget):
 
         self.agents_title = QLabel(self.sec_agents_box)
         self.agents_title.setTextFormat(Qt.TextFormat.PlainText)
-        ag_col.addWidget(self.agents_title)
+        session_heading = QHBoxLayout()
+        session_heading.addWidget(self.agents_title, 1)
+        ag_col.addLayout(session_heading)
         self.agents_empty_label = IslandPanelText(self.sec_agents_box)
         self.agents_empty_label.setTextFormat(Qt.TextFormat.PlainText)
         self.agents_empty_label.setWordWrap(True)
@@ -1904,7 +1902,7 @@ class DynamicIslandWindow(QWidget):
         pager.addWidget(self.agent_page_label)
         pager.addWidget(self.agent_next_btn)
         self.agent_pager.hide()
-        ag_col.addWidget(self.agent_pager)
+        session_heading.addWidget(self.agent_pager)
 
         self.agents_external_label = IslandPanelText(self.sec_agents_box)
         self.agents_external_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -1987,6 +1985,11 @@ class DynamicIslandWindow(QWidget):
         self.detail_keep_btn = self._make_btn("", self._keep_session)
         for b in (self.detail_stop_btn, self.detail_resume_btn, self.detail_keep_btn):
             self.detail_actions.addWidget(b)
+        # A Workspaces review is the only contextual escape. Never repurpose
+        # a pressed review button as an unrelated application shortcut.
+        self.open_app_btn = self._make_btn("", self._open_explicit)
+        self.open_app_btn.pressed.connect(self._arm_external)
+        self.detail_actions.addWidget(self.open_app_btn)
         self.detail_actions.addStretch(1)
         dl.addLayout(self.detail_actions)
         self.inline_prompt_row = QWidget()
@@ -2013,23 +2016,16 @@ class DynamicIslandWindow(QWidget):
         self.body_layout.addWidget(self.timeline)
         self.body_layout.addStretch(1)
 
-        foot = QHBoxLayout()
-        foot.setContentsMargins(2, 4, 2, 0)
-        self.open_app_btn = self._make_btn("", self._open_explicit)
-        self.open_app_btn.pressed.connect(self._arm_external)
-        foot.addStretch(1)
-        foot.addWidget(self.open_app_btn)
-        self._exp_layout.addLayout(foot)
+        self.open_app_action = QAction(self)
+        self.open_app_action.triggered.connect(self._open_application)
         for button in self.expanded_host.findChildren(QPushButton):
             button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-            button.pressed.connect(self._pin_open)
+        for control in content.findChildren(QWidget):
+            if control.focusPolicy() != Qt.FocusPolicy.NoFocus:
+                control.installEventFilter(self)
 
         self._root_layout.addWidget(self.compact_host)
         self._root_layout.addWidget(self.expanded_host)
-
-    def _pin_open(self) -> None:
-        self._hover_pinned = True
-        self._hover_exit_timer.stop()
 
     def _refresh_timeline(self) -> None:
         extra = {"turn_completed", "turn_failed", "turn_cancelled", "send_accepted", "cancel_accepted",
@@ -2041,34 +2037,52 @@ class DynamicIslandWindow(QWidget):
             if not isinstance(item, dict):
                 continue
             st, key, sid = item.get("status"), item.get("event_id"), item.get("session_key")
-            if not (isinstance(key, str) and key and isinstance(sid, str) and sid and st in states | extra):
+            if not (isinstance(key, str) and key and isinstance(sid, str) and sid and isinstance(st, str) and st in states | extra):
                 continue
-            caption = plain(item.get("session_label"), 72)
-            src = plain(item.get("source_label"), 72)
+            ordinal = item.get("session_label")
+            caption = ""
+            if isinstance(ordinal, str) and len(ordinal) <= 8 and ordinal.isascii() and ordinal.isdecimal():
+                caption = tr("island.workspace.scope_num", label=ordinal)
             title = tr("island.workspace." + st if st in extra else _AgentSessionRow.status_key(st))
-            visible.append({"event_id": "s:" + key, "session_key": sid, "title": title, "source_label": src,
-                            "session_label": tr("island.workspace.scope_num", label=caption) if caption and caption.isdecimal() else "",
-                            "occurred_at": item.get("occurred_at")})
+            note = "feedback.accepted" if st.endswith("_accepted") else "history_state"
+            visible.append({"event_id": "s:" + key, "session_key": sid, "title": title,
+                            "source_label": history_source_label(item.get("source_label")), "session_label": caption,
+                            "is_error": st in ("turn_failed", "action_failed", "failed", "disconnected"),
+                            "summary": tr("island.workspace." + note), "occurred_at": item.get("occurred_at")})
         for seq, kind, state, ts in self._local_history_items:
+            if kind != "review" and not (kind == "server" and state in ISLAND_CONNECTION_STATES):
+                continue
             title = tr("island.workspace.review_seen") if kind == "review" else tr("island.conn." + state)
             source = tr("nav.workspaces" if kind == "review" else "island.workspace.server")
             visible.append({"event_id": "local:" + str(seq), "source_key": "local:" + kind, "title": title,
-                            "source_label": source, "occurred_at": ts})
-        # Additional authoritative MCP terminal metadata only, never text/payloads from hooks.
+                            "is_error": state in ("disconnected", "degraded", "blocked", "error"),
+                            "summary": tr("island.workspace.history_state"), "source_label": source, "occurred_at": ts})
         for event in self._recent_events:
-            if event.category == "agents" or event.state not in ("completed", "error"):
-                continue
-            state_key = "island.state.error" if event.state == "error" else "island.state.completed"
-            title = tr(state_key)
-            label = tr("nav." + event.category) if event.category in ("tasks", "devices", "extensions", "clients", "workspaces", "connections", "gateway") else "MCP"
-            visible.append({"event_id": "m:" + str(event.seq) + ":" + str(event.updated_at), "source_key": "m:" + event.category,
-                            "source_label": label, "title": title, "occurred_at": event.updated_at})
+            ms = event.duration_ms
+            duration = format_factual_duration(duration_ms=ms) if type(ms) is int and ms >= 0 else ""
+            row = terminal_history_row(event, duration)
+            if row is not None:
+                visible.append(row)
         visible.sort(key=lambda it: it["occurred_at"] if isinstance(it["occurred_at"], (int, float)) else 0, reverse=True)
         self.timeline.set_rows(visible[:128])
+        tasks, calls = self._observed_counts
+        parts = []
+        if tasks:
+            parts.append(tr("island.workspace.now_tasks", count=tasks))
+        if calls:
+            parts.append(tr("island.workspace.now_calls", count=calls))
+        latest = next((r for r in visible if r["event_id"].startswith("m:")), None)
+        if latest and (stamp := event_clock(latest["occurred_at"])):
+            result = latest["title"]
+            if result in (tr("island.state.error"), tr("island.state.completed")):
+                result = latest["source_label"] + ": " + result
+            parts.append(tr("island.workspace.now_result", time=stamp, result=result))
+        self.now_summary.setText(" · ".join(parts) or tr("island.workspace.now_hint"))
+        self.now_summary.setVisible(bool(parts) or not (self._agent_sessions_data or self._agent_provider_available))
 
     def _timeline_resized(self) -> None:
         if self._expanded and self._hub_section == "history" and self.isVisible():
-            self._relayout_geometry(animate=False)
+            self._relayout_geometry(animate=self._morphing)
 
     def _on_widget_card_open(self, page_id: str) -> None:
         # Widget actions still use their real renderer; its title is an inline summary.
@@ -2100,20 +2114,19 @@ class DynamicIslandWindow(QWidget):
         self._bind_draft("")
         self._return_session = ""
         self._hub_section = "now"
-        self._pin_open()
         self._sync_views()
-        focus = self.inline_prompt_input if self._interactive_input_active and self._composing else self.detail_back_btn
+        compose = self._keyboard_navigation or (self._expand_trigger == "click" and self._interactive_input_active)
+        focus = self.inline_prompt_input if compose and self._composing else self.detail_back_btn
         focus.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _history_for_session(self) -> None:
         if self._detail_kind not in ("session", "review", "server"):
             return
         kind = self._detail_kind
-        row = self._lookup_session(self._detail_key) if kind == "session" else {}
         self._return_session = kind
         self._armed_cancel = ""
         scope = self._detail_key if kind == "session" else "local:" + kind
-        caption = (plain(row.get("title")) or tr("island.workspace.filter_session")) if kind == "session" else tr("nav.workspaces" if kind == "review" else "island.workspace.server")
+        caption = "" if kind == "session" else tr("nav.workspaces" if kind == "review" else "island.workspace.server")
         self.timeline.select_scope(scope, caption)
         self._hub_section = "history"
         self._sync_views()
@@ -2213,7 +2226,8 @@ class DynamicIslandWindow(QWidget):
         if self.detail_status.styleSheet() != status_style:
             self.detail_status.setStyleSheet(status_style)
         review = (self.approval_queue._rows or {}).get(key) if kind == "review" and self._hub_section == "now" else None
-        self.open_app_btn.setText(tr("island.workspace.review_external" if review and review[3] else "island.workspace.open_app"))
+        self.open_app_btn.setVisible(bool(review and review[3]))
+        self.open_app_btn.setText(tr("island.workspace.review_external") if review and review[3] else "")
         pending = bool(key and (self._action_pending == key or row.get("action_pending") is True))
         can_send = bool(kind == "session" and self._agent_provider_available and not pending and self._input_ready(row))
         self._bind_draft(key if can_send and self._hub_section == "now" else "")
@@ -2252,10 +2266,10 @@ class DynamicIslandWindow(QWidget):
             return True
         return False
 
-    def _external_target(self) -> tuple[str, str]:
+    def _external_target(self) -> tuple[str, str] | None:
         key = self._detail_key if self._detail_kind == "review" and self._hub_section == "now" else ""
         item = (self.approval_queue._rows or {}).get(key)
-        return ("review", key) if key and item and item[3] else ("app", "")
+        return ("review", key) if key and item and item[3] else None
 
     def _arm_external(self) -> None:
         self._external_armed = self._external_target()
@@ -2263,12 +2277,13 @@ class DynamicIslandWindow(QWidget):
     def _open_explicit(self) -> None:
         armed, self._external_armed = self._external_armed, None
         if not armed or armed != self._external_target():
-            return  # A revoked review or changed footer must never redirect a held click.
+            return
         self.set_expanded(False, animate=False)
-        if armed[0] == "review":
-            self.approval_open_requested.emit(armed[1])
-        else:
-            self.open_main_requested.emit()
+        self.approval_open_requested.emit(armed[1])
+
+    def _open_application(self) -> None:
+        self.set_expanded(False, animate=False)
+        self.open_main_requested.emit()
 
     def _request_server_action(self, action: str) -> None:
         if self._server_action_pending:
@@ -2293,6 +2308,8 @@ class DynamicIslandWindow(QWidget):
         now = self._hub_section == "now"
         alert = (self._underlying_state in ("blocked", "connection_lost", "reconnecting", "degraded", "error", "awaiting_confirmation")
                  or self._current_event is not None)
+        # Keep live previews out of history without hiding a pending confirmation.
+        alert = alert and (now or bool(self._current_event and self._current_event.state == "awaiting_confirmation"))
         overview = now and not self._detail_kind
         for key, button in self._hub_tab_btns.items():
             button.setChecked(key == self._hub_section)
@@ -2344,57 +2361,58 @@ class DynamicIslandWindow(QWidget):
         self.set_expanded(True, animate=False)
         self.show()
         self.set_interactive_input_mode(True, approvals=True)
-        # Changing native window flags rebuilds Qt's focus chain. Set order afterwards.
+        # Explicit keyboard review goes from the queue to the current review.
         QWidget.setTabOrder(self.approval_queue.items, self.approval_queue.review_btn)
 
-    def set_interactive_input_mode(self, active: bool, *, approvals: bool = False) -> None:
-        """Temporarily accept keyboard focus for a user-selected tool, never asynchronously."""
-        want = bool(active) and self._expanded
+    def set_interactive_input_mode(
+        self, active: bool, *, approvals: bool = False, target: QWidget | None = None,
+    ) -> None:
+        """Take focus only for an explicit click, editor, or keyboard command."""
+        want = bool(active) and (self._expanded or target is self)
+        self._keyboard_navigation = want and target is None
         approvals = bool(want and approvals)
         if want == self._interactive_input_active and approvals == self._approval_keyboard_active:
             return
         self._interactive_input_active = want
         self._approval_keyboard_active = approvals
-        self._hover_pinned = self._hover_pinned or want
-        was_visible = self.isVisible()
         self._switching_window_flags = True
         try:
-            if want:
-                self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
-                self.setWindowFlags(self._interactive_flags)
-                self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-                if was_visible:
-                    self.show()
-                    try:
-                        _apply_win32_passive_tool_styles(int(self.winId()), passive=False)
-                    except Exception:  # noqa: BLE001
-                        pass
-                    self.activateWindow()
-                    target = ((self.approval_queue.items if self.approval_queue.pending_count else self.approval_queue.status)
-                              if approvals else (self.inline_prompt_input if self._composing else (self.timeline.combo if self._hub_section == "history"
-                                   else (self.session_search if self.session_search.isVisible() else self.server_status_btn))))
-                    target.setFocus(Qt.FocusReason.ShortcutFocusReason)
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, not want)
+            self.setFocusPolicy(Qt.FocusPolicy.StrongFocus if want else Qt.FocusPolicy.NoFocus)
+            flags = self._interactive_flags if want else self._passive_flags
+            handle = self.windowHandle()
+            if handle is None:
+                self.setWindowFlags(flags)
             else:
-                self.inline_prompt_input.clearFocus()
-                self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-                self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-                self.setWindowFlags(self._passive_flags)
-                if was_visible:
-                    self.show()
-                    try:
-                        _apply_win32_passive_tool_styles(int(self.winId()), passive=True)
-                    except Exception:  # noqa: BLE001
-                        pass
+                # QWidget.setWindowFlags hides and re-shows the tool, finishing a
+                # live morph and stealing activation back from the destination.
+                # Toggle just this flag in place and keep QWidget in sync.
+                handle.setFlag(Qt.WindowType.WindowDoesNotAcceptFocus, not want)
+                self.overrideWindowFlags(flags)
+            if self.isVisible():
+                _apply_win32_passive_tool_styles(int(self.winId()), passive=not want)
+            if not want:
+                focused = self.focusWidget()
+                if focused is not None:
+                    focused.clearFocus()
+            elif self.isVisible():
+                self.activateWindow()
+                if target is None:
+                    if approvals:
+                        target = self.approval_queue.items if self.approval_queue.pending_count else self.approval_queue.status
+                    elif self._composing:
+                        target = self.inline_prompt_input
+                    elif self._hub_section == "history":
+                        target = self.timeline.combo
+                    else:
+                        target = self.session_search if self.session_search.isVisible() else self.server_status_btn
+                target.setFocus(Qt.FocusReason.ShortcutFocusReason)
         finally:
             self._switching_window_flags = False
-        if self._expanded and self.isVisible():
-            self._relayout_geometry(animate=False)
-
 
     def _focus_input(self, target: QWidget) -> None:
         if self._expanded and target.isVisible():
-            self._pin_open()
-            self.set_interactive_input_mode(True)
+            self.set_interactive_input_mode(True, target=target)
             target.setFocus(Qt.FocusReason.MouseFocusReason)
 
     def _open_session_search(self) -> None:
@@ -2415,6 +2433,8 @@ class DynamicIslandWindow(QWidget):
         if visible:
             visible[0].title_btn.setFocus(Qt.FocusReason.OtherFocusReason)
             visible[0].title_btn.click()
+            if self._interactive_input_active and self._composing:
+                self.inline_prompt_input.setFocus(Qt.FocusReason.OtherFocusReason)
 
     @staticmethod
     def _input_ready(row: dict[str, Any]) -> bool:
@@ -2485,7 +2505,6 @@ class DynamicIslandWindow(QWidget):
     def stop_timers_and_animations(self) -> None:
         self._hover_exit_timer.stop()
         self._hover_timer.stop()
-        self._single_click_timer.stop()
         for anim in (self._anim, self._glow_anim, self._pulse_anim):
             if anim.state() == QVariantAnimation.State.Running:
                 anim.stop()
@@ -2493,7 +2512,7 @@ class DynamicIslandWindow(QWidget):
 
     def active_timer_count(self) -> int:
         count = 0
-        for t in (self._hover_timer, self._hover_exit_timer, self._single_click_timer):
+        for t in (self._hover_timer, self._hover_exit_timer):
             try:
                 if t.isActive():
                     count += 1
@@ -2557,7 +2576,6 @@ class DynamicIslandWindow(QWidget):
         new_val = bool(expanded)
         if new_val == self._expanded:
             return
-        self._single_click_timer.stop()
         if not new_val and self._interactive_input_active:
             self.set_interactive_input_mode(False)
         if not new_val:
@@ -2566,9 +2584,8 @@ class DynamicIslandWindow(QWidget):
             self._hub_section = "now"
         self._hover_exit_timer.stop()
         self._hover_anchor = QRect(self.geometry()) if new_val else QRect()
-        if not new_val:
-            self._hover_pinned = False
         self._expanded = new_val
+        self.setAccessibleName(tr("island.action.collapse" if new_val else "island.ctx.expand"))
         if new_val:
             self._glow_anim.stop()
             self._current_glow_color = QColor(self._target_glow_color)
@@ -2643,6 +2660,7 @@ class DynamicIslandWindow(QWidget):
 
         if history_items is not None:
             self._published_history = list(history_items[:128])
+        if history_items is not None or agent_sessions is not None:
             self._refresh_timeline()
         if action_feedback is not None:
             key = action_feedback.get("session_key")
@@ -2686,7 +2704,8 @@ class DynamicIslandWindow(QWidget):
         empty = "island.workspace.no_sessions_match" if query else ("island.agents.empty" if self._agent_provider_available else "island.agents.unavailable")
         self.agents_empty_label.setText(tr(empty))
         self.agents_title.setText(f"{tr('island.workspace.sessions')} · {total}" if total else tr("island.workspace.sessions"))
-        self.agents_empty_label.setVisible(not total)
+        self.agents_title.setVisible(bool(total or query or self._agent_provider_available))
+        self.agents_empty_label.setVisible(not total and bool(query or self._agent_provider_available))
         self.agent_pager.setVisible(last > 0)
         self.agent_prev_btn.setEnabled(self._agent_page > 0)
         self.agent_next_btn.setEnabled(self._agent_page < last)
@@ -2841,6 +2860,7 @@ class DynamicIslandWindow(QWidget):
         connection_detail: str = "",
         show_agent_counts: bool = True,
         recent_events: list[ActivityEvent] | None = None,
+        observed_counts: tuple[int, int] = (0, 0),
         now: float | None = None,
     ) -> None:
         self._underlying_state = underlying_state
@@ -2852,6 +2872,7 @@ class DynamicIslandWindow(QWidget):
         self._backend_running = backend_running
         self._current_event = current_event
         self._recent_events = list(recent_events or [])
+        self._observed_counts = observed_counts
         self._active_count = active_count
         self._active_index = active_index
         self._has_real_confirm = has_real_confirm
@@ -3118,7 +3139,8 @@ class DynamicIslandWindow(QWidget):
         self.reject_btn.setText(tr("island.action.reject"))
         self.compact_confirm_btn.setToolTip(tr("island.action.confirm"))
         self.compact_reject_btn.setToolTip(tr("island.action.reject"))
-        self.collapse_btn.setToolTip(tr("island.action.collapse"))
+        self.open_app_action.setText(tr("island.workspace.open_app"))
+        self.setAccessibleName(tr("island.action.collapse" if self._expanded else "island.ctx.expand"))
         self.prev_btn.setToolTip(tr("island.action.prev"))
         self.next_btn.setToolTip(tr("island.action.next"))
         self.exp_widgets_hdr.setText(tr("island.widgets.title"))
@@ -3142,6 +3164,7 @@ class DynamicIslandWindow(QWidget):
         self._render_agent_page()
         self.approval_queue.retranslate()
         self.timeline.retranslate()
+        self._refresh_timeline()
         self._sync_views()
 
         self.srv_start_btn.setText(tr("island.server.action.start"))
@@ -3183,17 +3206,19 @@ class DynamicIslandWindow(QWidget):
         self.server_status_btn.setFont(strong)
         secondary = f"color:{p.text_muted};"
         for label in (self.exp_source_label, self.exp_duration, self.exp_detail, self.detail_source, self.preview_caption,
-                      self.agents_empty_label, self.agents_external_label, self.timeline.caption, self.timeline.empty,
+                      self.now_summary, self.agents_empty_label, self.agents_external_label, self.timeline.caption, self.timeline.empty,
                       self.srv_counters_label, self.srv_telemetry_label, self.agent_page_label, self.approval_queue.status):
             label.setStyleSheet(secondary)
         button_h = max(28, QFontMetrics(base).height() + 10)
         for button in self.expanded_host.findChildren(QPushButton):
             if not isinstance(button, SessionSelectButton):
                 button.setFixedHeight(button_h)
-        for button in (self.prev_btn, self.next_btn, self.collapse_btn, self.agent_prev_btn, self.agent_next_btn):
+        for button in (self.prev_btn, self.next_btn, self.agent_prev_btn, self.agent_next_btn):
             button.setFixedWidth(button_h)
             button.setStyleSheet("QPushButton {padding:0;}")
-        self.session_search.setMinimumHeight(button_h + 4)
+        # Hiding search during drill-down must not change the rail height.
+        for control in (self.server_status_btn, self.session_search, *self._hub_tab_btns.values()):
+            control.setFixedHeight(button_h + 4)
         for button in (self.open_app_btn, self.server_status_btn, self.detail_back_btn):
             button.setStyleSheet(
                 f"QPushButton {{background:transparent; color:{p.text_muted if button is self.open_app_btn else p.text_strong}; border:1px solid transparent; padding:2px 4px;}}"
@@ -3215,10 +3240,8 @@ class DynamicIslandWindow(QWidget):
             f"QPushButton:hover {{background:{p.btn_emphasis_hover};}} QPushButton:focus {{border-color:{p.focus_ring};}}"
             f"QPushButton:disabled {{background:{p.workspace_inset}; color:{p.disabled_text}; border-color:{p.workspace_outline};}}"
         )
-        for btn, key in ((self.collapse_btn, "island.action.collapse"),
-                         (self.prev_btn, "island.action.prev"), (self.next_btn, "island.action.next")):
+        for btn, key in ((self.prev_btn, "island.action.prev"), (self.next_btn, "island.action.next")):
             btn.setAccessibleName(tr(key))
-        self.collapse_btn.setText("⌃")
         self.approval_queue.fit_rows()
         self._render_agent_page()
         for widget, data in zip(self._widget_cards, self._widget_cards_data, strict=False):
@@ -3272,9 +3295,11 @@ class DynamicIslandWindow(QWidget):
             w = max(min_w, min(max_w, text_w + extra_w, max(200, avail.width() - 64)))
             return QSize(w, h)
 
-        target_w = 538 if self._density == "comfortable" else 506
+        # Keep the same horizontal footprint across the live, history and
+        # detail views; only constrain it when the available work area is small.
+        target_w = 724 if self._density == "comfortable" else 708
         left, top, right, bottom = self._chrome_margins()
-        width = max(100, min(target_w, avail.width() - left - right - 12))
+        width = max(100, min(target_w, avail.width() - left - right - 24))
         # Measure visible controls and wrapped text at the final column width. Fixed
         # allowances clipped the pager with a search field and left dead space without it.
         # Flush child size-hint changes before sizing the parent. With a hidden
@@ -3296,7 +3321,10 @@ class DynamicIslandWindow(QWidget):
         outer = self._exp_layout.sizeHint().height() - self.body_scroll.sizeHint().height()
         outer += root.top() + root.bottom() - top - bottom
         limit = max(75, avail.height() - max(12, self._margin_top) - top - bottom - 8)
-        return QSize(width, min(max(150, outer + area_height + 2), limit))
+        # Extra cards scroll inside the body instead of growing into a tall
+        # stack. Never hide navigation or shrink individual rows to make it fit.
+        limit = min(limit, max(320, round(width * 0.58)))
+        return QSize(width, min(max(112, outer + area_height + 2), limit))
 
     def _window_rect_for_body_size(self, body_sz: QSize, avail: QRect) -> QRect:
         cl, ct, cr, cb = self._chrome_margins()
@@ -3385,6 +3413,15 @@ class DynamicIslandWindow(QWidget):
 
     def _on_anim_size(self, value: Any) -> None:
         if isinstance(value, QSize):
+            if self._morphing:
+                # Let the sides lead on open and close last on collapse. The
+                # smooth offset is zero at both ends, including on reversals.
+                start = self._anim.startValue().width()
+                delta = self._target_body_size.width() - start
+                if delta:
+                    progress = (value.width() - start) / delta
+                    lead = round(abs(delta) * 0.64 * progress * (1.0 - progress))
+                    value = QSize(value.width() + lead, value.height())
             self._current_body_size = QSize(value)
             screen = self._target_screen or QGuiApplication.primaryScreen()
             avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 800)
@@ -3418,15 +3455,27 @@ class DynamicIslandWindow(QWidget):
         self._bind_draft("")
         super().closeEvent(event)
 
-    def changeEvent(self, event: QEvent | None) -> None:  # noqa: N802
-        super().changeEvent(event)
-        if not self._switching_window_flags and event is not None and event.type() == QEvent.Type.WindowDeactivate:
-            if self._interactive_input_active:
+    def eventFilter(self, obj: QObject | None, event: QEvent | None) -> bool:  # noqa: N802
+        # Entering from the fixed rail bypasses QScrollArea.focusNextPrevChild.
+        # Don't shift a mouse target between press and release.
+        if (isinstance(event, QFocusEvent) and event.type() == QEvent.Type.FocusIn
+                and event.reason() != Qt.FocusReason.MouseFocusReason
+                and self._expanded and not self._morphing
+                and isinstance(obj, QWidget) and obj.isVisible() and obj.hasFocus()):
+            self.body_scroll.ensureWidgetVisible(obj, 0, 6)
+        return super().eventFilter(obj, event)
+
+    def event(self, event: QEvent | None) -> bool:
+        # QWidget dispatches WindowDeactivate via event(), not changeEvent().
+        # An owned popup and our own native flag changes are not outside clicks.
+        if (event is not None and event.type() == QEvent.Type.WindowDeactivate and self._expanded
+                and not self._switching_window_flags and not self._hover_menu
+                and QApplication.activePopupWidget() is None):
+            if self._expand_trigger == "hover" and self._inside_hover_envelope():
                 self.set_interactive_input_mode(False)
-            if self._expanded and not self._hover_menu and QApplication.activePopupWidget() is None:
-                if self._expand_trigger == "hover" and self._inside_hover_envelope():
-                    return
+            else:
                 self.set_expanded(False)
+        return super().event(event)
 
     def keyPressEvent(self, event: QKeyEvent | None) -> None:  # noqa: N802
         if event is not None and event.key() == Qt.Key.Key_Escape:
@@ -3442,7 +3491,8 @@ class DynamicIslandWindow(QWidget):
         super().keyPressEvent(event)
 
     def _holds_hover(self) -> bool:
-        return self._hover_pinned or self._interactive_input_active or self._hover_menu or QApplication.activePopupWidget() is not None
+        editing = self._interactive_input_active and self.focusWidget() in (self.session_search, self.inline_prompt_input)
+        return editing or self._keyboard_navigation or self._hover_menu or QApplication.activePopupWidget() is not None
 
     def _inside_hover_envelope(self) -> bool:
         # QRect and QCursor use Qt global logical coordinates, also on negative-origin monitors.
@@ -3473,25 +3523,28 @@ class DynamicIslandWindow(QWidget):
         if self._expand_trigger == "hover" and not self._expanded and self.geometry().contains(QCursor.pos()):
             self.set_expanded(True)
 
-    def _on_single_click_timeout(self) -> None:
-        if not self._expanded:
-            self._hover_pinned = True
-            self.set_expanded(True)
+    def _toggle_from_user(self) -> None:
+        if not self._expanded and self._expand_trigger == "click":
+            # Activate the compact window before the morph. A passive tool never
+            # gets a deactivate event when the next click lands in another app.
+            self.set_interactive_input_mode(True, target=self)
+        self.set_expanded(not self._expanded)
 
     def mousePressEvent(self, event: QMouseEvent | None) -> None:  # noqa: N802
         if event is not None and event.button() == Qt.MouseButton.LeftButton:
-            self._hover_pinned = True
-            if not self._expanded:
-                self.set_expanded(True)
-                event.accept()
-                return
+            hit = self.childAt(event.position().toPoint())
+            # Only bare chrome toggles. A child's ignored press (a list, an
+            # editor, disabled controls) must never become a second action.
+            chrome = hit in (None, self.expanded_host, self.exp_dot) if self._expanded else not isinstance(hit, QPushButton)
+            if self._expand_trigger == "click" and chrome:
+                self._toggle_from_user()
+            event.accept()
+            return
         super().mousePressEvent(event)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent | None) -> None:  # noqa: N802
         if event is not None and event.button() == Qt.MouseButton.LeftButton:
-            self._hover_pinned = True
-            self.set_expanded(True)
-            event.accept()
+            event.accept()  # The first press already handled the gesture.
             return
         super().mouseDoubleClickEvent(event)
 
@@ -3531,7 +3584,7 @@ class DynamicIslandWindow(QWidget):
             tr("island.action.collapse" if self._expanded else "island.ctx.expand"),
             menu,
         )
-        act_toggle.triggered.connect(lambda: self.set_expanded(not self._expanded))
+        act_toggle.triggered.connect(self._toggle_from_user)
         menu.addAction(act_toggle)
 
         key_action = QAction(tr("island.workspace.keyboard"), menu)
@@ -3540,6 +3593,7 @@ class DynamicIslandWindow(QWidget):
             self.set_interactive_input_mode(True)
         key_action.triggered.connect(keyboard)
         menu.addAction(key_action)
+        menu.addAction(self.open_app_action)
         menu.addSeparator()
         idle_menu = menu.addMenu(tr("island.ctx.idle_mode_menu"))
         if idle_menu is not None:
@@ -3603,7 +3657,6 @@ class DynamicIslandWindow(QWidget):
             expanded=self._expanded or self._morphing,
             docked_top=self._is_docked_notch(),
             pulse_phase=self._pulse_phase,
-            glow_override=self._current_glow_color,
             minimal_idle=self._minimal_idle(),
         )
         painter.end()
@@ -4970,7 +5023,8 @@ class DynamicIslandController(QObject):
             return
 
         cur_ev, active_count, active_idx = self._current_display_event()
-        has_timed_active = any(ev.started_at > 0 for ev in self._visible_active_items())
+        active = self._visible_active_items()
+        has_timed_active = any(ev.started_at > 0 for ev in active)
         if has_timed_active:
             if not self._elapsed_timer.isActive():
                 self._elapsed_timer.start()
@@ -5006,6 +5060,10 @@ class DynamicIslandController(QObject):
             connection_detail=conn_detail,
             show_agent_counts="agents" in cats,
             recent_events=visible_recent,
+            observed_counts=(
+                sum(ev.category == "tasks" and ev.state == "background_task" for ev in active),
+                sum(ev.category == "mcp_tools" and ev.state == "tool_running" for ev in active),
+            ),
         )
 
         should_show = not self._fullscreen_suppressed and (

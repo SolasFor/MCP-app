@@ -18,6 +18,13 @@ _SOURCES = {
 _TERMINAL = {"completed", "failed", "cancelled"}
 
 
+def history_source_label(value: object) -> str:
+    """Only journal-generated source captions may reach Island history and scope filters."""
+    if isinstance(value, str) and (value in _SOURCES.values() or value == "Provider"):
+        return value
+    return "Agent"
+
+
 def configured_agents(caps: dict[str, Any]) -> frozenset[str]:
     """SDK 1.6 sends to an existing session; installation alone is not an operational agent."""
     agents = caps.get("agents")

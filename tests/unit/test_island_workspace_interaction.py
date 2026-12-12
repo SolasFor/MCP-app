@@ -37,7 +37,8 @@ class IslandWorkspaceInteractionTests(unittest.TestCase):
         ))
         self.assertFalse(opened)
         self.assertTrue(self.win.is_expanded)
-        self.win.open_app_btn.click()
+        self.assertIn(self.win.open_app_action, self.win.build_context_menu().actions())
+        self.win.open_app_action.trigger()
         self.assertEqual(opened, [True])
 
     def test_still_pointer_survives_native_leave_and_true_exit_is_debounced(self):

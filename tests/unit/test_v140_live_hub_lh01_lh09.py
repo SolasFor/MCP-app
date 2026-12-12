@@ -267,8 +267,7 @@ class LiveHubUnitAndSecurityTests(unittest.TestCase):
             iw = ctrl.window
             self.assertEqual(HUB_SECTIONS, ("now", "history"))
 
-            # 1. Single/double click remains inside the island; only the explicitly labelled footer escapes.
-            iw._defer_single_click = True
+            # 1. Single/double click remains inside the island; only explicit menu navigation escapes.
             expanded_events: list[bool] = []
             open_main_calls: list[int] = []
             iw.expand_toggled.connect(expanded_events.append)

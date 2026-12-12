@@ -98,6 +98,58 @@ class ExpandedPanelTests(unittest.TestCase):
             self.assertEqual(w._anim.state(), QVariantAnimation.State.Stopped)
             self.assertIsNone(w.expanded_host.graphicsEffect())
 
+    def test_collapsed_theme_changes_coalesce_before_the_first_visible_panel(self):
+        w = self.win
+        self.publish()
+        self.assertFalse(w.is_expanded)
+        host = w.expanded_host
+        original = host.setStyleSheet
+        repaints = []
+
+        def capture(css):
+            repaints.append((host.isHidden(), css))
+            original(css)
+
+        with patch.object(host, "setStyleSheet", side_effect=capture):
+            for tokens in (LIGHT_TOKENS, DARK_TOKENS, LIGHT_TOKENS):
+                with patch.object(theme.manager(), "_tokens", tokens):
+                    w.apply_theme()
+                    self.show_idle()
+                    self.app.processEvents()
+                    self.assertTrue(w.compact_host.isVisible())
+                    self.assertEqual(len(repaints), 0)
+            with patch.object(theme.manager(), "_tokens", LIGHT_TOKENS):
+                w.set_expanded(True, animate=False)
+                self.assertTrue(host.isVisible())
+                self.assertEqual(len(repaints), 1)
+                self.assertTrue(repaints[0][0])
+                self.assertIn(LIGHT_TOKENS.scroll_thumb, repaints[0][1])
+                self.assertIn(LIGHT_TOKENS.text_strong, w._agent_rows[0].caption_lbl.styleSheet())
+                w.set_expanded(False, animate=False)
+                w.set_expanded(True, animate=False)
+                self.assertEqual(len(repaints), 1)
+            with patch.object(theme.manager(), "_tokens", DARK_TOKENS):
+                w.apply_theme()
+                self.assertEqual(len(repaints), 2)
+                self.assertFalse(repaints[-1][0])
+                self.assertIn(DARK_TOKENS.scroll_thumb, host.styleSheet())
+
+    def test_collapsed_font_change_applies_to_chrome_now_and_title_on_open(self):
+        w = self.win
+        self.publish()
+        with patch.object(theme.manager(), "_ui_font_size", 13):
+            w.apply_theme()
+            w.set_expanded(True, animate=False)
+            previous_header = w.detail_title.font().pixelSize()
+            w.set_expanded(False, animate=False)
+        with patch.object(theme.manager(), "_ui_font_size", 18):
+            w.apply_theme()
+            self.assertEqual(w.compact_label.font().pixelSize(), 18)
+            self.assertEqual(w.detail_title.font().pixelSize(), previous_header)
+            w.set_expanded(True, animate=False)
+            self.assertGreater(w.detail_title.font().pixelSize(), previous_header)
+            self.assertEqual(w.body_scroll.horizontalScrollBar().maximum(), 0)
+
     def test_expanded_paint_uses_actual_application_gradient_for_live_switch(self):
         w = self.win
         w.set_expanded(True, animate=False)

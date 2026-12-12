@@ -1522,6 +1522,7 @@ class DynamicIslandWindow(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         self._expanded = False
+        self._panel_theme_pending = True
         self._interactive_input_active = False
         self._approval_keyboard_active = False
         self._switching_window_flags = False
@@ -2753,6 +2754,8 @@ class DynamicIslandWindow(QWidget):
             self._current_glow_color = QColor(self._target_glow_color)
         self._sync_pulse_animation()
         self.compact_host.setVisible(not new_val)
+        if new_val and self._panel_theme_pending:
+            self._apply_panel_theme()  # Before the first frame and the layout/animation measurement.
         self.expanded_host.setVisible(new_val)
         if new_val:
             self._sync_views(relayout=False)
@@ -3378,15 +3381,26 @@ class DynamicIslandWindow(QWidget):
 
 
     def apply_theme(self) -> None:
-        p = theme.manager().tokens
         base = theme.role_font("body")
         base.setPixelSize(max(12, base.pixelSize()))
         self.setFont(base)
         strong = QFont(base)
         strong.setWeight(QFont.Weight.DemiBold)
-        section = theme.role_font("section")
         self.compact_label.setFont(strong)
         self.compact_host.setStyleSheet(f"QLabel {{ color: {ISLAND_PALETTE.text_primary}; background: transparent; }}")
+        # Applying QSS repolishes the entire panel. While collapsed, keep only a dirty
+        # bit: no queued callbacks, stale token snapshots or work on hidden cards.
+        self._panel_theme_pending = True
+        if self._expanded:
+            self._apply_panel_theme()
+        self.update()
+
+    def _apply_panel_theme(self) -> None:
+        self._panel_theme_pending = False
+        p = theme.manager().tokens
+        base = self.font()
+        strong = self.compact_label.font()
+        section = theme.role_font("section")
         self.expanded_host.setStyleSheet(
             theme.scrollbar_stylesheet(p)
             + f"QWidget {{ color:{p.text}; background:transparent; }}"
@@ -3455,7 +3469,6 @@ class DynamicIslandWindow(QWidget):
         for widget, data in zip(self._widget_cards, self._widget_cards_data, strict=False):
             widget.bind_card(data)
         self._render_detail()
-        self.update()
 
     def _compute_desired_body_size(self, avail: QRect) -> QSize:
         fm = QFontMetrics(self.compact_label.font())

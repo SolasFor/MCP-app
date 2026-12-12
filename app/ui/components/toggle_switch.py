@@ -81,7 +81,7 @@ class ToggleSwitch(QAbstractButton):
         t = self._thumb_pos if self._anim.state() == QVariantAnimation.State.Running else (1.0 if checked else 0.0)
 
         y = (self.height() - _TRACK_H) / 2.0
-        track_rect = QRectF(0.0, y, float(_TRACK_W), float(_TRACK_H))
+        track_rect = QRectF(2.0, y, float(_TRACK_W), float(_TRACK_H))
         radius = _TRACK_H / 2.0
 
         if enabled:
@@ -103,13 +103,13 @@ class ToggleSwitch(QAbstractButton):
             painter.drawRoundedRect(track_rect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
 
         if enabled and self.hasFocus():
-            focus = theme.manager().tokens.focus_ring if quiet else theme.ACCENT
+            focus = theme.manager().tokens.focus_ring
             painter.setPen(QPen(QColor(focus), 1.5))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(track_rect.adjusted(-1.0, -1.0, 1.0, 1.0), radius + 1.0, radius + 1.0)
 
         knob = _TRACK_H - 4.0
-        knob_x = 2.0 + (_TRACK_W - knob - 4.0) * t
+        knob_x = track_rect.x() + 2.0 + (_TRACK_W - knob - 4.0) * t
         knob_y = y + 2.0
         painter.setPen(Qt.PenStyle.NoPen)
         if enabled:

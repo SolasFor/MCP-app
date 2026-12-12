@@ -190,7 +190,8 @@ class Settings:
     minimize_to_tray_on_close: bool = True
     auto_restart: bool = True
 
-    # Автообновление (N02: opt-in)
+    # New consent is separate from retired automatic update flags.
+    update_check_on_startup: bool = False
     update_auto_check: bool = False
     update_auto_download: bool = False
     update_auto_install: bool = False
@@ -329,6 +330,7 @@ class Settings:
             "logging_enabled",
             "logging_auto_rotate",
             "logging_archive_enabled",
+            "update_check_on_startup",
             "update_auto_check",
             "update_auto_download",
             "update_auto_install",

@@ -198,7 +198,7 @@ class _IslandPreviewCanvas(QWidget):
             underlying_state=u_state,
             expanded=False,
             docked_top=is_notch,
-            idle_running=True if self._preview_state == "idle" else None,
+            minimal_idle=self._preview_state == "idle",
         )
 
         if self._preview_state != "idle":
@@ -617,6 +617,12 @@ class SettingsPage(PageScaffold):
         self.updater_block_lbl.setWordWrap(True)
         u_sec.body.addWidget(self.updater_block_lbl)
 
+        self.update_check_on_startup = ToggleSwitch()
+        self.update_check_on_startup.setChecked(self.settings.update_check_on_startup is True)
+        self.update_check_on_startup.clicked.connect(self._save_startup_check)
+        self._startup_check_row = SettingRow("", self.update_check_on_startup)
+        u_sec.body.addWidget(Divider())
+        u_sec.body.addWidget(self._startup_check_row)
         return u_sec
 
     def _build_backups_section(self) -> Section:
@@ -1164,6 +1170,11 @@ class SettingsPage(PageScaffold):
             "timeout_ms": 0,
         })
 
+    def _save_startup_check(self, enabled: bool) -> None:
+        if not self._update_controller.set_startup_check(enabled):
+            self.update_check_on_startup.setChecked(self.settings.update_check_on_startup is True)
+            self.status_message.emit(tr("settings.updates.save_failed"), "error")
+
     def maybe_run_startup_auto_check(self) -> None:
         self._update_controller.maybe_run_startup_auto_check()
 
@@ -1651,6 +1662,11 @@ class SettingsPage(PageScaffold):
             tr("settings.updates.title"),
             "",
         )
+        check_title = tr("settings.updates.auto_check")
+        check_hint = tr("settings.updates.auto_check_hint")
+        self._startup_check_row.set_texts(check_title, check_hint)
+        self.update_check_on_startup.setAccessibleName(check_title)
+        self.update_check_on_startup.setAccessibleDescription(check_hint)
         self.updater_cancel_btn.setText(tr("automation.updater.cancel"))
         if not getattr(self, "_updater_busy", False):
             self._apply_updater_snapshot(getattr(

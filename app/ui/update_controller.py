@@ -5,10 +5,11 @@ import threading
 from pathlib import Path
 from typing import Callable
 
-from PyQt6.QtCore import QObject, pyqtSignal
+from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
 from app.config import Settings
 from app.paths import user_data_dir
+from app.ui.i18n import tr
 from app.updater.manager import UpdateCheckSnapshot, UpdateManager
 from app.updater.models import UpdateBlockReason, UpdateState
 
@@ -43,6 +44,11 @@ class UpdateUiController(QObject):
         self._pending_threads: set[threading.Thread] = set()
         self._shutting_down = False
         self._in_flight = False
+        self._startup_timer = QTimer(self)
+        self._startup_timer.setSingleShot(True)
+        self._startup_timer.timeout.connect(self.maybe_run_startup_auto_check)
+        self._startup_pending = self._settings.update_check_on_startup is True
+        self._startup_in_flight = False
 
         self._install_after_download = False
 
@@ -59,21 +65,52 @@ class UpdateUiController(QObject):
     def evaluate_block_reason(self) -> str:
         return self.update_manager.evaluate_block_reason()
 
+    def _cancel_startup_timer(self) -> None:
+        self._startup_timer.stop()
+        self._startup_pending = False
+
+    def set_startup_check(self, enabled: bool) -> bool:
+        """Persist explicit check-only consent. Enabling takes effect next launch."""
+        if self._shutting_down:
+            return False
+        if not enabled:
+            self._cancel_startup_timer()
+            if self._startup_in_flight:
+                self.update_manager.cancel()
+        old = self._settings.update_check_on_startup
+        self._settings.update_check_on_startup = enabled
+        try:
+            self._settings.save()
+        except OSError:
+            self._settings.update_check_on_startup = old
+            return False
+        return True
+
     def schedule_startup_auto_check(self, delay_ms: int = 4000) -> None:
-        """Compatibility no-op: updates require an explicit user action."""
+        if self._startup_pending and not self._shutting_down and not self._startup_timer.isActive():
+            self._startup_timer.start(max(0, delay_ms))
 
     def maybe_run_startup_auto_check(self) -> None:
-        """Compatibility no-op: never check on startup."""
+        if not self._startup_pending:
+            return
+        self._cancel_startup_timer()
+        if self._shutting_down or self._in_flight or self._settings.update_check_on_startup is not True:
+            return
+        self._startup_in_flight = self._spawn_worker(lambda: self.update_manager.check_for_updates(force=False))
+        if self._startup_in_flight:
+            self.checking_started.emit()
 
     def check_for_updates(self, *, force: bool = True) -> bool:
         if self._shutting_down or not force or self._in_flight:
             return False
+        self._cancel_startup_timer()
         self.checking_started.emit()
         return self._spawn_worker(lambda: self.update_manager.check_for_updates(force=True))
 
     def download_staged_update(self, *, install_after: bool = False) -> bool:
         if self._shutting_down or self._in_flight:
             return False
+        self._cancel_startup_timer()
         self._install_after_download = install_after
         self.download_started.emit()
         started = self._spawn_worker(
@@ -106,7 +143,7 @@ class UpdateUiController(QObject):
         auto_download: bool,
         want_auto_install: bool,
     ) -> bool:
-        """Legacy entry point; automatic updates are no longer supported."""
+        """Legacy flags never grant consent to check, download or install."""
         self._settings.update_auto_check = False
         self._settings.update_auto_download = False
         self._settings.update_auto_install = False
@@ -159,14 +196,22 @@ class UpdateUiController(QObject):
             return
         with self._lock:
             self._in_flight = False
+            startup = self._startup_in_flight
+            self._startup_in_flight = False
             install = self._install_after_download
             self._install_after_download = False
         self.snapshot_changed.emit(snap)
+        if startup:
+            if (self._settings.update_check_on_startup is True and snap.state == UpdateState.AVAILABLE
+                    and snap.manifest is not None and snap.latest_version == snap.manifest.version):
+                self.status_message.emit(tr("settings.updates.notice", version=snap.latest_version), "info")
+            return
         if install and snap.state == UpdateState.READY_TO_INSTALL:
             self.request_restart_and_install()
 
     def shutdown(self, timeout: float = 1.5) -> None:
         """Cancel any in-flight HTTP download and wait for workers cleanly."""
+        self._cancel_startup_timer()
         with self._lock:
             if self._shutting_down and not self._pending_threads:
                 return

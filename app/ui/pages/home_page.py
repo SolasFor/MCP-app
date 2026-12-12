@@ -794,6 +794,7 @@ class HomePage(PageScaffold):
 
     def apply_theme(self) -> None:
         self.error_banner.apply_theme()
+        self.emergency_btn.setIcon(icons.vector_icon("warning", theme.ERR, 16))
         self._refresh_toggle_icon()
         self._refresh_hero_icon()
         self._render_recent()

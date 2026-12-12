@@ -95,7 +95,7 @@ class LiveHubUnitAndSecurityTests(unittest.TestCase):
         )
         try:
             iw = ctrl.window
-            # 1. minimal: compact glyph + dot only, zero idle timers
+            # 1. minimal: a single edge handle, zero idle timers
             self.assertTrue(iw.compact_label.isHidden())
             self.assertLessEqual(iw._current_body_size.width(), 165)
             self.assertEqual(ctrl.active_timer_count(), 0)
@@ -169,13 +169,19 @@ class LiveHubUnitAndSecurityTests(unittest.TestCase):
                         self.assertIn(status, win.compact_host.accessibleDescription())
                         self.assertEqual(win.compact_host.accessibleName(), tr("island.ctx.expand"))
                         self.assertTrue(win.compact_label.isHidden())
-                        self.assertTrue(win.compact_icon.isHidden())  # No duplicate glyph beside the painted control.
-                        self.assertLess(win._current_body_size.width(), 100)
-                        self.assertGreaterEqual(win._current_body_size.height(), 28)
+                        self.assertTrue(win.compact_icon.isHidden())
+                        self.assertTrue(win.compact_dot.isHidden())
+                        self.assertEqual(win._current_body_size.width(), 106)
+                        self.assertEqual(win._current_body_size.height(), 24)
                         self.assertEqual(win.active_timer_count(), 0)
                         self.assertEqual(win.focusPolicy(), Qt.FocusPolicy.NoFocus)
                         images.append(win.grab().toImage())
-                self.assertNotEqual(images[0], images[1])  # Hollow vs filled, not colour alone.
+                # The visible grip is stable; the status is in the tooltip and accessibility tree.
+                self.assertEqual(len(images), 2)
+                self.assertEqual(images[0], images[1])
+                for area in (QRect(-1036, -776, 800, 540), QRect(-140, 8, 84, 36)):
+                    target = win._window_rect_for_body_size(win._compute_desired_body_size(area), area)
+                    self.assertTrue(area.contains(target), (area, target))
 
         win.update_presentation(
             underlying_state="connection_lost", backend_running=True, connection_state="disconnected",

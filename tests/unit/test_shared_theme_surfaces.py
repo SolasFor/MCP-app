@@ -57,11 +57,15 @@ class SharedThemeSurfaceTests(unittest.TestCase):
                     with self.subTest(theme=t.name, role=name, adjacent=surface):
                         self.assertGreaterEqual(tokens.contrast_ratio(color, surface), 3)
             self.assertLess(tokens.contrast_ratio(t.hairline, t.surface), 3)
+            ring = QColor(t.focus_ring)
+            self.assertLessEqual(ring.saturation(), 90)
+            self.assertGreaterEqual(ring.blue(), ring.green())
             self.assertGreaterEqual(tokens.contrast_ratio(getattr(t, "selection_text", t.text_strong), t.active), 4.5)
 
     def test_focused_controls_really_paint_the_ring_in_sidebar_page_modal_and_sdk(self):
-        for mode, expected in (("dark", "#8bbea9"), ("light", "#286548")):
+        for mode in ("dark", "light"):
             self.mgr.set_mode(mode, self.app)
+            expected = self.mgr.tokens.focus_ring
             win = QDialog()
             outer = QVBoxLayout(win)
             side = QFrame()
@@ -107,6 +111,112 @@ class SharedThemeSurfaceTests(unittest.TestCase):
                 win.close()
                 win.deleteLater()
                 self.app.processEvents()
+
+    def test_filter_focus_has_room_and_only_an_underline(self):
+        from app.ui.components.management_layout import ReferenceFilterStrip
+
+        for mode in ("dark", "light"):
+            self.mgr.set_mode(mode, self.app)
+            strip = ReferenceFilterStrip((("all", "management.reference.all"),), lambda _: None)
+            self.addCleanup(strip.close)
+            self.mgr.apply_to_widget(strip)
+            strip.show()
+            strip.activateWindow()
+            button = strip.buttons["all"]
+            button.setFocus(Qt.FocusReason.TabFocusReason)
+            self.app.processEvents()
+            self.assertTrue(button.hasFocus())
+            image = button.grab().toImage()
+            ring = QColor(self.mgr.tokens.focus_ring)
+            self.assertEqual(image.pixelColor(image.width() // 2, image.height() - 1), ring)
+            self.assertNotEqual(image.pixelColor(0, image.height() // 2), ring)
+            self.assertNotEqual(image.pixelColor(image.width() // 2, 0), ring)
+            self.assertGreaterEqual(button.width() - button.fontMetrics().horizontalAdvance(button.text()), 8)
+
+    def test_table_focus_is_a_single_frame_and_arrows_still_move_selected_row(self):
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QTableWidgetItem
+
+        from app.ui.components.management_layout import SelectionSummary
+        from app.ui.components.table import DataTable
+
+        for mode in ("dark", "light"):
+            self.mgr.set_mode(mode, self.app)
+            win = QWidget()
+            self.addCleanup(win.close)
+            layout = QVBoxLayout(win)
+            other = QLineEdit()
+            table = DataTable(["Name", "State"])
+            table.setRowCount(2)
+            for row in range(2):
+                table.setItem(row, 0, QTableWidgetItem(f"ACP Connector {row}"))
+            summary = SelectionSummary(table, 0, (), (0, 1))
+            self.addCleanup(summary.close)
+            layout.addWidget(other)
+            layout.addWidget(table)
+            self.mgr.apply_to_widget(win)
+            win.resize(360, 260)
+            win.show()
+            win.activateWindow()
+            table.setCurrentCell(0, 0)
+            table.setFocus(Qt.FocusReason.TabFocusReason)
+            self.app.processEvents()
+            self.assertTrue(table.hasFocus())
+            ring = self.mgr.tokens.focus_ring
+            QTest.keyClick(table, Qt.Key.Key_Down)
+            self.app.processEvents()
+            self.assertEqual(table.currentRow(), 1)
+            self.assertTrue(table.item(1, 0).isSelected())
+            self.assertGreater(pixels(table, ring), 50)
+            self.assertEqual(pixels(table.viewport(), ring), 0)
+            self.assertGreater(pixels(table.viewport(), self.mgr.tokens.active), 100)
+            other.setFocus(Qt.FocusReason.TabFocusReason)
+            self.app.processEvents()
+            self.assertEqual(pixels(table, ring), 0)
+            self.assertGreater(pixels(table.viewport(), self.mgr.tokens.active), 100)
+
+    def test_checked_filters_and_embedded_editors_keep_focus_and_invalid_fields_stay_identifiable(self):
+        from PyQt6.QtWidgets import QPlainTextEdit
+
+        self.mgr.set_mode("dark", self.app)
+        win = QWidget()
+        self.addCleanup(win.close)
+        layout = QVBoxLayout(win)
+        controls = []
+        for name in ("RangeChip", "FilterPill", "Segment", "DesktopIndicator"):
+            button = QPushButton("Filter")
+            button.setObjectName(name)
+            button.setCheckable(True)
+            button.setChecked(True)
+            controls.append(button)
+        for name in ("ExtUiCode", "Log", "ModalCodeEditor"):
+            editor = QPlainTextEdit()
+            editor.setObjectName(name)
+            editor.setFixedHeight(62)
+            controls.append(editor)
+        copy = QLineEdit()
+        copy.setObjectName("CopyFieldInput")
+        copy.setReadOnly(True)
+        controls.append(copy)
+        invalid = QLineEdit()
+        invalid.setObjectName("OwnerTokenInput")
+        invalid.setProperty("invalid", True)
+        for control in (*controls, invalid):
+            layout.addWidget(control)
+        self.mgr.apply_to_widget(win)
+        win.show()
+        win.activateWindow()
+        self.app.processEvents()
+        self.assertGreater(pixels(invalid, self.mgr.tokens.err), 12)
+        for control in controls:
+            control.setFocus(Qt.FocusReason.TabFocusReason)
+            self.app.processEvents()
+            with self.subTest(name=control.objectName()):
+                self.assertTrue(control.hasFocus())
+                self.assertGreater(pixels(control, self.mgr.tokens.focus_ring), 20)
+        invalid.setFocus(Qt.FocusReason.TabFocusReason)
+        self.app.processEvents()
+        self.assertGreater(pixels(invalid, self.mgr.tokens.err), 12)
 
     def test_both_scroll_handles_are_visible_and_grabbable_in_all_profiles(self):
         for mode in ("dark", "light"):

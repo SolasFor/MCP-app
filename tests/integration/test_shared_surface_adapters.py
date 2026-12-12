@@ -46,7 +46,7 @@ class SharedSurfaceAdapterTests(unittest.TestCase):
         self.addCleanup(widget.close)
         return widget
 
-    def test_reference_cells_have_distinct_focus_and_keep_selected_fill_at_both_font_sizes(self):
+    def test_reference_cells_keep_selected_fill_without_an_inner_focus_box_at_both_font_sizes(self):
         table = DataTable(["Name", "State", "Actions"])
         table.setRowCount(1)
         table.setItem(0, 0, QTableWidgetItem("Длинное имя рабочего пространства"))
@@ -83,10 +83,10 @@ class SharedSurfaceAdapterTests(unittest.TestCase):
             option.rect = QRect(0, 0, 260, table.rowHeight(0))
             for col in (0, 1):
                 plain, focused = draw(col, selection), draw(col, selection | flag.State_HasFocus)
-                self.assertNotEqual(plain, focused, f"no keyboard focus on column {col}")
+                self.assertEqual(plain, focused, f"duplicate cell focus on column {col}")
                 self.assertEqual(focused.pixelColor(7, 7).name(), manager.tokens.active.lower())
-                self.assertTrue(any(focused.pixelColor(x, y).name() == manager.tokens.focus_ring.lower()
-                                    for x in range(6) for y in range(6)))
+                self.assertFalse(any(focused.pixelColor(x, y).name() == manager.tokens.focus_ring.lower()
+                                     for x in range(6) for y in range(6)))
             self.assertGreaterEqual(option.rect.height(), QFontMetrics(theme.role_font("body")).height() +
                                     QFontMetrics(theme.role_font("caption")).height() + 6)
             # With no subtitle for this paint, the top line of actual foreground ink must scale.

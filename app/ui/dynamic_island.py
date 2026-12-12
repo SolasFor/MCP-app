@@ -135,11 +135,12 @@ class IslandVisualTokens:
     attention: str = "#FFC46B"
     error: str = "#EE9096"
     idle_dot: str = "#919C99"
-    idle_surface: str = "#21252A"
+    idle_surface: str = "#262A30"
+    idle_grip: str = "#C0C6D0"
 
 
 ISLAND_PALETTE = IslandVisualTokens()
-MINIMAL_IDLE_SIZE = (80, 32)
+MINIMAL_IDLE_SIZE = (106, 24)
 
 # Explicit 9-state connection model (Stage 1.2)
 ISLAND_CONNECTION_STATES: tuple[str, ...] = (
@@ -434,23 +435,41 @@ def paint_mcp_glyph(painter: QPainter, rect: QRectF, color: QColor) -> None:
     painter.restore()
 
 
-def _paint_idle_indicator(painter: QPainter, rect: QRectF, *, running: bool) -> None:
-    """The local server state is visible without colour or a passive 'Ready' label."""
-    painter.save()
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    cx, cy = rect.center().x(), rect.center().y()
-    ink = QColor(ISLAND_PALETTE.text_secondary)
-    painter.setPen(QPen(ink, 1.4))
-    painter.setBrush(ink if running else Qt.BrushStyle.NoBrush)
-    painter.drawEllipse(QPointF(cx - 21.0, cy), 3.0, 3.0)
-    paint_mcp_glyph(painter, QRectF(cx - 9.0, cy - 9.0, 18.0, 18.0), QColor(ISLAND_PALETTE.text_primary))
-    painter.setPen(QPen(ink, 1.45, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-    path = QPainterPath(QPointF(cx + 16.0, cy - 2.0))
-    path.lineTo(cx + 20.0, cy + 2.0)
-    path.lineTo(cx + 24.0, cy - 2.0)
-    painter.setBrush(Qt.BrushStyle.NoBrush)
-    painter.drawPath(path)
-    painter.restore()
+def _paint_idle_handle(painter: QPainter, rect: QRectF, *, docked: bool) -> QPainterPath:
+    """A single pull affordance. Server status remains available in the passive host's hint."""
+    path = QPainterPath()
+    if docked:
+        left, right, top, bottom = rect.left(), rect.right(), rect.top(), rect.bottom()
+        # Let the lip join the work-area edge, even when the monitor origin isn't (0, 0).
+        ear = min(13.0, rect.width() / 6)
+        inset = min(21.0, rect.width() / 3)
+        path.moveTo(left - ear, top)
+        path.cubicTo(left + 3, top, left - 2, bottom, left + inset, bottom)
+        path.lineTo(right - inset, bottom)
+        path.cubicTo(right + 2, bottom, right - 3, top, right + ear, top)
+        path.closeSubpath()
+    else:
+        radius = rect.height() / 2
+        path.addRoundedRect(rect, radius, radius)
+
+    tokens = theme.manager().tokens
+    surface = QColor(tokens.bg if tokens.forced_colors else ISLAND_PALETTE.idle_surface)
+    ink = QColor(tokens.text_strong if tokens.forced_colors else ISLAND_PALETTE.idle_grip)
+    if not tokens.forced_colors:
+        painter.fillPath(path.translated(0, 1), QColor(0, 0, 0, 32))
+    painter.fillPath(path, surface)
+    if tokens.forced_colors:
+        painter.strokePath(path, QPen(ink, 1.0))
+
+    painter.translate(rect.center())
+    painter.scale(min(1.0, rect.width() / 56), 1.0)
+    grip = QPainterPath(QPointF(-22, -1))
+    grip.lineTo(-9, -1)
+    grip.cubicTo(-5, -1, -3, 3, 0, 3)
+    grip.cubicTo(3, 3, 5, -1, 9, -1)
+    grip.lineTo(22, -1)
+    painter.strokePath(grip, QPen(ink, 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    return path
 
 
 def resolve_state_neon_colors(
@@ -491,13 +510,18 @@ def paint_island_chrome(
     docked_top: bool,
     pulse_phase: float = 0.0,
     glow_override: QColor | None = None,
-    idle_running: bool | None = None,
+    minimal_idle: bool = False,
 ) -> QPainterPath:
     """Render Notch or Capsule obsidian body, depth shadow, and controlled neon rim/halo."""
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
     is_notch = (style in ISLAND_STYLES and style == "notch") or style not in ISLAND_STYLES
+    if minimal_idle and underlying_state == "idle" and not expanded:
+        shape_path = _paint_idle_handle(painter, body_rect, docked=is_notch and docked_top)
+        painter.restore()
+        return shape_path
+
     ear_r = 12.0 if expanded else (10.0 if body_rect.height() <= 34.0 else 11.5)
     bot_r = 18.0 if expanded else min(16.0, body_rect.height() * 0.46)
 
@@ -543,12 +567,8 @@ def paint_island_chrome(
         painter.setPen(aura_pen)
         painter.drawPath(shape_path)
 
-    # 3. The passive handle alone is neutral slate. No status neon or animation.
-    minimal_idle = idle_running is not None and underlying_state == "idle" and not expanded
-    if minimal_idle:
-        # The settings preview enters with the simulated desktop brush still selected.
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-    fill = QColor(ISLAND_PALETTE.idle_surface if minimal_idle else ISLAND_PALETTE.bg)
+    # 3. Main activity surface
+    fill = QColor(ISLAND_PALETTE.bg)
     fill.setAlpha(252 if is_notch else 248)
     painter.fillPath(shape_path, fill)
 
@@ -584,8 +604,6 @@ def paint_island_chrome(
     else:
         painter.drawPath(shape_path)
 
-    if minimal_idle:
-        _paint_idle_indicator(painter, body_rect, running=bool(idle_running))
     painter.restore()
     return shape_path
 
@@ -3149,7 +3167,11 @@ class DynamicIslandWindow(QWidget):
             if self._underlying_state == "idle" and self._current_event is None:
                 if self.compact_label.isHidden():
                     width, height = MINIMAL_IDLE_SIZE
-                    return QSize(width + comfort_pad_w // 2, height + comfort_pad_h // 2)
+                    left, top, right, bottom = self._chrome_margins()
+                    return QSize(
+                        min(width + comfort_pad_w // 2, max(24, avail.width() - left - right)),
+                        min(height + comfort_pad_h // 2, max(16, avail.height() - top - bottom)),
+                    )
                 idle_tw = fm.horizontalAdvance(self.compact_label.text())
                 sub_w = 0 if self.compact_sub_label.isHidden() else self.compact_sub_label.sizeHint().width() + 9
                 idle_w = max(156, min(378, avail.width() - 40, idle_tw + sub_w + 70 + (comfort_pad_w // 2)))
@@ -3463,7 +3485,7 @@ class DynamicIslandWindow(QWidget):
             docked_top=self._is_docked_notch(),
             pulse_phase=self._pulse_phase,
             glow_override=self._current_glow_color,
-            idle_running=self._backend_running if self._minimal_idle() else None,
+            minimal_idle=self._minimal_idle(),
         )
         painter.end()
 

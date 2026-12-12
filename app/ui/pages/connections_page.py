@@ -31,6 +31,7 @@ from app.ui.components.context_menu import menu_icon
 from app.ui.i18n import LANG_EN, i18n, tr
 from app.ui.pages.base import PageScaffold
 from app.ui.proxy_page import ProxyPage
+from app.ui.widgets import StatusDot
 
 
 def _button(text: str = "", obj_name: str | None = None) -> QPushButton:
@@ -193,12 +194,17 @@ class ConnectionsPage(PageScaffold):
         self.diagnostics_button.clicked.connect(self.diagnostics_requested.emit)
         self.header_actions.addWidget(self.diagnostics_button)
         self.header_stop = _button("", "Danger")
+        self.header_stop.setProperty("serviceStop", True)
         self.header_stop.clicked.connect(self.stop_requested.emit)
         self.header_actions.addWidget(self.header_stop)
         self._snapshot: dict = {}
         self.active_section = Section(spacing=6)
         self.active_title = self.active_section.header
+        self.connection_dot = StatusDot(diameter=7)
+        self.active_title.right_box.setSpacing(3)
+        self.active_title.right_box.addWidget(self.connection_dot)
         self.connection_state = Badge()
+        self.connection_state.setProperty("connectionStatus", True)
         self.active_title.right_box.addWidget(self.connection_state)
         self.friendly_status_lbl = QLabel()
         self.friendly_status_lbl.setObjectName("Hint")
@@ -512,8 +518,10 @@ class ConnectionsPage(PageScaffold):
         self.active_title.set_texts(tr("conn.reference.active"))
         self.endpoint_label.setText(tr("conn.reference.local_endpoint" if provider == PROVIDER_LOCAL else "conn.reference.endpoint"))
         self.connection_state.setText(tr(f"conn.recovery.state.{state}"))
-        self.connection_state.set_variant("ok" if state == "healthy" else "err" if state in ("blocked", "exhausted")
-                                          else "neutral" if state == "stopped" else "warn")
+        variant = ("ok" if state == "healthy" else "err" if state in ("blocked", "exhausted")
+                   else "neutral" if state == "stopped" else "warn")
+        self.connection_state.set_variant(variant)
+        self.connection_dot.set_state({"ok": theme.OK, "warn": theme.WARN, "err": theme.ERR}.get(variant, theme.IDLE))
         url = snapshot.get("url", "") or (snapshot.get("local_url", "") if provider == PROVIDER_LOCAL else "")
         self.endpoint.setPlaceholderText(tr("conn.reference.waiting_endpoint"))
         self.endpoint.setText(url)
@@ -533,7 +541,7 @@ class ConnectionsPage(PageScaffold):
         self.friendly_status_lbl.setText(friendly_connection_summary(state, reason))
         self.friendly_status_lbl.setVisible(state != "stopped")
         if state == "healthy":
-            self.friendly_status_lbl.setStyleSheet(f"color: {theme.OK}; font-weight: 500;")
+            self.friendly_status_lbl.setStyleSheet(f"color: {theme.TEXT}; font-weight: 500;")
         elif state in ("blocked", "exhausted"):
             self.friendly_status_lbl.setStyleSheet(f"color: {theme.ERR}; font-weight: 500;")
         elif state in ("degraded", "backoff", "offline", "unknown"):
@@ -666,6 +674,7 @@ class ConnectionsPage(PageScaffold):
 
     def apply_theme(self) -> None:
         self.migration_banner.apply_theme()
+        self.header_stop.setIcon(icons.vector_icon("stop", theme.TEXT_MUTED, 14))
         for _pid, (_k, _n, active_badge, _s, menu_btn, menu) in self.provider_rows.items():
             active_badge.set_variant("neutral")
             menu_btn.setIcon(icons.vector_icon("more", theme.TEXT_MUTED, 15))

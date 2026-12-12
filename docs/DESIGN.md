@@ -164,7 +164,7 @@ Updater v1.2.2: distinguish informational GitHub release metadata from installat
 - Tasks retains its actual status filter; do not remove shared filtering infrastructure needed by Tasks or other pages.
 
 ## Stage B updates and toolbar decisions (2026-12-01)
-- Settings / Updates: one main action Check for Update -> Update, concise current/new version and status; Cancel and progress are visible only during explicit downloading. No startup/periodic checks, background prefetch, automatic-update toggles or changelog panel. If trust is unavailable, Update opens the official releases page for manual installation.
+- Settings / Updates: one main action Check for Update -> Update, concise current/new version and status; Cancel and progress are visible only during explicit downloading. One optional, default-off startup check (at most once in 24 hours) can announce a verified newer version. No periodic checks, background package downloads, automatic installation or changelog panel. On explicit check, if trust is unavailable, Update opens the official releases page for manual installation.
 - Security / Clients: remove the generic Filter menu that contains actions rather than predicates; row context menu retains temporary grant, permissions, reset and revoke. Keep explicit navigation and permissions. Preserve actual task, audit, tool and log filters.
 - Devices: supersede the Stage A scope-strip decision; All and Remote were identical, Local only displayed an informational empty state. Remove the strip and keep functional search.
 

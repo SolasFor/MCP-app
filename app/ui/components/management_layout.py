@@ -7,7 +7,7 @@ from itertools import islice
 
 from PyQt6 import sip
 from PyQt6.QtCore import QEvent, QModelIndex, QRect, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QFont, QFontMetrics, QPainter, QPen, QResizeEvent, QWheelEvent
+from PyQt6.QtGui import QAction, QColor, QFont, QFontMetrics, QPainter, QResizeEvent, QWheelEvent
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -157,7 +157,7 @@ class ReferenceFilterStrip(QWidget):
         self.buttons: dict[str, QPushButton] = {}
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(18)
+        row.setSpacing(6)  # Each tab now has horizontal breathing room for its focus fill.
         for key, label in self._choices:
             button = QPushButton(tr(label))
             button.setObjectName("ReferenceFilterTab")
@@ -492,6 +492,8 @@ class ReferenceRowDelegate(QStyledItemDelegate):
         if status:
             color = {"ok": tokens.ok, "warn": tokens.warn, "err": tokens.err,
                      "idle": tokens.text_muted, "info": theme.REFERENCE_BLUE}[tone]
+            if selected and tokens.forced_colors:
+                color = tokens.selection_text
             painter.setFont(caption_font)
             fm = painter.fontMetrics()
             label = fm.elidedText(str(index.data() or ""), Qt.TextElideMode.ElideRight, max(0, rect.width() - 26))
@@ -531,10 +533,7 @@ class ReferenceRowDelegate(QStyledItemDelegate):
             painter.setPen(QColor(secondary))
             painter.drawText(QRect(rect.x() + left, y, width, caption_h), Qt.AlignmentFlag.AlignVCenter,
                              painter.fontMetrics().elidedText("  ·  ".join(pieces), Qt.TextElideMode.ElideRight, width))
-        if enabled and option.state & QStyle.StateFlag.State_HasFocus:
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor(tokens.focus_ring), 2))
-            painter.drawRect(rect.adjusted(2, 2, -2, -2))
+        # The table owns the rounded focus frame; selection already spans the entire row.
         painter.restore()
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:  # noqa: N802

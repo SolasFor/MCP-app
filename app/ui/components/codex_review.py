@@ -24,18 +24,23 @@ from backend.workspaces.models import WorkspaceProfile
 
 
 class OwnerReviews(QObject):
-    changed = pyqtSignal(object)
+    changed = pyqtSignal(object, arguments=["owner"])
 
     def __init__(
         self, manager: WorkspaceManager, *, runner: Runner | None = None,
         approvals: Callable[[], Any] = lambda: None, parent: QObject | None = None,
     ):
-        super().__init__(parent)
+        super().__init__()
+        if parent is not None:
+            QObject.setParent(self, parent)
         self.manager = manager
         self.approvals = approvals
         self.lease = ReviewLease(manager)
         self.grant: Grant | None = None
         self.receipt: dict = {}
+        self.brief = ""
+        # No live adapter is registered. Injected runners are for isolated fixtures only.
+        self.simulated = runner is not None
         self.service = CodexReviews(manager, lambda _: self.grant, runner, live=self._owner_live)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
@@ -47,6 +52,7 @@ class OwnerReviews(QObject):
     def start(self, profile: WorkspaceProfile, document: str, brief: str) -> None:
         if self.receipt.get("state") in ("accepted", "running"):
             return
+        self.brief = brief
         self.grant = Grant.bind(profile, LOCAL, document, expires=time.time() + RECEIPT_SECONDS)
         try:
             receipt = self.service.call(LOCAL, profile.workspace_id, "start", brief=brief)
@@ -151,10 +157,11 @@ class ReviewDialog(SilentDialog):
         form.addRow(self.preview)
         form.addRow(self.sample)
         self.document.currentIndexChanged.connect(self._selection)
-        self.result = QPushButton(tr("codex.result"))
-        self.result.clicked.connect(self._result)
+        self.brief.currentIndexChanged.connect(self._selection)
+        self.result_button = QPushButton(tr("codex.result"))
+        self.result_button.clicked.connect(self._result)
         self._showing_answer = False
-        form.addRow(self.result)
+        form.addRow(self.result_button)
         self.hint = _label("")
         self.hint.setObjectName("ModalHint")
         form.addRow(self.hint)
@@ -162,17 +169,28 @@ class ReviewDialog(SilentDialog):
         self.enable.toggled.connect(self._update)
         form.addRow(self.enable)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        buttons.button(QDialogButtonBox.StandardButton.Close).setText(tr("common.close"))
-        self.start = buttons.addButton(tr("codex.start"), QDialogButtonBox.ButtonRole.ActionRole)
+        close = buttons.button(QDialogButtonBox.StandardButton.Close)
+        if close is not None:
+            close.setText(tr("common.close"))
+        self.start = QPushButton(tr("codex.start"))
+        buttons.addButton(self.start, QDialogButtonBox.ButtonRole.ActionRole)
         self.start.clicked.connect(self._start)
-        self.revoke = buttons.addButton(tr("codex.clear"), QDialogButtonBox.ButtonRole.ActionRole)
+        self.revoke = QPushButton(tr("codex.clear"))
+        buttons.addButton(self.revoke, QDialogButtonBox.ButtonRole.ActionRole)
         self.revoke.clicked.connect(self._revoke)
         buttons.rejected.connect(self.reject)
         layout.add_actions(buttons)
         self.owner.changed.connect(self._status)
         self._selection()
 
+    def _matches_selection(self) -> bool:
+        return (not self.client.currentData() and self.owner.receipt.get("workspace_id") == self.profile.workspace_id
+                and self.owner.receipt.get("document") == self.document.currentText()
+                and self.owner.brief == self.brief.currentData())
+
     def _result(self) -> None:
+        if not self._matches_selection() or self.owner.receipt.get("state") != "completed":
+            return
         result = self.owner.result(self.owner.receipt.get("review_id", ""))
         self._showing_answer = bool(result)
         self.sample.setPlainText(result)
@@ -190,17 +208,19 @@ class ReviewDialog(SilentDialog):
 
     def _status(self, owner: OwnerReviews | None) -> None:
         state = self.owner.service.readiness()
-        if (owner and not self.client.currentData() and owner.receipt.get("workspace_id") == self.profile.workspace_id
-                and owner.receipt.get("document") == self.document.currentText()):
+        if owner and self._matches_selection():
             state = owner.receipt["state"]
-        self.result.setVisible(state == "completed")
+        self.result_button.setVisible(state == "completed")
         if self._showing_answer and state != "completed":
             self.sample.clear()
             self.sample.hide()
             self._showing_answer = False
         if state == "ready" and self.client.currentData():
             state = "remote"
-        self.hint.setText(tr("codex.state." + state))
+        hint = tr("codex.state." + state)
+        if self.owner.simulated:
+            hint = tr("codex.simulated") + " " + hint
+        self.hint.setText(hint)
         self._update()
 
     def _update(self) -> None:
@@ -252,7 +272,7 @@ class ReviewDialog(SilentDialog):
 
 class ReviewCard(QFrame):
     """Read result only on a deliberate click and only while the original grant is live."""
-    resized = pyqtSignal()
+    resized = pyqtSignal(arguments=[])
 
     def __init__(self, parent: QWidget):
         super().__init__(parent)
@@ -282,9 +302,11 @@ class ReviewCard(QFrame):
         self.uid = current.get("review_id", "")
         if not current:
             self.status.clear()
+            self.status.setAccessibleName("")
             self.hide()
             return
-        text = "Codex · " + current["workspace_id"] + " / " + current["document"]
+        name = tr("codex.simulated") if owner and owner.simulated else "Codex"
+        text = name + " · " + current["workspace_id"] + " / " + current["document"]
         text += "\n" + tr("codex.state." + current["state"])
         if current.get("truncated"):
             text += "\n" + tr("codex.partial")

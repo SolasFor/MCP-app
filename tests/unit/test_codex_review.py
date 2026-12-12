@@ -58,6 +58,100 @@ class Fixture:
         return self.code, self.out
 
 
+class SessionFixture(Fixture):
+    """Memory-only stand-in. No socket, subprocess, model, or model turn."""
+
+    def __init__(self, mode="awaiting"):
+        super().__init__()
+        self.mode = mode
+        self.messages = []
+
+    def run(self, payload, stop):
+        from backend.codex_review import ReviewHandshake
+
+        self.inputs.append(json.loads(payload))
+        self.stop = stop
+        session = ReviewHandshake()
+        hello = session.begin()
+        self.messages.append(hello)
+        ack = {"id": hello["id"], "result": {"userAgent": "fixture"}}
+        self.messages.extend(session.receive(json.dumps(ack).encode()))
+        self.entered.set()
+        if not self.release.wait(3):
+            raise TimeoutError
+        if self.mode == "cancelled":
+            stop.set()
+        response = {"id": self.messages[-1]["id"], "result": {"thread": {"id": "test-thread"}}}
+        if self.mode == "failed":
+            response["error"] = {"message": "private test detail"}
+        session.receive(json.dumps(response).encode())
+        return session
+
+
+class ProtocolTests(unittest.TestCase):
+    def test_credential_free_ephemeral_handshake_does_not_start_a_turn_or_release_an_answer(self):
+        from backend.codex_review import ReviewHandshake
+
+        channel = ReviewHandshake()
+        hello = channel.begin()
+        self.assertEqual(hello["method"], "initialize")
+        self.assertEqual(set(hello["params"]), {"clientInfo"})
+        ack = {"id": hello["id"], "result": {"userAgent": "synthetic"}}
+        note, request = channel.receive(json.dumps(ack).encode())
+        self.assertEqual(note, {"method": "initialized", "params": {}})
+        self.assertEqual(request["method"], "thread/start")
+        self.assertNotEqual(hello["id"], request["id"])
+        self.assertEqual(request["params"], {"ephemeral": True})
+        reply = {"id": request["id"], "result": {"thread": {"id": "fixture-thread"}}}
+        self.assertEqual(channel.receive(json.dumps(reply).encode()), ())
+        self.assertEqual(channel.take(), "awaiting")
+        with self.assertRaises(ReviewError):
+            channel.take()
+        with self.assertRaises(ReviewError):
+            channel.begin()
+
+    def test_wrong_stage_foreign_duplicate_or_untrusted_messages_fail_closed(self):
+        from backend.codex_review import ReviewHandshake
+
+        for kind in ("foreign", "error", "request", "empty", "large", "garbage", "duplicate", "extra", "utf8"):
+            with self.subTest(kind=kind):
+                probe = ReviewHandshake()
+                uid = probe.begin()["id"]
+                msg = {"id": uid, "result": {"userAgent": "ok"}}
+                frame = {
+                    "foreign": json.dumps(dict(msg, id=ReviewHandshake().begin()["id"])).encode(),
+                    "error": json.dumps(dict(msg, error={})).encode(),
+                    "request": json.dumps(dict(msg, method="approval/request")).encode(),
+                    "empty": json.dumps(dict(msg, result={})).encode(),
+                    "large": b" " * 65537 + json.dumps(msg).encode(),
+                    "garbage": b"private data",
+                    "duplicate": ('{"id":"spoof",' + json.dumps(msg)[1:]).encode(),
+                    "extra": json.dumps(dict(msg, params={"path": "ignored"})).encode(),
+                    "utf8": json.dumps(msg).encode("utf-16"),
+                }[kind]
+                self.assertEqual(probe.receive(frame), ())
+                self.assertEqual(probe.take(), "failed")
+        channel = ReviewHandshake()
+        first = {"id": channel.begin()["id"], "result": {"userAgent": "synthetic"}}
+        channel.receive(json.dumps(first).encode())
+        self.assertEqual(channel.receive(json.dumps(first).encode()), ())
+        self.assertEqual(channel.take(), "failed")
+
+    def test_malformed_or_incomplete_thread_never_confirms_a_result(self):
+        from backend.codex_review import ReviewHandshake
+
+        for thread in (None, {}, {"id": ""}, {"id": []}, {"id": "   "}, {"id": "bad\nkey"}, {"id": "z" * 512},
+                       {"id": "test", "error": "private"}, {"id": "test", "turns": [{"history": "private"}]}):
+            probe = ReviewHandshake()
+            hello = probe.begin()
+            ack = {"id": hello["id"], "result": {"userAgent": "fixture"}}
+            _, request = probe.receive(json.dumps(ack).encode())
+            response = {"id": request["id"], "result": {"thread": thread}}
+            self.assertEqual(probe.receive(json.dumps(response).encode()), ())
+            self.assertEqual(probe.take(), "failed")
+        self.assertEqual(ReviewHandshake().take(), "failed")
+
+
 class ReviewTests(unittest.TestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory()
@@ -96,6 +190,67 @@ class ReviewTests(unittest.TestCase):
 
     def wait(self):
         self.assertTrue(self.service.wait(3))
+
+    def test_one_bound_grant_is_consumed_once_even_if_receipt_clears_or_another_service_reuses_it(self):
+        self.grant = Grant.bind(self.prof, LOCAL, "README.md", expires=1100)
+        receipt = self.start(LOCAL)
+        self.wait()
+        self.assertEqual(self.inspect(receipt, LOCAL)["state"], "completed")
+        self.assertEqual(self.start(LOCAL, "summary"), {"state": "spent"})
+        self.service.discard()
+        other = self.make_service()
+        self.assertEqual(other.call(LOCAL, "docs", "start", brief="setup"), {"state": "spent"})
+        self.assertEqual(len(self.runner.inputs), 1)
+
+    def test_protocol_receipts_never_expose_document_or_late_success(self):
+        for expected in ("awaiting", "cancelled", "failed"):
+            with self.subTest(expected=expected):
+                self.grant = Grant.bind(self.prof, self.actor, "README.md", expires=1100)
+                self.runner = SessionFixture(expected)
+                self.service = self.make_service()
+                receipt = self.start()
+                self.wait()
+                result = self.inspect(receipt)
+                self.assertEqual(result["state"], expected)
+                self.assertNotIn("answer", result)
+                self.assertEqual(self.start(), {"state": "spent"})
+                self.assertEqual([msg["method"] for msg in self.runner.messages],
+                                 ["initialize", "initialized", "thread/start"])
+                for value in ("README.md", "Install with", "private test detail", self.prof.root_path,
+                              "alice", "session-a", "do-not-forward", "test-thread"):
+                    self.assertNotIn(value, str(self.runner.messages))
+                self.assertNotIn("private test detail", str(result))
+                self.assertNotIn("test-thread", str(result))
+
+    def test_explicit_cancellation_rejects_late_text_and_never_retries(self):
+        from concurrent.futures import CancelledError
+
+        for signal in ("cancel", "late"):
+            def run(payload, stop, signal=signal):
+                if signal == "cancel":
+                    raise CancelledError
+                stop.set()
+                return 0, wire(events("late answer"))
+
+            self.grant = Grant.bind(self.prof, self.actor, "README.md", expires=1100)
+            with patch.object(self.runner, "run", side_effect=run) as call:
+                receipt = self.start()
+                self.wait()
+                result = self.inspect(receipt)
+                self.assertEqual(result["state"], "cancelled")
+                self.assertNotIn("answer", result)
+                self.assertEqual(self.start(), {"state": "spent"})
+                call.assert_called_once()
+
+    def test_contradictory_and_duplicate_json_keys_cannot_become_completed(self):
+        raw = wire(events())
+        for wrong in (raw.replace(b'"thread_id":', b'"thread_id":"other","thread_id":'),
+                      raw.replace(b'"text":', b'"text":"private","text":'),
+                      raw.replace(b'"turn.completed"', b'"turn.completed","error":{}'),
+                      raw.replace(b'"turn.completed"', b'"turn.completed","thread_id":"other"'),
+                      raw.replace(b'"turn.completed"', b'"turn.completed","status":"cancelled"')):
+            with self.assertRaises(ReviewError):
+                decode_turn(wrong)
 
     def test_disabled_unsupported_and_offline_never_access_documents(self):
         with patch.object(self.manager, "read_file", side_effect=AssertionError):
@@ -210,11 +365,13 @@ class ReviewTests(unittest.TestCase):
         self.wait()
         self.assertNotIn("answer", self.inspect(receipt))
         self.runner.code = 1
+        self.grant = Grant.bind(self.prof, self.actor, "README.md", expires=1100)
         receipt = self.start()
         self.wait()
         self.assertEqual(self.inspect(receipt)["state"], "failed")
         self.runner.code = 0
         self.runner.out = b"not JSON"
+        self.grant = Grant.bind(self.prof, self.actor, "README.md", expires=1100)
         receipt = self.start()
         self.wait()
         self.assertEqual(self.inspect(receipt)["state"], "failed")

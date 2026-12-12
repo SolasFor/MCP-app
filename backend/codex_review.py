@@ -13,6 +13,7 @@ import secrets
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -34,7 +35,7 @@ MAX_ANSWER = 4096
 RUN_SECONDS = 60
 RECEIPT_SECONDS = 300
 _DENIED = "Review unavailable"
-_TERMINAL = frozenset(("completed", "failed", "offline", "missing", "timeout", "unsupported"))
+_TERMINAL = frozenset(("completed", "failed", "offline", "missing", "timeout", "unsupported", "cancelled", "awaiting"))
 
 
 class ReviewError(ValueError):
@@ -78,6 +79,21 @@ def _fingerprint(profile: WorkspaceProfile) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+class _Once:
+    """In-memory grants and receipts remain single-use across service instances."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._spent = False
+
+    def __call__(self) -> bool:
+        with self._lock:
+            if self._spent:
+                return False
+            self._spent = True
+            return True
+
+
 @dataclass(frozen=True)
 class Grant:
     workspace_id: str
@@ -87,7 +103,7 @@ class Grant:
     expires: float
     nonce: str = field(default_factory=lambda: secrets.token_hex(16))
     provider: str = "codex"
-    claim: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
+    claim: Callable[[], bool] = field(default_factory=_Once, repr=False, compare=False)
 
     @classmethod
     def bind(cls, profile: WorkspaceProfile, principal: Principal, document: str, *, expires: float) -> Grant:
@@ -122,6 +138,83 @@ def review_document(manager: WorkspaceManager, grant: Grant) -> dict:
     return {"content": text, "sha256": doc["sha256"], "truncated": bool(doc["has_more"] or text != content)}
 
 
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ReviewError("Ambiguous response")
+        obj[key] = value
+    return obj
+
+
+def _json_frame(raw: bytes) -> dict:
+    if not isinstance(raw, bytes) or len(raw) > MAX_OUTPUT:
+        raise ReviewError("Invalid frame")
+    try:
+        obj = json.loads(raw.decode("utf8"), object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError) as exc:
+        raise ReviewError("Malformed response") from exc
+    if not isinstance(obj, dict):
+        raise ReviewError("Invalid event")
+    return obj
+
+
+class ReviewHandshake:
+    """One in-memory initialization transcript. No transport, prompt, tools or model turn.
+
+    A synthetic channel can hand this receipt to the review service instead of
+    a completed answer. Even a verified thread is never a completed review.
+    """
+
+    def __init__(self) -> None:
+        self._stage = "new"
+        self._request = secrets.token_hex(16)
+        self._take = _Once()
+
+    def begin(self) -> dict:
+        if self._stage != "new":
+            raise ReviewError("Handshake already started")
+        self._stage = "initialize"
+        return {"method": "initialize", "id": self._request, "params": {
+            "clientInfo": {"name": "mcp_review_fixture", "title": "Offline review test", "version": "1"},
+        }}
+
+    def receive(self, raw: bytes) -> tuple[dict, ...]:
+        step, self._stage = self._stage, "failed"
+        if step not in ("initialize", "thread"):
+            return ()
+        try:
+            msg = _json_frame(raw)
+        except ReviewError:
+            return ()
+        result = msg.get("result")
+        if set(msg) != {"id", "result"} or msg["id"] != self._request or not isinstance(result, dict):
+            return ()
+        if step == "initialize":
+            agent = result.get("userAgent")
+            if set(result) != {"userAgent"} or not isinstance(agent, str) or not agent.strip() or len(agent) > 512:
+                return ()
+            self._stage = "thread"
+            self._request = secrets.token_hex(16)
+            return (
+                {"method": "initialized", "params": {}},
+                {"method": "thread/start", "id": self._request, "params": {"ephemeral": True}},
+            )
+        thread = result.get("thread")
+        if set(result) != {"thread"} or not isinstance(thread, dict) or set(thread) != {"id"}:
+            return ()
+        uid = thread["id"]
+        if isinstance(uid, str) and re.fullmatch(r"[0-9a-zA-Z_-]{1,128}", uid):
+            self._stage = "awaiting"
+        return ()
+
+    def take(self) -> str:
+        if not self._take():
+            raise ReviewError("Handshake already consumed")
+        step, self._stage = self._stage, "spent"
+        return "awaiting" if step == "awaiting" else "failed"
+
+
 class Runner(Protocol):
     """Only a trusted, sealed host adapter may implement this boundary.
 
@@ -130,26 +223,24 @@ class Runner(Protocol):
     """
 
     def readiness(self) -> str: ...
-    def run(self, payload: bytes, stop: threading.Event) -> tuple[int, bytes]: ...
+    def run(self, payload: bytes, stop: threading.Event) -> tuple[int, bytes] | ReviewHandshake: ...
 
 
 def decode_turn(raw: bytes) -> str:
     """Accept exactly one successful, text-only codex exec --json turn."""
     if len(raw) > MAX_OUTPUT:
         raise ReviewError("Oversize response")
-    try:
-        rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
-    except (ValueError, RecursionError) as exc:
-        raise ReviewError("Malformed response") from exc
-    if not all(isinstance(row, dict) for row in rows):
-        raise ReviewError("Invalid event")
+    rows = [_json_frame(line) for line in raw.splitlines() if line.strip()]
     if [row.get("type") for row in rows] != ["thread.started", "turn.started", "item.completed", "turn.completed"]:
         raise ReviewError("Unverified turn")
     item = rows[2].get("item")
-    if (not isinstance(rows[0].get("thread_id"), str) or not rows[0]["thread_id"]
+    thread_id = rows[0].get("thread_id")
+    if (not isinstance(thread_id, str) or not re.fullmatch(r"[0-9a-zA-Z_-]{1,128}", thread_id)
+            or any(row.get("thread_id", thread_id) != thread_id for row in rows)
             or not isinstance(item, dict) or item.get("type") != "agent_message"
             or item.get("phase") not in (None, "final_answer")
-            or any(row.get("error") for row in rows)):
+            or rows[-1].get("status", "completed") != "completed"
+            or any(row.get("error") is not None for row in (*rows, item))):
         raise ReviewError("Invalid turn")
     answer = item.get("text")
     if not isinstance(answer, str) or not answer.strip() or len(answer) > MAX_ANSWER:
@@ -171,8 +262,10 @@ class _Job:
     truncated: bool = False
 
     def receipt(self, include_result: bool) -> dict:
-        out = {"review_id": self.uid, "state": self.state, "workspace_id": self.grant.workspace_id,
-               "document": self.grant.document, "provider": "codex"}
+        out: dict[str, object] = {
+            "review_id": self.uid, "state": self.state, "workspace_id": self.grant.workspace_id,
+            "document": self.grant.document, "provider": "codex",
+        }
         if self.revision:
             out.update(sha256=self.revision, truncated=self.truncated)
         if include_result and self.state == "completed":
@@ -280,7 +373,7 @@ class CodexReviews:
         ready = self.readiness()
         if ready != "ready":
             return {"state": ready}
-        if grant.claim is not None and not grant.claim():
+        if not grant.claim():
             return {"state": "spent"}
         self._discard()
         job = self._job = _Job(grant, self._clock())
@@ -298,6 +391,8 @@ class CodexReviews:
         timer.start()
         try:
             self._execute(job, brief)
+        except CancelledError:
+            self._finish(job, "cancelled")
         except TimeoutError:
             self._finish(job, "timeout")
         except ConnectionError:
@@ -334,7 +429,11 @@ class CodexReviews:
                 return
             job.revision = doc["sha256"]
             job.truncated = doc["truncated"]
-        code, raw = self._runner.run(payload, job.stop)
+        response = self._runner.run(payload, job.stop)
+        if isinstance(response, ReviewHandshake):
+            self._finish(job, response.take())
+            return
+        code, raw = response
         if code != 0:
             raise ReviewError("Provider error")
         answer = self.manager.redactor.redact_text(decode_turn(raw))
@@ -348,9 +447,10 @@ class CodexReviews:
                 self._check(job)
             except PermissionError:
                 return
-            if not job.stop.is_set():
-                job.state = state
-                job.answer = answer
+            if job.state in _TERMINAL:
+                return
+            job.state = "cancelled" if job.stop.is_set() else state
+            job.answer = answer if job.state == "completed" else ""
 
     def wait(self, seconds: float) -> bool:
         thread = self._thread

@@ -33,6 +33,7 @@ from PyQt6.QtWidgets import (
 
 from app.core.redaction import SecretRedactor
 from app.ui import icons, theme
+from app.ui.components.cards import FlowLayout
 from app.ui.components.modal_shell import (
     CollapsibleSection,
     ModalFooter,
@@ -487,8 +488,7 @@ class GatewayManualForm(QWidget):
         tools_row.addLayout(deny_col, 1)
         adv.addLayout(tools_row)
 
-        flags_row1 = QHBoxLayout()
-        flags_row1.setSpacing(12)
+        flags_row1 = FlowLayout(spacing=12)
         self.allow_local_chk = QCheckBox(tr("gateway.dlg.allow_local"), self)
         self.allow_local_chk.setObjectName("ModalCheck")
         self.allow_local_chk.setChecked(self._base.allow_local_endpoint)
@@ -498,7 +498,6 @@ class GatewayManualForm(QWidget):
         self.allow_redirects_chk.setChecked(self._base.allow_redirects)
         flags_row1.addWidget(self.allow_local_chk)
         flags_row1.addWidget(self.allow_redirects_chk)
-        flags_row1.addStretch(1)
         adv.addLayout(flags_row1)
 
         flags_row2 = QHBoxLayout()

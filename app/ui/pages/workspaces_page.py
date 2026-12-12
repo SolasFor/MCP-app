@@ -16,7 +16,6 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QDialogButtonBox,
     QFileDialog,
-    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -51,6 +50,7 @@ from app.ui.components.management_layout import (
     ManagementTabs, SelectionSummary, inspector_scroll, management_list, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
 )
 from app.ui.components.safe_combo import SafeComboBox
+from app.ui.components.modal_shell import ModalHeaderBar, ProfileForm
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
 from app.ui.components.table import DataTable
 from app.ui.deferred_manifest_reviews import DeferredManifestReviews
@@ -179,10 +179,9 @@ class WorkspaceProfileDialog(SilentDialog):
         self.setMinimumWidth(min(620, self.content_bounds().width()))
         self.resize(760, 650)
 
-        layout = QVBoxLayout(self)
-        form = QFormLayout()
-        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
-        form.setSpacing(8)
+        self.header_bar = ModalHeaderBar(icon_name="", title=self.windowTitle(), parent=self)
+        layout = ProfileForm(self, self.header_bar)
+        form = layout.section(tr("modal.identity"))
 
         self.id_edit = QLineEdit(self._base.workspace_id)
         self.id_edit.setObjectName("UiInput")
@@ -195,6 +194,7 @@ class WorkspaceProfileDialog(SilentDialog):
 
         root_row = QHBoxLayout()
         self.root_edit = QLineEdit(self._base.root_path)
+        self.root_edit.setAccessibleName(tr("workspaces.dlg.root"))
         self.root_edit.setObjectName("UiInput")
         self.browse_btn = QPushButton(tr("workspaces.dlg.browse"))
         self.browse_btn.clicked.connect(self._browse_root)
@@ -205,23 +205,20 @@ class WorkspaceProfileDialog(SilentDialog):
         root_row.addWidget(self.detect_btn)
         form.addRow(tr("workspaces.dlg.root"), root_row)
 
-        meta_row = QHBoxLayout()
+        form = layout.section(tr("modal.environment"))
         self.lang_edit = QLineEdit(self._base.language)
         self.lang_edit.setObjectName("UiInput")
         self.git_root_edit = QLineEdit(self._base.git_root)
         self.git_root_edit.setObjectName("UiInput")
-        meta_row.addWidget(self.lang_edit, 1)
-        meta_row.addWidget(self.git_root_edit, 2)
-        form.addRow(f"{tr('workspaces.dlg.lang')} / {tr('workspaces.dlg.git_root')}", meta_row)
+        form.addRow(tr("workspaces.dlg.lang"), self.lang_edit)
+        form.addRow(tr("workspaces.dlg.git_root"), self.git_root_edit)
 
-        env_paths = QHBoxLayout()
         self.venv_edit = QLineEdit(self._base.python_venv)
         self.venv_edit.setObjectName("UiInput")
         self.node_edit = QLineEdit(self._base.node_path)
         self.node_edit.setObjectName("UiInput")
-        env_paths.addWidget(self.venv_edit, 1)
-        env_paths.addWidget(self.node_edit, 1)
-        form.addRow(f"{tr('workspaces.dlg.venv')} / {tr('workspaces.dlg.node')}", env_paths)
+        form.addRow(tr("workspaces.dlg.venv"), self.venv_edit)
+        form.addRow(tr("workspaces.dlg.node"), self.node_edit)
 
         self.commands_edit = QPlainTextEdit(
             "\n".join(f"{k}={v}" for k, v in sorted(self._base.commands.items()))
@@ -237,6 +234,7 @@ class WorkspaceProfileDialog(SilentDialog):
         self.linked_servers_edit.setObjectName("UiInput")
         form.addRow(tr("workspaces.dlg.linked_servers"), self.linked_servers_edit)
 
+        form = layout.section(tr("modal.access"))
         perm_row = FlowLayout(spacing=8)
         self.perm_read = QCheckBox(tr("workspaces.dlg.perm_read"))
         self.perm_read.setChecked(self._base.permissions.read)
@@ -252,21 +250,19 @@ class WorkspaceProfileDialog(SilentDialog):
             perm_row.addWidget(cb)
         form.addRow(perm_row)
 
-        opts_row = QHBoxLayout()
+        opts_row = FlowLayout(spacing=8)
         self.trust_hooks_check = QCheckBox(tr("workspaces.dlg.trust_hooks"))
         self.trust_hooks_check.setChecked(self._base.trust_git_hooks)
         self.enabled_check = QCheckBox(tr("workspaces.dlg.enabled"))
         self.enabled_check.setChecked(self._base.enabled)
         opts_row.addWidget(self.trust_hooks_check)
         opts_row.addWidget(self.enabled_check)
-        opts_row.addStretch(1)
         form.addRow(opts_row)
 
         self.allow_oauth_check = QCheckBox(tr("workspaces.dlg.allow_oauth_clients"))
         self.allow_oauth_check.setChecked(self._base.allow_oauth_clients)
         form.addRow(self.allow_oauth_check)
 
-        access_row = QHBoxLayout()
         self.min_profile_combo = SafeComboBox()
         for mp in WORKSPACE_MIN_PROFILES:
             self.min_profile_combo.addItem(mp, mp)
@@ -276,21 +272,20 @@ class WorkspaceProfileDialog(SilentDialog):
         self.allowed_clients_edit = QLineEdit(", ".join(self._base.allowed_clients))
         self.allowed_clients_edit.setObjectName("UiInput")
         self.allowed_clients_edit.setPlaceholderText(tr("workspaces.dlg.allowed_clients_ph"))
-        access_row.addWidget(self.min_profile_combo, 1)
-        access_row.addWidget(self.allowed_clients_edit, 2)
-        form.addRow(
-            f"{tr('workspaces.dlg.min_profile')} / {tr('workspaces.dlg.allowed_clients')}",
-            access_row,
-        )
+        form.addRow(tr("workspaces.dlg.min_profile"), self.min_profile_combo)
+        form.addRow(tr("workspaces.dlg.allowed_clients"), self.allowed_clients_edit)
 
+        form = layout.section(tr("modal.variables"))
         self.plain_env_edit = QPlainTextEdit(
             "\n".join(f"{k}={v}" for k, v in sorted(self._base.env.items()))
         )
-        self.plain_env_edit.setFixedHeight(48)
+        self.plain_env_edit.setFixedHeight(68)
+        self.plain_env_edit.setTabChangesFocus(True)
         form.addRow(tr("workspaces.dlg.plain_env"), self.plain_env_edit)
 
         self.secret_env_edit = QPlainTextEdit()
-        self.secret_env_edit.setFixedHeight(48)
+        self.secret_env_edit.setFixedHeight(68)
+        self.secret_env_edit.setTabChangesFocus(True)
         existing_secrets = sorted(self._base.env_secret_refs)
         self.secret_env_edit.setPlaceholderText(
             f"{tr('workspaces.dlg.secret_hint')} ({', '.join(existing_secrets)})"
@@ -299,13 +294,18 @@ class WorkspaceProfileDialog(SilentDialog):
         )
         form.addRow(tr("workspaces.dlg.secret_env"), self.secret_env_edit)
 
-        layout.addWidget(self.scroll_body(form), 1)
+        self.allow_oauth_check.toggled.connect(self._update_access_summary)
+        self._update_access_summary(self.allow_oauth_check.isChecked())
+
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
         buttons.accepted.connect(self._on_accept)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        layout.add_actions(buttons)
+
+    def _update_access_summary(self, enabled: bool) -> None:
+        self.header_bar.set_content(subtitle=tr("modal.workspace_active" if enabled else "modal.access_disabled"))
 
     def _browse_root(self) -> None:
         path = QFileDialog.getExistingDirectory(self, tr("workspaces.dlg.root"))

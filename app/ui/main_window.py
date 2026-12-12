@@ -2040,6 +2040,7 @@ class MainWindow(QMainWindow):
                     tr("security.profile.confirm_full_body"),
                     SilentMessageBox.StandardButton.Yes | SilentMessageBox.StandardButton.No,
                     SilentMessageBox.StandardButton.No,
+                    full_access=True,
                 )
                 if answer != SilentMessageBox.StandardButton.Yes:
                     self._refresh_access_profile()

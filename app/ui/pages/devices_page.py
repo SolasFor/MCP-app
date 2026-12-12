@@ -11,7 +11,6 @@ from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
     QDialogButtonBox,
-    QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -32,6 +31,7 @@ from app.ui.components.management_layout import (
 )
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.safe_spin import SafeSpinBox
+from app.ui.components.modal_shell import ModalHeaderBar, ProfileForm
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
 from app.ui.components.table import DataTable
 from app.ui.i18n import tr
@@ -90,10 +90,9 @@ class DeviceProfileDialog(SilentDialog):
         self.setWindowTitle(tr("devices.dlg.title"))
         self.setMinimumWidth(min(580, self.content_bounds().width()))
         self.resize(740, 650)
-        layout = QVBoxLayout(self)
-        form = QFormLayout()
-        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
-        form.setSpacing(6)
+        self.header_bar = ModalHeaderBar(icon_name="", title=self.windowTitle(), parent=self)
+        layout = ProfileForm(self, self.header_bar)
+        form = layout.section(tr("modal.identity"))
 
         self.id_edit = QLineEdit(self._base.device_id if existing else "")
         self.id_edit.setObjectName("UiInput")
@@ -170,6 +169,8 @@ class DeviceProfileDialog(SilentDialog):
         form.addRow(tr("devices.dlg.id"), self.id_edit)
         form.addRow(tr("devices.dlg.name"), self.name_edit)
         form.addRow(tr("devices.dlg.group"), self.group_edit)
+
+        form = layout.section(tr("modal.authentication"))
         form.addRow(tr("devices.dlg.host"), self.host_edit)
         form.addRow(tr("devices.dlg.port"), self.port_spin)
         form.addRow(tr("devices.dlg.user"), self.user_edit)
@@ -177,21 +178,30 @@ class DeviceProfileDialog(SilentDialog):
         form.addRow(tr("devices.dlg.key_path"), self.key_path_edit)
         form.addRow(tr("devices.dlg.password"), self.password_edit)
         form.addRow(tr("devices.dlg.known_hosts"), self.known_hosts_edit)
+
+        form = layout.section(tr("modal.restrictions"))
         form.addRow(tr("devices.dlg.sftp_roots"), self.sftp_roots_edit)
         form.addRow(tr("devices.dlg.commands"), self.commands_edit)
         form.addRow(tr("devices.dlg.services"), self.services_edit)
+
+        form = layout.section(tr("modal.access"))
         form.addRow(tr("devices.dlg.min_profile"), self.min_profile_combo)
         form.addRow(tr("devices.dlg.clients"), self.clients_edit)
         form.addRow(tr("devices.dlg.perms"), perm_row)
         form.addRow(self.allow_oauth_chk)
-        layout.addWidget(self.scroll_body(form), 1)
+        self.allow_oauth_chk.toggled.connect(self._update_access_summary)
+        self._update_access_summary(self.allow_oauth_chk.isChecked())
+
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
         buttons.accepted.connect(self._on_accept)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        layout.add_actions(buttons)
+
+    def _update_access_summary(self, enabled: bool) -> None:
+        self.header_bar.set_content(subtitle=tr("modal.device_active" if enabled else "modal.access_disabled"))
 
     def _build_profile_from_inputs(self) -> DeviceProfile:
         dev_id = self.id_edit.text().strip()

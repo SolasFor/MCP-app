@@ -50,27 +50,22 @@ class ExecutionPolicyDialog(SilentDialog):
         super().__init__(parent)
         self.approvals = approvals
         self.setWindowTitle(tr("home.access.allowlist_btn").rstrip("…"))
-        self.setMinimumSize(520, 480)
-        self.resize(620, 560)
+        self.setMinimumWidth(min(520, self.content_bounds().width()))
+        self.resize(620, 590)
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 14)
         root.setSpacing(10)
 
         self.header_bar = ModalHeaderBar(
             icon_name="shield",
-            title="Белые списки Windows и SSH",
-            subtitle="Точные команды для режима «Белый список» (сохраняются локально)",
+            title=tr("security.policy.editor_title"),
+            subtitle=tr("security.policy.summary"),
             parent=self,
         )
         root.addWidget(self.header_bar)
         root.addWidget(Divider(self))
 
-        warning = QLabel(
-            "Режим «Белый список»: команды выполняются БЕЗ дополнительного "
-            "подтверждения, но только при точном совпадении с этими строками. "
-            "Режим «Полный доступ» игнорирует эти списки. "
-            "Списки сохраняются локально и не предоставляются клиенту для изменения."
-        )
+        warning = QLabel(tr("security.policy.note"))
         warning.setObjectName("ModalMutedNote")
         warning.setWordWrap(True)
         root.addWidget(warning)
@@ -81,41 +76,43 @@ class ExecutionPolicyDialog(SilentDialog):
         self.windows.setPlaceholderText("\n".join(DEFAULT_WINDOWS_ALLOWLIST))
         self.hosts = QPlainTextEdit("\n".join(policy["hosts"]))
         self.hosts.setObjectName("ConsoleLog")
-        self.hosts.setPlaceholderText("SSH-хосты или алиасы, по одному в строке")
+        self.hosts.setPlaceholderText(tr("security.policy.hosts"))
         self.ssh_commands = QPlainTextEdit("\n".join(policy["ssh_commands"]))
         self.ssh_commands.setObjectName("ConsoleLog")
-        self.ssh_commands.setPlaceholderText("Точные удалённые команды:\nuptime\nhostname")
+        self.ssh_commands.setPlaceholderText("uptime\nhostname")
+        for editor in (self.windows, self.hosts, self.ssh_commands):
+            editor.setTabChangesFocus(True)
+            editor.setMinimumHeight(96)
 
-        root.addWidget(make_field_label("Windows: точные команды, по одной в строке", self))
-        root.addWidget(self.windows, 1)
+        body = QVBoxLayout()
+        body.setSpacing(6)
+        body.addWidget(make_field_label(tr("security.policy.windows"), self, buddy=self.windows))
+        body.addWidget(self.windows, 1)
 
         reset_row = QHBoxLayout()
-        self.reset_windows = QPushButton("Восстановить базовые команды")
+        self.reset_windows = QPushButton(tr("security.policy.reset"))
         self.reset_windows.setObjectName("ModalGhostBtn")
-        self.reset_windows.setAutoDefault(False)
-        self.reset_windows.setToolTip(
-            "ls, pwd, dir, echo, whoami, ipconfig, systeminfo. "
-            "Изменение сохранится только после нажатия «Сохранить»."
-        )
+        self.reset_windows.setToolTip(", ".join(DEFAULT_WINDOWS_ALLOWLIST) + ". " + tr("security.policy.reset_tip"))
         self.reset_windows.clicked.connect(
             lambda: self.windows.setPlainText("\n".join(DEFAULT_WINDOWS_ALLOWLIST))
         )
         reset_row.addWidget(self.reset_windows)
         reset_row.addStretch(1)
-        root.addLayout(reset_row)
+        body.addLayout(reset_row)
 
         ssh_row = QHBoxLayout()
         ssh_row.setSpacing(10)
         for label_text, widget in (
-            ("SSH: точные хосты / алиасы", self.hosts),
-            ("SSH: точные команды (по строкам)", self.ssh_commands),
+            (tr("security.policy.hosts"), self.hosts),
+            (tr("security.policy.ssh"), self.ssh_commands),
         ):
             col = QVBoxLayout()
             col.setSpacing(4)
-            col.addWidget(make_field_label(label_text, self))
+            col.addWidget(make_field_label(label_text, self, buddy=widget))
             col.addWidget(widget, 1)
             ssh_row.addLayout(col, 1)
-        root.addLayout(ssh_row, 1)
+        body.addLayout(ssh_row, 1)
+        root.addWidget(self.scroll_body(body), 1)
 
         self.footer = ModalFooter(
             cancel_text=tr("common.cancel"),
@@ -135,7 +132,7 @@ class ExecutionPolicyDialog(SilentDialog):
             )
         except (ValueError, OSError) as exc:
             SilentMessageBox.warning(
-                self, "Разрешённые команды", f"Некорректный список: {exc}"
+                self, self.windowTitle(), tr("security.policy.invalid", error=exc)
             )
             return
         self.accept()
@@ -924,8 +921,8 @@ class TemporaryGrantDialog(SilentDialog):
         super().__init__(parent)
         self.client_id = client_id
         self.setWindowTitle(tr("security.grant.title", name=client_name or client_id))
-        self.setMinimumSize(480, 420)
-        self.resize(520, 470)
+        self.setMinimumWidth(min(480, self.content_bounds().width()))
+        self.resize(590, 570)
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 14)
         root.setSpacing(10)
@@ -939,51 +936,54 @@ class TemporaryGrantDialog(SilentDialog):
         root.addWidget(self.header_bar)
         root.addWidget(Divider(self))
 
-        lead = QLabel(tr("security.grant.lead"), self)
-        lead.setObjectName("ModalMutedNote")
-        lead.setWordWrap(True)
-        root.addWidget(lead)
+        self.risk_label = QLabel(self)
+        self.risk_label.setWordWrap(True)
+        root.addWidget(self.risk_label)
 
         top_row = QHBoxLayout()
         top_row.setSpacing(10)
         dur_col = QVBoxLayout()
         dur_col.setSpacing(4)
-        dur_col.addWidget(make_field_label(tr("security.grant.duration"), self))
         self.duration_spin = SafeSpinBox(self)
         self.duration_spin.setObjectName("ModalSpin")
         self.duration_spin.setRange(1, 1440)
         self.duration_spin.setValue(15)
+        dur_col.addWidget(make_field_label(tr("security.grant.duration"), self, buddy=self.duration_spin))
         dur_col.addWidget(self.duration_spin)
 
         prof_col = QVBoxLayout()
         prof_col.setSpacing(4)
-        prof_col.addWidget(make_field_label(tr("security.grant.profile"), self))
         self.profile_combo = SafeComboBox(self)
         self.profile_combo.setObjectName("ModalCombo")
         self.profile_combo.addItem(tr("clients.role.allowlist"), "allowlist")
         self.profile_combo.addItem(tr("clients.role.full"), "full")
+        prof_col.addWidget(make_field_label(tr("security.grant.profile"), self, buddy=self.profile_combo))
         prof_col.addWidget(self.profile_combo)
 
         top_row.addLayout(dur_col, 1)
         top_row.addLayout(prof_col, 2)
         root.addLayout(top_row)
 
-        root.addWidget(make_field_label(tr("security.grant.windows"), self))
+        self.profile_combo.currentIndexChanged.connect(self._update_risk)
+        self._update_risk()
+
+        body = QVBoxLayout()
+        body.setSpacing(6)
         self.windows_edit = QPlainTextEdit(self)
-        self.windows_edit.setObjectName("ConsoleLog")
-        self.windows_edit.setMaximumHeight(68)
-        root.addWidget(self.windows_edit)
-
-        root.addWidget(make_field_label(tr("security.grant.hosts"), self))
         self.hosts_edit = QPlainTextEdit(self)
-        self.hosts_edit.setObjectName("ConsoleLog")
-        self.hosts_edit.setMaximumHeight(68)
-        root.addWidget(self.hosts_edit)
+        for field, editor in (("security.grant.windows", self.windows_edit), ("security.grant.hosts", self.hosts_edit)):
+            editor.setObjectName("ConsoleLog")
+            editor.setFixedHeight(72)
+            editor.setTabChangesFocus(True)
+            body.addWidget(make_field_label(tr(field), self, buddy=editor))
+            body.addWidget(editor)
 
-        root.addWidget(make_field_label(tr("security.grant.reason"), self))
         self.reason_edit = QLineEdit(self)
         self.reason_edit.setObjectName("ModalInput")
-        root.addWidget(self.reason_edit)
+        body.addWidget(make_field_label(tr("security.grant.reason"), self, buddy=self.reason_edit))
+        body.addWidget(self.reason_edit)
+        body.addStretch(1)
+        root.addWidget(self.scroll_body(body), 1)
 
         self.footer = ModalFooter(
             cancel_text=tr("common.cancel"),
@@ -993,6 +993,13 @@ class TemporaryGrantDialog(SilentDialog):
         self.footer.cancel_btn.clicked.connect(self.reject)
         self.footer.primary_btn.clicked.connect(self.accept)
         root.addWidget(self.footer)
+        self.footer.prefer_cancel()
+
+    def _update_risk(self) -> None:
+        full = self.profile_combo.currentData() == "full"
+        self.risk_label.setObjectName("ModalBannerWarn" if full else "ModalMutedNote")
+        self.risk_label.setText(tr("security.grant.full_risk" if full else "security.grant.lead"))
+        repolish(self.risk_label)
 
     def payload(self) -> dict[str, Any]:
         win = [ln.strip() for ln in self.windows_edit.toPlainText().splitlines() if ln.strip()]

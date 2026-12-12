@@ -216,7 +216,8 @@ class ActivityCenterDialog(SilentDialog):
         self._external_tasks = read_recent_task_store_items(tasks_db_path, limit=40, redactor=self._redactor)
 
         self.setWindowTitle(tr("center.title"))
-        self.setMinimumSize(660, 500)
+        bounds = self.content_bounds()
+        self.setMinimumSize(min(660, bounds.width()), min(500, bounds.height()))
         self.resize(720, 560)
 
         root = QVBoxLayout(self)

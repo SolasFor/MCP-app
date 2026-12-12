@@ -15,7 +15,6 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -31,7 +30,7 @@ from app.core.redaction import SecretRedactor
 from app.core.secret_store import SecretStore
 from app.paths import user_data_dir
 from app.ui import icons, theme
-from app.ui.components.cards import EmptyState, SectionHeader
+from app.ui.components.cards import EmptyState, FlowLayout, SectionHeader
 from app.ui.components.management_layout import ManagementTabs, management_list, management_split, management_toolbar
 from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, make_toolbar_menu_button
 from app.ui.components.modal_shell import CollapsibleSection, ModalFooter, make_field_label
@@ -225,11 +224,14 @@ class ServerProfileDialog(SilentDialog):
         self.linked_workspaces_edit: QLineEdit | None = None
 
         self.setWindowTitle(tr("servers.dlg.title_add" if is_new else "servers.dlg.title_edit"))
-        self.setMinimumWidth(560)
+        self.setMinimumWidth(min(560, self.content_bounds().width()))
+        self.resize(640, 630)
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        root = QVBoxLayout()
         root.setSpacing(10)
+        root.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         # Row 1: Name + Template side-by-side
         row1 = QHBoxLayout()
@@ -354,7 +356,7 @@ class ServerProfileDialog(SilentDialog):
             root.addWidget(self.workspaces_scroll)
 
         # Row 7: Collapsible Advanced section
-        self.advanced_section = CollapsibleSection(tr("modal.advanced"), expanded=False, parent=self)
+        self.advanced_section = CollapsibleSection(tr("modal.advanced"), expanded=False, resize_dialog=False, parent=self)
         adv = self.advanced_section.content_layout
 
         adv_grid = QHBoxLayout()
@@ -409,7 +411,8 @@ class ServerProfileDialog(SilentDialog):
         self.save_btn = self.footer.primary_btn
         self.cancel_btn.clicked.connect(self.reject)
         self.save_btn.clicked.connect(self._on_accept)
-        root.addWidget(self.footer)
+        layout.addWidget(self.scroll_body(root), 1)
+        layout.addWidget(self.footer)
 
     def _build_probe_and_restart_rows(self, adv: QVBoxLayout) -> None:
         adv.addWidget(make_field_label(tr("servers.dlg.readiness_kind"), self))
@@ -516,10 +519,7 @@ class ServerProfileDialog(SilentDialog):
         env_row.addLayout(sec_col, 1)
         adv.addLayout(env_row)
 
-        flags_grid = QGridLayout()
-        flags_grid.setContentsMargins(0, 2, 0, 0)
-        flags_grid.setHorizontalSpacing(14)
-        flags_grid.setVerticalSpacing(6)
+        flags = FlowLayout(spacing=8)
         self.enabled_check = QCheckBox(tr("servers.dlg.enabled"), self)
         self.enabled_check.setObjectName("ModalCheck")
         self.enabled_check.setChecked(self._base.enabled)
@@ -532,13 +532,9 @@ class ServerProfileDialog(SilentDialog):
         self.workspace_scoped_check = QCheckBox(tr("servers.dlg.workspace_scoped"), self)
         self.workspace_scoped_check.setObjectName("ModalCheck")
         self.workspace_scoped_check.setChecked(self._base.workspace_scoped or bool(selected_workspaces))
-        flags_grid.addWidget(self.enabled_check, 0, 0)
-        flags_grid.addWidget(self.autostart_check, 0, 1)
-        flags_grid.addWidget(self.expose_check, 1, 0)
-        flags_grid.addWidget(self.workspace_scoped_check, 1, 1)
-        flags_grid.setColumnStretch(0, 1)
-        flags_grid.setColumnStretch(1, 1)
-        adv.addLayout(flags_grid)
+        for check in (self.enabled_check, self.autostart_check, self.expose_check, self.workspace_scoped_check):
+            flags.addWidget(check)
+        adv.addLayout(flags)
 
     def _browse_exe(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, tr("servers.dlg.executable"))

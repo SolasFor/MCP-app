@@ -41,6 +41,7 @@ from app.ui.components.modal_shell import (
     ModalFooter,
     PasswordLineEdit,
     StructuredInfoDialog,
+    WrappedCheckBox,
     ZipDropZone,
     make_field_label,
 )
@@ -91,7 +92,7 @@ class InstallZipDialog(SilentDialog):
         self._preview_path: str = ""
 
         self.setWindowTitle(tr("extensions.dlg.zip_title"))
-        self.setMinimumWidth(540)
+        self.setMinimumWidth(min(540, self.content_bounds().width()))
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
@@ -108,7 +109,6 @@ class InstallZipDialog(SilentDialog):
 
         # Preview area — strictly hidden until a real ZIP file is inspected (no fake metadata)
         self.preview_panel = QWidget(self)
-        self.preview_panel.setVisible(False)
         pv = QVBoxLayout(self.preview_panel)
         pv.setContentsMargins(0, 2, 0, 0)
         pv.setSpacing(10)
@@ -191,7 +191,6 @@ class InstallZipDialog(SilentDialog):
 
         self.copy_sha_btn = QPushButton(tr("common.copy"), self.sha_card)
         self.copy_sha_btn.setObjectName("ModalGhostBtn")
-        self.copy_sha_btn.setAutoDefault(False)
         self.copy_sha_btn.setIcon(icons.vector_icon("copy", theme.TEXT_MUTED, 14))
         self.copy_sha_btn.clicked.connect(self._copy_sha)
         sha_card_lay.addLayout(sha_left, 1)
@@ -227,13 +226,18 @@ class InstallZipDialog(SilentDialog):
         perms_lay.addWidget(self.perms_flow_host)
         pv.addWidget(self.perms_section)
 
-        # Owner trust confirmation
-        self.confirm_chk = QCheckBox(tr("extensions.dlg.confirm_source"), self.preview_panel)
+        # Inspect untrusted metadata as plain text; keep consent and actions pinned.
+        for label in (self.ext_name_lbl, self.ext_meta_lbl, self.ext_desc_lbl, self.struct_text_lbl, self.trust_text_lbl):
+            label.setTextFormat(Qt.TextFormat.PlainText)
+        self.preview_scroll = self.scroll_body(self.preview_panel)
+        self.preview_panel.hide()
+        self.preview_scroll.hide()
+        root.addWidget(self.preview_scroll, 1)
+        self.confirm_chk = WrappedCheckBox(tr("extensions.dlg.confirm_source"), self)
         self.confirm_chk.setObjectName("ModalCheck")
         self.confirm_chk.toggled.connect(self._update_install_state)
-        pv.addWidget(self.confirm_chk)
-
-        root.addWidget(self.preview_panel)
+        self.confirm_chk.hide()
+        root.addWidget(self.confirm_chk)
 
         # Footer
         primary_label = tr("extensions.dlg.btn_update" if mode == "update" else "extensions.dlg.btn_install")
@@ -248,6 +252,7 @@ class InstallZipDialog(SilentDialog):
         self.cancel_btn.clicked.connect(self.reject)
         self.install_btn.clicked.connect(self._on_accept)
         root.addWidget(self.footer)
+        self.footer.prefer_cancel()
 
     def _on_file_picked(self, path_str: str) -> None:
         self.load_zip_file(Path(path_str))
@@ -295,9 +300,12 @@ class InstallZipDialog(SilentDialog):
         self._preview_path = str(clean_path)
 
         self._render_preview(preview)
-        self.preview_panel.setVisible(True)
+        self.preview_panel.show()
+        self.preview_scroll.show()
+        self.preview_scroll.verticalScrollBar().setValue(0)
+        self.confirm_chk.show()
         self._update_install_state()
-        self.adjustSize()
+        self.resize(self.width(), min(670, self.content_bounds().height()))
 
     def _render_preview(self, preview: PackagePreviewResult) -> None:
         manifest = preview.manifest

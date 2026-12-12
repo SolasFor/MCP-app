@@ -1776,6 +1776,51 @@ QDialog#ReferenceModal QPlainTextEdit#ConsoleLog:focus, QDialog#ReferenceConfirm
 QDialog#ReferenceModal QTextBrowser:focus, QDialog#ReferenceConfirmation QTextBrowser:focus {
     border: 2px solid $FOCUS_RING;
 }
+QLabel#ModalWindowTitle {
+    color: $TEXT_STRONG;
+    font-size: 20px;
+    font-weight: $FONT_TITLE_WEIGHT;
+}
+QFrame#ModalNotice, QFrame#DiagnosticPanel {
+    background: $WORKSPACE_PANEL;
+    border: 1px solid $WORKSPACE_OUTLINE;
+    border-radius: 10px;
+}
+QFrame#ModalNoticeWarn {
+    background: $WARN_SOFT_BG;
+    border: 1px solid $WARN_SOFT_BORDER;
+    border-radius: 10px;
+}
+QFrame#ModalNoticeOk {
+    background: $OK_SOFT_BG;
+    border: 1px solid $OK_SOFT_BORDER;
+    border-radius: 10px;
+}
+QLabel#ModalNoticeTitle, QLabel#ModalNoticeCount, QLabel#DiagnosticCheck {
+    color: $TEXT_STRONG;
+    font-size: 14px;
+    font-weight: $FONT_SECTION_WEIGHT;
+}
+QLabel#DiagnosticCheck { font-weight: 500; }
+QFrame#ModalNoticeWarn QLabel#ModalNoticeCount { color: $WARN; }
+QFrame#ModalNoticeOk QLabel#ModalNoticeCount { color: $OK; }
+QLabel#ModalNoticeDetail, QLabel#DiagnosticValue {
+    color: $TEXT_MUTED;
+    font-size: 13px;
+}
+QLabel#DiagnosticError { color: $ERR; font-size: 13px; }
+QFrame#DiagnosticDivider { background: $WORKSPACE_OUTLINE; border: none; }
+QLineEdit#DiagnosticAddress, QPlainTextEdit#ModalLongValue {
+    color: $TEXT_MUTED;
+    background: transparent;
+    border: 1px solid transparent;
+    padding: 0;
+    font-size: 13px;
+}
+QPlainTextEdit#ModalLongValue { color: $TEXT; font-family: $FONT_MONO; }
+QLineEdit#DiagnosticAddress:focus, QPlainTextEdit#ModalLongValue:focus {
+    border: 1px solid $FOCUS_RING;
+}
 QLabel#ModalFieldLabel {
     color: $TEXT_MUTED;
     font-size: 12px;

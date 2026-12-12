@@ -125,7 +125,6 @@ def _split_csv(raw: str) -> tuple[str, ...]:
 
 def _safe_scroll_wrap(widget: QWidget) -> QScrollArea:
     area = QScrollArea()
-    area.setObjectName("Page")
     area.setWidgetResizable(True)
     area.setFrameShape(QScrollArea.Shape.NoFrame)
     area.setWidget(widget)
@@ -188,8 +187,8 @@ class WorkspaceWizardDialog(SilentDialog):
         root.addWidget(Divider())
 
         self.stack = QStackedWidget()
-        self.stack.addWidget(self._build_step_source())
-        self.stack.addWidget(self._build_step_analysis())
+        self.stack.addWidget(_safe_scroll_wrap(self._build_step_source()))
+        self.stack.addWidget(_safe_scroll_wrap(self._build_step_analysis()))
         self.stack.addWidget(_safe_scroll_wrap(self._build_step_proposals()))
         self.stack.addWidget(_safe_scroll_wrap(self._build_step_access()))
         root.addWidget(self.stack, 1)

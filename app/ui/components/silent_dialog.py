@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import (
     QDialogButtonBox,
     QBoxLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLayout,
@@ -155,6 +156,7 @@ class SilentMessageBox(SilentDialog):
         default_button: StandardButton = StandardButton.NoButton,
         informative_text: str = "",
         detailed_text: str = "",
+        full_access: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -162,7 +164,7 @@ class SilentMessageBox(SilentDialog):
         self.setObjectName("ReferenceConfirmation")
         bounds = self.content_bounds()
         self.setMinimumWidth(min(380, bounds.width()))
-        self.setMaximumWidth(min(560, bounds.width()))
+        self.setMaximumWidth(min(640 if full_access else 560, bounds.width()))
         self.setMaximumHeight(bounds.height())
         self.setModal(True)
         self._clicked_button: StandardButton = StandardButton.NoButton
@@ -181,45 +183,50 @@ class SilentMessageBox(SilentDialog):
         detail_layout.setContentsMargins(0, 0, 0, 0)
         detail_layout.setSpacing(10)
         detail_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-        body = QHBoxLayout()
-        body.setSpacing(12)
-        body.setAlignment(Qt.AlignmentFlag.AlignTop)
-
-        icon_name, icon_color = {
-            "warning": ("warning", theme.WARN),
-            "critical": ("warning", theme.ERR),
-            "question": ("shield", theme.ACCENT),
-            "information": ("info", theme.ACCENT),
-        }.get(kind, ("info", theme.ACCENT))
-
-        icon_lbl = QLabel()
-        icon_lbl.setPixmap(icons.vector_icon(icon_name, icon_color, 22).pixmap(22, 22))
-        icon_lbl.setObjectName("ReferenceDialogIcon")
-        icon_lbl.setFixedSize(36, 36)
-        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        body.addWidget(icon_lbl)
-
-        text_col = QVBoxLayout()
-        text_col.setSpacing(6)
-        self.message_label = QLabel(text)
-        self.message_label.setObjectName("ReferenceDialogHeadline" if informative_text else "ReferenceDialogMessage")
-        self.message_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.message_label.setWordWrap(True)
-        self.message_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        text_col.addWidget(self.message_label)
-
-        if informative_text:
-            self.info_label = QLabel(informative_text)
-            self.info_label.setObjectName("ReferenceDialogMessage")
-            self.info_label.setTextFormat(Qt.TextFormat.PlainText)
-            self.info_label.setWordWrap(True)
-            self.info_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            text_col.addWidget(self.info_label)
+        if full_access:
+            self._add_full_access_summary(detail_layout)
+            width = 624 if theme.manager().ui_font_size >= 16 else 560
+            self.resize(min(width, bounds.width()), min(408 if width == 624 else 340, bounds.height()))
         else:
-            self.info_label = None
+            body = QHBoxLayout()
+            body.setSpacing(12)
+            body.setAlignment(Qt.AlignmentFlag.AlignTop)
 
-        body.addLayout(text_col, 1)
-        detail_layout.addLayout(body)
+            icon_name, icon_color = {
+                "warning": ("warning", theme.WARN),
+                "critical": ("warning", theme.ERR),
+                "question": ("shield", theme.ACCENT),
+                "information": ("info", theme.ACCENT),
+            }.get(kind, ("info", theme.ACCENT))
+
+            icon_lbl = QLabel()
+            icon_lbl.setPixmap(icons.vector_icon(icon_name, icon_color, 22).pixmap(22, 22))
+            icon_lbl.setObjectName("ReferenceDialogIcon")
+            icon_lbl.setFixedSize(36, 36)
+            icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            body.addWidget(icon_lbl)
+
+            text_col = QVBoxLayout()
+            text_col.setSpacing(6)
+            self.message_label = QLabel(text)
+            self.message_label.setObjectName("ReferenceDialogHeadline" if informative_text else "ReferenceDialogMessage")
+            self.message_label.setTextFormat(Qt.TextFormat.PlainText)
+            self.message_label.setWordWrap(True)
+            self.message_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            text_col.addWidget(self.message_label)
+
+            if informative_text:
+                self.info_label = QLabel(informative_text)
+                self.info_label.setObjectName("ReferenceDialogMessage")
+                self.info_label.setTextFormat(Qt.TextFormat.PlainText)
+                self.info_label.setWordWrap(True)
+                self.info_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                text_col.addWidget(self.info_label)
+            else:
+                self.info_label = None
+
+            body.addLayout(text_col, 1)
+            detail_layout.addLayout(body)
 
         self.details_edit: QPlainTextEdit | None = None
         if detailed_text:
@@ -246,8 +253,15 @@ class SilentMessageBox(SilentDialog):
 
         for std_btn, label in sorted(_button_specs(), key=lambda spec: spec[0] in (StandardButton.Yes, StandardButton.Ok)):
             if buttons & std_btn:
+                if full_access:
+                    label = tr("security.profile.enable_full" if std_btn == StandardButton.Yes else "common.cancel")
                 btn = QPushButton(label)
-                btn.setObjectName("Danger" if std_btn == StandardButton.Yes and kind in ("warning", "critical") else "ManagementPrimary" if std_btn in (StandardButton.Yes, StandardButton.Ok) else "ManagementAction")
+                if std_btn == StandardButton.Yes and kind in ("warning", "critical"):
+                    btn.setObjectName("Danger")
+                elif std_btn in (StandardButton.Yes, StandardButton.Ok) or full_access:
+                    btn.setObjectName("ModalPrimary")
+                else:
+                    btn.setObjectName("ModalSecondary")
                 btn.setMinimumHeight(34)
                 btn.setMinimumWidth(84)
                 btn.setAutoDefault(False)
@@ -269,6 +283,44 @@ class SilentMessageBox(SilentDialog):
             first.setDefault(True)
 
         root.addLayout(self._btn_row)
+
+    def _add_full_access_summary(self, layout: QVBoxLayout) -> None:
+        # Only the global policy switch opts in; per-client warnings retain their own scope.
+        from app.ui.components.modal_shell import ModalHeaderBar, ModalNotice
+
+        header = ModalHeaderBar(
+            icon_name="", title=tr("security.profile.full_question"), subtitle=tr("security.profile.full_scope")
+        )
+        self.message_label = header.title_label
+        self.info_label = header.subtitle_label
+        layout.addWidget(header)
+        risk = ModalNotice()
+        risk.set_content(tr("security.profile.full_warning"), tr("security.profile.full_risk"))
+        layout.addWidget(risk)
+        facts = QGridLayout()
+        facts.setHorizontalSpacing(20)
+        facts.setVerticalSpacing(8)
+        facts.setColumnStretch(1, 1)
+        for row, keys in enumerate((("computer", "windows"), ("hosts", "ssh"))):
+            for column, key in enumerate(keys):
+                label = QLabel(tr(f"security.profile.full_{key}"))
+                label.setObjectName("ModalNoticeDetail" if column == 0 else "ReferenceDialogMessage")
+                label.setTextFormat(Qt.TextFormat.PlainText)
+                label.setWordWrap(True)
+                facts.addWidget(label, row, column)
+        layout.addLayout(facts)
+        note = QLabel(tr("security.profile.full_rights"))
+        note.setObjectName("ModalNoticeDetail")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+    def showEvent(self, event: QShowEvent | None) -> None:  # noqa: N802
+        super().showEvent(event)
+        # A scroll viewport can otherwise take initial focus from the safe default.
+        for button in self._buttons_map.values():
+            if button.isDefault():
+                button.setFocus(Qt.FocusReason.OtherFocusReason)
+                break
 
     def _finish_with(self, button: StandardButton) -> None:
         self._clicked_button = button
@@ -304,6 +356,7 @@ class SilentMessageBox(SilentDialog):
         default_button: StandardButton,
         informative_text: str = "",
         detailed_text: str = "",
+        full_access: bool = False,
     ) -> StandardButton:
         dlg = cls(
             kind=kind,
@@ -313,6 +366,7 @@ class SilentMessageBox(SilentDialog):
             default_button=default_button,
             informative_text=informative_text,
             detailed_text=detailed_text,
+            full_access=full_access,
             parent=parent,
         )
         dlg.exec()
@@ -329,6 +383,7 @@ class SilentMessageBox(SilentDialog):
         *,
         informative_text: str = "",
         detailed_text: str = "",
+        full_access: bool = False,
     ) -> StandardButton:
         return cls._show(
             kind="warning",
@@ -339,6 +394,7 @@ class SilentMessageBox(SilentDialog):
             default_button=default_button,
             informative_text=informative_text,
             detailed_text=detailed_text,
+            full_access=full_access,
         )
 
     @classmethod

@@ -40,6 +40,7 @@ from app.core.secret_store import SecretStore
 from app.paths import user_data_dir
 from app.ui import theme
 from app.ui.components.cards import EmptyState, FlowLayout, SectionHeader
+from app.ui.components.codex_review import OwnerReviews, ReviewDialog
 from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, make_toolbar_menu_button
 from app.ui.components.extension_ui_renderer import (
     EmbeddedExtensionPane, ExtensionRequests, invoke_extension_action,
@@ -552,6 +553,7 @@ class WorkspacesPage(PageScaffold):
         admin_client_provider: Callable[[], LocalAdminClient | None] | None = None,
         backend_running_checker: Callable[[], bool] | None = None,
         review_queue_enabled: Callable[[], bool] | None = None,
+        review_approvals: Callable[[], Any] = lambda: None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(scroll=False, parent=parent)
@@ -608,6 +610,7 @@ class WorkspacesPage(PageScaffold):
             coordinator=self.coordinator,
             server_manager=self.server_manager,
         )
+        self.codex_reviews = OwnerReviews(self.manager, approvals=review_approvals, parent=self)
         self._profiles: dict[str, WorkspaceProfile] = {}
         self._server_profiles: dict[str, ServerProfile] = {}
         self._snapshot: WorkspaceServersSnapshot | None = None
@@ -1126,6 +1129,13 @@ class WorkspacesPage(PageScaffold):
             self.list_menu_btn.mapToGlobal(self.list_menu_btn.rect().bottomLeft())
         )
 
+    def _open_codex_review(self, profile: WorkspaceProfile) -> None:
+        dialog = ReviewDialog(self.codex_reviews, profile, self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
     def _build_row_menu(self, row: int) -> list[MenuActionSpec]:
         wid = self._row_id(row)
         if not wid or wid not in self._profiles:
@@ -1137,6 +1147,12 @@ class WorkspacesPage(PageScaffold):
                 label=tr("workspaces.btn.edit"),
                 callback=lambda w=wid: self._edit_workspace(w),
                 icon_name="edit",
+            ),
+            MenuActionSpec(
+                key="codex_review",
+                label=tr("codex.title"),
+                callback=lambda p=prof: self._open_codex_review(p),
+                icon_name="bot",
             ),
             MenuActionSpec(
                 key="copy_id",
@@ -1932,6 +1948,7 @@ class WorkspacesPage(PageScaffold):
             pending = list(self._pending_threads)
         for t in pending:
             t.join(timeout=0.5)
+        self.codex_reviews.shutdown()
         self.server_manager.close()
         self.manager.close()
         self._local_runner.close()

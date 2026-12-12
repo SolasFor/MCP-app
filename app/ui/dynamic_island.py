@@ -96,6 +96,7 @@ from app.core.redaction import SecretRedactor
 from app.ui import icons, theme
 from app.ui.agent_session_snapshot import agent_session_counts
 from app.ui.components.island_attention import AttentionEntry, AttentionIndex, IslandAttention
+from app.ui.components.codex_review import OwnerReviews, ReviewCard
 from app.ui.components.island_workspace import (
     IslandPanelText, IslandPromptEdit, IslandSearchEdit, IslandTimeline, SessionSelectButton,
     event_clock, plain, terminal_history_row,
@@ -1913,6 +1914,7 @@ class DynamicIslandWindow(QWidget):
         self.attention.changed.connect(self._attention_resized)
         self.attention.expired.connect(self._attention_expired)
         ag_col.addWidget(self.attention)
+        self.codex_card: ReviewCard | None = None
 
         self.approval_queue = _ApprovalReviewList(self.sec_agents_box)
         self.approval_queue.open_requested.connect(self._open_approval_review)
@@ -2083,6 +2085,17 @@ class DynamicIslandWindow(QWidget):
 
         self._root_layout.addWidget(self.compact_host)
         self._root_layout.addWidget(self.expanded_host)
+
+    def set_codex_receipt(self, owner: OwnerReviews | None) -> None:
+        if not self.codex_card:
+            if owner is None:
+                return
+            self.codex_card = ReviewCard(self.sec_agents_box)
+            self.codex_card.resized.connect(self._attention_resized)
+            self._feed.insertWidget(self._feed.indexOf(self.attention) + 1, self.codex_card)
+        self.codex_card.sync(owner)
+        self.codex_card.setVisible(owner is not None and self._hub_section == "now")
+        self._attention_resized()
 
     def _attention_resized(self) -> None:
         if self._expanded and self._hub_section == "now" and self.isVisible():
@@ -2451,6 +2464,10 @@ class DynamicIslandWindow(QWidget):
         self.exp_widgets_box.setVisible(now and bool(self._widget_cards_data))
         self.sec_agents_box.show()
         self.attention.setVisible(now and bool(self.attention._rows))
+        if self.codex_card:
+            self.codex_card.setVisible(now and self.codex_card.owner is not None)
+            if not now:
+                self.codex_card.collapse()
         active = self._detail_key if self._detail_kind == "session" else ""
         anchor = None
         for row in self._agent_rows:
@@ -2659,6 +2676,8 @@ class DynamicIslandWindow(QWidget):
         self._hover_timer.stop()
         self._display_live = False
         self.attention.set_entries([], time.time())
+        if self.codex_card:
+            self.codex_card.sync(None)
         self._attention_index = AttentionIndex()
         self._recent_events.clear()
         self._observed_counts = (0, 0)
@@ -2741,6 +2760,8 @@ class DynamicIslandWindow(QWidget):
         if not new_val and self._interactive_input_active:
             self.set_interactive_input_mode(False)
         if not new_val:
+            if self.codex_card:
+                self.codex_card.collapse()
             self.attention.back()
             self._detail_kind = self._detail_key = self._return_session = self._armed_cancel = ""
             self._bind_draft("")
@@ -3342,6 +3363,8 @@ class DynamicIslandWindow(QWidget):
         return p.idle_dot, "island", tr("island.state.idle_stopped")
 
     def retranslate(self) -> None:
+        if self.codex_card:
+            self.codex_card.sync(self.codex_card.owner)
         self.cancel_btn.setText(tr("island.action.cancel"))
         self.confirm_btn.setText(tr("island.action.confirm"))
         self.reject_btn.setText(tr("island.action.reject"))

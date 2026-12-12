@@ -799,6 +799,18 @@ class OAuthStore:
         cls = AccessToken if kind == "access" else RefreshToken
         return cls.model_validate(payload)
 
+    def access_session_active(self, client_id: str, digest: str) -> bool:
+        """Recheck an in-flight request without keeping or returning its bearer token."""
+        if self._read_only and (self._db_missing or self._storage_error):
+            return False
+        with self._db() as db:
+            row = db.execute(
+                "SELECT 1 FROM tokens WHERE digest=? AND issuer=? AND client_id=? "
+                "AND kind='access' AND expires_at>?",
+                (digest, self.issuer, client_id, int(time.time())),
+            ).fetchone()
+        return row is not None
+
     def family(self, raw: str) -> str | None:
         if self._read_only and (self._db_missing or self._storage_error):
             return None

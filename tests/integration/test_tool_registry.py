@@ -19,11 +19,14 @@ from pathlib import Path
 import backend.server as srv
 assert_server_isolated(srv, Path(srv.os.environ["MCP_ISOLATION_ROOT"]))
 async def main():
-    tools = sorted(t.name for t in await srv.mcp.list_tools())
+    registered = await srv.mcp.list_tools()
+    tools = sorted(t.name for t in registered)
+    review_schema = next((getattr(t, "input_schema", None) or getattr(t, "inputSchema", None)
+                          for t in registered if t.name == "codex_review"), None)
     resources = sorted(str(r.uri) for r in await srv.mcp.list_resources())
     call = await srv.mcp.call_tool("server_info", {})
     result_text = " ".join(getattr(c, "text", "") for c in call.content)
-    print(json.dumps({"tools": tools, "resources": resources, "info": srv.server_info(), "call": result_text}))
+    print(json.dumps({"tools": tools, "review_schema": review_schema, "resources": resources, "info": srv.server_info(), "call": result_text}))
 try:
     asyncio.run(main())
 finally:
@@ -71,6 +74,7 @@ class ToolRegistryTests(unittest.TestCase):
         self.assertEqual(
             result["tools"],
             [
+                "codex_review",
                 "desktop_click",
                 "desktop_close_window",
                 "desktop_drag",
@@ -143,6 +147,8 @@ class ToolRegistryTests(unittest.TestCase):
             ],
         )
         self.assertEqual(result["resources"], [])
+        self.assertEqual(set(result["review_schema"]["properties"]), {"workspace_id", "operation", "brief", "review_id"})
+        self.assertEqual(set(result["review_schema"]["required"]), {"workspace_id", "operation"})
         for prohibited in (
             "run_local_command", "run_ssh_command",
             "read_workspace_file", "write_workspace_file",

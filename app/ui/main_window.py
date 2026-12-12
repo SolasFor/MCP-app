@@ -271,6 +271,7 @@ class MainWindow(QMainWindow):
             admin_client_provider=manager.admin_client,
             backend_running_checker=manager.is_backend_running,
             review_queue_enabled=self._island_agents_enabled,
+            review_approvals=lambda: self._execution_store(read_only=True),
         )
         self.extensions_page = ExtensionsPage(
             extensions_dir=manager.extensions_dir(),
@@ -438,6 +439,11 @@ class MainWindow(QMainWindow):
         self._island_review_cache: object = object()
         self.dynamic_island.approval_open_requested.connect(self._on_island_approval_open)
         self.workspaces_page.deferred_reviews_changed.connect(self._publish_island_reviews)
+        self.workspaces_page.codex_reviews.changed.connect(
+            lambda owner: self.dynamic_island.window.set_codex_receipt(
+                owner if not self._subsystems_shut_down and self._island_agents_enabled() else None
+            )
+        )
         self.dynamic_island.navigate_requested.connect(self.open_from_island)
         self.dynamic_island.status_toast_requested.connect(self._show_page_toast)
         self.dynamic_island.event_ingested.connect(self._on_island_event_ingested)
@@ -3014,6 +3020,8 @@ class MainWindow(QMainWindow):
         enabled = self._island_agents_enabled() and not self._subsystems_shut_down
         if not enabled:
             self._island_journal.clear()
+            if getattr(self.dynamic_island.window, "codex_card", None) is not None:
+                self.dynamic_island.window.set_codex_receipt(None)
         provider = self._island_provider_id() if enabled else ""
         grant = self._island_grant_generation() if enabled else 0
         authorized = bool(provider) and (provider, grant) == (self._agent_snapshot.provider, self._agent_grant_generation)

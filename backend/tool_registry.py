@@ -56,6 +56,7 @@ WS_LIST = "workspace_list"
 WS_INFO = "workspace_info"
 WS_TREE = "workspace_tree"
 WS_READ = "workspace_read_file"
+CODEX_REVIEW = "codex_review"
 WS_WRITE = "workspace_write_file"
 WS_SEARCH = "workspace_search"
 WS_PATCH = "workspace_apply_patch"
@@ -167,7 +168,7 @@ REMOTE_TOOLS = frozenset({
 })
 BASIC_TOOLS = frozenset({"server_info"})
 EXEC_TOOLS = (
-    frozenset({EXEC_WINDOWS, EXEC_SSH, EXEC_MANAGED})
+    frozenset({EXEC_WINDOWS, EXEC_SSH, EXEC_MANAGED, CODEX_REVIEW})
     | TASK_TOOLS
     | SERVER_TOOLS
     | WORKSPACE_TOOLS
@@ -187,7 +188,7 @@ OAUTH_TOOLS = (
     | REMOTE_TOOLS
 )
 FULL_TOOLS = OAUTH_TOOLS | {EXEC_MANAGED} | EXTENSION_FULL_TOOLS
-ALL_REGISTERED_OAUTH_TOOLS = FULL_TOOLS | DESKTOP_TOOLS
+ALL_REGISTERED_OAUTH_TOOLS = FULL_TOOLS | DESKTOP_TOOLS | {CODEX_REVIEW}
 
 _PROFILE_RANK = {"safe": 0, "allowlist": 1, "full": 2}
 
@@ -215,6 +216,7 @@ BUILTIN_TOOL_DESCRIPTIONS: dict[str, str] = {
     WS_LIST: "List registered workspaces accessible to the caller profile.",
     WS_INFO: "Inspect workspace language, Git/venv metadata, commands, and ACL.",
     WS_TREE: "List bounded workspace directory tree respecting exclusions.",
+    CODEX_REVIEW: "One document review through Codex, explicitly enabled by its owner.",
     WS_READ: "Read bounded file lines from a workspace with secret redaction.",
     WS_WRITE: "Write or create a workspace file atomically with SHA-256 check and snapshot.",
     WS_SEARCH: "Search text or regex across non-ignored files in a workspace.",
@@ -336,7 +338,7 @@ class ToolRegistry:
                     description=BUILTIN_TOOL_DESCRIPTIONS[server_tool],
                 )
             )
-        for ws_tool in sorted(WORKSPACE_TOOLS):
+        for ws_tool in sorted(WORKSPACE_TOOLS | {CODEX_REVIEW}):
             self.register(
                 ToolSpec(
                     ws_tool,
@@ -457,6 +459,10 @@ class ToolRegistry:
             allowed = (allowed & only) | set(BASIC_TOOLS)
         if denied:
             allowed -= (denied - set(BASIC_TOOLS))
+        # Full access, wildcards and temporary grants must never grant review by default.
+        if (profile not in ("allowlist", "full") or not {CODEX_REVIEW, WS_READ} <= only
+                or WS_READ not in allowed):
+            allowed.discard(CODEX_REVIEW)
         return frozenset(allowed)
 
     def authorize_call(

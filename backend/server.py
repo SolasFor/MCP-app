@@ -73,6 +73,7 @@ if __package__:
         TASK_NOT_FOUND,
         TASK_QUEUE_FULL,
     )
+    from .codex_review import CodexReviews, Principal, ReviewLease, oauth_principal
     from .workspaces import (
         FileVersionConflictError,
         PathSecurityError,
@@ -162,6 +163,7 @@ if __package__:
         WS_MOVE,
         WS_PATCH,
         WS_READ,
+        CODEX_REVIEW,
         WS_RUN_TASK,
         WS_SEARCH,
         WS_TREE,
@@ -221,6 +223,7 @@ else:
         TASK_NOT_FOUND,
         TASK_QUEUE_FULL,
     )
+    from codex_review import CodexReviews, Principal, ReviewLease, oauth_principal
     from workspaces import (
         FileVersionConflictError,
         PathSecurityError,
@@ -310,6 +313,7 @@ else:
         WS_MOVE,
         WS_PATCH,
         WS_READ,
+        CODEX_REVIEW,
         WS_RUN_TASK,
         WS_SEARCH,
         WS_TREE,
@@ -1956,6 +1960,33 @@ async def workspace_tree(
         )
     except (OSError, ValueError, KeyError, PermissionError, RuntimeError) as exc:
         return _ws_call_error(exc)
+
+
+def _review_live(actor: Principal) -> bool:
+    return bool(oauth_execution and actor.live(oauth_execution))
+
+
+CODEX_REVIEWS = CodexReviews(WORKSPACE_MANAGER, ReviewLease(WORKSPACE_MANAGER).read, live=_review_live)
+
+
+@_conditional_tool(OAUTH_ENABLED)
+async def codex_review(
+    workspace_id: str,
+    operation: str,
+    brief: str = "",
+    review_id: str = "",
+) -> dict:
+    """One owner-selected document only. Start with setup, consistency or summary; use status/result with its review_id."""
+    store = oauth_provider.store if oauth_provider else None
+    require_execution_permission(CODEX_REVIEW, store, oauth_execution)
+    require_execution_permission(WS_READ, store, oauth_execution)
+    try:
+        actor = oauth_principal(oauth_execution, get_access_token())
+        return await asyncio.to_thread(
+            CODEX_REVIEWS.call, actor, workspace_id, operation, brief=brief, review_id=review_id,
+        )
+    except (KeyError, OSError, ValueError, RuntimeError):
+        return {"state": "unavailable"}
 
 
 @_conditional_tool(OAUTH_ENABLED)
@@ -4830,6 +4861,7 @@ def main() -> None:
             pass
         REMOTE_MANAGER.close()
         EXTENSION_MANAGER.shutdown_all()
+        CODEX_REVIEWS.close()
         WORKSPACE_MANAGER.close()
         MANAGED_SERVERS.close()
         PROCESS_RUNNER.close()

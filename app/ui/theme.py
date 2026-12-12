@@ -554,6 +554,29 @@ QLabel#Pill[variant="err"] {
     border-color: $ERR_SOFT_BORDER;
 }
 
+/* Security snapshot and policy labels keep the words, not a row of filled badges. */
+QLabel#Pill[securityStatus="true"] {
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    padding: 1px 5px;
+    color: $TEXT_STRONG;
+    font-weight: $FONT_SECTION_WEIGHT;
+}
+QLabel#Pill[securityStatus="true"][variant="warn"] { border-left: 2px solid $WARN; }
+QLabel#Pill[securityStatus="true"][variant="err"] { border-left: 2px solid $ERR; }
+QToolButton#SecuritySummary {
+    background: transparent;
+    color: $TEXT;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 4px 6px;
+    min-height: 18px;
+}
+QToolButton#SecuritySummary:hover { background: $CONTROL_HOVER; }
+QToolButton#SecuritySummary:pressed { background: $CONTROL_PRESSED; }
+QToolButton#SecuritySummary:focus { border: 2px solid $FOCUS_RING; padding: 3px 5px; }
+
 /* ---------- surfaces, cards, copy field & banners ---------- */
 QFrame#LogToolbar {
     background: $SURFACE;
@@ -864,6 +887,18 @@ QPushButton#Danger:disabled {
     border-color: $HAIRLINE;
     color: $DISABLED_TEXT;
 }
+
+/* Only the persistent Security-page stop action: retain its danger role and icon. */
+QPushButton#Danger[securityStop="true"]:enabled {
+    color: $CONTROL_TEXT;
+    background: $CONTROL;
+    border: 1px solid $BORDER_STRONG;
+    padding: 3px 9px;
+    font-weight: $FONT_SECTION_WEIGHT;
+}
+QPushButton#Danger[securityStop="true"]:enabled:hover { background: $CONTROL_HOVER; }
+QPushButton#Danger[securityStop="true"]:enabled:pressed { background: $CONTROL_PRESSED; }
+QPushButton#Danger[securityStop="true"]:enabled:focus { border: 2px solid $FOCUS_RING; }
 
 QPushButton#Ghost {
     background: transparent;
@@ -1403,16 +1438,17 @@ QToolTip {
     font-size: 12px;
 }
 QMenu {
-    background: $ELEVATED;
+    background: $WORKSPACE_PANEL;
     color: $TEXT_STRONG;
-    border: 1px solid $BORDER_STRONG;
-    border-radius: 8px;
-    padding: 4px;
+    border: 1px solid $WORKSPACE_OUTLINE;
+    border-radius: 9px;
+    padding: 5px;
 }
-QMenu::item { padding: 6px 18px 6px 12px; border-radius: 5px; font-size: 12px; }
+QMenu::item { padding: 7px 16px 7px 12px; border-radius: 5px; font-size: 12px; }
+QMenu::icon, QMenu::indicator { position: relative; left: 7px; }
 QMenu::item:selected { background: $ACTIVE; color: $SELECTION_TEXT; }
 QMenu::item:disabled { color: $DISABLED_TEXT; }
-QMenu::separator { height: 1px; background: $HAIRLINE; margin: 4px 6px; }
+QMenu::separator { height: 1px; background: $WORKSPACE_OUTLINE; margin: 5px 8px; }
 QMessageBox { background: $SURFACE; }
 QMessageBox QLabel { color: $TEXT; }
 
@@ -2745,30 +2781,30 @@ def serif_font(pixel_size: int) -> QFont:
 
 
 def apply_window_titlebar(widget: QWidget, resolved: str | None = None) -> None:
-    """Update Windows DWM dark/light titlebar and border to match active theme."""
-    if sys.platform != "win32" or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+    """Match the native caption to the start of the canvas, without replacing the OS frame."""
+    if sys.platform != "win32" or os.environ.get("QT_QPA_PLATFORM") in ("offscreen", "minimal"):
         return
     try:
         import ctypes
 
-        active = manager().tokens if resolved is None else (
-            tok.LIGHT_TOKENS if resolved == THEME_LIGHT else tok.DARK_TOKENS
-        )
-        hwnd = int(widget.winId())
-        dwm = ctypes.windll.dwmapi
-        dark = ctypes.c_int(0 if active.name == THEME_LIGHT else 1)
-        for attribute in (20, 19):
-            if dwm.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(dark), ctypes.sizeof(dark)) == 0:
+        active = manager().tokens
+        if resolved is not None and not active.forced_colors:
+            active = tok.LIGHT_TOKENS if resolved == THEME_LIGHT else tok.DARK_TOKENS
+        hwnd = ctypes.c_void_p(int(widget.winId()))
+        set_attribute = ctypes.windll.dwmapi.DwmSetWindowAttribute
+        dark = ctypes.c_int(not active.forced_colors and active.name == THEME_DARK)
+        for attribute in (20, 19):  # Immersive dark mode, including older Windows 10.
+            if set_attribute(hwnd, attribute, ctypes.byref(dark), ctypes.sizeof(dark)) == 0:
                 break
+        if sys.getwindowsversion().build < 22000:
+            return
 
-        def colorref(hex_color: str) -> ctypes.c_uint:
-            r, g, b = (int(hex_color[i:i + 2], 16) for i in (1, 3, 5))
-            return ctypes.c_uint(b << 16 | g << 8 | r)
-
-        caption = colorref(active.sidebar)
-        border = colorref(active.hairline)
-        dwm.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption), ctypes.sizeof(caption))
-        dwm.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(border), ctypes.sizeof(border))
+        # DWMWA_{BORDER,CAPTION,TEXT}_COLOR. Reset existing overrides when
+        # switching into High Contrast; leaving stale custom colours is not enough.
+        for attribute, color in ((34, active.workspace_outline), (35, active.workspace_stops[0]), (36, active.text_strong)):
+            colorref = 0xFFFFFFFF if active.forced_colors else int.from_bytes(bytes.fromhex(color[1:]), "little")
+            value = ctypes.c_uint32(colorref)
+            set_attribute(hwnd, attribute, ctypes.byref(value), ctypes.sizeof(value))
     except (AttributeError, OSError, RuntimeError):
         pass
 

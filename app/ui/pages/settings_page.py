@@ -57,7 +57,7 @@ from app.ui.components.toggle_switch import ToggleSwitch
 from app.ui.i18n import LANG_EN, LANG_RU, LANG_SYSTEM, i18n, tr
 from app.ui.pages.base import PageScaffold
 from app.ui.update_controller import UpdateUiController
-from app.ui.dynamic_island import ISLAND_PALETTE, paint_island_chrome, paint_mcp_glyph
+from app.ui.dynamic_island import ISLAND_PALETTE, MINIMAL_IDLE_SIZE, paint_island_chrome, paint_mcp_glyph
 from app.ui.global_hotkey import ALLOWED_GLOBAL_HOTKEY_PRESETS
 from app.updater.manager import UpdateCheckSnapshot, UpdateManager
 from app.updater.models import OFFICIAL_REPO, UpdateBlockReason, UpdateError, UpdateState, parse_semver
@@ -181,8 +181,10 @@ class _IslandPreviewCanvas(QWidget):
             "active": "agent_working",
         }.get(self._preview_state, "agent_working")
 
-        bw = 128.0 if self._preview_state == "idle" else (196.0 if self._preview_state == "connecting" else 248.0)
-        bh = 28.0 if self._preview_state == "idle" else (32.0 if self._preview_state == "connecting" else 38.0)
+        if self._preview_state == "idle":
+            bw, bh = map(float, MINIMAL_IDLE_SIZE)
+        else:
+            bw, bh = (196.0, 32.0) if self._preview_state == "connecting" else (248.0, 38.0)
         bw = min(bw, max(110.0, r.width() - 56.0))
         bx = (r.width() - bw) * 0.5
         by = top_bar_h if is_notch else top_bar_h + 7.0
@@ -196,22 +198,16 @@ class _IslandPreviewCanvas(QWidget):
             underlying_state=u_state,
             expanded=False,
             docked_top=is_notch,
+            idle_running=True if self._preview_state == "idle" else None,
         )
-
-        # Sample interior glyph, label, and dot
-        g_color = QColor(ISLAND_PALETTE.text_primary if self._preview_state == "idle" else ISLAND_PALETTE.cyan)
-        paint_mcp_glyph(painter, QRectF(body.left() + 12.0, body.center().y() - 7.5, 15.0, 15.0), g_color)
-
-        dot_c = QColor(
-            ISLAND_PALETTE.success
-            if self._preview_state == "idle"
-            else ISLAND_PALETTE.cyan
-        )
-        painter.setBrush(dot_c)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawEllipse(QRectF(body.right() - 18.0, body.center().y() - 3.5, 7.0, 7.0))
 
         if self._preview_state != "idle":
+            color = QColor(ISLAND_PALETTE.cyan)
+            paint_mcp_glyph(painter, QRectF(body.left() + 12.0, body.center().y() - 7.5, 15.0, 15.0), color)
+            painter.setBrush(color)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(QRectF(body.right() - 18.0, body.center().y() - 3.5, 7.0, 7.0))
+
             font = QFont(self.font())
             font.setPixelSize(11)
             font.setWeight(QFont.Weight.DemiBold)

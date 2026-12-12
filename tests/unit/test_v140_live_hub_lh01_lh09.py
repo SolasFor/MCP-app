@@ -142,6 +142,59 @@ class LiveHubUnitAndSecurityTests(unittest.TestCase):
         finally:
             ctrl.shutdown()
 
+    def test_lh01_minimal_idle_is_quiet_factual_and_yields_to_attention(self) -> None:
+        settings = Settings(
+            island_enabled=True, island_display_mode="always", island_animations_enabled=False,
+            island_hide_fullscreen=False, island_idle_mode="minimal",
+        )
+        ctrl = DynamicIslandController(
+            settings=settings, admin_client_provider=lambda: None, backend_running_checker=lambda: False,
+        )
+        self.addCleanup(ctrl.shutdown)
+        win = ctrl.window
+        for lang in (LANG_RU, LANG_EN):
+            i18n.set_language(lang)
+            for style in ("notch", "capsule"):
+                settings.island_style = style
+                ctrl.apply_settings(settings)
+                images: list[QImage] = []
+                for running in (False, True):
+                    with self.subTest(lang=lang, style=style, running=running):
+                        win.update_presentation(
+                            underlying_state="idle", backend_running=running, current_event=None,
+                            active_count=0, active_index=0, has_real_confirm=False,
+                        )
+                        status = tr("island.idle.detail_running" if running else "island.idle.detail_stopped")
+                        self.assertIn(status, win.compact_host.toolTip())
+                        self.assertIn(status, win.compact_host.accessibleDescription())
+                        self.assertEqual(win.compact_host.accessibleName(), tr("island.ctx.expand"))
+                        self.assertTrue(win.compact_label.isHidden())
+                        self.assertTrue(win.compact_icon.isHidden())  # No duplicate glyph beside the painted control.
+                        self.assertLess(win._current_body_size.width(), 100)
+                        self.assertGreaterEqual(win._current_body_size.height(), 28)
+                        self.assertEqual(win.active_timer_count(), 0)
+                        self.assertEqual(win.focusPolicy(), Qt.FocusPolicy.NoFocus)
+                        images.append(win.grab().toImage())
+                self.assertNotEqual(images[0], images[1])  # Hollow vs filled, not colour alone.
+
+        win.update_presentation(
+            underlying_state="connection_lost", backend_running=True, connection_state="disconnected",
+            current_event=None, active_count=0, active_index=0, has_real_confirm=False,
+        )
+        self.assertEqual(win.compact_label.text(), tr("island.state.connection_lost"))
+        self.assertFalse(win.compact_host.toolTip())
+        self.assertFalse(win.compact_host.accessibleDescription())
+        self.assertFalse(win.compact_dot.isHidden())
+        settings.island_display_mode = "active_only"
+        ctrl.apply_settings(settings)
+        for state in ("ready", "suspended", "running", "disconnected"):
+            ctrl.update_live_hub_panels(agent_sessions=[{"session_id": "demo", "status": state}])
+            ctrl._refresh_ui_now()
+            self.assertEqual(win.isVisible(), state in ("running", "disconnected"))
+            if win.isVisible():
+                self.assertTrue(win.compact_label.text())
+                self.assertFalse(win.compact_host.toolTip())
+
     def test_lh01_mcp_tool_activity_source_tagging_without_argument_or_secret_leakage(self) -> None:
         secret_arg = _SYNTHETIC_GITHUB_PAT
         sensitive_cmd = "C:\\Users\\owner\\secrets\\id_rsa --password=topsecret"

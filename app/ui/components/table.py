@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Callable
 
-from PyQt6.QtCore import QEvent, QPoint, QSize, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QPoint, QRect, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QWheelEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -176,20 +176,25 @@ class DataTable(QTableWidget):
             )
         ):
             row = self.currentRow()
-            if row >= 0:
-                rect = self.visualRect(self.model().index(row, max(0, self.columnCount() - 1)))
-                self._open_row_menu(row, self.viewport().mapToGlobal(rect.center()))
+            if row >= 0 and not self.isRowHidden(row):
+                # The last column is often hidden in the compact table. Anchor to
+                # the visible row, rather than a null last-cell rect at (0, 0).
+                self.scrollTo(self.currentIndex())
+                viewport = self.viewport()
+                rect = QRect(0, self.rowViewportPosition(row), viewport.width(), self.rowHeight(row))
+                self._open_row_menu(row, viewport.mapToGlobal(rect.intersected(viewport.rect()).center()), keyboard=True)
                 return
         super().keyPressEvent(event)
 
-    def _open_row_menu(self, row: int, global_pos: QPoint) -> None:
-        if self._row_menu_provider is None:
-            return
-        specs = list(self._row_menu_provider(row))
+    def _open_row_menu(self, row: int, global_pos: QPoint, *, keyboard: bool = False) -> None:
+        specs = self.row_menu_specs(row)
         if not specs:
             return
         menu = AppContextMenu.from_specs(specs, self)
+        if keyboard:
+            menu.focus_first_safe_action()
         menu.exec_clamped(global_pos)
+        menu.deleteLater()
 
     def clear_cell_widgets(self) -> None:
         """Immediately detach and delete existing cell widgets so reloads never leave ghost controls."""

@@ -135,9 +135,11 @@ class IslandVisualTokens:
     attention: str = "#FFC46B"
     error: str = "#EE9096"
     idle_dot: str = "#919C99"
+    idle_surface: str = "#21252A"
 
 
 ISLAND_PALETTE = IslandVisualTokens()
+MINIMAL_IDLE_SIZE = (80, 32)
 
 # Explicit 9-state connection model (Stage 1.2)
 ISLAND_CONNECTION_STATES: tuple[str, ...] = (
@@ -432,6 +434,25 @@ def paint_mcp_glyph(painter: QPainter, rect: QRectF, color: QColor) -> None:
     painter.restore()
 
 
+def _paint_idle_indicator(painter: QPainter, rect: QRectF, *, running: bool) -> None:
+    """The local server state is visible without colour or a passive 'Ready' label."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    cx, cy = rect.center().x(), rect.center().y()
+    ink = QColor(ISLAND_PALETTE.text_secondary)
+    painter.setPen(QPen(ink, 1.4))
+    painter.setBrush(ink if running else Qt.BrushStyle.NoBrush)
+    painter.drawEllipse(QPointF(cx - 21.0, cy), 3.0, 3.0)
+    paint_mcp_glyph(painter, QRectF(cx - 9.0, cy - 9.0, 18.0, 18.0), QColor(ISLAND_PALETTE.text_primary))
+    painter.setPen(QPen(ink, 1.45, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    path = QPainterPath(QPointF(cx + 16.0, cy - 2.0))
+    path.lineTo(cx + 20.0, cy + 2.0)
+    path.lineTo(cx + 24.0, cy - 2.0)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawPath(path)
+    painter.restore()
+
+
 def resolve_state_neon_colors(
     underlying_state: str,
     *,
@@ -470,6 +491,7 @@ def paint_island_chrome(
     docked_top: bool,
     pulse_phase: float = 0.0,
     glow_override: QColor | None = None,
+    idle_running: bool | None = None,
 ) -> QPainterPath:
     """Render Notch or Capsule obsidian body, depth shadow, and controlled neon rim/halo."""
     painter.save()
@@ -521,15 +543,14 @@ def paint_island_chrome(
         painter.setPen(aura_pen)
         painter.drawPath(shape_path)
 
-    # 3. Deep obsidian base fill (#08090F -> subtle #0C0E17 bottom depth)
-    bg_grad = QLinearGradient(body_rect.topLeft(), body_rect.bottomLeft())
-    bg_top = QColor(ISLAND_PALETTE.bg)
-    bg_top.setAlpha(252 if is_notch else 248)
-    bg_bot = QColor(ISLAND_PALETTE.bg)
-    bg_bot.setAlpha(252 if is_notch else 248)
-    bg_grad.setColorAt(0.0, bg_top)
-    bg_grad.setColorAt(1.0, bg_bot)
-    painter.fillPath(shape_path, bg_grad)
+    # 3. The passive handle alone is neutral slate. No status neon or animation.
+    minimal_idle = idle_running is not None and underlying_state == "idle" and not expanded
+    if minimal_idle:
+        # The settings preview enters with the simulated desktop brush still selected.
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+    fill = QColor(ISLAND_PALETTE.idle_surface if minimal_idle else ISLAND_PALETTE.bg)
+    fill.setAlpha(252 if is_notch else 248)
+    painter.fillPath(shape_path, fill)
 
     # 4. Crisp border / neon rim (omitting top horizontal stroke when docked as a physical notch)
     if neon_active and level != "off":
@@ -563,6 +584,8 @@ def paint_island_chrome(
     else:
         painter.drawPath(shape_path)
 
+    if minimal_idle:
+        _paint_idle_indicator(painter, body_rect, running=bool(idle_running))
     painter.restore()
     return shape_path
 
@@ -1633,13 +1656,10 @@ class DynamicIslandWindow(QWidget):
 
         self.compact_dot = QLabel(self.compact_host)
         self.compact_dot.setFixedSize(7, 7)
-        self._compact_idle_spacer = QWidget(self.compact_host)
-        self._compact_idle_spacer.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
         c_row.addWidget(self.compact_dot, 0, Qt.AlignmentFlag.AlignVCenter)
         c_row.addWidget(self.compact_icon, 0, Qt.AlignmentFlag.AlignVCenter)
         c_row.addWidget(self.compact_wave, 0, Qt.AlignmentFlag.AlignVCenter)
-        c_row.addWidget(self._compact_idle_spacer, 1)
         c_row.addWidget(self.compact_label, 1, Qt.AlignmentFlag.AlignVCenter)
         c_row.addWidget(self.compact_sub_label, 0, Qt.AlignmentFlag.AlignVCenter)
         c_row.addWidget(self.compact_parallel_dots, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -2632,6 +2652,12 @@ class DynamicIslandWindow(QWidget):
         self.srv_telemetry_label.setVisible(bool(telem))
         self._sync_server_buttons()
 
+    def _minimal_idle(self) -> bool:
+        return (
+            self._idle_mode == "minimal" and self._underlying_state == "idle"
+            and self._current_event is None and not self._showing_agent_summary
+        )
+
     def _resolve_idle_compact_text(self) -> str:
         mode = self._idle_mode if self._idle_mode in ISLAND_IDLE_MODES else "minimal"
         if mode == "minimal":
@@ -2880,14 +2906,12 @@ class DynamicIslandWindow(QWidget):
         self.compact_label.setAccessibleName(summary_description or compact_text)
         self.compact_label.setToolTip(summary_description)
         if compact_text:
-            self._compact_idle_spacer.hide()
             elide_px = 250 if (underlying_state == "idle" and current_event is None) else 215
             self.compact_label.setText(fm.elidedText(compact_text, Qt.TextElideMode.ElideRight, elide_px))
             self.compact_label.show()
         else:
             self.compact_label.clear()
             self.compact_label.hide()
-            self._compact_idle_spacer.show()
 
         if active_count >= 2:
             self.compact_parallel_dots.set_state(active_count, active_index)
@@ -2915,7 +2939,16 @@ class DynamicIslandWindow(QWidget):
         self.compact_confirm_btn.setVisible(can_confirm)
         self.compact_reject_btn.setVisible(can_confirm)
         self.compact_dot.setVisible(not can_confirm and (self._showing_agent_summary or underlying_state != "idle"))
-        self.compact_icon.setVisible(not self._showing_agent_summary and underlying_state == "idle")
+        minimal = self._minimal_idle()
+        self.compact_icon.setVisible(not minimal and not self._showing_agent_summary and underlying_state == "idle")
+        # The overlay must stay passive. Surface the existing menu / palette action
+        # without adding a focusable child or stealing focus from another window.
+        prompt = tr("island.ctx.expand") if minimal else ""
+        status = raw_detail if minimal else ""
+        self.compact_host.setAccessibleName(prompt)
+        self.compact_host.setAccessibleDescription(status)
+        self.compact_host.setToolTip(f"{status}\n{prompt}" if minimal else "")
+        self.compact_host.setCursor(Qt.CursorShape.PointingHandCursor if minimal else Qt.CursorShape.ArrowCursor)
         self.exp_icon.hide()
 
         self.exp_state_label.setText(state_text if underlying_state in ("blocked", "connection_lost", "error", "awaiting_confirmation", "degraded", "reconnecting") else tr("island.workspace.title"))
@@ -3115,7 +3148,8 @@ class DynamicIslandWindow(QWidget):
         if not self._expanded:
             if self._underlying_state == "idle" and self._current_event is None:
                 if self.compact_label.isHidden():
-                    return QSize(116 + (comfort_pad_w // 2), max(29, min(32, fm.height() + 13)) + (comfort_pad_h // 2))
+                    width, height = MINIMAL_IDLE_SIZE
+                    return QSize(width + comfort_pad_w // 2, height + comfort_pad_h // 2)
                 idle_tw = fm.horizontalAdvance(self.compact_label.text())
                 sub_w = 0 if self.compact_sub_label.isHidden() else self.compact_sub_label.sizeHint().width() + 9
                 idle_w = max(156, min(378, avail.width() - 40, idle_tw + sub_w + 70 + (comfort_pad_w // 2)))
@@ -3429,6 +3463,7 @@ class DynamicIslandWindow(QWidget):
             docked_top=self._is_docked_notch(),
             pulse_phase=self._pulse_phase,
             glow_override=self._current_glow_color,
+            idle_running=self._backend_running if self._minimal_idle() else None,
         )
         painter.end()
 

@@ -27,6 +27,7 @@ from app.config import (
 )
 from app.ui import icons, theme
 from app.ui.components.cards import Badge, Divider, ErrorBanner, FlowLayout, Section
+from app.ui.components.context_menu import menu_icon
 from app.ui.i18n import LANG_EN, i18n, tr
 from app.ui.pages.base import PageScaffold
 from app.ui.proxy_page import ProxyPage
@@ -455,9 +456,12 @@ class ConnectionsPage(PageScaffold):
     def _open_token_menu(self, pos) -> None:  # noqa: ANN001
         menu = self.token_edit.createStandardContextMenu()
         menu.addSeparator()
-        paste = menu.addAction(tr("conn.token.paste"))
+        editable = self.token_edit.isEnabled() and not self.token_edit.isReadOnly()
+        paste = menu.addAction(menu_icon("clipboard"), tr("conn.token.paste_all"))
+        paste.setEnabled(editable and self.token_paste.isEnabled())
         paste.triggered.connect(self.token_paste.click)
-        generate = menu.addAction(tr("conn.token.gen"))
+        generate = menu.addAction(menu_icon("key"), tr("conn.token.generate_new"))
+        generate.setEnabled(editable and self.token_gen.isEnabled())
         generate.triggered.connect(self.token_gen.click)
         menu.exec(self.token_edit.mapToGlobal(pos))
         menu.deleteLater()
@@ -638,6 +642,7 @@ class ConnectionsPage(PageScaffold):
             self._provider_widgets[_pid].setAccessibleName(tr("conn.btn.select") + ": " + text)
             menu_btn.setToolTip(tr("conn.btn.more"))
             menu_btn.setAccessibleName(f"{text}: {tr('conn.btn.more')}")
+            menu.setAccessibleName(menu_btn.accessibleName())
             configure, diagnose, _, guide = menu.actions()
             configure.setText(tr("conn.btn.configure"))
             diagnose.setText(tr("conn.btn.diagnose"))
@@ -661,9 +666,13 @@ class ConnectionsPage(PageScaffold):
 
     def apply_theme(self) -> None:
         self.migration_banner.apply_theme()
-        for _pid, (_k, _n, active_badge, _s, menu_btn, _d) in self.provider_rows.items():
+        for _pid, (_k, _n, active_badge, _s, menu_btn, menu) in self.provider_rows.items():
             active_badge.set_variant("neutral")
             menu_btn.setIcon(icons.vector_icon("more", theme.TEXT_MUTED, 15))
+            configure, diagnose, _, guide = menu.actions()
+            configure.setIcon(menu_icon("settings"))
+            diagnose.setIcon(menu_icon("activity"))
+            guide.setIcon(menu_icon("info"))
         self.token_copy.setIcon(icons.vector_icon("copy", theme.TEXT_MUTED, 15))
         self.set_token_visible(self.token_edit.echoMode() == QLineEdit.EchoMode.Normal)
         self.refresh_recovery(self._snapshot)

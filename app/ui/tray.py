@@ -11,6 +11,7 @@ from app import APP_NAME
 from app.config import Settings
 from app.core.service_manager import Overall, ServiceManager
 from app.ui import icons, theme
+from app.ui.components.context_menu import menu_icon
 from app.ui.components.toast import SilentNotificationPopup, silent_popup_available
 from app.ui.i18n import i18n, tr
 
@@ -37,6 +38,7 @@ class TrayIcon(QSystemTrayIcon):
         self.last_notification: tuple[str, str, str] | None = None
 
         menu = QMenu()
+        menu.setAccessibleName(APP_NAME)
         self._menu = menu
 
         self._act_open = menu.addAction(tr("tray.open"))
@@ -50,10 +52,10 @@ class TrayIcon(QSystemTrayIcon):
 
         self._act_status = menu.addAction("")
         self._act_status.setEnabled(False)
-        self._act_toggle = menu.addAction("")
-        self._act_toggle.triggered.connect(self._on_toggle)
         self._act_copy = menu.addAction(tr("tray.copy"))
         self._act_copy.triggered.connect(self._copy_url)
+        self._act_toggle = menu.addAction("")
+        self._act_toggle.triggered.connect(self._on_toggle)
         menu.addSeparator()
 
         self._act_quit = menu.addAction(tr("tray.quit"))
@@ -65,7 +67,7 @@ class TrayIcon(QSystemTrayIcon):
         manager.public_url_changed.connect(self._on_public_url)
         theme.manager().theme_changed.connect(self._on_theme_changed)
         i18n.language_changed.connect(self._on_language_changed)
-        self._update(manager.overall)
+        self._on_theme_changed()
 
     def show_silent_notification(
         self,
@@ -97,6 +99,10 @@ class TrayIcon(QSystemTrayIcon):
 
     def _on_theme_changed(self, *_args: object) -> None:
         theme.apply_to_widget(self._menu)
+        self._act_open.setIcon(menu_icon("monitor"))
+        self._act_center.setIcon(menu_icon("activity"))
+        self._act_copy.setIcon(menu_icon("copy"))
+        self._act_quit.setIcon(menu_icon("power"))
         self._update(self.manager.overall)
 
     def _on_language_changed(self, *_args: object) -> None:
@@ -165,8 +171,11 @@ class TrayIcon(QSystemTrayIcon):
         self.setIcon(icons.status_icon(color, theme.BG))
         url = self.manager.public_url
         self.setToolTip(f"{APP_NAME} — {text}" + (f"\n{url}" if url and state == Overall.RUNNING else ""))
-        self._act_status.setText(f"●  {text}")
+        self._act_status.setText(tr("tray.status", state=text))
+        status_icon = "warning" if state in (Overall.ERROR, Overall.DEGRADED) else "info"
+        self._act_status.setIcon(menu_icon("check_circle" if state == Overall.RUNNING else status_icon))
         active = self.manager.is_active
+        self._act_toggle.setIcon(menu_icon("stop" if active else "play"))
         self._act_toggle.setText(tr("tray.stop" if active else "tray.start"))
         self._act_toggle.setEnabled(active or state != Overall.STOPPING)
         self._act_copy.setEnabled(bool(url))

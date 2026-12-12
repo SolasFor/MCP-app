@@ -5,18 +5,21 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import QPoint, QRect, Qt
-from PyQt6.QtGui import QFontDatabase
+from PyQt6.QtCore import QPoint, QRect, QSize, Qt
+from PyQt6.QtGui import QColor, QFontDatabase
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QHBoxLayout, QScrollArea, QWidget
+from PyQt6.QtWidgets import QApplication, QHBoxLayout, QPushButton, QScrollArea, QWidget
 
 from app.ui import theme
+from app.ui.components.cards import Badge
+from app.ui.components.toggle_switch import ToggleSwitch
 from app.ui.i18n import LANG_EN, LANG_RU, i18n, tr
 from app.ui.pages.security_page import SecurityPage
 
@@ -111,6 +114,126 @@ class SecurityPilotTests(unittest.TestCase):
         p.emergency_action_requested.connect(lambda stop, reason: requested.append((stop, reason)))
         p.stop_access_btn.click()
         self.assertEqual(requested, [(True, "")])
+
+    def test_stop_and_resume_stay_visible_and_keyboard_operable_in_compact_header(self):
+        p = self.page
+        requested = []
+        p.emergency_action_requested.connect(lambda stop, reason: requested.append((stop, reason)))
+        snapshot = sample("live")
+        snapshot["overview"]["emergency_stop"]["active"] = True
+        snapshot["warnings"] = [{"code": "emergency_stop_active", "severity": "critical"}]
+        theme.manager().set_typography("", "", 18, self.app)
+        theme.apply(self.app, theme.THEME_DARK)
+        theme.apply_to_widget(self.host)
+        for lang in (LANG_RU, LANG_EN):
+            with self.subTest(lang=lang):
+                i18n.set_language(lang)
+                p.retranslate()
+                p._apply_snapshot_and_events(snapshot, {"events": []}, append_events=False)
+                self.tick()
+                self.assertEqual(self.host.width(), 800)
+                for button in (p.refresh_btn, p.stop_access_btn, p.resume_access_btn):
+                    self.assertTrue(button.isVisible())
+                    self.assertGreaterEqual(button.width(), button.sizeHint().width(), button.text())
+                    self.assertTrue(p.rect().contains(QRect(button.mapTo(p, QPoint()), button.size())))
+                self.assertEqual(p.stop_access_btn.text(), tr("security.btn.emergency_stop"))
+                self.assertEqual(p.stop_access_btn.accessibleDescription(), tr("security.btn.emergency_stop_hint"))
+                self.assertEqual(p.resume_access_btn.accessibleDescription(), tr("security.btn.emergency_resume_hint"))
+                self.assertEqual(p.desktop_clear_stop_btn.accessibleDescription(), tr("security.desktop.clear_stop_hint"))
+                self.assertIn(tr("security.severity.err"), [b.text() for b in p.warnings_section.findChildren(Badge)])
+                requested.clear()
+                for button in (p.stop_access_btn, p.resume_access_btn):
+                    button.setFocus()
+                    self.tick()
+                    QTest.keyClick(button, Qt.Key.Key_Space)
+                self.assertEqual(requested, [(True, ""), (False, "")])
+                p._apply_snapshot_and_events(sample(), {"events": []}, append_events=False)
+                self.tick()
+                self.assertFalse(p.resume_access_btn.isVisible())
+                self.assertTrue(p.stop_access_btn.isVisible())
+
+    def test_security_accents_use_the_current_palette_and_leave_other_controls_alone(self):
+        p = self.page
+        p._apply_snapshot_and_events(sample(), {"events": []}, append_events=False)
+        contrast = dict(window="#000000", text="#ffffff", control="#171717", control_text="#eeeeee",
+                        highlight="#ffff00", highlight_text="#000000", disabled="#a0a0a0", link="#00ffff")
+        for style, colors in (("dark", None), ("light", None), ("system", contrast)):
+            with self.subTest(style=style), patch.object(theme, "_windows_contrast_colors", return_value=colors):
+                theme.apply(self.app, style)
+                theme.apply_to_widget(self.host)
+                p.apply_theme()
+                self.tick()
+                stop = p.stop_access_btn
+                self.assertEqual(stop.objectName(), "Danger")
+                self.assertFalse(stop.icon().isNull())
+                self.assertTrue(p.posture_badge.property("securityStatus"))
+                self.assertTrue(p.desktop_badge.property("securityStatus"))
+                self.assertFalse(p.mode_badge.property("securityStatus"))
+                for switch in (p.desktop_enabled_sw, p.desktop_screen_sw, p.desktop_control_sw, p.desktop_secrets_sw):
+                    self.assertTrue(switch.property("quietTrack"))
+                    self.assertTrue(switch.isCheckable())
+                self.assertFalse(ToggleSwitch().property("quietTrack"))
+                p.refresh_btn.setFocus()
+                self.tick()
+                tokens = theme.manager().tokens
+                image = stop.grab().toImage()
+                pixels = Counter(image.pixel(x, y) for x in range(image.width()) for y in range(image.height()))
+                self.assertGreater(pixels[QColor(tokens.control).rgb()], image.width() * image.height() // 2)
+                icon = stop.icon().pixmap(stop.iconSize()).toImage()
+                self.assertTrue(any(icon.pixelColor(x, y) == QColor(tokens.err)
+                                    for x in range(icon.width()) for y in range(icon.height())))
+
+    def test_all_warnings_and_grants_fit_scroll_areas_and_revoke_the_selected_grant(self):
+        p = self.page
+        theme.apply(self.app, theme.THEME_DARK)
+        theme.apply_to_widget(self.host)
+        p.apply_theme()
+        for count in (6, 64):
+            with self.subTest(count=count):
+                snapshot = sample("live")
+                snapshot["overview"]["counts"]["active_temp_grants"] = count
+                snapshot["clients"][0]["temporary_grants"] = [
+                    dict(grant_id=f"sample-{i}", profile="allowlist", expires_at=1800000000,
+                         reason="X" * 190 if i == 1 else f"Sample {i}") for i in range(count)
+                ]
+                snapshot["warnings"] = [
+                    dict(code="client_full_access", severity="critical", client_name="Y" * 128 if i == 1 else f"Fixture {i}")
+                    for i in range(count + 5)
+                ]
+                p.tabs.setCurrentIndex(0)
+                p._apply_snapshot_and_events(snapshot, {"events": []}, append_events=False)
+                self.tick()
+                self.assertEqual(p.kpi_grants_val.text(), str(count))
+                self.assertEqual(p.grants_layout.count(), count)
+                self.assertEqual(p.warnings_container.count(), count + 5)
+                overview = p.tabs.currentWidget()
+                warning = p.warnings_container.itemAt(count + 4).widget()
+                overview.ensureWidgetVisible(warning)
+                self.tick()
+                self.assertTrue(overview.viewport().rect().contains(warning.mapTo(overview.viewport(), warning.rect().center())))
+                self.assertEqual(overview.horizontalScrollBar().maximum(), 0)
+
+                p.tabs.setCurrentIndex(1)
+                p.client_detail_tabs.setCurrentIndex(2)
+                self.tick()
+                outer = p.tabs.currentWidget()
+                inner = p.client_detail_tabs.currentWidget()
+                if count > 6:
+                    self.assertGreater(inner.verticalScrollBar().maximum(), 0)
+                last = p.grants_layout.itemAt(count - 1).widget().findChild(QPushButton)
+                self.assertIsNotNone(last)
+                self.assertEqual(last.text(), tr("security.clients.btn.revoke_grant"))
+                inner.ensureWidgetVisible(last)
+                outer.ensureWidgetVisible(last)
+                last.setFocus(Qt.FocusReason.TabFocusReason)
+                self.tick()
+                for area in (inner, outer):
+                    self.assertEqual(area.horizontalScrollBar().maximum(), 0)
+                    self.assertTrue(area.viewport().rect().contains(QRect(last.mapTo(area.viewport(), QPoint()), last.size())))
+                self.assertEqual(self.host.size(), QSize(800, 540))
+                with patch.object(p, "_revoke_temp_grant") as revoke:
+                    QTest.keyClick(last, Qt.Key.Key_Space)
+                    revoke.assert_called_once_with(f"sample-{count - 1}")
 
     def test_current_client_matrix_separates_allowed_conditional_denied_and_default(self):
         p = self.page

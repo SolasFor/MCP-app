@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from PyQt6.QtCore import QPoint, QRect, QSize, Qt
-from PyQt6.QtGui import QAction, QColor, QGuiApplication, QPainter, QPaintEvent
+from PyQt6.QtGui import QAction, QColor, QGuiApplication, QIcon, QPainter, QPaintEvent
 from PyQt6.QtWidgets import QMenu, QPushButton, QWidget
 
 from app.ui import icons, theme
@@ -24,6 +24,22 @@ class MenuActionSpec:
     separator_before: bool = False
     submenu: tuple["MenuActionSpec", ...] | list["MenuActionSpec"] | None = None
     shortcut: str | None = None
+
+
+def menu_icon(name: str, color: str = "") -> QIcon:
+    """Keep native action states legible without letting Fusion recolor the glyphs."""
+    active = theme.manager().tokens
+    normal = color or active.text_muted
+    icon = QIcon(icons.vector_icon(name, normal, 16))
+    for mode, tint in (
+        # QMenu requests Active (not Selected) for highlighted rows.
+        (QIcon.Mode.Active, active.selection_text if active.forced_colors else color or active.text_strong),
+        (QIcon.Mode.Disabled, active.disabled_text),
+    ):
+        glyph = icons.vector_icon(name, tint, 16)
+        for scale in (1.0, 2.0):
+            icon.addPixmap(glyph.pixmap(QSize(16, 16), scale), mode)
+    return icon
 
 
 def clamp_menu_pos(menu: QMenu, global_pos: QPoint) -> QPoint:
@@ -60,8 +76,7 @@ class AppContextMenu(QMenu):
                 sub = AppContextMenu(self)
                 sub.setTitle(spec.label)
                 if spec.icon_name:
-                    color = theme.TEXT_MUTED if spec.enabled else theme.TEXT_FAINT
-                    sub.setIcon(icons.vector_icon(spec.icon_name, color, 14))
+                    sub.setIcon(menu_icon(spec.icon_name))
                 sub.add_specs(spec.submenu)
                 sub_act = self.addMenu(sub)
                 if sub_act is not None:
@@ -73,13 +88,7 @@ class AppContextMenu(QMenu):
             if spec.shortcut:
                 act.setShortcut(spec.shortcut)
             if spec.icon_name:
-                if not spec.enabled:
-                    icon_color = theme.TEXT_FAINT
-                elif spec.danger:
-                    icon_color = theme.ERR
-                else:
-                    icon_color = theme.TEXT_MUTED
-                act.setIcon(icons.vector_icon(spec.icon_name, icon_color, 14))
+                act.setIcon(menu_icon(spec.icon_name, theme.ERR if spec.danger else ""))
             if spec.danger:
                 self._danger_actions.add(act)
             if spec.callback is not None and spec.enabled:
@@ -96,6 +105,12 @@ class AppContextMenu(QMenu):
         menu = cls(parent)
         menu.add_specs(specs)
         return menu
+
+    def focus_first_safe_action(self) -> None:
+        for action in self.actions():
+            if action.isEnabled() and action.isVisible() and not action.isSeparator() and action not in self._danger_actions:
+                self.setActiveAction(action)
+                break
 
     def exec_clamped(self, global_pos: QPoint) -> QAction | None:
         return self.exec(clamp_menu_pos(self, global_pos))
@@ -114,8 +129,9 @@ class AppContextMenu(QMenu):
             if action.isVisible() and action.isEnabled():
                 rect = self.actionGeometry(action)
                 if rect.isValid() and rect.height() > 8:
-                    painter.fillRect(QRect(rect.left() + 4, rect.top() + 4, 2, rect.height() - 8),
-                                     QColor(theme.manager().tokens.err))
+                    active = theme.manager().tokens
+                    color = active.selection_text if active.forced_colors and self.activeAction() is action else active.err
+                    painter.fillRect(QRect(rect.left() + 3, rect.top() + 6, 2, rect.height() - 12), QColor(color))
         painter.end()
 
 

@@ -317,6 +317,7 @@ class Sidebar(QFrame):
             )
         menu.add_specs(specs)
         menu.exec(clamp_menu_pos(menu, global_pos))
+        menu.deleteLater()
 
     def button(self, page_id: str) -> NavButton:
         return self._buttons[page_id]

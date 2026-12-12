@@ -120,9 +120,16 @@ class ReferenceToolbar(ManagementPanel):
         menu = QMenu(self.filter_button)
         for control in self._filters:
             if isinstance(control, QComboBox):
-                submenu = menu.addMenu(control.currentText() or tr("management.reference.filter"))
+                title = control.currentText() or tr("management.reference.filter")
+                name = control.accessibleName()
+                submenu = menu.addMenu(f"{name}: {title}" if name and name != title else title)
+                submenu.setEnabled(control.isEnabled())
+                model = control.model()
                 for index in range(control.count()):
                     action = submenu.addAction(control.itemText(index))
+                    flags = model.index(index, control.modelColumn(), control.rootModelIndex()).flags()
+                    action.setEnabled(control.isEnabled() and bool(flags & Qt.ItemFlag.ItemIsEnabled)
+                                      and bool(flags & Qt.ItemFlag.ItemIsSelectable))
                     action.setCheckable(True)
                     action.setChecked(index == control.currentIndex())
                     action.triggered.connect(lambda _checked=False, c=control, i=index: c.setCurrentIndex(i))

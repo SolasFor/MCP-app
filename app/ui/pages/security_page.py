@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from PyQt6.QtCore import QSignalBlocker, Qt, pyqtSignal
+from PyQt6.QtCore import QSignalBlocker, QSize, Qt, pyqtSignal
+from PyQt6.QtGui import QResizeEvent
 from PyQt6.QtWidgets import (
     QFormLayout,
     QFrame,
@@ -28,6 +30,7 @@ from PyQt6.QtWidgets import (
 from app.core.admin_client import AdminApiError
 from app.core.logging_manager import get_logging_manager
 from app.paths import user_data_dir
+from app.ui import icons, theme
 from app.ui.components.cards import Badge, Divider, FlowLayout, Section
 from app.ui.components.context_menu import MenuActionSpec
 from app.ui.components.modal_shell import StructuredInfoDialog
@@ -67,6 +70,23 @@ def _button(text: str = "", obj_name: str | None = None) -> QPushButton:
     if obj_name:
         btn.setObjectName(obj_name)
     return btn
+
+
+def _status_badge(text: str = "", variant: str = "neutral") -> Badge:
+    label = Badge(text, variant=variant)
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setProperty("securityStatus", True)
+    return label
+
+
+def _detail_label(text: str) -> QLabel:
+    # A single unbroken ID or reason must not push the revoke action out of view.
+    label = QLabel()
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setText(re.sub(r"(\S{18})(?=\S)", r"\1" + "\u200b", text))
+    label.setAccessibleName(text)
+    label.setWordWrap(True)
+    return label
 
 
 class SecurityPage(PageScaffold):
@@ -143,7 +163,7 @@ class SecurityPage(PageScaffold):
     def _build_header_bar(self) -> None:
         bar = QHBoxLayout()
         bar.setSpacing(8)
-        self.posture_badge = Badge("", variant="neutral")
+        self.posture_badge = _status_badge()
         self.source_notice = QLabel()
         self.source_notice.setObjectName("Hint")
         self.source_notice.setTextFormat(Qt.TextFormat.PlainText)
@@ -156,6 +176,9 @@ class SecurityPage(PageScaffold):
         self.stop_access_btn = _button("", "Danger")
         compact_management_button(self.stop_access_btn)
         self.stop_access_btn.setObjectName("Danger")  # compact_management_button sets a neutral role.
+        self.stop_access_btn.setProperty("securityStop", True)
+        self.stop_access_btn.setIconSize(QSize(16, 16))
+        self.stop_access_btn.setIcon(icons.vector_icon("stop", theme.ERR))
         self.stop_access_btn.clicked.connect(lambda: self.emergency_action_requested.emit(True, ""))
 
         self.resume_access_btn = _button("", "Secondary")
@@ -169,6 +192,22 @@ class SecurityPage(PageScaffold):
         self.header_actions.addWidget(self.stop_access_btn)
         self.header_actions.addWidget(self.resume_access_btn)
         self.content.addLayout(bar)
+
+    def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._fit_header_actions()
+
+    def _fit_header_actions(self) -> None:
+        # Resume is a third action. Wrap the entire row before translations or large
+        # type can clip any action; the order and tab chain stay the same.
+        header = self._reference_header_layout
+        margins = header.contentsMargins()
+        available = self.width() - margins.left() - margins.right()
+        title = self.title_label.fontMetrics().horizontalAdvance(self.title_label.text())
+        stack = title + header.spacing() + self.header_actions.sizeHint().width() > available
+        direction = QHBoxLayout.Direction.TopToBottom if stack else QHBoxLayout.Direction.LeftToRight
+        if header.direction() != direction:
+            header.setDirection(direction)
 
     def _make_kpi_card(self) -> tuple[ManagementPanel, QLabel, QLabel]:
         card = ManagementPanel()
@@ -205,6 +244,8 @@ class SecurityPage(PageScaffold):
         kpi_strip = QFrame()
         kpi_strip.setObjectName("HomeKpiRow")
         self.summary_toggle = QToolButton()
+        self.summary_toggle.setObjectName("SecuritySummary")
+        self.summary_toggle.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.summary_toggle.setCheckable(True)
         self.summary_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.summary_toggle.setArrowType(Qt.ArrowType.RightArrow)
@@ -510,13 +551,15 @@ class SecurityPage(PageScaffold):
 
         self.desktop_section = Section(spacing=8)
         self.desktop_header = self.desktop_section.header
-        self.desktop_badge = Badge("", variant="neutral")
+        self.desktop_badge = _status_badge()
         self.desktop_header.right_box.addWidget(self.desktop_badge)
 
         self.desktop_enabled_sw = ToggleSwitch()
         self.desktop_screen_sw = ToggleSwitch()
         self.desktop_control_sw = ToggleSwitch()
         self.desktop_secrets_sw = ToggleSwitch()
+        for switch in (self.desktop_enabled_sw, self.desktop_screen_sw, self.desktop_control_sw, self.desktop_secrets_sw):
+            switch.setProperty("quietTrack", True)
         self.desktop_enabled_chk = self.desktop_enabled_sw
         self.desktop_screen_chk = self.desktop_screen_sw
         self.desktop_control_chk = self.desktop_control_sw
@@ -682,10 +725,10 @@ class SecurityPage(PageScaffold):
             self.desktop_badge.set_variant("neutral")
         elif pol.allow_input_control:
             self.desktop_badge.setText(tr("security.desktop.status.control"))
-            self.desktop_badge.set_variant("err")
+            self.desktop_badge.set_variant("warn")
         elif pol.allow_screen_capture:
             self.desktop_badge.setText(tr("security.desktop.status.view"))
-            self.desktop_badge.set_variant("warn")
+            self.desktop_badge.set_variant("neutral")
         else:
             self.desktop_badge.setText(tr("security.desktop.status.off"))
             self.desktop_badge.set_variant("neutral")
@@ -859,6 +902,7 @@ class SecurityPage(PageScaffold):
             self.set_access_mode(profile)
         emg_active = (ov.get("emergency_stop") or {}).get("active") is True
         self.resume_access_btn.setVisible(emg_active)
+        self._fit_header_actions()
         self._refresh_policy_summary()
         counts = ov.get("counts") or {}
         reliable = self._mode_state in ("live", "offline")
@@ -902,16 +946,14 @@ class SecurityPage(PageScaffold):
         # The source status is already visible before the policy; do not repeat it here.
         warnings = [w for w in warnings if w.get("code") not in ("offline_readonly", "storage_corrupt")]
         self.warnings_section.setVisible(bool(warnings))
-        for warn in warnings[:10]:
+        for warn in warnings:
             variant, text = format_warning(warn)
             row = QWidget()
             rlay = QHBoxLayout(row)
             rlay.setContentsMargins(0, 0, 0, 0)
             rlay.setSpacing(6)
-            badge = Badge(str(warn.get("severity") or "info").upper(), variant=variant)
-            lbl = QLabel(text)
-            lbl.setTextFormat(Qt.TextFormat.PlainText)
-            lbl.setWordWrap(True)
+            badge = _status_badge(tr(f"security.severity.{variant}"), variant)
+            lbl = _detail_label(text)
             rlay.addWidget(badge)
             rlay.addWidget(lbl, 1)
             self.warnings_container.addWidget(row)
@@ -1119,7 +1161,7 @@ class SecurityPage(PageScaffold):
             lbl.setWordWrap(True)
             self.grants_layout.addWidget(lbl)
             return
-        for grant in grants[:5]:
+        for grant in grants:
             gid = str(grant.get("grant_id") or "")
             prof = str(grant.get("profile") or "allowlist")
             exp = format_timestamp(grant.get("expires_at"))
@@ -1127,9 +1169,7 @@ class SecurityPage(PageScaffold):
             rlay = QHBoxLayout(row)
             rlay.setContentsMargins(0, 0, 0, 0)
             rlay.setSpacing(6)
-            desc = QLabel(f"{tr(f'clients.role.{prof}')} · {exp} · {grant.get('reason') or gid}")
-            desc.setTextFormat(Qt.TextFormat.PlainText)
-            desc.setWordWrap(True)
+            desc = _detail_label(f"{tr(f'clients.role.{prof}')} · {exp} · {grant.get('reason') or gid}")
             btn = _button(tr("security.clients.btn.revoke_grant"), "Secondary")
             compact_management_button(btn)
             btn.clicked.connect(lambda _c=False, grant_id=gid: self._revoke_temp_grant(grant_id))
@@ -1502,6 +1542,13 @@ class SecurityPage(PageScaffold):
         self.refresh_btn.setText(tr("security.btn.refresh"))
         self.stop_access_btn.setText(tr("security.btn.emergency_stop"))
         self.resume_access_btn.setText(tr("security.btn.emergency_resume"))
+        for button, key in (
+            (self.stop_access_btn, "security.btn.emergency_stop_hint"),
+            (self.resume_access_btn, "security.btn.emergency_resume_hint"),
+            (self.desktop_clear_stop_btn, "security.desktop.clear_stop_hint"),
+        ):
+            button.setToolTip(tr(key))
+            button.setAccessibleDescription(tr(key))
         self.tabs.retranslate()
         self.client_detail_tabs.retranslate()
         self.client_toolbar.retranslate()
@@ -1541,6 +1588,8 @@ class SecurityPage(PageScaffold):
                                         append_events=False)
 
     def apply_theme(self) -> None:
+        self.stop_access_btn.setIcon(icons.vector_icon("stop", theme.ERR))
+        self._fit_header_actions()
         for sw in (
             self.desktop_enabled_sw,
             self.desktop_screen_sw,

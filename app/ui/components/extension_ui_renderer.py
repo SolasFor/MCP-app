@@ -28,7 +28,7 @@ from PyQt6.QtWidgets import (
 
 from app.ui import icons, theme
 from app.ui.components.cards import Badge, Divider, EmptyState, ErrorBanner, FlowLayout
-from app.ui.components.context_menu import AppContextMenu, MenuActionSpec
+from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, OverflowButton
 from app.ui.components.management_layout import ManagementTabs
 from app.ui.components.modal_shell import CollapsibleSection, ModalFooter, ModalHeaderBar
 from app.ui.components.safe_combo import SafeComboBox
@@ -412,12 +412,7 @@ class ExtensionUiRenderer(QWidget):
         return tabs
 
     def _make_menu_button(self, actions: list[dict[str, Any]], parent: QWidget) -> QPushButton:
-        btn = QPushButton(parent)
-        btn.setObjectName("ExtUiIconBtn")
-        btn.setIcon(icons.vector_icon("more", theme.TEXT_MUTED, 15))
-        btn.setIconSize(QSize(15, 15))
-        btn.setToolTip(tr("common.actions"))
-        btn.setAccessibleName(tr("common.actions"))
+        btn = OverflowButton("ExtUiIconBtn", parent)
 
         def _open_menu() -> None:
             specs = self._menu_specs_from_actions(actions)

@@ -663,7 +663,7 @@ class GatewayPage(PageScaffold):
         tool_actions.addWidget(self.schema_toggle_btn)
         tools_lay.addLayout(tool_actions)
         self.tools_header.hide()
-        self.tools_table = DataTable(["", "", ""])
+        self.tools_table = DataTable(["", "", ""], minimum_rows=3)
         self.tools_table.itemSelectionChanged.connect(self._on_tool_selected)
         self.schema_view = QPlainTextEdit()
         self.schema_view.setObjectName("ConsoleLog")

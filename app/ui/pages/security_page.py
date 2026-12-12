@@ -368,8 +368,7 @@ class SecurityPage(PageScaffold):
         self.reference_client.setObjectName("ReferenceValue")
         profile_row.addWidget(self.reference_client)
         self.reference_right.body.addLayout(profile_row)
-        self.reference_access_table = DataTable(["", "", "", ""])
-        self.reference_access_table.setMinimumHeight(160)
+        self.reference_access_table = DataTable(["", "", "", ""], minimum_rows=4)
         self.reference_access_table.verticalHeader().setDefaultSectionSize(37)
         for col in range(1, 4):
             self.reference_access_table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
@@ -441,8 +440,7 @@ class SecurityPage(PageScaffold):
             first_row.addWidget(self.client_perms_btn)
         lay.addWidget(self.client_toolbar)
 
-        self.clients_table = DataTable(["", "", "", "", ""])
-        self.clients_table.setMinimumHeight(112)
+        self.clients_table = DataTable(["", "", "", "", ""], minimum_rows=3)
         self.clients_table.itemSelectionChanged.connect(self._on_client_selected)
         self.clients_table.set_row_menu_provider(self._client_row_menu)
 
@@ -618,8 +616,7 @@ class SecurityPage(PageScaffold):
         self.desktop_clients_lbl = QLabel()
         self.desktop_clients_lbl.setObjectName("FieldLabel")
         lay.addWidget(self.desktop_clients_lbl)
-        self.desktop_clients_table = DataTable(["", "", ""])
-        self.desktop_clients_table.setMinimumHeight(140)
+        self.desktop_clients_table = DataTable(["", "", ""], minimum_rows=3)
         lay.addWidget(self.desktop_clients_table)
         lay.addStretch(1)
 
@@ -1035,12 +1032,26 @@ class SecurityPage(PageScaffold):
         cli = clients[row]
         self.clients_table.selectRow(row)
         approved = bool(cli.get("approved"))
+
+        def current(callback: Callable[[], None]) -> Callable[[], None]:
+            # A refresh can replace the client while the native menu is open.
+            def invoke() -> None:
+                if self._selected_client() is cli:
+                    callback()
+            return invoke
+
         return [
-            MenuActionSpec("temp_grant", tr("security.clients.btn.grant_temp"), callback=self._issue_temp_grant_dialog, enabled=approved),
-            MenuActionSpec("perms", tr("security.clients.btn.perms"), callback=self._edit_selected_client_permissions, enabled=approved),
-            MenuActionSpec("details", tr("security.clients.menu.details"), callback=lambda c=cli: self._show_client_diagnostics_dialog(c)),
-            MenuActionSpec("reset", tr("security.clients.btn.reset"), callback=self._reset_selected_client_overrides, enabled=approved),
-            MenuActionSpec("revoke", tr("security.clients.btn.revoke"), callback=self._revoke_selected_client, danger=True, separator_before=True),
+            MenuActionSpec("details", tr("security.clients.menu.details"), icon_name="info",
+                           callback=current(lambda: self._show_client_diagnostics_dialog(cli))),
+            MenuActionSpec("perms", tr("security.clients.btn.perms"), icon_name="shield",
+                           callback=current(self._edit_selected_client_permissions), enabled=approved),
+            MenuActionSpec("temp_grant", tr("security.clients.btn.grant_temp"), icon_name="key",
+                           callback=current(self._issue_temp_grant_dialog), enabled=approved),
+            MenuActionSpec("reset", tr("security.clients.btn.reset"), icon_name="refresh",
+                           callback=current(self._reset_selected_client_overrides), enabled=approved,
+                           danger=True, separator_before=True),
+            MenuActionSpec("revoke", tr("security.clients.btn.revoke"), icon_name="trash",
+                           callback=current(self._revoke_selected_client), danger=True),
         ]
 
     def _show_client_diagnostics_dialog(self, cli: dict[str, Any]) -> None:

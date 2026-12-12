@@ -2,6 +2,8 @@
 
 ## Current cycle v1.4.0 — Dynamic Island, Extension Navigation & Extension SDK 1.6
 
+**2026-12-12 · Local preview (not a release).** One Island feed: attention first, expandable session cards, per-session drafts, scoped receipts, collapsible recent sessions. Server controls are on the status indicator; the complete event log is in the context menu. Hook-only observation, single live ACP session, Workspaces owner review and all capability checks remain in force. Row menus and short scrollable lists are covered by `test_row_menu_layout`. Evidence before packaging: 126 Island tests and three isolated R09 checks (real OpenCode, local model, synthetic hook); Windows Qt geometry/keyboard checks on hidden windows, RU/EN, dark/light, 100–200% simulated DPI. Next: verify the combined snapshot with Full/Updater/Packaging, then owner acceptance in a clean account or VM; signing/publication out of scope.
+
 2026-12-10: Latest published release [v1.3.0](https://github.com/SolasFor/MCP-app/releases/tag/v1.3.0) (`2026-12-08T13:30:34Z`, PR #65 merged to `main`/`dev` at `35e89951908644fbed5324c1c05802d3093d2b8a`; Transport CI `48058644088`, Build `48062352491`, Offline Publish `48069005878` PASS). Local `dev` fast-forwarded `bbb6a13 → 35e8995` preserving all local `R09.1`/`R09.2` cross-repo verification artifacts. Target version of the current integrated cycle: **v1.4.0** (Extension SDK **1.6**).
 
 | Workstream | Scope | Status |

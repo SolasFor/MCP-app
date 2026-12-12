@@ -498,7 +498,8 @@ QPushButton#ReferenceFilterTab:hover { background: $CONTROL_HOVER; color: $CONTR
 QPushButton#ReferenceFilterTab:checked { border-bottom-color: $TEXT_STRONG; color: $TEXT_STRONG; font-weight: $FONT_SECTION_WEIGHT; }
 QPushButton#ReferenceFilterTab:focus { background: $ACTIVE; color: $SELECTION_TEXT; border-bottom-color: $FOCUS_RING; }
 QLabel#ReferenceAvatar { background: $ACTIVE; border-radius: 7px; }
-QPushButton#ReferenceInspectorMenu { border: none; background: transparent; padding: 0; }
+QPushButton#ReferenceInspectorMenu { border: 1px solid transparent; background: transparent; padding: 0; border-radius: 5px; }
+QPushButton#ReferenceInspectorMenu:hover { background: $CONTROL_HOVER; border-color: $BORDER; }
 QPushButton#ReferenceInspectorMenu:focus { border: 2px solid $FOCUS_RING; border-radius: 5px; }
 QLabel#ReferenceInspectorTitle { font-size: 16px; font-weight: $FONT_SECTION_WEIGHT; color: $TEXT_STRONG; }
 QLabel#ReferenceValue { font-size: 12.5px; color: $TEXT; }
@@ -1124,12 +1125,13 @@ QComboBox#TableCombo {
 QComboBox#TableCombo::drop-down {
     width: 22px;
 }
+QPushButton#Ghost[overflow="true"], QPushButton#ManagementAction[overflow="true"] { padding: 0; }
 QPushButton#RowMenuBtn {
     background: transparent;
     border: 1px solid transparent;
     border-radius: 5px;
-    padding: 2px 4px;
-    min-height: 0px;
+    padding: 0;
+    min-height: 22px;
     min-width: 24px;
 }
 QPushButton#RowMenuBtn:hover {

@@ -4,11 +4,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from PyQt6.QtCore import QPoint, QRect, QSize, Qt
+from PyQt6 import sip
+from PyQt6.QtCore import QEvent, QPoint, QRect, QSize, Qt
 from PyQt6.QtGui import QAction, QColor, QGuiApplication, QIcon, QPainter, QPaintEvent
 from PyQt6.QtWidgets import QMenu, QPushButton, QWidget
 
 from app.ui import icons, theme
+from app.ui.i18n import tr
 
 
 @dataclass(frozen=True)
@@ -113,7 +115,13 @@ class AppContextMenu(QMenu):
                 break
 
     def exec_clamped(self, global_pos: QPoint) -> QAction | None:
-        return self.exec(clamp_menu_pos(self, global_pos))
+        # Every invocation builds fresh actions bound to that row/snapshot.
+        # Dispose of their callbacks when the nested event loop finishes.
+        try:
+            return self.exec(clamp_menu_pos(self, global_pos))
+        finally:
+            if not sip.isdeleted(self):
+                self.deleteLater()
 
     def popup_clamped(self, global_pos: QPoint) -> None:
         self.popup(clamp_menu_pos(self, global_pos))
@@ -135,29 +143,32 @@ class AppContextMenu(QMenu):
         painter.end()
 
 
+class OverflowButton(QPushButton):
+    """One centred vector mark, irrespective of the active typeface or page."""
+
+    def __init__(self, role: str, parent: QWidget | None = None, tooltip: str = "") -> None:
+        super().__init__("", parent)
+        self.setObjectName(role)
+        self.setProperty("overflow", True)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.setIconSize(QSize(18, 18))
+        self.setIcon(icons.vector_icon("more", theme.TEXT_MUTED, 18))
+        self.setToolTip(tooltip or tr("common.actions"))
+        self.setAccessibleName(self.toolTip())
+
+    def changeEvent(self, event: QEvent | None) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event is not None and event.type() == QEvent.Type.PaletteChange:
+            self.setIcon(icons.vector_icon("more", theme.TEXT_MUTED, 18))
+
+
 def make_row_menu_button(tooltip: str = "", parent: QWidget | None = None) -> QPushButton:
-    """Compact per-row '⋯' button with standard arrow cursor and centered dot icon."""
-    btn = QPushButton("", parent)
-    btn.setObjectName("RowMenuBtn")
-    btn.setCursor(Qt.CursorShape.ArrowCursor)
-    btn.setIcon(icons.vector_icon("more", theme.TEXT_MUTED, 14))
-    btn.setIconSize(QSize(14, 14))
-    btn.setFixedSize(26, 24)
-    if tooltip:
-        btn.setToolTip(tooltip)
-        btn.setAccessibleName(tooltip)
+    btn = OverflowButton("RowMenuBtn", parent, tooltip)
+    btn.setFixedSize(28, 26)
     return btn
 
 
 def make_toolbar_menu_button(tooltip: str = "", parent: QWidget | None = None) -> QPushButton:
-    """Toolbar overflow '⋯' button using standard arrow cursor."""
-    btn = QPushButton("", parent)
-    btn.setObjectName("Ghost")
-    btn.setCursor(Qt.CursorShape.ArrowCursor)
-    btn.setIcon(icons.vector_icon("more", theme.TEXT_STRONG, 15))
-    btn.setIconSize(QSize(15, 15))
+    btn = OverflowButton("Ghost", parent, tooltip)
     btn.setFixedWidth(30)
-    if tooltip:
-        btn.setToolTip(tooltip)
-        btn.setAccessibleName(tooltip)
     return btn

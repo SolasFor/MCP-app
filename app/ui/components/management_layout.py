@@ -33,7 +33,7 @@ from PyQt6.QtWidgets import (
 
 from app.ui import icons, theme
 from app.ui.components.cards import FlowLayout, SectionHeader
-from app.ui.components.context_menu import AppContextMenu
+from app.ui.components.context_menu import AppContextMenu, OverflowButton
 from app.ui.components.silent_dialog import SilentDialog
 from app.ui.components.table import DataTable, TableCellCombo
 from app.ui.components.wheel_guard import install_tab_wheel_guard
@@ -579,9 +579,9 @@ class SelectionSummary(QWidget):
         self.all_columns.setCheckable(True)
         self.all_columns.setObjectName("ManagementAction")
         self.all_columns.toggled.connect(self._apply_columns)
+        self.all_columns.toggled.connect(self._schedule_refresh)
         identity.addWidget(self.title)
-        self.menu_button = QPushButton()
-        self.menu_button.setObjectName("ReferenceInspectorMenu")
+        self.menu_button = OverflowButton("ReferenceInspectorMenu")
         self.menu_button.setFixedSize(28, 28)
         self.menu_button.clicked.connect(self._open_menu)
         self.all_columns.hide()
@@ -713,7 +713,6 @@ class SelectionSummary(QWidget):
             menu.insertAction(first, action)
             menu.insertSeparator(first)
         menu.exec_clamped(self.menu_button.mapToGlobal(self.menu_button.rect().bottomLeft()))
-        menu.deleteLater()
 
     def set_reference_fields(self, provider: Callable[[int], list[tuple[str, str]]]) -> None:
         self._reference_fields = provider
@@ -808,8 +807,12 @@ class SelectionSummary(QWidget):
 
     def _fit_compact_rows(self) -> None:
         visible = (r for r in range(self.table.rowCount()) if not self.table.isRowHidden(r))
-        height = self.table.horizontalHeader().height() + sum(self.table.rowHeight(r) for r in islice(visible, 7)) + 6
-        self.table.setMaximumHeight(max(self.table.minimumHeight(), 100, height))
+        heights = [self.table.rowHeight(r) for r in islice(visible, 7)]
+        chrome = self.table.horizontalHeader().height() + 6
+        if self.table.minimum_rows:
+            # Filtering to one match should not leave a tall, empty panel.
+            self.table.setMinimumHeight(chrome + sum(heights[:self.table.minimum_rows]))
+        self.table.setMaximumHeight(max(self.table.minimumHeight(), 100, chrome + sum(heights)))
 
     def _reflow_compact(self) -> None:
         table = self._live_table()
@@ -842,7 +845,6 @@ class SelectionSummary(QWidget):
         self.all_columns.setText(tr("management.all_columns"))
         self.menu_button.setToolTip(tr("common.actions"))
         self.menu_button.setAccessibleName(tr("common.actions"))
-        self.menu_button.setIcon(icons.vector_icon("more", theme.TEXT_MUTED, 17))
         glyph = self.table.property("referenceIcon")
         if glyph:
             self.avatar.setPixmap(icons.vector_icon(str(glyph), theme.TEXT_STRONG, 19).pixmap(19, 19))

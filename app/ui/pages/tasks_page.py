@@ -345,14 +345,6 @@ class TasksPage(PageScaffold):
                 icon_name="trash",
                 callback=lambda: self.purge_old_tasks(older_than_days=90),
             ),
-            MenuActionSpec(
-                key="purge_all_inactive",
-                label=tr("tasks.purge.all"),
-                icon_name="trash",
-                danger=True,
-                separator_before=True,
-                callback=lambda: self.purge_old_tasks(older_than_days=None),
-            ),
         ]
         return [
             MenuActionSpec(
@@ -810,7 +802,8 @@ class TasksPage(PageScaffold):
         self.scope_history_btn.setText(tr("tasks.scope.history"))
         self.search_edit.setPlaceholderText(tr("tasks.search"))
         self.refresh_btn.setText(tr("clients.refresh"))
-        self.list_menu_btn.setToolTip(tr("tasks.purge.menu"))
+        self.list_menu_btn.setToolTip(tr("common.actions"))
+        self.list_menu_btn.setAccessibleName(tr("common.actions"))
 
         cur_status = self.status_combo.currentData()
         self.status_combo.blockSignals(True)

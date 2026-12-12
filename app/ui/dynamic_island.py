@@ -21,7 +21,6 @@ from ctypes import wintypes
 from dataclasses import dataclass, replace
 from html import escape
 import json
-from functools import partial
 import math
 import _socket
 import socket
@@ -1218,7 +1217,7 @@ class _IslandWidgetCard(QFrame):
 
 
 class _AgentSessionRow(QFrame):
-    """Compact live workspace_agent_provider session row inside Live Hub Agents tab (LH-03)."""
+    """One focus target for a live or observation-only session."""
 
     open_clicked = pyqtSignal(str, str)
 
@@ -1230,9 +1229,10 @@ class _AgentSessionRow(QFrame):
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         self.title_btn = SessionSelectButton(self)
+        self.title_btn.setCheckable(True)
         self.title_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.title_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._pressed_key = ""
+        self._pressed_key = self._hint = ""
         self.title_btn.pressed.connect(lambda: setattr(self, "_pressed_key", self._row_key))
         self.title_btn.clicked.connect(self._select_current)
         row.addWidget(self.title_btn)
@@ -1243,8 +1243,9 @@ class _AgentSessionRow(QFrame):
         self.dot.setFixedSize(6, 6)
         self.caption_lbl = _SessionLine(self.title_btn)
         self.status_lbl = QLabel(self.title_btn)
+        self.activity_lbl = QLabel(self.title_btn)
         self.detail_lbl = _SessionLine(self.title_btn)
-        for label in (self.dot, self.caption_lbl, self.status_lbl, self.detail_lbl):
+        for label in (self.dot, self.caption_lbl, self.status_lbl, self.activity_lbl, self.detail_lbl):
             label.setTextFormat(Qt.TextFormat.PlainText)
             label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         text = QVBoxLayout()
@@ -1255,7 +1256,18 @@ class _AgentSessionRow(QFrame):
             text.addWidget(label)
         content.addWidget(self.dot)
         content.addLayout(text, 1)
-        content.addWidget(self.status_lbl)
+        side = QVBoxLayout()
+        side.setSpacing(3)
+        side.addWidget(self.status_lbl, 0, Qt.AlignmentFlag.AlignRight)
+        side.addWidget(self.activity_lbl, 0, Qt.AlignmentFlag.AlignRight)
+        content.addLayout(side)
+
+    def set_clock(self, clock: str) -> None:
+        caption = " · ".join(filter(None, (clock, self._hint)))
+        self.activity_lbl.setText(caption)
+        self.activity_lbl.setVisible(bool(caption))
+        self.activity_lbl.setAccessibleName(" · ".join(filter(None, (
+            tr("island.cards.when", time=clock) if clock else "", self._hint))))
 
     def _select_current(self) -> None:
         armed, self._pressed_key = self._pressed_key, ""
@@ -1295,16 +1307,32 @@ class _AgentSessionRow(QFrame):
         self.dot.setStyleSheet(f"background-color: {color}; border-radius: 3px;")
         self.status_lbl.setText(tr(key))
 
-        agent = str(sess.get("agent_name") or sess.get("agent_id") or "")
-        title = plain(sess.get("title")) or tr("island.workspace.session")
+        agent = plain(sess.get("agent_name") or sess.get("agent_id"), 48)
+        title = plain(sess.get("title"))
+        if not title or (title == self._session_id and sess.get("source_kind")):
+            ordinal = plain(sess.get("session_label"), 8)
+            title = tr("island.workspace.scope_num", label=ordinal) if ordinal.isascii() and ordinal.isdecimal() else tr("island.workspace.session")
         label = " · ".join(filter(None, (agent, title)))
-        detail = " · ".join(str(x) for x in (sess.get("project") or sess.get("workspace"), sess.get("last_event")) if x)
+        hook = sess.get("source_kind") == "hook"
+        project = plain(sess.get("project") or sess.get("workspace"))
+        last = "" if hook else plain(sess.get("last_event"), 100)
+        if last == sess.get("task_status"):
+            last = ""
+        detail = " · ".join(filter(None, (project, last)))
+        hint = ""
+        if hook:
+            hint = tr("island.cards.observe")
+        elif provider_available and DynamicIslandWindow._input_ready(sess):
+            hint = tr("island.cards.reply")
+        elif provider_available and supports_resume and sess.get("resumable") is True and not sess.get("action_pending"):
+            hint = tr("island.hub.agent_resume")
+        self._hint = hint
         fm = QFontMetrics(self.title_btn.font())
         self.title_btn.setText(fm.elidedText(label, Qt.TextElideMode.ElideRight, 220).replace("&", "&&"))
         self.caption_lbl.bind(title)
         self.title_btn.setAccessibleName(label + " · " + tr(key))
         self.detail_lbl.bind(" · ".join(filter(None, (agent, detail))))
-        self.title_btn.setAccessibleDescription(detail)
+        self.title_btn.setAccessibleDescription(" · ".join(filter(None, (detail, hint))))
         self.detail_lbl.setVisible(bool(agent or detail))
         # Tooltip text can contain untrusted markup; never pass provider strings as rich text.
         self.setToolTip("<qt>" + "<br>".join(escape(x) for x in (label, tr(key), detail) if x) + "</qt>")
@@ -1330,6 +1358,7 @@ class _ApprovalReviewList(QWidget):
         bar = QHBoxLayout()
         self.title = QLabel(self)
         self.title.setTextFormat(Qt.TextFormat.PlainText)
+        self.title.setWordWrap(True)  # Leave the review action intact on narrow screens at large text.
         self.review_btn = QPushButton(self)
         self.review_btn.setMinimumHeight(24)
         self.review_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -1455,6 +1484,8 @@ class _ApprovalReviewList(QWidget):
             self.open_requested.emit(key)
 
 
+# Retain the two controller routes for existing callers. History is an inline
+# disclosure, not a second workspace or a primary navigation control.
 HUB_SECTIONS: tuple[str, ...] = ("now", "history")
 
 
@@ -1519,6 +1550,7 @@ class DynamicIslandWindow(QWidget):
         self._armed_cancel = ""
         self._action_pending = ""
         self._published_history: list[dict[str, Any]] = []
+        self._session_receipts: dict[str, list[tuple[str, str]]] = {}
         self._local_history_items: list[tuple[int, str, str, float]] = []
         self._action_feedback: dict[str, str] = {}
         self._composing = ""
@@ -1735,8 +1767,6 @@ class DynamicIslandWindow(QWidget):
         hdr = QHBoxLayout()
         hdr.setContentsMargins(2, 0, 2, 0)
         hdr.setSpacing(6)
-        self.exp_dot = QLabel(self.expanded_host)
-        self.exp_dot.setFixedSize(7, 7)
         self.exp_icon = _McpGlyphWidget(self.expanded_host)
         self.exp_state_label = IslandPanelText(self.expanded_host)
         self.exp_state_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -1757,18 +1787,21 @@ class DynamicIslandWindow(QWidget):
         sw_lay.addWidget(self.switch_label)
         sw_lay.addWidget(self.next_btn)
 
-        self._hub_tab_btns: dict[str, QPushButton] = {}
         self.server_status_btn = self._make_btn("", self._show_server)
-        for sec in HUB_SECTIONS:
-            tb = self._make_btn("", partial(self.set_hub_section, sec))
-            tb.setCheckable(True)
-            self._hub_tab_btns[sec] = tb
-        self.history_for_btn = self._hub_tab_btns["history"]
-        hdr.addWidget(self.exp_dot)
+        self.server_status_btn.setCheckable(True)
+        self.exp_dot = QLabel(self.server_status_btn)
+        self.exp_dot.setFixedSize(10, 10)
+        self.exp_dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        dot_layout = QHBoxLayout(self.server_status_btn)
+        dot_layout.setContentsMargins(0, 0, 0, 0)
+        dot_layout.addWidget(self.exp_dot, 0, Qt.AlignmentFlag.AlignCenter)
+        self.connection_notice = _SessionLine(self.expanded_host)
+        self.connection_notice.setTextFormat(Qt.TextFormat.PlainText)
+        self.connection_notice.setMinimumWidth(0)
+        self.connection_notice.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         hdr.addWidget(self.server_status_btn)
+        hdr.addWidget(self.connection_notice, 3)
         hdr.addStretch(1)
-        hdr.addWidget(self._hub_tab_btns["now"])
-        hdr.addWidget(self.history_for_btn)
         self._exp_layout.addLayout(hdr)
         self.exp_icon.hide()
 
@@ -1778,10 +1811,9 @@ class DynamicIslandWindow(QWidget):
         self.session_search.edit_requested.connect(self._open_session_search)
         self.session_search.textChanged.connect(self._filter_sessions)
         self.session_search.returnPressed.connect(self._choose_search_result)
-        # One working rail: connection, optional search, navigation. Leave
-        # the full viewport below it for session rows, not a separate search row.
-        self.session_search.setMaximumWidth(306)
-        hdr.insertWidget(3, self.session_search, 2)
+        self.session_search.setMaximumWidth(276)
+        self.session_search.setMinimumWidth(60)
+        hdr.addWidget(self.session_search, 2)
         self.body_scroll = QScrollArea(self.expanded_host)
         self.body_scroll.setWidgetResizable(True)
         self.body_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -1869,15 +1901,13 @@ class DynamicIslandWindow(QWidget):
             self._widget_cards.append(wc)
         self.exp_widgets_box.hide()
         act_col.addWidget(self.exp_widgets_box)
-        self.body_layout.addWidget(self.sec_activity_box)
 
         # --- SECTION 2: AI AGENTS & SESSIONS (LH-03) ---
         self.sec_agents_box = QWidget(self.expanded_host)
-        ag_col = QVBoxLayout(self.sec_agents_box)
+        ag_col = self._feed = QVBoxLayout(self.sec_agents_box)
         ag_col.setContentsMargins(0, 0, 0, 0)
         ag_col.setSpacing(6)
         self.now_summary = IslandPanelText(self.sec_agents_box)
-        ag_col.addWidget(self.now_summary)
         self.attention = IslandAttention()
         self.attention.changed.connect(self._attention_resized)
         self.attention.expired.connect(self._attention_expired)
@@ -1885,13 +1915,13 @@ class DynamicIslandWindow(QWidget):
 
         self.approval_queue = _ApprovalReviewList(self.sec_agents_box)
         self.approval_queue.open_requested.connect(self._open_approval_review)
+        ag_col.addWidget(self.sec_activity_box)
         ag_col.addWidget(self.approval_queue)
+        ag_col.addWidget(self.now_summary)
 
         self.agents_title = QLabel(self.sec_agents_box)
         self.agents_title.setTextFormat(Qt.TextFormat.PlainText)
-        session_heading = QHBoxLayout()
-        session_heading.addWidget(self.agents_title, 1)
-        ag_col.addLayout(session_heading)
+        hdr.insertWidget(1, self.agents_title)
         self.agents_empty_label = IslandPanelText(self.sec_agents_box)
         self.agents_empty_label.setTextFormat(Qt.TextFormat.PlainText)
         self.agents_empty_label.setWordWrap(True)
@@ -1916,7 +1946,11 @@ class DynamicIslandWindow(QWidget):
         pager.addWidget(self.agent_page_label)
         pager.addWidget(self.agent_next_btn)
         self.agent_pager.hide()
-        session_heading.addWidget(self.agent_pager)
+        hdr.addWidget(self.agent_pager)
+        self.recent_btn = self._make_btn("", self._toggle_recent)
+        self.recent_btn.setCheckable(True)
+        self.recent_btn.hide()
+        ag_col.addWidget(self.recent_btn, 0, Qt.AlignmentFlag.AlignLeft)
 
         self.agents_external_label = IslandPanelText(self.sec_agents_box)
         self.agents_external_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -1967,11 +2001,14 @@ class DynamicIslandWindow(QWidget):
         srv_col.addLayout(srv_btns)
         self.sec_server_box.hide()
 
-        self.detail_box = QWidget()
+        self.detail_box = QFrame()
+        self.detail_box.setObjectName("IslandPanel")
         dl = QVBoxLayout(self.detail_box)
-        dl.setContentsMargins(0, 0, 0, 0)
-        dl.setSpacing(8)
+        dl.setContentsMargins(10, 7, 10, 8)
+        dl.setSpacing(5)
         self.detail_back_btn = self._make_btn("", self._back_inline)
+        self.history_for_btn = self._make_btn("", lambda: self.set_hub_section("history"))
+        self.session_facts = IslandPanelText()
         self.detail_source = IslandPanelText()
         self.detail_title = IslandPanelText()
         self.detail_text = IslandPanelText()
@@ -1985,10 +2022,14 @@ class DynamicIslandWindow(QWidget):
         context = QHBoxLayout()
         self.detail_back_btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         context.addWidget(self.detail_back_btn, 0, Qt.AlignmentFlag.AlignLeft)
-        context.addWidget(self.detail_source, 1)
+        context.addWidget(self.detail_source)
+        context.addStretch(1)
         context.addWidget(self.detail_status)
+        context.addWidget(self.history_for_btn)
         dl.addLayout(context)
         dl.addWidget(self.detail_title)
+        dl.addWidget(self.sec_server_box)
+        dl.addWidget(self.session_facts)
         for label in (self.detail_text, self.preview_caption, self.result_preview):
             dl.addWidget(label)
         self.detail_actions = QHBoxLayout()
@@ -2021,15 +2062,16 @@ class DynamicIslandWindow(QWidget):
         inline.addWidget(self.inline_prompt_send_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self.inline_prompt_row.hide()
         dl.addWidget(self.inline_prompt_row)
-        self.body_layout.addWidget(self.detail_box)
-        self.body_layout.addWidget(self.sec_server_box)
+        ag_col.insertWidget(0, self.detail_box)
         self.detail_box.hide()
         self.timeline = IslandTimeline()
         self.timeline.changed.connect(self._timeline_resized)
         self.timeline.hide()
-        self.body_layout.addWidget(self.timeline)
+        dl.addWidget(self.timeline)
         self.body_layout.addStretch(1)
 
+        self.journal_action = QAction(self)
+        self.journal_action.triggered.connect(self._open_journal)
         self.open_app_action = QAction(self)
         self.open_app_action.triggered.connect(self._open_application)
         for button in self.expanded_host.findChildren(QPushButton):
@@ -2042,7 +2084,7 @@ class DynamicIslandWindow(QWidget):
         self._root_layout.addWidget(self.expanded_host)
 
     def _attention_resized(self) -> None:
-        if self._expanded and self._hub_section == "now" and self.isVisible() and not self._detail_kind:
+        if self._expanded and self._hub_section == "now" and self.isVisible():
             self._relayout_geometry(animate=self._morphing)
 
     def _attention_expired(self) -> None:
@@ -2114,6 +2156,21 @@ class DynamicIslandWindow(QWidget):
         self.attention.set_entries(attention, now)
         visible.sort(key=lambda it: it["occurred_at"] if isinstance(it["occurred_at"], (int, float)) else 0, reverse=True)
         self.timeline.set_rows(visible[:128])
+        # Use only journal-projected facts, never an inferred duration or raw provider payload.
+        self._session_receipts.clear()
+        for entry in visible[:128]:
+            target = entry.get("session_key")
+            stamp = entry.get("occurred_at")
+            if not target or not isinstance(stamp, (float, int)) or isinstance(stamp, bool) or not 0 < stamp <= now:
+                continue
+            clock = event_clock(stamp)
+            fact = (clock, entry["title"])
+            recent = self._session_receipts.setdefault(target, [])
+            if clock and len(recent) < 3 and fact not in recent:
+                recent.append(fact)
+        for row in self._agent_rows:
+            receipts = self._session_receipts.get(row._row_key, [])
+            row.set_clock(receipts[0][0] if receipts else "")
         tasks, calls = self._observed_counts
         parts = []
         if tasks:
@@ -2147,8 +2204,16 @@ class DynamicIslandWindow(QWidget):
         return matches[0] if len(matches) == 1 else {}
 
     def _on_agent_session_open(self, key: str, _nav_page_id: str) -> None:
-        if self._lookup_session(key):
+        if self._detail_kind == "session" and self._detail_key == key:
+            self.set_hub_section("agents")
+        elif self._lookup_session(key):
             self._show_detail("session", key)
+
+    def _open_journal(self) -> None:
+        self.set_expanded(True, animate=False)
+        self._detail_kind = self._detail_key = ""
+        self.set_hub_section("history")
+        self.timeline.combo.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _show_server(self) -> None:
         if self._detail_kind == "server" and self._hub_section == "now":
@@ -2232,13 +2297,17 @@ class DynamicIslandWindow(QWidget):
         source = title = message = preview = state = ""
         row = self._lookup_session(key) if kind == "session" else {}
         if kind == "session":
-            title = plain(row.get("title")) or tr("island.workspace.session")
+            title = plain(row.get("title"))
+            if not title or title == row.get("session_id"):
+                title = tr("island.workspace.session")
             source = " · ".join(filter(None, (plain(row.get("agent_name")), plain(row.get("project") or row.get("workspace")))))
             if row:
                 state = str(row.get("status") or "unknown")
                 if row.get("source_kind") != "hook" and row.get("status") != "disconnected":
                     preview = plain(row.get("result_preview"), 180)
-                last = plain(row.get("last_event"), 180)
+                last = plain(row.get("last_event"), 180) if row.get("source_kind") != "hook" else ""
+                if last == row.get("task_status"):
+                    last = ""
                 reason = tr("island.workspace.hook_only") if row.get("source_kind") == "hook" or row.get("status") == "observed" else ""
                 message = "\n".join(dict.fromkeys(v for v in (last if last != preview else "", reason) if v))
             else:
@@ -2256,7 +2325,22 @@ class DynamicIslandWindow(QWidget):
             title = plain(card.get("title"))
             message = plain(card.get("compact_value")) or plain(card.get("status")) or tr("island.workspace.no_details")
         elif kind == "server":
-            title = tr("island.workspace.server")
+            title = tr("island.cards.server_info")
+        # The selected row is the header of its open card. Repeat a label
+        # only if the row could not display it (or is no longer on this page).
+        if row:
+            anchor = next((r for r in self._agent_rows if r._row_key == key and not r.isHidden()), None)
+            if anchor is not None:
+                state = ""
+                if anchor.caption_lbl.text() == anchor.caption_lbl.accessibleName():
+                    title = ""
+                if anchor.detail_lbl.text() == anchor.detail_lbl.accessibleName():
+                    source = ""
+        facts = self._session_receipts.get(key, []) if row else []
+        self.session_facts.setText("    ·    ".join(f"{clock}  {label}" for clock, label in facts))
+        self.session_facts.setVisible(bool(facts) and self._hub_section == "now")
+        self.history_for_btn.setVisible(self._hub_section == "now" and
+                                        (kind in ("server", "review") or bool(facts)))
         feedback = self._action_feedback.get(key, "")
         if feedback and row:
             message += "\n" + tr("island.workspace.feedback." + feedback)
@@ -2302,7 +2386,7 @@ class DynamicIslandWindow(QWidget):
                 self.history_for_btn.setFocus(Qt.FocusReason.OtherFocusReason)
                 return True
             self.set_hub_section("now")
-            self.history_for_btn.setFocus(Qt.FocusReason.OtherFocusReason)
+            self.server_status_btn.setFocus(Qt.FocusReason.OtherFocusReason)
             return True
         if not self._detail_kind and self.attention.back():
             return True
@@ -2361,19 +2445,33 @@ class DynamicIslandWindow(QWidget):
                  or self._current_event is not None)
         # Keep live previews out of history without hiding a pending confirmation.
         alert = alert and (now or bool(self._current_event and self._current_event.state == "awaiting_confirmation"))
-        overview = now and not self._detail_kind
-        for key, button in self._hub_tab_btns.items():
-            button.setChecked(key == self._hub_section)
-        self.sec_activity_box.setVisible(alert or (overview and bool(self._widget_cards_data)))
+        self.sec_activity_box.setVisible(alert or (now and bool(self._widget_cards_data)))
         self.exp_activity_card.setVisible(alert)
-        self.exp_widgets_box.setVisible(overview and bool(self._widget_cards_data))
-        self.sec_agents_box.setVisible(overview)
-        self.sec_server_box.setVisible(now and self._detail_kind == "server")
-        self.detail_box.setVisible(now and bool(self._detail_kind))
-        self._hub_tab_btns["now"].setVisible(not now)
-        self.history_for_btn.setVisible(now)
+        self.exp_widgets_box.setVisible(now and bool(self._widget_cards_data))
+        self.sec_agents_box.show()
+        self.attention.setVisible(now and bool(self.attention._rows))
+        active = self._detail_key if self._detail_kind == "session" else ""
+        anchor = None
+        for row in self._agent_rows:
+            checked = bool(active and row._row_key == active and not row.isHidden())
+            row.title_btn.setChecked(checked)
+            if checked:
+                anchor = row
+        # Move one editor, never copy prompts between buttons or recycle window handles.
+        at = self._feed.indexOf(anchor) + 1 if anchor is not None else 0
+        before = self._feed.indexOf(self.detail_box)
+        if before < at:
+            at -= 1
+        if before != at:
+            self._feed.removeWidget(self.detail_box)
+            self._feed.insertWidget(at, self.detail_box)
+        server = self._detail_kind == "server"
+        self.server_status_btn.setChecked(server)
+        self.sec_server_box.setVisible(now and server)
+        self.detail_box.setVisible(not now or bool(self._detail_kind))
+        self.detail_back_btn.setText(tr("island.cards.fold_card" if now else "island.workspace.back"))
         self.exp_state_label.setVisible(alert and self.exp_state_label.text() not in (tr("island.workspace.title"), self.exp_title.text()))
-        self.session_search.setVisible(overview and bool(self._agent_sessions_data or self.session_search.text()))
+        self.session_search.setVisible(not server and bool(self._agent_sessions_data or self.session_search.text()))
         self.timeline.setVisible(not now)
         self._render_detail()
         if relayout and self._expanded and self.isVisible():
@@ -2564,6 +2662,8 @@ class DynamicIslandWindow(QWidget):
         self._recent_events.clear()
         self._observed_counts = (0, 0)
         self.timeline.set_rows([])
+        self._session_receipts.clear()
+        self.session_facts.clear()
         self.now_summary.clear()
         self.now_summary.hide()
         for anim in (self._anim, self._glow_anim, self._pulse_anim):
@@ -2748,34 +2848,76 @@ class DynamicIslandWindow(QWidget):
 
         self._sync_views()
 
-    def _render_agent_page(self, step: int = 0) -> None:
+    def _toggle_recent(self) -> None:
+        self._agent_page = 0
+        self._render_agent_page(show_recent=self.recent_btn.isChecked())
+        self.set_hub_section("agents")
+        if self.recent_btn.isChecked():
+            self.body_scroll.ensureWidgetVisible(self.recent_btn)
+
+    def _render_agent_page(self, step: int = 0, *, show_recent: bool = False) -> None:
         query = self.session_search.text().strip().casefold()
-        rows = self._agent_sessions_data
+        active: list[dict[str, Any]] = []
+        closed: list[dict[str, Any]] = []
+        for entry in self._agent_sessions_data:
+            done = entry.get("status") in ("completed", "cancelled") and not entry.get("resumable")
+            (closed if done else active).append(entry)
+        if not closed:
+            self.recent_btn.setChecked(False)
+        self.recent_btn.setVisible(bool(closed) and not query)
+        expanded = self.recent_btn.isChecked()
+        self.recent_btn.setText(tr("island.cards.fold") if expanded else tr("island.cards.recent", count=len(closed)))
+        rows = active + closed if query or expanded else active
         if query:
             rows = [r for r in rows if query in " ".join((plain(r.get("title")), plain(r.get("agent_name")),
                     plain(r.get("project") or r.get("workspace")), tr(_AgentSessionRow.status_key(str(r.get("status")))))).casefold()]
         size, total = len(self._agent_rows), len(rows)
         last = max(0, (total - 1) // size)
+        if show_recent and closed:
+            self._agent_page = len(active) // size
         self._agent_page = min(last, max(0, self._agent_page + step))
         start = self._agent_page * size
         for i, row in enumerate(self._agent_rows, start):
             data = rows[i] if i < total else {}
             row.bind_session(data, provider_available=self._agent_provider_available,
                              supports_resume=self._agent_supports_resume)
+            receipts = self._session_receipts.get(row._row_key, [])
+            row.set_clock(receipts[0][0] if receipts else "")
             row.setVisible(i < total)
         empty = "island.workspace.no_sessions_match" if query else ("island.agents.empty" if self._agent_provider_available else "island.agents.unavailable")
         self.agents_empty_label.setText(tr(empty))
         self.agents_title.setText(f"{tr('island.workspace.sessions')} · {total}" if total else tr("island.workspace.sessions"))
         self.agents_title.setVisible(bool(total or query or self._agent_provider_available))
-        self.agents_empty_label.setVisible(not total and bool(query or self._agent_provider_available))
+        self.agents_empty_label.setVisible(not total and bool(query or (self._agent_provider_available and not closed)))
         self.agent_pager.setVisible(last > 0)
         self.agent_prev_btn.setEnabled(self._agent_page > 0)
         self.agent_next_btn.setEnabled(self._agent_page < last)
         self.agent_page_label.setText(f"{self._agent_page + 1} / {last + 1}")
-        if step and self._expanded and self.isVisible():
-            self._relayout_geometry(animate=False)
+        if step:
+            self.set_hub_section("agents")
+
+    def _refresh_connection_indicator(self) -> None:
+        state = self._connection_state if self._connection_state in ISLAND_CONNECTION_STATES else "stopped"
+        label = tr("island.conn." + state)
+        problem = {"blocked", "degraded", "disconnected", "error", "reconnecting"}
+        if state in problem:
+            for part in ("backend", "tunnel", "endpoint", "sse"):
+                if self._server_facets.get(part) in problem:
+                    label = tr("island.server." + part) + " · " + label
+                    break
+        caption = tr("island.cards.manage") + " · " + label
+        self.server_status_btn.setAccessibleName(caption)
+        self.server_status_btn.setToolTip(caption)
+        self.connection_notice.bind(label if state != "connected" else "")
+        self.connection_notice.setVisible(state != "connected")
+        tokens = theme.manager().tokens
+        color = tokens.ok if state == "connected" else (tokens.warn if state in problem else tokens.idle)
+        style = f"background-color:{color}; border-radius:5px;"
+        if self.exp_dot.styleSheet() != style:
+            self.exp_dot.setStyleSheet(style)
 
     def _refresh_server_section_labels(self) -> None:
+        self._refresh_connection_indicator()
         sf = self._server_facets
         def facet(name: str) -> str:
             state = sf.get(name, "")
@@ -2785,8 +2927,9 @@ class DynamicIslandWindow(QWidget):
                 return tr("extensions.status.stopping")
             return "—" if state in ("none", "") else state
 
-        self.srv_facets_label.setText("\n".join(
-            f"{tr('island.server.' + name)}:  {facet(name)}" for name in ("backend", "tunnel", "endpoint", "sse")
+        self.srv_facets_label.setText("   ·   ".join(
+            f"{tr('island.server.' + name)}: {facet(name)}" for name in ("backend", "tunnel", "endpoint", "sse")
+            if sf.get(name) not in ("none", "", None)
         ))
         self.srv_counters_label.setText(
             f"{tr('island.server.uptime')}: {sf.get('uptime', '—')}  ·  "
@@ -2942,10 +3085,7 @@ class DynamicIslandWindow(QWidget):
         dot_hex, icon_name, state_text = self._resolve_state_visuals()
         dot_style = f"background-color: {dot_hex}; border-radius: 3px;"
         self.compact_dot.setStyleSheet(dot_style)
-        tokens = theme.manager().tokens
-        signal = {ISLAND_PALETTE.success: tokens.ok, ISLAND_PALETTE.attention: tokens.warn,
-                  ISLAND_PALETTE.error: tokens.err, ISLAND_PALETTE.idle_dot: tokens.idle}
-        self.exp_dot.setStyleSheet(f"background-color: {signal.get(dot_hex, tokens.focus_ring)}; border-radius: 3px;")
+        self._refresh_connection_indicator()
 
         glyph_hex = ISLAND_PALETTE.text_primary if underlying_state == "idle" else dot_hex
         self.compact_icon.set_visual(icon_name=icon_name if underlying_state != "idle" else "", color_hex=glyph_hex)
@@ -3137,8 +3277,6 @@ class DynamicIslandWindow(QWidget):
             self.exp_preview_frame.hide()
 
         self._refresh_timeline()
-        state = self._connection_state if self._connection_state in ISLAND_CONNECTION_STATES else ("connected" if self._backend_running else "stopped")
-        self.server_status_btn.setText(tr("island.workspace.server") + " · " + tr("island.conn." + state))
 
         multi = active_count >= 2
         self.switch_box.setVisible(multi)
@@ -3211,14 +3349,12 @@ class DynamicIslandWindow(QWidget):
         self.prev_btn.setToolTip(tr("island.action.prev"))
         self.next_btn.setToolTip(tr("island.action.next"))
         self.exp_widgets_hdr.setText(tr("island.widgets.title"))
-        for sec, btn in self._hub_tab_btns.items():
-            btn.setText(tr(f"island.hub.tab.{sec}"))
+        self.journal_action.setText(tr("island.cards.journal"))
+        self.history_for_btn.setText(tr("island.cards.events"))
         for button, key in ((self.agent_prev_btn, "island.agents.prev_page"), (self.agent_next_btn, "island.agents.next_page")):
             button.setToolTip(tr(key))
             button.setAccessibleName(tr(key))
         self.detail_back_btn.setText(tr("island.workspace.back"))
-        self.detail_back_btn.setToolTip(tr("island.workspace.back"))
-        self.detail_back_btn.setAccessibleName(tr("island.workspace.back"))
         self.session_search.setPlaceholderText(tr("island.workspace.search_sessions"))
         self.session_search.setAccessibleName(self.session_search.placeholderText())
         self.preview_caption.setText(tr("island.workspace.preview_caption"))
@@ -3273,6 +3409,7 @@ class DynamicIslandWindow(QWidget):
         self.server_status_btn.setFont(strong)
         secondary = f"color:{p.text_muted};"
         for label in (self.exp_source_label, self.exp_duration, self.exp_detail, self.detail_source, self.preview_caption,
+                      self.session_facts, self.connection_notice,
                       self.now_summary, self.agents_empty_label, self.agents_external_label, self.timeline.caption, self.timeline.empty,
                       self.srv_counters_label, self.srv_telemetry_label, self.agent_page_label, self.approval_queue.status):
             label.setStyleSheet(secondary)
@@ -3284,9 +3421,10 @@ class DynamicIslandWindow(QWidget):
             button.setFixedWidth(button_h)
             button.setStyleSheet("QPushButton {padding:0;}")
         # Hiding search during drill-down must not change the rail height.
-        for control in (self.server_status_btn, self.session_search, *self._hub_tab_btns.values()):
-            control.setFixedHeight(button_h + 4)
-        for button in (self.open_app_btn, self.server_status_btn, self.detail_back_btn):
+        self.server_status_btn.setFixedSize(button_h + 4, button_h + 4)
+        self.session_search.setFixedHeight(button_h + 4)
+        self._refresh_connection_indicator()
+        for button in (self.open_app_btn, self.server_status_btn, self.detail_back_btn, self.history_for_btn, self.recent_btn):
             button.setStyleSheet(
                 f"QPushButton {{background:transparent; color:{p.text_muted if button is self.open_app_btn else p.text_strong}; border:1px solid transparent; padding:2px 4px;}}"
                 f"QPushButton:hover {{background:{p.control_hover}; color:{p.text_strong};}} QPushButton:focus {{border-color:{p.focus_ring};}}"
@@ -3294,12 +3432,13 @@ class DynamicIslandWindow(QWidget):
         for row in self._agent_rows:
             row.title_btn.setStyleSheet(
                 f"QPushButton {{background:{p.workspace_panel}; border:1px solid {p.workspace_outline}; border-radius:8px; padding:0;}}"
-                f"QPushButton:hover {{background:{p.control_hover};}} QPushButton:focus {{border-color:{p.focus_ring};}}"
+                f"QPushButton:hover, QPushButton:checked {{background:{p.control_hover};}} QPushButton:focus {{border-color:{p.focus_ring};}}"
             )
             row.caption_lbl.setFont(strong)
             row.caption_lbl.setStyleSheet(f"color:{p.text_strong};")
             row.detail_lbl.setStyleSheet(secondary)
             row.status_lbl.setStyleSheet(secondary)
+            row.activity_lbl.setStyleSheet(secondary)
         self.inline_prompt_input.setFixedHeight(max(64, 2 * QFontMetrics(base).height() + 22))
         self.inline_prompt_send_btn.setFixedSize(button_h + 6, button_h + 6)
         self.inline_prompt_send_btn.setStyleSheet(
@@ -3379,7 +3518,7 @@ class DynamicIslandWindow(QWidget):
                     row.title_btn.layout().activate()
                     row.layout().activate()
             self.approval_queue.layout().activate()
-        for page in (self.detail_box, self.sec_server_box, self.timeline, self.sec_agents_box, self.sec_activity_box):
+        for page in (self.sec_server_box, self.timeline, self.detail_box, self.sec_activity_box, self.sec_agents_box):
             if not page.isHidden():
                 page.layout().activate()
         self.body_layout.activate()
@@ -3392,7 +3531,7 @@ class DynamicIslandWindow(QWidget):
         limit = max(75, avail.height() - max(12, self._margin_top) - top - bottom - 8)
         # Extra cards scroll inside the body instead of growing into a tall
         # stack. Never hide navigation or shrink individual rows to make it fit.
-        limit = min(limit, max(320, round(width * 0.58)))
+        limit = min(limit, max(320, round(width * 0.53)))
         return QSize(width, min(max(112, outer + area_height + 2), limit))
 
     def _window_rect_for_body_size(self, body_sz: QSize, avail: QRect) -> QRect:
@@ -3662,6 +3801,7 @@ class DynamicIslandWindow(QWidget):
             self.set_interactive_input_mode(True)
         key_action.triggered.connect(keyboard)
         menu.addAction(key_action)
+        menu.addAction(self.journal_action)
         menu.addAction(self.open_app_action)
         menu.addSeparator()
         idle_menu = menu.addMenu(tr("island.ctx.idle_mode_menu"))

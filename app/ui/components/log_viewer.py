@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLineEdit, QMenu, QPlainTextEdi
 from app.core.logging_manager import LOG_COMPONENTS, get_logging_manager
 from app.ui import icons, theme
 from app.ui.components.cards import Badge
-from app.ui.components.context_menu import menu_icon
+from app.ui.components.context_menu import OverflowButton, menu_icon
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.i18n import tr
 from app.ui.widgets import LogView
@@ -60,8 +60,7 @@ class LogViewerWidget(QWidget):
             self.level_combo.addItem("", key)
         self.level_combo.currentIndexChanged.connect(lambda _i: self.log_view.set_filters(level=str(self.level_combo.currentData() or "ALL")))
         top.addWidget(self.level_combo)
-        self.more_sources = QPushButton("…")
-        self.more_sources.setObjectName("ManagementAction")
+        self.more_sources = OverflowButton("ManagementAction")
         self.more_sources.setFixedSize(34, 34)
         self.more_sources.setProperty("iconOnly", True)
         self.more_sources.clicked.connect(self._open_menu)

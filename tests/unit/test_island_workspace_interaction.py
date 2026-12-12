@@ -24,10 +24,13 @@ class IslandWorkspaceInteractionTests(unittest.TestCase):
         self.win.show()
         self.addCleanup(self.win.close)
 
-    def test_only_two_user_views_and_one_explicit_external_action(self):
+    def test_one_workspace_with_inline_journal_and_one_explicit_external_action(self):
         self.assertEqual(HUB_SECTIONS, ("now", "history"))
         self.win.set_expanded(True, animate=False)
-        self.assertEqual(set(self.win._hub_tab_btns), {"now", "history"})
+        self.assertNotIn(self.win.history_for_btn, self.win.expanded_host.findChildren(type(self.win.history_for_btn),
+                         options=Qt.FindChildOption.FindDirectChildrenOnly))
+        self.assertIn(self.win.journal_action, self.win.build_context_menu().actions())
+        self.assertFalse(self.win.timeline.isVisible() or self.win.history_for_btn.isVisible())
         opened = []
         self.win.open_main_requested.connect(lambda: opened.append(True))
         p = QPointF(30, 12)

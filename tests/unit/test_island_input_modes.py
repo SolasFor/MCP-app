@@ -230,6 +230,7 @@ class IslandInputModeTests(unittest.TestCase):
         bar = w.body_scroll.verticalScrollBar()
         self.assertGreater(bar.maximum(), 0)
         bar.setValue(bar.maximum())
+        self.assertEqual(w.body_scroll.horizontalScrollBar().maximum(), 0)
         self.assertTrue(w.confirm_btn.visibleRegion().isEmpty())
         QTest.keyClick(w.session_search, Qt.Key.Key_Tab)
         self.app.processEvents()

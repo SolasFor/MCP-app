@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QPushButton,
+    QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
     QWidget,
@@ -88,13 +89,22 @@ class TableCellCombo(QWidget):
             event.ignore()
 
 
+class _ActionCellDelegate(QStyledItemDelegate):
+    def updateEditorGeometry(self, editor, option, index) -> None:  # noqa: N802, ANN001
+        # The normal editor rect subtracts text padding, cutting off the final dot.
+        # The action host already centres its button inside the complete cell.
+        editor.setGeometry(option.rect)
+
+
 class DataTable(QTableWidget):
     """Read-only row-selectable table with clean headers, filtering, and row context menus."""
 
     rows_filtered = pyqtSignal()
 
-    def __init__(self, headers: list[str], parent: QWidget | None = None) -> None:
+    def __init__(self, headers: list[str], parent: QWidget | None = None, *, minimum_rows: int = 0) -> None:
         super().__init__(0, len(headers), parent)
+        # Only for lists inside an outer scroll area, not unscrollable split panes.
+        self.minimum_rows = minimum_rows
         self.setHorizontalHeaderLabels(headers)
         self._reference_predicate: Callable[[int], bool] | None = None
         self._row_menu_provider: Callable[[int], list[MenuActionSpec] | tuple[MenuActionSpec, ...]] | None = None
@@ -129,6 +139,10 @@ class DataTable(QTableWidget):
         self.verticalHeader().setMinimumSectionSize(max(32, fm_h + 16))
         self.verticalHeader().setDefaultSectionSize(max(38, fm_h + 22))
         self.horizontalHeader().setFixedHeight(max(34 if self.property("referenceCompact") else 30, fm_h + 14))
+        if self.minimum_rows and not self.property("referenceCompact"):
+            # Wide, full-column tables can also have a horizontal scrollbar.
+            chrome = self.horizontalHeader().height() + self.horizontalScrollBar().sizeHint().height() + 2 * self.frameWidth()
+            self.setMinimumHeight(chrome + self.minimum_rows * self.verticalHeader().defaultSectionSize())
 
     def changeEvent(self, event: QEvent | None) -> None:  # noqa: N802
         super().changeEvent(event)
@@ -194,7 +208,6 @@ class DataTable(QTableWidget):
         if keyboard:
             menu.focus_first_safe_action()
         menu.exec_clamped(global_pos)
-        menu.deleteLater()
 
     def clear_cell_widgets(self) -> None:
         """Immediately detach and delete existing cell widgets so reloads never leave ghost controls."""
@@ -223,6 +236,8 @@ class DataTable(QTableWidget):
             old.deleteLater()
         if self.item(row, col) is None:
             self.setItem(row, col, QTableWidgetItem(""))
+        if self.itemDelegateForColumn(col) is None:
+            self.setItemDelegateForColumn(col, _ActionCellDelegate(self))
         host = QWidget()
         lay = QHBoxLayout(host)
         lay.setContentsMargins(4, 0, 4, 0)

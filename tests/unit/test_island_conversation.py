@@ -1,6 +1,7 @@
 """Public interaction contract of the conversation-shaped Island; synthetic rows and signals only."""
 import os
 import unittest
+import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -153,7 +154,9 @@ class IslandConversationTests(unittest.TestCase):
     def test_global_history_esc_returns_to_sessions_before_collapsing(self):
         w = self.win
         self.publish(session(1))
-        w.history_for_btn.click()
+        self.assertIn(w.journal_action, w.build_context_menu().actions())
+        w.journal_action.trigger()
+        self.assertTrue(w.timeline.isVisible() and w._agent_rows[0].isVisible())
         self.assertEqual(w._hub_section, "history")
         QTest.keyClick(w, Qt.Key.Key_Escape)
         self.assertTrue(w.is_expanded)
@@ -199,3 +202,113 @@ class IslandConversationTests(unittest.TestCase):
         w = self.win
         self.publish(session(1))
         self.assertTrue(not hasattr(w, "new_session_btn") or not w.new_session_btn.isVisible())
+
+    def test_switch_cards_directly_without_modal_or_leaking_provider_draft_to_hook(self):
+        w = self.win
+        self.publish(session(1), session(2, source_kind="hook", agent_name="Codex",
+                                         can_send=True, resumable=True, cancellable=True))
+        sent, navigation = [], []
+        w.inline_prompt_submitted.connect(lambda *a: sent.append(a))
+        w.open_main_requested.connect(lambda: navigation.append(True))
+        self.select()
+        self.assertTrue(w._agent_rows[1].isVisible())
+        w.inline_prompt_input.setPlainText("LOCAL TEST")
+        self.select(1)
+        self.assertFalse(w.inline_prompt_input.isVisible() or w.detail_resume_btn.isVisible() or w.detail_stop_btn.isVisible())
+        self.assertFalse(w.inline_prompt_input.toPlainText())
+        self.assertIn(tr("island.workspace.hook_only"), w.detail_text.text())
+        self.select()
+        self.assertEqual(w.inline_prompt_input.toPlainText(), "LOCAL TEST")
+        w.inline_prompt_send_btn.click()
+        self.assertEqual(sent, [("opaque-1", "LOCAL TEST")])
+        self.assertFalse(navigation)
+        self.select()
+        self.assertFalse(w.detail_box.isVisible())
+
+    def test_three_latest_session_receipts_are_scoped_safe_and_live(self):
+        w = self.win
+        self.publish(session(1), session(2))
+        stamp = time.time()
+        events = [dict(event_id=str(i), session_key="opaque-1", source_label="OpenCode",
+                       status=status, occurred_at=stamp - i, raw_prompt="PRIVATE")
+                  for i, status in enumerate(("ready", "turn_completed", "send_accepted", "queued"))]
+        events += [dict(events[0], event_id="other", session_key="opaque-2", status="turn_failed"),
+                   dict(events[0], event_id="future", status="disconnected", occurred_at=stamp + 7200)]
+        w.update_live_hub_panels(history_items=list(reversed(events)))
+        self.select()
+        label = w.session_facts
+        self.assertTrue(label.isVisible())
+        self.assertIn(tr("island.workspace.turn_completed"), label.text())
+        self.assertIn(tr("island.workspace.send_accepted"), label.text())
+        self.assertNotIn(tr("tasks.status.queued"), label.text())
+        self.assertNotIn(tr("island.workspace.turn_failed"), label.text())
+        self.assertNotIn(tr("island.conn.disconnected"), label.text())
+        self.assertNotIn("PRIVATE", label.text())
+        self.assertNotIn("opaque-", label.text())
+        self.select(1)
+        self.assertIn(tr("island.workspace.turn_failed"), label.text())
+        self.assertNotIn(tr("island.workspace.send_accepted"), label.text())
+        self.publish(session(1))
+        self.assertFalse(label.text())
+        self.assertFalse(w.inline_prompt_input.isVisible())
+
+    def test_recent_closed_sessions_stay_searchable_but_never_hide_an_actionable_row(self):
+        w = self.win
+        self.publish(session(1, status="completed", can_send=False), session(2, status="suspended",
+                     resumable=True, can_send=False), session(3, status="failed", can_send=False))
+        def visible():
+            return {r._row_key for r in w._agent_rows if r.isVisible()}
+        self.assertEqual(visible(), {"opaque-2", "opaque-3"})
+        self.assertTrue(w.recent_btn.isVisible())
+        w.recent_btn.click()
+        self.assertIn("opaque-1", visible())
+        w.recent_btn.click()
+        w.session_search.setText("Checks 1")
+        self.assertEqual(visible(), {"opaque-1"})
+        self.assertFalse(w.recent_btn.isVisible())
+        w.session_search.clear()
+        self.assertEqual(visible(), {"opaque-2", "opaque-3"})
+        self.publish(session(1, status="completed", can_send=False, resumable=True))
+        self.assertEqual(visible(), {"opaque-1"})
+
+    def test_recent_reveals_closed_sessions_even_after_a_full_page(self):
+        w = self.win
+        self.publish(session(1), session(2), session(3), session(4, status="completed", can_send=False))
+        w.recent_btn.click()
+        self.assertIn("opaque-4", {r._row_key for r in w._agent_rows if r.isVisible()})
+        w.recent_btn.click()
+        self.assertEqual({"opaque-1", "opaque-2", "opaque-3"}, {r._row_key for r in w._agent_rows if r.isVisible()})
+
+    def test_short_selected_card_does_not_repeat_its_heading_and_status(self):
+        w = self.win
+        self.publish(session(1), session(2))
+        self.select()
+        self.assertTrue(w._agent_rows[0].status_lbl.isVisible())
+        self.assertFalse(w.detail_title.isVisible() or w.detail_source.isVisible() or w.detail_status.isVisible())
+        self.assertTrue(w.inline_prompt_input.isVisible())
+        self.publish(session(2))
+        self.assertFalse(w.inline_prompt_input.isVisible())
+
+    def test_connection_is_a_labeled_indicator_and_folds_above_the_same_cards(self):
+        w = self.win
+        self.publish(session(1))
+        for lang in ("en", "ru"):
+            self.addCleanup(i18n.set_language, i18n.language)
+            i18n.set_language(lang)
+            w.retranslate()
+            args = dict(underlying_state="idle", backend_running=True, current_event=None,
+                        active_count=0, active_index=0, has_real_confirm=False)
+            w.update_presentation(**args, connection_state="connected")
+            self.assertFalse(w.server_status_btn.text())
+            self.assertIn(tr("island.conn.connected"), w.server_status_btn.accessibleName())
+            self.assertTrue(w.server_status_btn.toolTip())
+            self.assertFalse(w.history_for_btn.isVisible())
+            w.server_status_btn.click()
+            self.assertTrue(w.sec_server_box.isVisible() and w._agent_rows[0].isVisible())
+            self.assertTrue(w.srv_restart_btn.isVisible())
+            w.server_status_btn.click()
+            self.assertFalse(w.sec_server_box.isVisible())
+            w.update_live_hub_panels(server_facets={"backend": "connected", "tunnel": "disconnected"})
+            w.update_presentation(**args, connection_state="degraded")
+            self.assertIn(tr("island.server.tunnel"), w.server_status_btn.accessibleName())
+            self.assertIn(tr("island.conn.degraded"), w.server_status_btn.accessibleName())

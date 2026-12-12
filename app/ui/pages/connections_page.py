@@ -27,7 +27,7 @@ from app.config import (
 )
 from app.ui import icons, theme
 from app.ui.components.cards import Badge, Divider, ErrorBanner, FlowLayout, Section
-from app.ui.components.context_menu import menu_icon
+from app.ui.components.context_menu import OverflowButton, menu_icon
 from app.ui.i18n import LANG_EN, i18n, tr
 from app.ui.pages.base import PageScaffold
 from app.ui.proxy_page import ProxyPage
@@ -301,11 +301,8 @@ class ConnectionsPage(PageScaffold):
             select_btn.setCheckable(True)
             select_btn.setFixedSize(15, 15)
             select_btn.clicked.connect(lambda _c=False, p=pid: self.provider_selected.emit(p))
-            menu_btn = _button("", "ProviderMenu")
-            menu_btn.setFixedSize(24, 25)
-            menu_btn.setIconSize(QSize(15, 15))
-            menu_btn.setIcon(icons.vector_icon("more", theme.TEXT_MUTED, 15))
-            menu_btn.setCursor(Qt.CursorShape.ArrowCursor)
+            menu_btn = OverflowButton("ProviderMenu")
+            menu_btn.setFixedSize(28, 26)
             menu = QMenu(menu_btn)
             configure = QAction(menu)
             menu.addAction(configure)
@@ -675,9 +672,8 @@ class ConnectionsPage(PageScaffold):
     def apply_theme(self) -> None:
         self.migration_banner.apply_theme()
         self.header_stop.setIcon(icons.vector_icon("stop", theme.TEXT_MUTED, 14))
-        for _pid, (_k, _n, active_badge, _s, menu_btn, menu) in self.provider_rows.items():
+        for _pid, (_k, _n, active_badge, _s, _menu_btn, menu) in self.provider_rows.items():
             active_badge.set_variant("neutral")
-            menu_btn.setIcon(icons.vector_icon("more", theme.TEXT_MUTED, 15))
             configure, diagnose, _, guide = menu.actions()
             configure.setIcon(menu_icon("settings"))
             diagnose.setIcon(menu_icon("activity"))

@@ -126,7 +126,7 @@ class LandscapeIslandTests(unittest.TestCase):
         self.app.processEvents()
         self.assertTrue(680 <= win.width() <= 780)
         self.assertGreater(win.width() / win.height(), 2.1)
-        for first, second in ((win.history_for_btn, win.session_search), (win.agents_title, win.agent_pager)):
+        for first, second in ((win.server_status_btn, win.session_search), (win.agents_title, win.agent_pager)):
             self.assertLessEqual(abs(first.geometry().center().y() - second.geometry().center().y()), 2)
         for area in (QRect(-800, -280, 800, 540), QRect(0, 0, 640, 480)):
             self.assertTrue(area.contains(win._window_rect_for_body_size(win._compute_desired_body_size(area), area)))

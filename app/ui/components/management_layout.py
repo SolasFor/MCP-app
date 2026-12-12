@@ -474,7 +474,7 @@ class ReferenceRowDelegate(QStyledItemDelegate):
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
         hot = enabled and bool(option.state & QStyle.StateFlag.State_MouseOver)
-        background = tokens.active if selected else tokens.control_hover if hot else tokens.surface
+        background = tokens.active if selected else tokens.control_hover if hot else tokens.workspace_panel
         foreground = tokens.selection_text if selected else tokens.text_strong if enabled else tokens.text_muted
         secondary = tokens.selection_text if selected else tokens.text_muted
         painter.save()
@@ -915,6 +915,17 @@ class SelectionSummary(QWidget):
                 val.setText(value[:300] or "—")
 
 
+def inspector_scroll(content: QWidget) -> QScrollArea:
+    """Allow wrapped toolbar rows to stay reachable in a short inspector."""
+    area = QScrollArea()
+    area.setObjectName("ReferenceOverview")
+    area.setWidgetResizable(True)
+    area.setFrameShape(QFrame.Shape.NoFrame)
+    area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    area.setWidget(content)
+    return area
+
+
 def collection_with_toolbar(toolbar: QWidget, collection: QWidget) -> QWidget:
     host = QWidget()
     layout = QVBoxLayout(host)
@@ -995,8 +1006,9 @@ def selection_inspector(summary: SelectionSummary, detail: QWidget, *,
 class AdaptiveManagementSplit(QSplitter):
     """Two panes on wide canvases, stacked on narrow ones; never recreate children."""
 
-    def __init__(self, primary: QWidget, inspector: QWidget) -> None:
+    def __init__(self, primary: QWidget, inspector: QWidget, *, wide_from: int = 650) -> None:
         super().__init__(Qt.Orientation.Vertical)
+        self._wide_from = wide_from
         self.setChildrenCollapsible(False)
         self.setHandleWidth(18)
         self.addWidget(primary)
@@ -1099,7 +1111,7 @@ class AdaptiveManagementSplit(QSplitter):
         compact = self.window().width() <= 1000
         self.setHandleWidth(12 if compact else 18)
         required = sum(w.minimumWidth() for w in (primary, inspector)) + self.handleWidth()
-        wide = self.width() >= max(650, required)
+        wide = self.width() >= max(self._wide_from, required)
         orientation = Qt.Orientation.Horizontal if wide else Qt.Orientation.Vertical
         if self.orientation() != orientation:
             self.setOrientation(orientation)
@@ -1107,5 +1119,5 @@ class AdaptiveManagementSplit(QSplitter):
         self._fit_reference_inspector()
 
 
-def management_split(primary: QWidget, inspector: QWidget) -> QSplitter:
-    return AdaptiveManagementSplit(primary, inspector)
+def management_split(primary: QWidget, inspector: QWidget, *, wide_from: int = 650) -> QSplitter:
+    return AdaptiveManagementSplit(primary, inspector, wide_from=wide_from)

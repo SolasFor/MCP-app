@@ -766,6 +766,8 @@ class ExtensionSecretsDialog(SilentDialog):
         desc.setObjectName("ModalMutedNote")
         desc.setWordWrap(True)
         root.addWidget(desc)
+        fields = QVBoxLayout()
+        fields.setSpacing(10)
 
         self._inputs: dict[str, PasswordLineEdit] = {}
         self._clears: dict[str, QCheckBox] = {}
@@ -801,8 +803,9 @@ class ExtensionSecretsDialog(SilentDialog):
                 lay.addWidget(clr)
                 self._clears[key] = clr
 
-            root.addWidget(card)
+            fields.addWidget(card)
 
+        root.addWidget(self.scroll_body(fields), 1)
         self.footer = ModalFooter(
             cancel_text=tr("extensions.dlg.cancel"),
             primary_text=tr("extensions.dlg.save"),
@@ -863,6 +866,8 @@ class ExtensionOwnerSettingsDialog(SilentDialog):
         desc.setObjectName("ModalMutedNote")
         desc.setWordWrap(True)
         root.addWidget(desc)
+        fields = QVBoxLayout()
+        fields.setSpacing(10)
 
         self._combos: dict[str, SafeComboBox] = {}
         self._toggles: dict[str, ToggleSwitch] = {}
@@ -933,8 +938,9 @@ class ExtensionOwnerSettingsDialog(SilentDialog):
                 combo.setCurrentIndex(max(idx, 0))
                 lay.addWidget(combo)
                 self._combos[key] = combo
-            root.addWidget(card)
+            fields.addWidget(card)
 
+        root.addWidget(self.scroll_body(fields), 1)
         self.footer = ModalFooter(
             cancel_text=tr("extensions.dlg.cancel"),
             primary_text=tr("extensions.dlg.save"),
@@ -1380,9 +1386,20 @@ class ExtensionsPage(PageScaffold):
         self.selection_summary.selection_changed.connect(
             lambda _sel: self._sync_collection_inspector(self.collection_tabs.currentIndex())
         )
+        # Keep the identity and actions visible while long permission lists scroll.
+        self.catalog_overview = QScrollArea()
+        self.catalog_overview.setObjectName("ReferenceOverview")
+        self.catalog_overview.setWidgetResizable(True)
+        self.catalog_overview.setFrameShape(QFrame.Shape.NoFrame)
+        self.catalog_overview.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.catalog_summary.field_layout.setContentsMargins(0, 0, 8, 0)
+        self.catalog_summary.field_layout.addStretch(1)
+        self.catalog_overview.setWidget(self.catalog_summary.field_panel)
+        self.catalog_table.itemSelectionChanged.connect(lambda: self.catalog_overview.verticalScrollBar().setValue(0))
         layout = host.layout()
         if isinstance(layout, QVBoxLayout):
             layout.insertWidget(1, self.catalog_summary)
+            layout.insertWidget(2, self.catalog_overview, 1)
         self.catalog_summary.hide()
         self.collection_tabs.currentChanged.connect(self._sync_collection_inspector)
         self.detail_tabs.currentChanged.connect(self._on_detail_tab_changed)
@@ -2043,13 +2060,14 @@ class ExtensionsPage(PageScaffold):
     def _sync_collection_inspector(self, index: int) -> None:
         self.selection_summary.setVisible(index == 0)
         self.catalog_summary.setVisible(index == 1)
+        self.catalog_overview.setVisible(index == 1)
         show_details = index == 0 and self.selection_summary.has_selection()
         self.detail_tabs.setVisible(show_details)
         host = self.selection_summary.parentWidget()
         if host is not None:
             spacer = host.findChild(QWidget, "ReferenceEmptySpacer")
             if spacer is not None:
-                spacer.setVisible(not show_details)
+                spacer.setVisible(index == 0 and not show_details)
 
     def _on_installed_selected(self) -> None:
         item = self._selected_installed()

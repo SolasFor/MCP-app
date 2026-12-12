@@ -277,6 +277,7 @@ class ConnectionsPage(PageScaffold):
 
             name = QLabel()
             name.setObjectName("ProviderName")
+            name.setWordWrap(True)
             name.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             active_badge = Badge("", variant="ok")

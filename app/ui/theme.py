@@ -10,8 +10,10 @@ from pathlib import Path
 from string import Template
 
 from PyQt6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QFontDatabase, QGuiApplication, QImage, QPainter, QPalette, QPen
-from PyQt6.QtWidgets import QApplication, QDialog, QMenu, QStyleFactory, QWidget
+from PyQt6.QtGui import (
+    QBrush, QColor, QFont, QFontDatabase, QGradient, QGuiApplication, QImage, QLinearGradient, QPainter, QPalette, QPen,
+)
+from PyQt6.QtWidgets import QApplication, QDialog, QLabel, QMenu, QStyleFactory, QWidget
 
 from app.config import (
     DEFAULT_UI_FONT_SIZE,
@@ -282,19 +284,49 @@ def resolve_tokens(mode: str) -> tuple[str, tok.ThemeTokens]:
     return resolved, (tok.LIGHT_TOKENS if resolved == THEME_LIGHT else tok.DARK_TOKENS)
 
 
+@lru_cache(maxsize=8)
+def _workspace_brush(stops: tuple[str, str, str]) -> QBrush:
+    if stops[0] == stops[1] == stops[2]:
+        return QBrush(QColor(stops[0]))
+    gradient = QLinearGradient(0.0, 0.0, 1.0, 1.0)
+    gradient.setCoordinateMode(QGradient.CoordinateMode.ObjectBoundingMode)
+    for at, color in zip((0.0, 0.55, 1.0), stops, strict=True):
+        gradient.setColorAt(at, QColor(color))
+    return QBrush(gradient)
+
+
+def workspace_brush(active: tok.ThemeTokens | None = None) -> QBrush:
+    """Paint once per top-level window. Never restart the gradient inside a scroll viewport."""
+    return QBrush(_workspace_brush((active or manager().tokens).workspace_stops))
+
+
 # All profiles include the same scrollbar rules. Keep the 14+ logical-pixel
-# hit area; narrow the painted handle with transparent borders, not its geometry.
+# hit area. Inset only the handle: a padding clip squares off its rounded ends.
 _SHARED_SCROLL_QSS = """
 QScrollBar:vertical { background: transparent; width: $SCROLL_EXTENT; margin: 2px 0; }
 QScrollBar:horizontal { background: transparent; height: $SCROLL_EXTENT; margin: 0 2px; }
-QScrollBar::handle:vertical { background: $SCROLL_THUMB; border: 3px solid transparent;
-    background-clip: padding; border-radius: 6px; min-height: $SCROLL_THUMB_MIN; }
-QScrollBar::handle:horizontal { background: $SCROLL_THUMB; border: 3px solid transparent;
-    background-clip: padding; border-radius: 6px; min-width: $SCROLL_THUMB_MIN; }
+QScrollBar::handle:vertical { background: $SCROLL_THUMB; border: none;
+    margin: 3px; border-radius: 4px; min-height: $SCROLL_THUMB_MIN; }
+QScrollBar::handle:horizontal { background: $SCROLL_THUMB; border: none;
+    margin: 3px; border-radius: 4px; min-width: $SCROLL_THUMB_MIN; }
 QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover,
 QScrollBar::handle:vertical:pressed, QScrollBar::handle:horizontal:pressed { background: $SCROLL_THUMB_HOVER; }
 QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
 QScrollBar::add-page, QScrollBar::sub-page { background: none; }
+"""
+
+
+_COMBO_POPUP_QSS = """
+QComboBox QAbstractItemView {
+    background: $ELEVATED;
+    color: $TEXT_STRONG;
+    border: 1px solid $BORDER_STRONG;
+    selection-background-color: $ACTIVE;
+    selection-color: $SELECTION_TEXT;
+}
+QComboBox QAbstractItemView::item:selected { background: $ACTIVE; color: $SELECTION_TEXT; }
+QComboBox QAbstractItemView::item:disabled { color: $DISABLED_TEXT; }
+QComboBox#ThemeCombo:disabled { color: $DISABLED_TEXT; border-color: $HAIRLINE; }
 """
 
 
@@ -325,7 +357,7 @@ QFrame#TopBar {
     border: none;
     border-bottom: 1px solid $HAIRLINE;
 }
-QFrame#ReferenceFooter { background: $SIDEBAR; border-top: 1px solid $HAIRLINE; }
+QFrame#ReferenceFooter { background: transparent; border-top: 1px solid $HAIRLINE; }
 QFrame#ReferenceFooter QLabel { color: $TEXT_MUTED; font-size: 10px; }
 QLabel#TopBarBrand { color: $TEXT_STRONG; font-size: 12px; }
 QPushButton#DesktopIndicator { background: transparent; border: 1px solid transparent; border-radius: 5px; padding: 3px 7px; min-height: 0; color: $TEXT_MUTED; font-size: 11px; }
@@ -406,7 +438,7 @@ QPushButton#SettingsCategory {
     color: $TEXT_MUTED;
 }
 QPushButton#SettingsCategory:checked { background: $ACTIVE; color: $SELECTION_TEXT; font-weight: $FONT_SECTION_WEIGHT; }
-QPushButton#SettingsCategory:hover { background: $CONTROL_HOVER; }
+QPushButton#SettingsCategory:hover:!checked { background: $CONTROL_HOVER; color: $CONTROL_TEXT; }
 QPushButton#SettingsCategory:focus { border: 2px solid $FOCUS_RING; }
 QLabel#NavGroup { color: $TEXT_MUTED; font-size: 10px; font-weight: 400; }
 QLabel#SidebarStatus {
@@ -452,7 +484,7 @@ QLabel#ReferenceDialogIcon { background: $ACTIVE; border-radius: 8px; }
 QLabel#ReferenceDialogHeadline { font-size: 16px; font-weight: $FONT_SECTION_WEIGHT; color: $TEXT_STRONG; }
 QLabel#ReferenceDialogMessage { font-size: 13px; color: $TEXT; }
 QLabel#ReferenceCompactHeading { font-size: 12px; font-weight: $FONT_SECTION_WEIGHT; color: $TEXT_STRONG; border-top: 1px solid $HAIRLINE; padding-top: 4px; }
-QLabel#ReferenceCompactCallout { font-size: 11px; color: $TEXT_MUTED; background: $INPUT; border: 1px solid $HAIRLINE; border-left: 2px solid $BORDER_STRONG; border-radius: 5px; padding: 5px 8px; }
+QLabel#ReferenceCompactCallout { font-size: 11px; color: $TEXT_MUTED; background: $WORKSPACE_INSET; border: 1px solid $HAIRLINE; border-left: 2px solid $BORDER_STRONG; border-radius: 5px; padding: 5px 8px; }
 QLabel#ReferenceDetailHeading { font-size: 13px; font-weight: $FONT_SECTION_WEIGHT; color: $TEXT_STRONG; border-top: 1px solid $HAIRLINE; padding-top: 15px; }
 QLabel#ReferenceToolName { font-family: $FONT_MONO; font-weight: $FONT_MONO_WEIGHT; font-style: $FONT_MONO_STYLE; font-size: 12px; color: $TEXT_STRONG; }
 QLabel#ReferenceDetailText { font-size: 11.5px; color: $TEXT_MUTED; }
@@ -462,7 +494,7 @@ QLabel#ReferenceRecordCount { font-size: 11px; color: $TEXT_MUTED; padding: 0 2p
 QFrame#ReferenceInspector QTabBar::tab { padding: 8px 4px; margin-right: 8px; font-size: 12px; font-weight: $FONT_UI_WEIGHT; min-width: 0; }
 QFrame#ReferenceInspector QTabBar::tab:selected { font-weight: $FONT_SECTION_WEIGHT; }
 QScrollArea#ReferenceOverview, QScrollArea#ReferenceOverview > QWidget, QScrollArea#ReferenceOverview > QWidget > QWidget { background: transparent; border: none; }
-QTableWidget[referenceCompact="true"] QHeaderView::section { background: $INPUT; font-weight: $FONT_UI_WEIGHT; }
+QTableWidget[referenceCompact="true"] QHeaderView::section { font-weight: $FONT_UI_WEIGHT; }
 /* ---------- typography ---------- */
 QLabel#PageTitle {
     color: $TEXT_STRONG;
@@ -532,8 +564,10 @@ QFrame#ProviderRow { background: transparent; border: 1px solid transparent; bor
 QFrame#ProviderRow:hover { background: $CONTROL; }
 QFrame#ProviderRow[selected="true"] { background: $ACTIVE; border: 1px solid $BORDER; }
 QFrame#ProviderRow:focus { border: 2px solid $FOCUS_RING; }
+QFrame#ProviderRow[selected="true"] QLabel#ProviderName,
+QFrame#ProviderRow[selected="true"] QLabel#Hint { color: $SELECTION_TEXT; }
 QLabel#ProviderName { color: $TEXT_STRONG; font-size: 13px; font-weight: 600; }
-QLabel#ReferenceCallout { background: $INPUT; border: 1px solid $HAIRLINE; border-left: 2px solid $BORDER_STRONG; border-radius: 5px; padding: 8px 11px; color: $TEXT_MUTED; font-size: 11.5px; }
+QLabel#ReferenceCallout { background: $WORKSPACE_INSET; border: 1px solid $HAIRLINE; border-left: 2px solid $BORDER_STRONG; border-radius: 5px; padding: 8px 11px; color: $TEXT_MUTED; font-size: 11.5px; }
 QLabel#ProviderStatus { background: transparent; border: none; color: $OK; font-size: 11px; padding: 0; }
 QLabel#LogCount { background: transparent; border: none; color: $TEXT_MUTED; font-size: 12px; padding: 0; }
 QLabel#LogCount[variant="err"] { color: $ERR; }
@@ -719,8 +753,8 @@ QPushButton#ToastCloseBtn:hover {
     border-color: $HAIRLINE;
 }
 QFrame#PaletteCard {
-    background: $ELEVATED;
-    border: 1px solid $BORDER_STRONG;
+    background: $WORKSPACE_PANEL;
+    border: 1px solid $WORKSPACE_OUTLINE;
     border-radius: 8px;
 }
 QFrame#Divider {
@@ -1054,15 +1088,7 @@ QComboBox::down-arrow {
     width: 12px;
     height: 12px;
 }
-QComboBox QAbstractItemView {
-    background: $ELEVATED;
-    color: $TEXT_STRONG;
-    border: 1px solid $BORDER_STRONG;
-    border-radius: 6px;
-    padding: 4px;
-    selection-background-color: $ACTIVE;
-    selection-color: $SELECTION_TEXT;
-}
+""" + _COMBO_POPUP_QSS + """
 
 QComboBox#ThemeCombo {
     background: transparent;
@@ -1134,9 +1160,9 @@ QTableView#ReferenceLogTable {
 }
 QTableView#ReferenceLogTable::item { padding: 6px 12px; border-bottom: 1px solid $HAIRLINE; }
 QTableWidget {
-    background: $SURFACE;
+    background: $WORKSPACE_PANEL;
     color: $TEXT;
-    border: 1px solid $HAIRLINE;
+    border: 1px solid $WORKSPACE_OUTLINE;
     border-radius: 8px;
     gridline-color: $HAIRLINE;
     selection-background-color: $ACTIVE;
@@ -1153,8 +1179,9 @@ QTableWidget::item:selected {
     background: $ACTIVE;
     color: $SELECTION_TEXT;
 }
+QTableWidget QHeaderView { background: $WORKSPACE_INSET; }
 QHeaderView::section {
-    background: $BG;
+    background: $WORKSPACE_INSET;
     color: $TEXT_MUTED;
     border: none;
     border-bottom: 1px solid $BORDER;
@@ -1268,8 +1295,8 @@ QPushButton#ExtPillBtn:disabled {
 }
 
 QScrollArea#ExtListBox {
-    background: $SURFACE;
-    border: 1px solid $BORDER;
+    background: $WORKSPACE_PANEL;
+    border: 1px solid $WORKSPACE_OUTLINE;
     border-radius: 9px;
 }
 QWidget#ExtListViewport { background: transparent; }
@@ -1430,7 +1457,7 @@ QFrame#ExtUiPlainRow[interactive="true"]:focus, QFrame#ExtUiCardRow[interactive=
     border: 2px solid $FOCUS_RING;
 }
 QFrame#ExtUiTurnItem {
-    background: $INPUT;
+    background: $WORKSPACE_INSET;
     border: 1px solid $HAIRLINE;
     border-radius: 6px;
 }
@@ -1456,7 +1483,7 @@ QLabel#ExtUiStatusText {
     font-weight: 600;
 }
 QFrame#ExtUiMetricTile {
-    background: $INPUT;
+    background: $WORKSPACE_INSET;
     border: 1px solid $HAIRLINE;
     border-radius: 6px;
 }
@@ -1471,7 +1498,7 @@ QFrame#ExtUiStatusRow {
     border-bottom: 1px solid $HAIRLINE;
 }
 QFrame#ExtUiNotice {
-    background: $INPUT;
+    background: $WORKSPACE_INSET;
     border: 1px solid $HAIRLINE;
     border-left: 3px solid $BORDER_STRONG;
     border-radius: 6px;
@@ -1481,8 +1508,8 @@ QFrame#ExtUiNotice[tone="warn"] { background: $WARN_SOFT_BG; border-color: $WARN
 QFrame#ExtUiNotice[tone="err"] { background: $ERR_SOFT_BG; border-color: $ERR_SOFT_BORDER; border-left-color: $ERR; }
 QFrame#ExtUiNotice[tone="accent"] { background: $ACCENT_SOFT_BG; border-color: $ACCENT_SOFT_BORDER; border-left-color: $ACCENT; }
 QFrame#ExtUiEmpty, QFrame#ExtUiError, QFrame#ExtUiLoading {
-    background: $SURFACE;
-    border: 1px solid $HAIRLINE;
+    background: $WORKSPACE_PANEL;
+    border: 1px solid $WORKSPACE_OUTLINE;
     border-radius: 8px;
 }
 QPlainTextEdit#ExtUiCode {
@@ -1497,7 +1524,7 @@ QPlainTextEdit#ExtUiCode {
     font-size: 11.5px;
 }
 QFrame#RangeGroup {
-    background: $INPUT;
+    background: $WORKSPACE_INSET;
     border: 1px solid $HAIRLINE;
     border-radius: 6px;
 }
@@ -1532,7 +1559,7 @@ QLabel#InspectorSectionHeading {
     font-weight: $FONT_SECTION_WEIGHT;
 }
 QFrame#ExtStatusCallout {
-    background: $INPUT;
+    background: $WORKSPACE_INSET;
     border: 1px solid $BORDER;
     border-left: 3px solid $WARN;
     border-radius: 7px;
@@ -1579,7 +1606,7 @@ QFrame#TopBar {
     border: none;
     border-bottom: 1px solid $HAIRLINE;
 }
-QFrame#ReferenceFooter { background: $SIDEBAR; border-top: 1px solid $HAIRLINE; }
+QFrame#ReferenceFooter { background: transparent; border-top: 1px solid $HAIRLINE; }
 QFrame#ReferenceFooter QLabel { color: $TEXT_MUTED; font-size: 10px; }
 QLabel#TopBarBrand { color: $TEXT_STRONG; font-size: 12px; }
 QPushButton#DesktopIndicator { background: transparent; border: 1px solid transparent; border-radius: 5px; padding: 3px 7px; min-height: 0; color: $TEXT_MUTED; font-size: 11px; }
@@ -1679,15 +1706,7 @@ QComboBox#ThemeCombo:hover { background: $CONTROL; border-color: $BORDER; color:
 QComboBox#ThemeCombo:focus { border: 2px solid $FOCUS_RING; }
 QComboBox#ThemeCombo::drop-down { subcontrol-origin: border; subcontrol-position: center right; width: 20px; border: none; background: transparent; }
 QComboBox#ThemeCombo::down-arrow { image: url("$CHEVRON_DOWN"); width: 12px; height: 12px; }
-QComboBox#ThemeCombo QAbstractItemView {
-    background: $ELEVATED;
-    color: $TEXT_STRONG;
-    border: 1px solid $BORDER_STRONG;
-    border-radius: 6px;
-    padding: 4px;
-    selection-background-color: $ACTIVE;
-    selection-color: $SELECTION_TEXT;
-}
+""" + _COMBO_POPUP_QSS + """
 QFrame#Toast {
     background: $ELEVATED;
     border: 1px solid $BORDER_STRONG;
@@ -1746,6 +1765,16 @@ def _build_modal_qss() -> Template:
     return Template("""
 QDialog#ReferenceConfirmation, QDialog#ReferenceModal {
     background: $SURFACE;
+}
+QDialog#ReferenceModal QPlainTextEdit#ConsoleLog, QDialog#ReferenceConfirmation QPlainTextEdit#ConsoleLog,
+QDialog#ReferenceModal QTextBrowser, QDialog#ReferenceConfirmation QTextBrowser {
+    background: $WORKSPACE_PANEL;
+    border: 1px solid $WORKSPACE_OUTLINE;
+    border-radius: 8px;
+}
+QDialog#ReferenceModal QPlainTextEdit#ConsoleLog:focus, QDialog#ReferenceConfirmation QPlainTextEdit#ConsoleLog:focus,
+QDialog#ReferenceModal QTextBrowser:focus, QDialog#ReferenceConfirmation QTextBrowser:focus {
+    border: 2px solid $FOCUS_RING;
 }
 QLabel#ModalFieldLabel {
     color: $TEXT_MUTED;
@@ -1919,13 +1948,13 @@ QLabel#ModalDropTitle {
     font-weight: 600;
 }
 QFrame#ModalInfoCard {
-    background: $INPUT;
-    border: 1px solid $BORDER;
+    background: $WORKSPACE_PANEL;
+    border: 1px solid $WORKSPACE_OUTLINE;
     border-radius: 7px;
 }
 QFrame#ModalCodeCard {
-    background: $INPUT;
-    border: 1px solid $BORDER;
+    background: $WORKSPACE_PANEL;
+    border: 1px solid $WORKSPACE_OUTLINE;
     border-radius: 8px;
 }
 QFrame#ModalCodeHeader {
@@ -2031,8 +2060,8 @@ QRadioButton#ScenarioRadio::indicator:checked {
     image: url("$EXT_RADIO_ON");
 }
 QFrame#ModalSectionCard {
-    background: $INPUT;
-    border: 1px solid $BORDER;
+    background: $WORKSPACE_PANEL;
+    border: 1px solid $WORKSPACE_OUTLINE;
     border-radius: 8px;
 }
 QFrame#ToolCheckRow {
@@ -2458,6 +2487,7 @@ def _template_values(current: tok.ThemeTokens, toggle_paths: dict[str, str]) -> 
     values = {
         "BG": current.bg,
         "WORKSPACE_PANEL": current.workspace_panel,
+        "WORKSPACE_INSET": current.workspace_inset,
         "WORKSPACE_OUTLINE": current.workspace_outline,
         "FOCUS_RING": current.focus_ring,
         "SELECTION_TEXT": current.selection_text,
@@ -2698,6 +2728,19 @@ def apply_window_titlebar(widget: QWidget, resolved: str | None = None) -> None:
         pass
 
 
+def fit_popup_to_screen(popup: QWidget) -> None:
+    """Keep Qt's chosen popup placement, but don't cover a taskbar or dock."""
+    screen = QGuiApplication.screenAt(popup.geometry().center()) or popup.screen()
+    if screen is None:
+        return
+    area = screen.availableGeometry()
+    if not area.contains(popup.geometry()):
+        popup.move(
+            max(area.left(), min(popup.x(), area.right() + 1 - popup.width())),
+            max(area.top(), min(popup.y(), area.bottom() + 1 - popup.height())),
+        )
+
+
 class _PopupThemeFilter(QObject):
     """Applies the cached QSS lazily to newly opened dialogs and context menus."""
 
@@ -2705,18 +2748,26 @@ class _PopupThemeFilter(QObject):
         super().__init__(parent)
         self._mgr = theme_mgr
 
-    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
-        if (
-            event is not None
-            and event.type() == QEvent.Type.Show
-            and isinstance(obj, QWidget)
-            and obj.isWindow()
-            and isinstance(obj, (QDialog, QMenu))
-            and obj.objectName() != "MainWindow"
-        ):
-            self._mgr.apply_to_widget(obj)
-            if isinstance(obj, QDialog):
-                apply_window_titlebar(obj)
+    def eventFilter(self, obj: QObject, event: QEvent | None) -> bool:  # noqa: N802
+        if event is None:
+            return False
+        kind = event.type()
+        if kind == QEvent.Type.Polish:
+            # Choose an alpha-capable native surface before Qt creates the HWND.
+            # Only tooltip labels, not Qt's transient effects or other tool windows.
+            if isinstance(obj, QMenu) or (isinstance(obj, QLabel) and obj.windowType() == Qt.WindowType.ToolTip):
+                obj.setWindowFlag(Qt.WindowType.FramelessWindowHint)
+                obj.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+                if isinstance(obj, QMenu):
+                    # The first sizeHint must include our font and row padding.
+                    self._mgr.apply_to_widget(obj)
+        elif kind == QEvent.Type.Show and isinstance(obj, (QDialog, QMenu)) and obj.isWindow():
+            if obj.objectName() != "MainWindow":
+                self._mgr.apply_to_widget(obj)
+                if isinstance(obj, QDialog):
+                    apply_window_titlebar(obj)
+                else:
+                    fit_popup_to_screen(obj)
         return False
 
 

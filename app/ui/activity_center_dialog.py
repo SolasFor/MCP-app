@@ -259,14 +259,16 @@ class ActivityCenterDialog(SilentDialog):
         top_bar.addWidget(self.clear_btn)
         root.addLayout(top_bar)
 
-        filter_row = QHBoxLayout()
-        filter_row.setContentsMargins(0, 0, 0, 0)
-        filter_row.setSpacing(6)
+        search_row = QHBoxLayout()
         self.search_input = QLineEdit(self)
         self.search_input.setObjectName("UiInput")
         self.search_input.setPlaceholderText(tr("center.search_placeholder"))
         self.search_input.textChanged.connect(lambda _t: self.refresh_view())
-        filter_row.addWidget(self.search_input, 1)
+        search_row.addWidget(self.search_input, 1)
+        root.addLayout(search_row)
+
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(6)
 
         self.cat_combo = SafeComboBox(self)
         self.cat_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -294,7 +296,7 @@ class ActivityCenterDialog(SilentDialog):
 
         self.unread_chk = QCheckBox(tr("center.filter.unread_only"), self)
         self.unread_chk.toggled.connect(lambda _v: self.refresh_view())
-        filter_row.addWidget(self.unread_chk)
+        search_row.addWidget(self.unread_chk)
         root.addLayout(filter_row)
 
         self.scroll = QScrollArea(self)
@@ -481,7 +483,7 @@ class AgentHookSetupDialog(SilentDialog):
         root.addWidget(self.segments)
 
         self.viewer = QPlainTextEdit(self)
-        self.viewer.setObjectName("Mono")
+        self.viewer.setObjectName("ConsoleLog")
         self.viewer.setReadOnly(True)
         root.addWidget(self.viewer, 1)
 

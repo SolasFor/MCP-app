@@ -40,6 +40,7 @@ from app.ui.components.modal_shell import (
     PasswordLineEdit,
     PathBrowseRow,
     StructuredKeyValueEditor,
+    WrappedCheckBox,
     make_field_label,
 )
 from app.ui.components.safe_combo import SafeComboBox
@@ -1317,9 +1318,11 @@ class AddMcpServerWizard(SilentDialog):
         self._source_mode_before_review: str = self.MODE_JSON
         self._in_review = False
 
-        self.setMinimumWidth(560)
-        self.setMinimumHeight(560)
-        self.resize(580, 650)
+        bounds = self.content_bounds()
+        self.setMinimumWidth(min(560, bounds.width()))
+        self.setMinimumHeight(min(560, bounds.height()))
+        self.setMaximumHeight(bounds.height())
+        self.resize(580, min(650, bounds.height()))
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
@@ -1340,8 +1343,8 @@ class AddMcpServerWizard(SilentDialog):
         self.stack = QStackedWidget(self)
         self.stack.addWidget(self._build_manual_page())   # 0
         self.stack.addWidget(self._build_client_page())   # 1
-        self.stack.addWidget(self._build_json_page())     # 2
-        self.stack.addWidget(self._build_review_page())   # 3
+        self.stack.addWidget(self.scroll_body(self._build_json_page()))     # 2
+        self.stack.addWidget(self.scroll_body(self._build_review_page()))   # 3
         root.addWidget(self.stack, 1)
 
         self.footer = ModalFooter(
@@ -1675,19 +1678,19 @@ class AddMcpServerWizard(SilentDialog):
 
         lay.addWidget(form_box)
 
-        self.rev_import_secrets_chk = QCheckBox("", w)
+        self.rev_import_secrets_chk = WrappedCheckBox("", w)
         self.rev_import_secrets_chk.setObjectName("ModalCheck")
         self.rev_import_secrets_chk.setChecked(False)
         self.rev_import_secrets_chk.hide()
         lay.addWidget(self.rev_import_secrets_chk)
 
-        self.rev_approve_stdio_chk = QCheckBox(tr("gateway.modal.review_approve_stdio_chk"), w)
+        self.rev_approve_stdio_chk = WrappedCheckBox(tr("gateway.modal.review_approve_stdio_chk"), w)
         self.rev_approve_stdio_chk.setObjectName("ModalCheck")
         self.rev_approve_stdio_chk.setChecked(False)
         self.rev_approve_stdio_chk.hide()
         lay.addWidget(self.rev_approve_stdio_chk)
 
-        self.rev_confirm_chk = QCheckBox(tr("gateway.modal.review_confirm_chk"), w)
+        self.rev_confirm_chk = WrappedCheckBox(tr("gateway.modal.review_confirm_chk"), w)
         self.rev_confirm_chk.setObjectName("ModalCheck")
         self.rev_confirm_chk.setChecked(False)
         self.rev_confirm_chk.toggled.connect(self._sync_footer_state)

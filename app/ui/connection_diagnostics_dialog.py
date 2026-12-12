@@ -8,8 +8,7 @@ from PyQt6.QtCore import QThread, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QFileDialog,
     QLabel,
-    QPushButton,
-    QTextEdit,
+    QPlainTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -21,6 +20,7 @@ from app.core.diagnostics import (
     export_diagnostic_report,
     probe_connection,
 )
+from app.core.redaction import SecretRedactor
 from app.paths import user_data_dir
 from app.ui.components.cards import Divider
 from app.ui.components.modal_shell import CollapsibleSection, ModalFooter, ModalHeaderBar
@@ -99,8 +99,8 @@ class ConnectionDiagnosticsDialog(SilentDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(tr("diag.title"))
-        self.setMinimumWidth(520)
-        self.resize(660, 480)
+        self.setMinimumWidth(min(520, self.content_bounds().width()))
+        self.resize(680, 500)
         self._worker: DiagnosticWorker | None = None
         self._params = (public_url, port, health_path)
         self._initial_token = owner_token
@@ -111,6 +111,7 @@ class ConnectionDiagnosticsDialog(SilentDialog):
         self._tunnel_protocol = tunnel_protocol
         self._recent_logs = list(recent_logs)
         self._secrets_for_redaction = [owner_token] if owner_token else []
+        self._redactor = SecretRedactor(self._secrets_for_redaction)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 14)
@@ -119,8 +120,12 @@ class ConnectionDiagnosticsDialog(SilentDialog):
         self.header_bar = ModalHeaderBar(
             icon_name="connections",
             title=tr("diag.header"),
-            subtitle=public_url or f"http://127.0.0.1:{port}",
+            subtitle=self._redactor.redact_text(public_url) or f"http://127.0.0.1:{port}",
             parent=self,
+        )
+        self.header_bar.title_label.setObjectName("ModalTitle")
+        self.header_bar.subtitle_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.TextSelectableByKeyboard
         )
         root.addWidget(self.header_bar)
         root.addWidget(Divider(self))
@@ -131,44 +136,42 @@ class ConnectionDiagnosticsDialog(SilentDialog):
         summary.setWordWrap(True)
         root.addWidget(summary)
 
-        self.details = QTextEdit(self)
+        self.details = QPlainTextEdit(self)
+        self.details.setAccessibleName(tr("diag.results"))
         self.details.setObjectName("ConsoleLog")
         self.details.setReadOnly(True)
         self.details.setPlaceholderText(tr("diag.placeholder"))
         root.addWidget(self.details, 1)
 
         self.status = QLabel("", self)
-        self.status.setObjectName("Hint")
+        self.status.setObjectName("ModalMutedNote")
+        self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.TextFormat.PlainText)
-        root.addWidget(self.status)
 
         if self._recent_logs:
-            self.recent_section = CollapsibleSection(tr("diag.details_log"), expanded=False, parent=self)
-            recent_view = QTextEdit(self.recent_section)
+            self.recent_section = CollapsibleSection(tr("diag.details_log"), resize_dialog=False, parent=self)
+            recent_view = QPlainTextEdit(self.recent_section)
+            recent_view.setAccessibleName(tr("diag.details_log"))
             recent_view.setObjectName("ConsoleLog")
             recent_view.setReadOnly(True)
             recent_view.setMaximumHeight(110)
-            recent_view.setPlainText("\n".join(self._recent_logs[-40:]))
+            recent_view.setPlainText(self._redactor.redact_text("\n".join(self._recent_logs[-40:])))
             self.recent_section.content_layout.addWidget(recent_view)
             root.addWidget(self.recent_section)
 
+        # Checks start once on open. The token is intentionally cleared; there
+        # is no repeat action to offer in the footer.
         self.footer = ModalFooter(
-            cancel_text=tr("diag.btn_close"),
-            primary_text=tr("diag.btn_run"),
+            cancel_text=tr("diag.btn_save"),
+            primary_text=tr("diag.btn_close"),
             parent=self,
         )
-        self.save_report_button = QPushButton(tr("diag.btn_save"), self.footer)
-        self.save_report_button.setObjectName("ModalSecondary")
-        self.save_report_button.setAutoDefault(False)
-        self.save_report_button.setMinimumHeight(34)
+        self.footer.left_slot.addWidget(self.status)
+        self.save_report_button = self.footer.cancel_btn
         self.save_report_button.setEnabled(False)
         self.save_report_button.clicked.connect(self.save_report)
-        self.footer.left_slot.addWidget(self.save_report_button)
-
-        self.close_button = self.footer.cancel_btn
-        self.start_button = self.footer.primary_btn
+        self.close_button = self.footer.primary_btn
         self.close_button.clicked.connect(self.accept)
-        self.start_button.clicked.connect(self.start_checks)
         root.addWidget(self.footer)
 
         self.start_checks()
@@ -176,7 +179,6 @@ class ConnectionDiagnosticsDialog(SilentDialog):
     def start_checks(self) -> None:
         if self._worker is not None:
             return
-        self.start_button.setEnabled(False)
         self.save_report_button.setEnabled(False)
         self.close_button.setEnabled(False)
         self.status.setText(tr("diag.running"))
@@ -199,9 +201,10 @@ class ConnectionDiagnosticsDialog(SilentDialog):
 
     def _display_results(self, results: list[ProbeResult]) -> None:
         self._results = list(results)
+        lines: list[str] = []
         for item in results:
             marker = "✓" if item.passed else "✖"
-            self.details.append(f"{marker} {item.label}: {item.message}")
+            lines.append(f"{marker} {item.label}: {item.message}")
         passed = sum(item.passed for item in results)
         self.status.setText(tr("diag.passed", passed=passed, total=len(results)))
         self.header_bar.set_content(
@@ -209,29 +212,32 @@ class ConnectionDiagnosticsDialog(SilentDialog):
             badge_variant="ok" if passed == len(results) else "warn",
         )
         if passed != len(results):
-            self.details.append("\n" + tr("diag.hint_public_fail"))
+            lines.append("\n" + tr("diag.hint_public_fail"))
         supp = self._provider_result
         if isinstance(supp, dict):
             source = str(supp.get("source") or "core")
             checks = supp.get("checks")
             if source != "core" and isinstance(checks, list) and checks:
                 prov_title = str(supp.get("provider_title") or source)
-                self.details.append("\n" + tr("diag.provider_section", provider=prov_title))
+                lines.append("\n" + tr("diag.provider_section", provider=prov_title))
                 if supp.get("summary"):
-                    self.details.append(f"  {supp['summary']}")
+                    lines.append(f"  {supp['summary']}")
                 for chk in checks:
                     if isinstance(chk, dict):
                         c_mark = "✓" if chk.get("ok") else "✖"
-                        self.details.append(f"{c_mark} {chk.get('name', '')}: {chk.get('detail', '')}")
+                        lines.append(f"{c_mark} {chk.get('name', '')}: {chk.get('detail', '')}")
             elif source == "core" and supp.get("fallback_reason"):
-                self.details.append("\n" + tr("diag.provider_fallback", reason=str(supp["fallback_reason"])))
+                lines.append("\n" + tr("diag.provider_fallback", reason=str(supp["fallback_reason"])))
+
+        # A single plain-text document keeps the first check in view, preserves
+        # selection/copy, and never treats provider text as rich content.
+        self.details.setPlainText(self._redactor.redact_text("\n".join(lines)))
 
     def _finish(self) -> None:
         worker = self._worker
         self._worker = None
         if worker is not None:
             worker.deleteLater()
-        self.start_button.setEnabled(False)  # session token intentionally erased
         self.save_report_button.setEnabled(bool(self._results))
         self.close_button.setEnabled(True)
 

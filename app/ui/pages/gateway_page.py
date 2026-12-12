@@ -31,10 +31,10 @@ from PyQt6.QtWidgets import (
 from app.core.redaction import SecretRedactor
 from app.paths import user_data_dir
 from app.ui import icons, theme
-from app.ui.components.cards import EmptyState, SectionHeader
+from app.ui.components.cards import EmptyState, FlowLayout, SectionHeader
 from app.ui.components.context_menu import MenuActionSpec
 from app.ui.components.management_layout import (
-    ManagementTabs, SelectionSummary, management_list, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
+    ManagementTabs, SelectionSummary, inspector_scroll, management_list, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
 )
 from app.ui.components.modal_shell import ModalFooter, ModalSegmentBar
 from app.ui.components.safe_combo import SafeComboBox
@@ -352,7 +352,9 @@ class GatewayServerDialog(SilentDialog):
         self.setWindowTitle(
             tr("gateway.modal.title_add" if is_new else "gateway.modal.title_edit")
         )
-        self.setMinimumWidth(560)
+        bounds = self.content_bounds()
+        self.setMinimumSize(min(560, bounds.width()), min(560, bounds.height()))
+        self.setMaximumHeight(bounds.height())
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
@@ -360,7 +362,7 @@ class GatewayServerDialog(SilentDialog):
 
         self.form = GatewayManualForm(store, existing=existing, is_new=is_new, parent=self)
         self.form.validity_changed.connect(self._sync_save_btn)
-        root.addWidget(self.form)
+        root.addWidget(self.scroll_body(self.form), 1)
 
         # Compatibility aliases for existing fields
         self.id_edit = self.form.id_edit
@@ -526,6 +528,8 @@ class GatewayPage(PageScaffold):
         table_lay.setSpacing(0)
         self.server_table = DataTable(["", "", "", "", "", "", ""])
         self.server_table.setMinimumHeight(130)
+        # Long localized states must not reduce the server name to a single letter.
+        self.server_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.server_table.set_row_menu_provider(self._build_row_menu)
         self.server_table.itemSelectionChanged.connect(self._on_server_selected)
         table_lay.addWidget(self.server_table, 1)
@@ -575,6 +579,7 @@ class GatewayPage(PageScaffold):
         tool_heading.setSpacing(6)
         self.tool_list_title = QLabel()
         self.tool_list_title.setObjectName("SectionTitle")
+        self.tool_list_title.setWordWrap(True)
         self.tool_policy_info = QLabel()
         self.tool_policy_info.setFixedSize(16, 16)
         self.tool_policy_info.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -586,13 +591,13 @@ class GatewayPage(PageScaffold):
         tool_heading.addWidget(self.tool_count)
         tools_lay.addLayout(tool_heading)
 
-        scope_row = QHBoxLayout()
-        scope_row.setContentsMargins(0, 0, 0, 0)
-        scope_row.setSpacing(6)
+        scope_row = FlowLayout(spacing=6)
         self.client_scope_lbl = QLabel()
         self.client_scope_lbl.setObjectName("FieldLabel")
         self.client_scope_combo = SafeComboBox()
         self.client_scope_combo.setObjectName("UiCombo")
+        self.client_scope_combo.setMaximumWidth(330)
+        self.client_scope_combo.setSizeAdjustPolicy(SafeComboBox.SizeAdjustPolicy.AdjustToContents)
         self.client_scope_combo.currentIndexChanged.connect(lambda _i: self._on_client_scope_changed())
         self.client_access_btn = QPushButton()
         self.client_access_btn.setObjectName("ExtPillBtn")
@@ -602,7 +607,7 @@ class GatewayPage(PageScaffold):
         self.reset_client_tools_btn.clicked.connect(self._reset_selected_client_tools)
         self.reset_client_tools_btn.hide()
         scope_row.addWidget(self.client_scope_lbl)
-        scope_row.addWidget(self.client_scope_combo, 1)
+        scope_row.addWidget(self.client_scope_combo)
         scope_row.addWidget(self.client_access_btn)
         scope_row.addWidget(self.reset_client_tools_btn)
         tools_lay.addLayout(scope_row)
@@ -614,9 +619,10 @@ class GatewayPage(PageScaffold):
         tools_lay.addWidget(self.client_scope_note)
 
         self._tool_controls_bar = QWidget()
-        controls_row = QHBoxLayout(self._tool_controls_bar)
-        controls_row.setContentsMargins(0, 0, 0, 0)
-        controls_row.setSpacing(6)
+        controls = QVBoxLayout(self._tool_controls_bar)
+        controls.setContentsMargins(0, 0, 0, 0)
+        controls.setSpacing(6)
+        controls_row = FlowLayout(spacing=6)
         self.tool_search = QLineEdit()
         self.tool_search.setObjectName("UiInput")
         self.tool_search.setFixedHeight(34)
@@ -629,7 +635,8 @@ class GatewayPage(PageScaffold):
         self.disable_all_tools_btn = QPushButton()
         self.disable_all_tools_btn.setObjectName("ExtPillBtn")
         self.disable_all_tools_btn.clicked.connect(lambda: self._set_all_tools_enabled(False))
-        controls_row.addWidget(self.tool_search, 1)
+        controls.addWidget(self.tool_search)
+        controls.addLayout(controls_row)
         controls_row.addWidget(self.enable_all_tools_btn)
         controls_row.addWidget(self.disable_all_tools_btn)
         tools_lay.addWidget(self._tool_controls_bar)
@@ -637,13 +644,14 @@ class GatewayPage(PageScaffold):
         self.reference_tool_scroll.setWidgetResizable(True)
         self.reference_tool_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.reference_tool_scroll.setObjectName("ReferenceOverview")
+        self.reference_tool_scroll.setMinimumHeight(92)
         self.reference_tool_host = QWidget()
         self.reference_tool_rows = QVBoxLayout(self.reference_tool_host)
         self.reference_tool_rows.setContentsMargins(0, 0, 0, 0)
         self.reference_tool_rows.setSpacing(0)
         self.reference_tool_scroll.setWidget(self.reference_tool_host)
         tools_lay.addWidget(self.reference_tool_scroll, 1)
-        tool_actions = QHBoxLayout()
+        tool_actions = FlowLayout(spacing=6)
         self.configure_tools_btn = QPushButton()
         self.configure_tools_btn.clicked.connect(lambda: self._edit_server(sid) if (sid := self._selected_server_id()) else None)
         self.rediscover_tools_btn = QPushButton()
@@ -653,7 +661,6 @@ class GatewayPage(PageScaffold):
         tool_actions.addWidget(self.configure_tools_btn)
         tool_actions.addWidget(self.rediscover_tools_btn)
         tool_actions.addWidget(self.schema_toggle_btn)
-        tool_actions.addStretch(1)
         tools_lay.addLayout(tool_actions)
         self.tools_header.hide()
         self.tools_table = DataTable(["", "", ""])
@@ -663,10 +670,11 @@ class GatewayPage(PageScaffold):
         self.schema_view.setReadOnly(True)
         self.schema_view.setMinimumHeight(64)
         self.schema_panel = management_split(self.tools_table, self.schema_view)
+        self.schema_panel.setMinimumHeight(204)
         self.schema_panel.hide()
         tools_lay.addWidget(self.schema_panel, 1)
         self.schema_toggle_btn.toggled.connect(self._toggle_schema_view)
-        self.detail_tabs.add_section(tools_pane, "gateway.details.tools_title", self.tools_header)
+        self.detail_tabs.add_section(inspector_scroll(tools_pane), "gateway.details.tools_title", self.tools_header)
 
         logs_pane = QWidget()
         logs_lay = QVBoxLayout(logs_pane)
@@ -881,6 +889,7 @@ class GatewayPage(PageScaffold):
             self.server_table.setItem(row, 0, name_item)
             self.server_table.setItem(row, 1, QTableWidgetItem(prof.transport))
             self.server_table.setItem(row, 2, QTableWidgetItem(status_text))
+            self.server_table.item(row, 2).setToolTip(status_text)
             self.server_table.item(row, 2).setData(Qt.ItemDataRole.UserRole + 42, tone)
             self.server_table.setItem(row, 3, QTableWidgetItem(str(tools_count)))
             self.server_table.setItem(row, 4, QTableWidgetItem(tr(f"clients.role.{prof.min_profile}")))

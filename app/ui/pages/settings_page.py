@@ -309,8 +309,9 @@ class SettingsPage(PageScaffold):
         nav.setSpacing(3)
         self.category_nav.setFixedWidth(205)
         self.category_combo = SafeComboBox()
+        self.category_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.category_combo.hide()
-        self.content.addWidget(self.category_combo)
+        self.header_actions.addWidget(self.category_combo)
         forms = QVBoxLayout()
         forms.setContentsMargins(0, 0, 0, 0)
         forms.setSpacing(8)
@@ -340,7 +341,7 @@ class SettingsPage(PageScaffold):
         settings_surface.setMaximumWidth(760)
         settings_surface.setLayout(forms)
         host.addWidget(settings_surface, 1)
-        host.addStretch(1)
+        host.addStretch()
         self._category_layout = host
         self.content.addLayout(host, 1)
         self.current_category = "general"
@@ -366,6 +367,8 @@ class SettingsPage(PageScaffold):
     def show_category(self, key: str) -> None:
         if key not in self.categories:
             return
+        if key != self.current_category and self._reference_scroll is not None:
+            self._reference_scroll.verticalScrollBar().setValue(0)
         self.current_category = key
         for name, (_, section) in self.categories.items():
             section.setVisible(name == key)
@@ -381,14 +384,23 @@ class SettingsPage(PageScaffold):
 
     def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802
         super().resizeEvent(event)
-        if hasattr(self, "category_nav"):
-            compact = self.window().width() <= 1000
-            self.category_nav.setFixedWidth(164 if compact else 205)
-            self._category_layout.setSpacing(16 if compact else 24)
-            narrow = self.width() < 650
-            self.category_nav.setVisible(not narrow)
-            self.category_combo.setVisible(narrow)
-            self._category_layout.setStretch(2, 1 if narrow else 0)
+        if hasattr(self, "_category_layout"):
+            self._sync_category_navigation()
+
+    def _sync_category_navigation(self) -> None:
+        # Use the current font, locale and extension labels; reserve the 12px
+        # nav gutter and room for the semibold selection and keyboard focus.
+        compact = self.window().width() <= 1000
+        preferred = max(button.sizeHint().width() for button in self.category_buttons.values()) + 18
+        width = max(164 if compact else 205, preferred)
+        # Reserve more of the row for both labels and closed selectors at larger type sizes.
+        form_width = 540 + 18 * max(0, theme.manager().font_size_delta)
+        narrow = self.width() < 650 or width > min(248, self.width() - form_width)
+        self.category_nav.setFixedWidth(min(width, 248))
+        self.category_combo.setFixedWidth(min(300, width + 32))
+        self._category_layout.setSpacing(16 if compact else 24)
+        self.category_nav.setVisible(not narrow)
+        self.category_combo.setVisible(narrow)
 
     def _build_about_section(self) -> Section:
         section = Section(spacing=8)
@@ -700,6 +712,8 @@ class SettingsPage(PageScaffold):
         log_path_row.setSpacing(8)
         log_path_lbl = QLabel(log_dir)
         log_path_lbl.setObjectName("ServiceDetail")
+        log_path_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        log_path_lbl.setWordWrap(True)
         log_path_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         log_path_lbl.setToolTip(log_dir)
         log_path_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -723,6 +737,8 @@ class SettingsPage(PageScaffold):
         self._cf_found_path = cloudflared_path or ""
         cf_val = QLabel(self._cf_found_path or tr("settings.components.not_found"))
         cf_val.setObjectName("ServiceDetail")
+        cf_val.setTextFormat(Qt.TextFormat.PlainText)
+        cf_val.setWordWrap(True)
         cf_val.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         cf_val.setToolTip(self._cf_found_path or tr("settings.components.not_found"))
         cf_val.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -736,6 +752,8 @@ class SettingsPage(PageScaffold):
         data_row.setSpacing(8)
         data_label = QLabel(data_dir)
         data_label.setObjectName("ServiceDetail")
+        data_label.setTextFormat(Qt.TextFormat.PlainText)
+        data_label.setWordWrap(True)
         data_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         data_label.setToolTip(data_dir)
         data_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -781,9 +799,8 @@ class SettingsPage(PageScaffold):
 
         def _configure_island_combo(cb: SafeComboBox, min_w: int = 148) -> SafeComboBox:
             cb.setMinimumWidth(min_w)
-            cb.setMaximumWidth(260)
-            cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-            cb.setMinimumContentsLength(10)
+            cb.setMaximumWidth(352)
+            cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
             return cb
 
         self.island_style_combo = _configure_island_combo(SafeComboBox(), 148)
@@ -1585,6 +1602,7 @@ class SettingsPage(PageScaffold):
             self.category_buttons[key].setAccessibleName(label)
             self.category_combo.setItemText(self.category_combo.findData(key), label)
         self.category_combo.setAccessibleName(tr("settings.title"))
+        self._sync_category_navigation()
         self.appearance_title.setText(tr("settings.appearance.title"))
         self.theme_label.setText(tr("settings.theme.label"))
         for mode in (theme.THEME_SYSTEM, theme.THEME_DARK, theme.THEME_LIGHT):
@@ -1797,6 +1815,7 @@ class SettingsPage(PageScaffold):
             self.category_buttons[key].setIcon(icons.vector_icon(glyph, theme.TEXT_MUTED, 17))
         for _key, (spec, _section, btn) in self._ext_categories.items():
             btn.setIcon(icons.vector_icon(spec.icon or "extensions", theme.TEXT_MUTED, 17))
+        self._sync_category_navigation()
         for sw in (
             self.autostart,
             self.start_on_launch,
@@ -1948,6 +1967,7 @@ class SettingsPage(PageScaffold):
                 self._refresh_ext_category_section(key)
             else:
                 self._dirty_ext_categories.add(key)
+        self._sync_category_navigation()
         self._refresh_agent_adapters_summary()
 
     def _on_ext_settings_action(

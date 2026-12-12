@@ -7,11 +7,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QPoint, Qt
 from PyQt6.QtGui import QColor, QFont, QImage, QPalette
 from PyQt6.QtWidgets import (
     QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollBar,
-    QVBoxLayout, QWidget,
+    QStyle, QStyleOptionSlider, QVBoxLayout, QWidget,
 )
 
 from app.ui import theme, tokens
@@ -142,6 +142,23 @@ class SharedThemeSurfaceTests(unittest.TestCase):
                             handle = getattr(self.mgr.tokens, "scroll_thumb", "#767f89")
                             hover = getattr(self.mgr.tokens, "scroll_thumb_hover", "#89939c")
                             self.assertGreater(max(pixels(bar, handle), pixels(bar, hover)), 20)
+                            option = QStyleOptionSlider()
+                            bar.initStyleOption(option)
+                            control = QStyle.ComplexControl.CC_ScrollBar
+                            slider = QStyle.SubControl.SC_ScrollBarSlider
+                            style = bar.style()
+                            rect = style.subControlRect(control, option, slider, bar)
+                            vertical_bar = bar.orientation() == Qt.Orientation.Vertical
+                            for edge in (0, extent - 1):
+                                point = QPoint(edge, rect.center().y()) if vertical_bar else QPoint(rect.center().x(), edge)
+                                self.assertEqual(style.hitTestComplexControl(control, option, point, bar), slider)
+                            # Qt clips a rounded border to a square when background-clip is padding.
+                            image = bar.grab().toImage()
+                            ink = {QColor(handle).rgb(), QColor(hover).rgb()}
+                            length, width = (image.height(), image.width()) if vertical_bar else (image.width(), image.height())
+                            spans = {sum(image.pixel(j, i) in ink if vertical_bar else image.pixel(i, j) in ink
+                                         for j in range(width)) for i in range(length)}
+                            self.assertGreater(len(spans - {0}), 1)
                 finally:
                     win.close()
                     win.deleteLater()

@@ -166,6 +166,21 @@ class SecurityPilotTests(unittest.TestCase):
         self.assertFalse(p.reference_access_table.isVisible())
         self.assertNotEqual(p.clients_state.text(), tr("security.pilot.clients_empty"))
 
+    def test_compact_client_inspector_gives_permissions_the_full_row_and_no_empty_scroll(self):
+        p = self.page
+        p._apply_snapshot_and_events(sample(), {"events": []}, append_events=False)
+        p.tabs.setCurrentIndex(1)
+        p.client_detail_tabs.setCurrentIndex(1)
+        self.tick()
+        area = p.tabs.currentWidget()
+        self.assertTrue(p.tools_table.isVisible())
+        self.assertGreater(p.tools_table.width(), area.viewport().width() * 0.8)
+        self.assertEqual(area.horizontalScrollBar().maximum(), 0)
+        p.clients_search_edit.setText("no such fixture")
+        self.tick()
+        self.assertTrue(p.clients_state.isVisible())
+        self.assertEqual(area.verticalScrollBar().maximum(), 0)
+
     def test_full_access_confirmation_localized_default_no_and_no_mutation(self):
         from app.ui.components.silent_dialog import SilentMessageBox
         from app.ui.main_window import MainWindow

@@ -9,7 +9,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
-    QTextEdit,
+    QPlainTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -132,7 +132,7 @@ class ProviderConfigDialog(SilentDialog):
 
         root.addLayout(form)
 
-        self.diag_output = QTextEdit()
+        self.diag_output = QPlainTextEdit()
         self.diag_output.setObjectName("ConsoleLog")
         self.diag_output.setReadOnly(True)
         self.diag_output.setMaximumHeight(130)
@@ -203,7 +203,7 @@ class ProviderConfigDialog(SilentDialog):
         self.diag_output.clear()
         for item in checks:
             mark = "✓" if item.ok else "✕"
-            self.diag_output.append(f"{mark} {item.label}: {item.detail}")
+            self.diag_output.appendPlainText(f"{mark} {item.label}: {item.detail}")
 
     def _save(self) -> None:
         if not self._apply_current():

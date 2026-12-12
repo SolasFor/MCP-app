@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
 
 from app.core.redaction import SecretRedactor
 from app.ui.components.cards import Badge, Divider, FlowLayout
+from app.ui.components.modal_shell import WrappedCheckBox
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.safe_spin import SafeSpinBox
 from app.ui.components.silent_dialog import SilentDialog
@@ -66,7 +67,6 @@ def _set_badge(badge: Badge, text: str, variant: str) -> None:
 
 def _scroll_wrap(widget: QWidget) -> QScrollArea:
     area = QScrollArea()
-    area.setObjectName("Page")
     area.setWidgetResizable(True)
     area.setFrameShape(QScrollArea.Shape.NoFrame)
     area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -185,7 +185,7 @@ class SSHDeviceWizardDialog(SilentDialog):
 
         self.step_error_lbl = QLabel()
         self.step_error_lbl.setWordWrap(True)
-        self.step_error_lbl.setStyleSheet("color: #f87171; font-weight: 500;")
+        self.step_error_lbl.setObjectName("ModalStatusErr")
         self.step_error_lbl.hide()
         root.addWidget(self.step_error_lbl)
 
@@ -290,7 +290,7 @@ class SSHDeviceWizardDialog(SilentDialog):
         form.addRow(self._ports_lbl, self.cidr_ports_edit)
         lay.addLayout(form)
 
-        self.cidr_consent_chk = QCheckBox()
+        self.cidr_consent_chk = WrappedCheckBox()
         self.cidr_consent_chk.toggled.connect(lambda ok: self.scan_cidr_btn.setEnabled(ok and not self.is_busy()))
         lay.addWidget(self.cidr_consent_chk)
 
@@ -318,7 +318,7 @@ class SSHDeviceWizardDialog(SilentDialog):
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setSpacing(6)
-        self.ts_consent_chk = QCheckBox()
+        self.ts_consent_chk = WrappedCheckBox()
         self.ts_consent_chk.toggled.connect(lambda ok: self.load_ts_btn.setEnabled(ok and not self.is_busy()))
         lay.addWidget(self.ts_consent_chk)
 
@@ -374,7 +374,7 @@ class SSHDeviceWizardDialog(SilentDialog):
         form.addRow(self._fp_lbl, self.expected_fp_edit)
         lay.addLayout(form)
 
-        self.independent_verify_chk = QCheckBox()
+        self.independent_verify_chk = WrappedCheckBox()
         self.independent_verify_chk.toggled.connect(self._invalidate_approved_host_key)
         lay.addWidget(self.independent_verify_chk)
         lay.addStretch(1)
@@ -487,7 +487,7 @@ class SSHDeviceWizardDialog(SilentDialog):
             perm_row.addWidget(chk)
         lay.addLayout(perm_row)
 
-        self.allow_oauth_chk = QCheckBox()
+        self.allow_oauth_chk = WrappedCheckBox()
         self.allow_oauth_chk.setChecked(False)
         self.allow_oauth_chk.toggled.connect(self._refresh_preview)
         lay.addWidget(self.allow_oauth_chk)

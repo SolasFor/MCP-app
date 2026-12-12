@@ -184,10 +184,18 @@ class SecurityPage(PageScaffold):
         card.body.addWidget(lbl)
         return card, val, lbl
 
-    def _build_overview_tab(self) -> None:
+    @staticmethod
+    def _detail_scroll() -> QScrollArea:
+        # The same transparent viewport as the other inspectors. A default QScrollArea
+        # repaints both its viewport and its content with the flat Window palette.
         scroll = QScrollArea()
+        scroll.setObjectName("ReferenceOverview")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        return scroll
+
+    def _build_overview_tab(self) -> None:
+        scroll = self._detail_scroll()
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         host = QWidget()
         lay = QVBoxLayout(host)
@@ -311,6 +319,7 @@ class SecurityPage(PageScaffold):
         profile_row = QHBoxLayout()
         self.reference_mode_label = QLabel()
         self.reference_mode_label.setObjectName("Hint")
+        self.reference_mode_label.setWordWrap(True)
         profile_row.addWidget(self.reference_mode_label, 1)
         self.reference_client = QLabel()
         self.reference_client.setTextFormat(Qt.TextFormat.PlainText)
@@ -362,9 +371,7 @@ class SecurityPage(PageScaffold):
                 self.reference_access_table.setItem(row, col, QTableWidgetItem(value))
 
     def _build_clients_tab(self) -> None:
-        container = QScrollArea()
-        container.setWidgetResizable(True)
-        container.setFrameShape(QFrame.Shape.NoFrame)
+        container = self._detail_scroll()
         container.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         client_body = QWidget()
         container.setWidget(client_body)
@@ -394,16 +401,16 @@ class SecurityPage(PageScaffold):
         lay.addWidget(self.client_toolbar)
 
         self.clients_table = DataTable(["", "", "", "", ""])
+        self.clients_table.setMinimumHeight(112)
         self.clients_table.itemSelectionChanged.connect(self._on_client_selected)
         self.clients_table.set_row_menu_provider(self._client_row_menu)
 
         self.clients_state = QLabel()
         self.clients_state.setObjectName("Hint")
         self.clients_state.setWordWrap(True)
+        self.clients_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.client_detail_tabs = ManagementTabs()
-        overview = QScrollArea()
-        overview.setWidgetResizable(True)
-        overview.setFrameShape(QFrame.Shape.NoFrame)
+        overview = self._detail_scroll()
         overview.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         overview_body = QWidget()
         overview_layout = QVBoxLayout(overview_body)
@@ -434,9 +441,7 @@ class SecurityPage(PageScaffold):
         overview.setWidget(overview_body)
         self.client_detail_tabs.add_section(overview, "management.reference.overview")
 
-        grants_page = QScrollArea()
-        grants_page.setWidgetResizable(True)
-        grants_page.setFrameShape(QFrame.Shape.NoFrame)
+        grants_page = self._detail_scroll()
         grants_body = QWidget()
         grants_outer = QVBoxLayout(grants_body)
         grants_outer.setContentsMargins(4, 8, 8, 4)
@@ -471,6 +476,7 @@ class SecurityPage(PageScaffold):
         tools_layout.addLayout(filter_row)
         self.tools_table = DataTable(["", "", "", "", ""])
         self.tools_table.setWordWrap(True)
+        self.tools_table.setMinimumHeight(182)
         header = self.tools_table.horizontalHeader()
         for col in range(5):
             header.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
@@ -487,15 +493,16 @@ class SecurityPage(PageScaffold):
         list_layout.addWidget(self.clients_table, 1)
         self.selection_summary = SelectionSummary(self.clients_table, 0, (1,), (0, 4), icon="security")
         self.selection_summary.field_panel.hide()
-        split = management_split(list_host, selection_inspector(self.selection_summary, self.client_detail_tabs))
-        split.setMinimumHeight(400)
+        # The inspector contains a four-column permissions table. On a narrow
+        # canvas keep it below the client list instead of crushing each column.
+        inspector = selection_inspector(self.selection_summary, self.client_detail_tabs)
+        inspector.setMinimumHeight(400)
+        split = management_split(list_host, inspector, wide_from=900)
         lay.addWidget(split, 1)
         self.tabs.add_section(container, "security.tab.clients")
 
     def _build_desktop_tab(self) -> None:
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll = self._detail_scroll()
         host = QWidget()
         lay = QVBoxLayout(host)
         lay.setContentsMargins(2, 6, 6, 6)
@@ -618,6 +625,7 @@ class SecurityPage(PageScaffold):
         self.events_state = QLabel()
         self.events_state.setObjectName("Hint")
         self.events_state.setWordWrap(True)
+        self.events_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self.events_state)
         self.events_table = DataTable(["", "", "", "", "", ""])
         lay.addWidget(self.events_table, 1)
@@ -1108,6 +1116,7 @@ class SecurityPage(PageScaffold):
         if not grants:
             lbl = QLabel(tr("security.clients.grants_empty"))
             lbl.setObjectName("Hint")
+            lbl.setWordWrap(True)
             self.grants_layout.addWidget(lbl)
             return
         for grant in grants[:5]:
@@ -1119,6 +1128,7 @@ class SecurityPage(PageScaffold):
             rlay.setContentsMargins(0, 0, 0, 0)
             rlay.setSpacing(6)
             desc = QLabel(f"{tr(f'clients.role.{prof}')} · {exp} · {grant.get('reason') or gid}")
+            desc.setTextFormat(Qt.TextFormat.PlainText)
             desc.setWordWrap(True)
             btn = _button(tr("security.clients.btn.revoke_grant"), "Secondary")
             compact_management_button(btn)

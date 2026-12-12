@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6.QtCore import QPoint, QRect, Qt
-from PyQt6.QtGui import QColor
+from PyQt6.QtGui import QColor, QFontDatabase
 from PyQt6.QtWidgets import QApplication, QFrame, QWidget
 
 from app.config import Settings
@@ -27,6 +27,12 @@ class WorkspaceCanvasTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+        # Offscreen Windows may have no fonts: square fallback glyphs invalidate width checks.
+        if os.name == "nt" and not QFontDatabase.families():
+            for name in ("segoeui.ttf", "seguisb.ttf", "segoeuib.ttf"):
+                font_id = QFontDatabase.addApplicationFont(str(Path(os.environ["WINDIR"]) / "Fonts" / name))
+                if font_id >= 0:
+                    cls.addClassCleanup(QFontDatabase.removeApplicationFont, font_id)
 
     def setUp(self):
         stack = self.enterContext(ExitStack())
@@ -151,14 +157,13 @@ class WorkspaceCanvasTests(unittest.TestCase):
             self.assertTrue(self.w.sidebar.button("logs").isChecked())
 
     def test_normal_hover_selected_focus_and_disabled_pairs_survive_light_dark_and_forced_colors(self):
-        for t, stops, panel in (
-            (tokens.DARK_TOKENS, ("#1e2830", "#1a1f27", "#231f28"), "#232b34"),
-            (tokens.LIGHT_TOKENS, ("#edf2f5", "#f4f4f6", "#f3eff4"), "#fbfcfd"),
-        ):
-            for bg in (*stops, panel):
-                for fg in (t.text_strong, t.text_muted, t.text_faint):
+        for t in (tokens.DARK_TOKENS, tokens.LIGHT_TOKENS):
+            for bg in (*t.workspace_stops, t.workspace_panel, t.workspace_inset, t.control_hover):
+                for fg in (t.text_strong, t.text, t.text_muted, t.text_faint, t.ok, t.warn, t.err, t.link):
                     self.assertGreaterEqual(tokens.contrast_ratio(fg, bg), 4.5)
                 self.assertGreaterEqual(tokens.contrast_ratio(t.focus_ring, bg), 3)
+                self.assertGreaterEqual(tokens.contrast_ratio(t.scroll_thumb, bg), 3)
+                self.assertGreaterEqual(tokens.contrast_ratio(t.scroll_thumb_hover, bg), 3)
             self.assertGreaterEqual(tokens.contrast_ratio(t.text_strong, t.control_hover), 4.5)
             self.assertGreaterEqual(tokens.contrast_ratio(t.selection_text, t.active), 4.5)
             self.assertGreaterEqual(tokens.contrast_ratio(t.disabled_text, t.surface), 3)
@@ -177,6 +182,129 @@ class WorkspaceCanvasTests(unittest.TestCase):
                 self.assertEqual(self.px(image, x, y), cols["window"])
             self.assertEqual(self.fill(self.w.home_page.findChild(QFrame, "Card"), image), cols["window"])
             self.assertEqual(theme.manager().tokens.selection_text, cols["highlight_text"])
+
+    def test_light_gradient_has_a_visible_span_and_system_repaints_without_reopening(self):
+        manager = theme.manager()
+        self.w.show_page("settings")
+        self.w.settings_page.show_category("appearance")
+        with patch.object(theme, "detect_system_theme", return_value="light") as scheme:
+            self.w.settings_page.theme_buttons["system"].click()
+            self.tick()
+            light = self.w.grab().toImage()
+            self.assertEqual(manager.resolved, "light")
+            self.assertGreaterEqual(self.delta(self.px(light, 3, 3), self.px(light, 1363, 765)), 22)
+            for expected in ("dark", "light"):
+                scheme.return_value = expected
+                manager._on_system_changed()
+                self.tick()
+                self.assertEqual(manager.mode, "system")
+                self.assertEqual(manager.resolved, expected)
+                self.assertEqual(self.app.palette().window().color().name(), manager.tokens.bg.lower())
+                self.assertLessEqual(self.delta(self.px(self.w.grab().toImage(), 3, 3), manager.tokens.workspace_stops[0]), 1)
+
+    def test_security_nested_scroll_areas_never_repaint_the_legacy_window_color(self):
+        self.w.show_page("security")
+        page = self.w.security_page
+        for mode in ("dark", "light"):
+            self.w.set_theme_mode(mode)
+            for index in range(page.tabs.count()):
+                page.tabs.setCurrentIndex(index)
+                self.tick()
+                image = self.w.grab().toImage()
+                legacy = theme.manager().tokens.bg.lower()
+                # Sample throughout the actual tab, not just the outer workspace margins.
+                origin = page.tabs.mapTo(self.w, QPoint())
+                colors = [self.px(image, x, y) for x in range(origin.x()+4, origin.x()+page.tabs.width()-4, 11)
+                          for y in range(origin.y()+4, origin.y()+page.tabs.height()-4, 11)]
+                self.assertLess(colors.count(legacy), len(colors) * 0.01, (mode, index))
+
+    def test_large_type_labels_reflow_and_path_values_stay_selectable(self):
+        manager = theme.manager()
+        old = manager.typography_spec()
+        self.addCleanup(manager.set_typography, old[0], old[2], old[4], self.app,
+                        ui_font_style=old[1], mono_font_style=old[3])
+        self.w.resize(800, 540)
+        self.w.show_page("settings")
+        page = self.w.settings_page
+        for lang in (LANG_RU, LANG_EN):
+            i18n.set_language(lang)
+            for size in (13, 18):
+                manager.set_typography("", "", size, self.app)
+                page.show_category("components")
+                self.tick()
+                if page.category_nav.isVisible():
+                    for button in page.category_buttons.values():
+                        self.assertGreaterEqual(button.width(), button.sizeHint().width(), button.text())
+                else:
+                    self.assertTrue(page.category_combo.isVisible())
+                    self.assertEqual(page.category_combo.currentData(), page.current_category)
+                if size == 18:
+                    self.assertTrue(page.category_combo.isVisible())
+                    page.show_category("dynamic_island")
+                    self.tick()
+                    self.assertFalse(page._reference_scroll.isAncestorOf(page.category_combo))
+                    for combo in (page.island_monitor_combo, page.island_position_combo, page.island_idle_mode_combo):
+                        self.assertGreaterEqual(combo.width(), min(combo.sizeHint().width(), combo.maximumWidth()))
+                self.assertTrue(page._cf_val.wordWrap())
+                self.assertTrue(page._cf_val.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByMouse)
+                self.assertEqual(page._reference_scroll.horizontalScrollBar().maximum(), 0)
+        self.w.show_page("connections")
+        self.tick()
+        for _, label, *_rest in self.w.connections_page.provider_rows.values():
+            self.assertTrue(label.wordWrap())
+            self.assertGreaterEqual(label.height(), label.heightForWidth(label.width()) - 1)
+
+    def test_wrapped_inspector_actions_are_reachable_in_short_tabs(self):
+        from PyQt6.QtWidgets import QScrollArea
+
+        gateway, workspaces = self.w.gateway_page, self.w.workspaces_page
+        cases = (
+            (gateway, (gateway.client_access_btn, gateway.rediscover_tools_btn, gateway.schema_toggle_btn)),
+            (workspaces, (workspaces.ws_add_server_btn, workspaces.ws_tpl_server_btn, workspaces.ws_link_server_btn)),
+        )
+        for page, buttons in cases:
+            # Render the actual tab body in isolation: no network, task or workspace activation.
+            area = page.detail_tabs.widget(1)
+            self.assertIsInstance(area, QScrollArea)
+            area.setParent(self.w)
+            area.setGeometry(0, 0, 360, 155)
+            area.show()
+            self.tick()
+            self.assertEqual(area.horizontalScrollBar().maximum(), 0)
+            for button in buttons:
+                area.ensureWidgetVisible(button, 0, 4)
+                self.tick()
+                self.assertGreaterEqual(button.width(), button.sizeHint().width(), button.text())
+                bounds = QRect(button.mapTo(area.viewport(), QPoint()), button.size())
+                self.assertTrue(area.viewport().rect().contains(bounds), (button.text(), bounds))
+
+    def test_catalog_permission_list_scrolls_without_moving_the_selection_title(self):
+        self.w.resize(800, 540)
+        self.w.show_page("extensions")
+        page = self.w.extensions_page
+        page.collection_tabs.setCurrentIndex(1)
+        self.tick()
+        table = page.catalog_table
+        if not table.rowCount():
+            table.setRowCount(1)
+        summary = page.catalog_summary
+        summary.set_reference_fields(lambda _row: [("Capabilities", "permission, " * 24)] * 5)
+        table.selectRow(0)
+        self.tick()
+        area = page.catalog_overview
+        self.assertTrue(area.isVisible())
+        self.assertEqual(area.horizontalScrollBar().maximum(), 0)
+        self.assertGreater(area.verticalScrollBar().maximum(), 0)
+        before = summary.title.mapTo(self.w, QPoint())
+        area.verticalScrollBar().setValue(area.verticalScrollBar().maximum())
+        self.tick()
+        self.assertEqual(summary.title.mapTo(self.w, QPoint()), before)
+        value = summary.value_rows[-1][-1]
+        self.assertGreaterEqual(value.height(), value.heightForWidth(value.width()) - 1)
+        bottom = value.mapTo(area.viewport(), value.rect().bottomRight()).y()
+        self.assertTrue(0 <= bottom < area.viewport().height(), bottom)
+        page.collection_tabs.setCurrentIndex(0)
+        self.assertFalse(area.isVisible())
 
     def test_extension_cards_use_shared_hover_and_selected_states_without_invoking_the_action(self):
         section = ExtensionUiRenderer(extension_name="Demo")

@@ -40,7 +40,7 @@ from app.core.redaction import SecretRedactor
 from app.core.secret_store import SecretStore
 from app.paths import user_data_dir
 from app.ui import theme
-from app.ui.components.cards import EmptyState, SectionHeader
+from app.ui.components.cards import EmptyState, FlowLayout, SectionHeader
 from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, make_toolbar_menu_button
 from app.ui.components.extension_ui_renderer import (
     ExtensionDeclarativeDialog,
@@ -48,7 +48,7 @@ from app.ui.components.extension_ui_renderer import (
     copy_text_to_clipboard,
 )
 from app.ui.components.management_layout import (
-    ManagementTabs, SelectionSummary, management_list, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
+    ManagementTabs, SelectionSummary, inspector_scroll, management_list, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
 )
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
@@ -176,10 +176,12 @@ class WorkspaceProfileDialog(SilentDialog):
         self.saved_profile: WorkspaceProfile | None = None
 
         self.setWindowTitle(tr("workspaces.dlg.title_add" if is_new else "workspaces.dlg.title_edit"))
-        self.setMinimumWidth(620)
+        self.setMinimumWidth(min(620, self.content_bounds().width()))
+        self.resize(760, 650)
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         form.setSpacing(8)
 
         self.id_edit = QLineEdit(self._base.workspace_id)
@@ -235,7 +237,7 @@ class WorkspaceProfileDialog(SilentDialog):
         self.linked_servers_edit.setObjectName("UiInput")
         form.addRow(tr("workspaces.dlg.linked_servers"), self.linked_servers_edit)
 
-        perm_row = QHBoxLayout()
+        perm_row = FlowLayout(spacing=8)
         self.perm_read = QCheckBox(tr("workspaces.dlg.perm_read"))
         self.perm_read.setChecked(self._base.permissions.read)
         self.perm_write = QCheckBox(tr("workspaces.dlg.perm_write"))
@@ -248,7 +250,7 @@ class WorkspaceProfileDialog(SilentDialog):
         self.perm_git.setChecked(self._base.permissions.git)
         for cb in (self.perm_read, self.perm_write, self.perm_delete, self.perm_execute, self.perm_git):
             perm_row.addWidget(cb)
-        form.addRow("", perm_row)
+        form.addRow(perm_row)
 
         opts_row = QHBoxLayout()
         self.trust_hooks_check = QCheckBox(tr("workspaces.dlg.trust_hooks"))
@@ -258,11 +260,11 @@ class WorkspaceProfileDialog(SilentDialog):
         opts_row.addWidget(self.trust_hooks_check)
         opts_row.addWidget(self.enabled_check)
         opts_row.addStretch(1)
-        form.addRow("", opts_row)
+        form.addRow(opts_row)
 
         self.allow_oauth_check = QCheckBox(tr("workspaces.dlg.allow_oauth_clients"))
         self.allow_oauth_check.setChecked(self._base.allow_oauth_clients)
-        form.addRow("", self.allow_oauth_check)
+        form.addRow(self.allow_oauth_check)
 
         access_row = QHBoxLayout()
         self.min_profile_combo = SafeComboBox()
@@ -297,7 +299,7 @@ class WorkspaceProfileDialog(SilentDialog):
         )
         form.addRow(tr("workspaces.dlg.secret_env"), self.secret_env_edit)
 
-        layout.addLayout(form)
+        layout.addWidget(self.scroll_body(form), 1)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
@@ -776,14 +778,14 @@ class WorkspacesPage(PageScaffold):
         ws_srv_lay = QVBoxLayout(ws_srv_pane)
         ws_srv_lay.setContentsMargins(10, 10, 10, 10)
         ws_srv_lay.setSpacing(6)
-        self.servers_header = SectionHeader()
+        server_actions = FlowLayout(spacing=6)
         self.ws_add_server_btn = self._make_btn(self.add_server_for_selected_workspace, obj="Accent")
         self.ws_tpl_server_btn = self._make_btn(self.add_template_server_for_selected_workspace)
         self.ws_link_server_btn = self._make_btn(self.prompt_link_server_to_selected_workspace)
-        self.servers_header.right_box.addWidget(self.ws_add_server_btn)
-        self.servers_header.right_box.addWidget(self.ws_tpl_server_btn)
-        self.servers_header.right_box.addWidget(self.ws_link_server_btn)
-        ws_srv_lay.addWidget(self.servers_header)
+        server_actions.addWidget(self.ws_add_server_btn)
+        server_actions.addWidget(self.ws_tpl_server_btn)
+        server_actions.addWidget(self.ws_link_server_btn)
+        ws_srv_lay.addLayout(server_actions)
         self.ws_servers_card = QWidget()
         ws_card_lay = QVBoxLayout(self.ws_servers_card)
         ws_card_lay.setContentsMargins(0, 0, 0, 0)
@@ -795,7 +797,7 @@ class WorkspacesPage(PageScaffold):
         ws_card_lay.addWidget(self.ws_servers_table, 1)
         self.ws_servers_empty = EmptyState("servers")
         ws_srv_lay.addWidget(management_list(self.ws_servers_card, self.ws_servers_empty), 1)
-        self.detail_tabs.insert_section(0, ws_srv_pane, "workspaces.details.servers_title", self.servers_header, controls=True)
+        self.detail_tabs.insert_section(0, inspector_scroll(ws_srv_pane), "workspaces.details.servers_title")
 
         logs_pane = QWidget()
         logs_lay = QVBoxLayout(logs_pane)
@@ -1978,7 +1980,6 @@ class WorkspacesPage(PageScaffold):
         self.ws_servers_empty.set_content(tr("workspaces.servers.empty_title"), tr("workspaces.servers.empty_desc"))
         self.tree_header.set_texts(tr("workspaces.details.tree_title"))
         self.git_header.set_texts(tr("workspaces.details.git_title"))
-        self.servers_header.set_texts(tr("workspaces.details.servers_title"))
         self.logs_header.set_texts(tr("workspaces.details.server_logs_title"))
         self.info_header.set_texts(tr("workspaces.details.server_info_title"))
         self.detail_tabs.retranslate()

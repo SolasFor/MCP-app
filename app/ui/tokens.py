@@ -91,6 +91,7 @@ class ThemeTokens:
     disabled_text: str
     workspace_stops: tuple[str, str, str]
     workspace_panel: str
+    workspace_inset: str
     workspace_outline: str
     forced_colors: bool = False
 
@@ -106,17 +107,17 @@ DARK_TOKENS = ThemeTokens(
     surface="#202124",
     elevated="#252629",
     control="#2C2E31",
-    control_hover="#35373A",
+    control_hover="#303944",
     control_pressed="#3D4044",
-    active="#303236",
+    active="#334555",
     input="#1D1F21",
     hairline="#2B2D30",
     border="#35373B",
     border_strong="#484B50",
     text_strong="#F0F0F2",
     text="#EDEEF0",
-    text_muted="#A1A4AB",
-    text_faint="#8D9199",
+    text_muted="#AAB4BE",
+    text_faint="#99A3AE",
     accent="#69B78B",
     accent_hover="#286B43",
     accent_strong="#2F7A4D",
@@ -136,17 +137,18 @@ DARK_TOKENS = ThemeTokens(
     warn="#D9A65C",
     warn_soft_bg="#2B2418",
     warn_soft_border="#4F3F24",
-    err="#E57373",
+    err="#F28C8C",
     err_soft_bg="#2C1C1D",
     err_soft_border="#542F31",
     idle="#8D9199",
     focus_ring="#8BBEA9",
-    scroll_thumb="#767F89",
+    scroll_thumb="#8C98A4",
     scroll_thumb_hover="#97A0A8",
     selection_text="#F0F0F2",
     disabled_text="#8D9199",
     workspace_stops=("#1E2830", "#1A1F27", "#231F28"),
     workspace_panel="#232B34",
+    workspace_inset="#1E262F",
     workspace_outline="#34404A",
 )
 
@@ -157,9 +159,9 @@ LIGHT_TOKENS = ThemeTokens(
     surface="#FFFFFF",
     elevated="#FFFFFF",
     control="#ECEEF0",
-    control_hover="#E2E5E9",
+    control_hover="#E3EBF2",
     control_pressed="#D6DAE0",
-    active="#E3E6EA",
+    active="#D3E1EC",
     input="#FFFFFF",
     hairline="#E2E4E8",
     border="#D1D5DC",
@@ -167,7 +169,7 @@ LIGHT_TOKENS = ThemeTokens(
     text_strong="#141517",
     text="#232529",
     text_muted="#555961",
-    text_faint="#636871",
+    text_faint="#5B626D",
     accent="#1F6E43",
     accent_hover="#1E5E3B",
     accent_strong="#267349",
@@ -184,21 +186,22 @@ LIGHT_TOKENS = ThemeTokens(
     ok="#1F6E43",
     ok_soft_bg="#EAF5EE",
     ok_soft_border="#B9DFC9",
-    warn="#9A6516",
+    warn="#87570F",
     warn_soft_bg="#FDF6EA",
     warn_soft_border="#ECD3A4",
-    err="#C43E3E",
+    err="#AF3535",
     err_soft_bg="#FDF1F1",
     err_soft_border="#F2C2C2",
     idle="#636871",
     focus_ring="#286548",
-    scroll_thumb="#777F87",
+    scroll_thumb="#697583",
     scroll_thumb_hover="#616B74",
     selection_text="#141517",
     disabled_text="#636871",
-    workspace_stops=("#EDF2F5", "#F4F4F6", "#F3EFF4"),
+    workspace_stops=("#D8EAF5", "#F0F2F7", "#F6E5E8"),
     workspace_panel="#FBFCFD",
-    workspace_outline="#D9E0E6",
+    workspace_inset="#EAF0F5",
+    workspace_outline="#CFD9E2",
 )
 
 
@@ -236,7 +239,7 @@ def system_contrast_tokens(colors: dict[str, str]) -> ThemeTokens:
     ring = max((text, select), key=lambda c: min(contrast_ratio(c, bg) for bg in (window, face)))
     return replace(
         base, forced_colors=True, bg=window, sidebar=window, surface=window, elevated=window,
-        workspace_stops=(window, window, window), workspace_panel=window, workspace_outline=button,
+        workspace_stops=(window, window, window), workspace_panel=window, workspace_inset=window, workspace_outline=button,
         input=window, control=face, control_hover=face, control_pressed=face, active=select,
         hairline=button, border=button, border_strong=button, text_strong=text, text=text,
         text_muted=text, text_faint=text, focus_ring=ring, scroll_thumb=text, scroll_thumb_hover=ring,

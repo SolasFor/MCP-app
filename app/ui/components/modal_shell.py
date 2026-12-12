@@ -4,8 +4,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
-from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QAction, QDragEnterEvent, QDragLeaveEvent, QDropEvent, QGuiApplication, QWheelEvent
+from PyQt6.QtCore import QPoint, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QAction, QDragEnterEvent, QDragLeaveEvent, QDropEvent, QGuiApplication, QShowEvent, QWheelEvent
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -36,6 +36,41 @@ def make_field_label(text: str, parent: QWidget | None = None) -> QLabel:
     lbl.setObjectName("ModalFieldLabel")
     lbl.setWordWrap(True)
     return lbl
+
+
+class WrappedCheckBox(QCheckBox):
+    """A single clickable, keyboard-accessible control with a wrapping plain caption."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._caption = QLabel(self)
+        self._caption.setTextFormat(Qt.TextFormat.PlainText)
+        self._caption.setWordWrap(True)
+        self._caption.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._row = QHBoxLayout(self)
+        self._row.addWidget(self._caption)
+        self.setText(text)
+
+    def showEvent(self, event: QShowEvent | None) -> None:  # noqa: N802
+        super().showEvent(event)
+        # Let Qt measure the themed indicator (switch or square) after polish.
+        self._row.setContentsMargins(super().sizeHint().width() + 8, 3, 2, 3)
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        self.setAccessibleName(text)
+        self._caption.setText(text)
+
+    def text(self) -> str:
+        return self._caption.text()
+
+    def hitButton(self, pos: QPoint) -> bool:  # noqa: N802
+        return self.rect().contains(pos)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return self._row.sizeHint().expandedTo(super().sizeHint())
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return self._row.minimumSize().expandedTo(super().sizeHint())
 
 
 class ModalSegmentBar(QWidget):
@@ -96,9 +131,12 @@ class CollapsibleSection(QWidget):
 
     toggled = pyqtSignal(bool)
 
-    def __init__(self, title: str, *, expanded: bool = False, parent: QWidget | None = None) -> None:
+    def __init__(
+        self, title: str, *, expanded: bool = False, resize_dialog: bool = True, parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._expanded = bool(expanded)
+        self._resize_dialog = resize_dialog
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 2, 0, 0)
@@ -132,7 +170,7 @@ class CollapsibleSection(QWidget):
         self.toggled.emit(self._expanded)
         self.updateGeometry()
         top = self.window()
-        if isinstance(top, QDialog):
+        if self._resize_dialog and isinstance(top, QDialog):
             top.adjustSize()
 
     def is_expanded(self) -> bool:
@@ -809,7 +847,7 @@ class StructuredInfoDialog(SilentDialog):
         self.details_section: CollapsibleSection | None = None
         self.details_edit: QPlainTextEdit | None = None
         if details_text:
-            sec = CollapsibleSection(details_title or tr("modal.details.toggle"), expanded=False, parent=body_w)
+            sec = CollapsibleSection(details_title or tr("modal.details.toggle"), resize_dialog=False, parent=body_w)
             edit = QPlainTextEdit(details_text, sec)
             edit.setObjectName("ConsoleLog")
             edit.setReadOnly(True)

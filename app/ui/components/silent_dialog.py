@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import QSize, Qt
-from PyQt6.QtGui import QShowEvent
+from PyQt6.QtGui import QPainter, QPaintEvent, QShowEvent
 from PyQt6.QtWidgets import (
     QDialog,
+    QDialogButtonBox,
     QBoxLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -20,6 +22,7 @@ from PyQt6.QtWidgets import (
 from app.ui import icons, theme
 from app.ui.components.wheel_guard import install_tab_wheel_guard
 from app.ui.i18n import LANG_EN, i18n, tr
+from app.ui.widgets import repolish
 
 StandardButton = QMessageBox.StandardButton
 
@@ -53,6 +56,26 @@ class SilentDialog(QDialog):
         theme.apply_to_widget(self)
         theme.apply_window_titlebar(self)
 
+    def paintEvent(self, event: QPaintEvent | None) -> None:  # noqa: N802
+        # Anchor partial repaints to the same window-space brush as the main canvas.
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), theme.workspace_brush())
+        painter.end()
+
+    def scroll_body(self, content: QLayout | QWidget) -> QScrollArea:
+        """Only the form scrolls; decisions and dismissal stay outside the viewport."""
+        if isinstance(content, QLayout):
+            host = QWidget()
+            content.setContentsMargins(0, 0, 4, 0)
+            host.setLayout(content)
+        else:
+            host = content
+        area = QScrollArea(self)
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setWidget(host)
+        return area
+
     def content_bounds(self) -> QSize:
         """Usable logical pixels in the active work area and a normal visible owner."""
         screen = self.screen()
@@ -65,7 +88,6 @@ class SilentDialog(QDialog):
                 size = size.boundedTo(owner.size() - QSize(16, 30))
         return size.expandedTo(QSize(120, 120))
 
-
     def showEvent(self, event: QShowEvent | None) -> None:  # noqa: N802
         # Keep dialog shell spacing consistent without touching field-level layouts,
         # button defaults, required confirmations, or wizard-specific validation.
@@ -76,6 +98,29 @@ class SilentDialog(QDialog):
                                       min(margins.right(), 16), min(margins.bottom(), 14))
             if layout.spacing() > 10:
                 layout.setSpacing(10)
+        # QScrollArea.setWidget turns auto-fill back on. Reveal the canvas through
+        # frameless form bodies, not through separately styled list/input panels.
+        for area in self.findChildren(QScrollArea):
+            if area.window() is self and not area.objectName() and area.frameShape() == QFrame.Shape.NoFrame:
+                area.viewport().setAutoFillBackground(False)
+                if (body := area.widget()) is not None:
+                    body.setAutoFillBackground(False)
+        for box in self.findChildren(QDialogButtonBox):
+            if box.window() is not self:
+                continue
+            for role, name, text in (
+                (QDialogButtonBox.StandardButton.Ok, "ModalPrimary", tr("modal.ok")),
+                (QDialogButtonBox.StandardButton.Cancel, "ModalSecondary", tr("common.cancel")),
+            ):
+                button = box.button(role)
+                if button is not None and not button.objectName():
+                    button.setText(text)
+                    button.setObjectName(name)
+                    repolish(button)
+        # Fit the initial client area, never shrink below required controls.
+        size = self.size().boundedTo(self.content_bounds()).expandedTo(self.minimumSizeHint())
+        if size != self.size():
+            self.resize(size)
         install_tab_wheel_guard(self)
         super().showEvent(event)
 

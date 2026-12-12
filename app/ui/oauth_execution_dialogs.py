@@ -405,9 +405,10 @@ class ClientPermissionsDialog(SilentDialog):
         self.desktop_combo.setCurrentIndex(max(self.desktop_combo.findData(current_dt), 0))
         dt_row.addWidget(dt_lbl)
         dt_row.addWidget(dt_tip)
-        dt_row.addSpacing(8)
-        dt_row.addWidget(self.desktop_combo, 1)
+        dt_row.addStretch(1)
         root.addLayout(dt_row)
+        self.desktop_combo.setAccessibleName(dt_lbl.text())
+        root.addWidget(self.desktop_combo)
 
         # 3. Collapsible Custom Allowlist Card (context-aware & non-destructive across scenario switches)
         custom_al = approvals.client_allowlist(client_id)

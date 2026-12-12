@@ -115,35 +115,35 @@ class CommandPaletteDialog(QDialog):
         footer.addWidget(self.shortcut_hint)
 
         self.fav_btn = QPushButton("★")
-        self.fav_btn.setObjectName("BtnGhost")
-        self.fav_btn.setFixedSize(30, 24)
-        self.fav_btn.setStyleSheet("padding: 0px;")
-        self.fav_btn.setToolTip(tr("palette.favorite_toggle"))
+        self.fav_btn.setObjectName("ModalSecondary")
         self.fav_btn.clicked.connect(self.toggle_selected_favorite)
         footer.addWidget(self.fav_btn)
 
         self.up_btn = QPushButton("↑")
-        self.up_btn.setObjectName("BtnGhost")
-        self.up_btn.setFixedSize(28, 24)
-        self.up_btn.setStyleSheet("padding: 0px;")
-        self.up_btn.setToolTip("Alt+↑")
+        self.up_btn.setObjectName("ModalSecondary")
         self.up_btn.clicked.connect(lambda: self.move_selected_favorite(-1))
         footer.addWidget(self.up_btn)
 
         self.down_btn = QPushButton("↓")
-        self.down_btn.setObjectName("BtnGhost")
-        self.down_btn.setFixedSize(28, 24)
-        self.down_btn.setStyleSheet("padding: 0px;")
-        self.down_btn.setToolTip("Alt+↓")
+        self.down_btn.setObjectName("ModalSecondary")
         self.down_btn.clicked.connect(lambda: self.move_selected_favorite(1))
         footer.addWidget(self.down_btn)
 
         self.run_btn = QPushButton("↵")
-        self.run_btn.setObjectName("BtnPrimary")
-        self.run_btn.setFixedSize(32, 24)
-        self.run_btn.setStyleSheet("padding: 0px;")
+        self.run_btn.setObjectName("ModalPrimary")
         self.run_btn.clicked.connect(lambda: self._run_selected(explicit=True))
         footer.addWidget(self.run_btn)
+
+        for button, key in (
+            (self.fav_btn, "palette.favorite_toggle"),
+            (self.up_btn, "palette.move_up"),
+            (self.down_btn, "palette.move_down"),
+            (self.run_btn, "palette.run"),
+        ):
+            button.setFixedWidth(32)
+            button.setStyleSheet("padding: 3px 0;")
+            button.setAccessibleName(tr(key))
+            button.setToolTip(tr(key))
 
         box.addLayout(footer)
 

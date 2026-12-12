@@ -21,7 +21,7 @@ import sys
 import threading
 from typing import Any
 
-from PyQt6.QtCore import QBuffer, QIODevice, QPoint, QRect, QRectF, Qt, pyqtSignal
+from PyQt6.QtCore import QBuffer, QIODevice, QPoint, QRect, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QFont,
@@ -34,7 +34,6 @@ from PyQt6.QtGui import (
     QPixmap,
 )
 from PyQt6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -45,9 +44,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from app.ui import theme
 from app.ui.components.cards import ErrorBanner
-from app.ui.components.modal_shell import ModalFooter, ModalHeaderBar, make_field_label
+from app.ui.components.modal_shell import ModalFooter, ModalHeaderBar, WrappedCheckBox, make_field_label
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.silent_dialog import SilentDialog
 from app.ui.i18n import i18n, tr
@@ -389,6 +387,7 @@ class QuickAiPromptDialog(SilentDialog):
         self._unapproved_candidate = unapproved_candidate
         self._candidate_approver = candidate_approver
         self._capture: CapturedScreenRegion | None = initial_capture
+        self._preview_recipient: tuple[str, str] | None = None
         self._selector: ScreenRegionSelectorOverlay | None = None
         self._sending = False
 
@@ -413,6 +412,9 @@ class QuickAiPromptDialog(SilentDialog):
         self.error_banner.hide()
         root.addWidget(self.error_banner)
 
+        form = QVBoxLayout()
+        form.setSpacing(8)
+
         if self._unapproved_candidate is not None and not self._caps.get("available"):
             ext_id, ext_title = self._unapproved_candidate
             cand_row = QHBoxLayout()
@@ -424,7 +426,7 @@ class QuickAiPromptDialog(SilentDialog):
             cand_btn.clicked.connect(lambda _c=False, eid=ext_id: self._approve_candidate(eid))
             cand_row.addWidget(cand_lbl, 1)
             cand_row.addWidget(cand_btn, 0)
-            root.addLayout(cand_row)
+            form.addLayout(cand_row)
 
         grid_top = QHBoxLayout()
         grid_top.setSpacing(8)
@@ -443,7 +445,7 @@ class QuickAiPromptDialog(SilentDialog):
         self.model_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         col_model.addWidget(self.model_combo)
         grid_top.addLayout(col_model, 1)
-        root.addLayout(grid_top)
+        form.addLayout(grid_top)
 
         grid_mid = QHBoxLayout()
         grid_mid.setSpacing(8)
@@ -460,13 +462,13 @@ class QuickAiPromptDialog(SilentDialog):
         self.mode_combo = SafeComboBox(self)
         col_mode.addWidget(self.mode_combo)
         grid_mid.addLayout(col_mode, 1)
-        root.addLayout(grid_mid)
+        form.addLayout(grid_mid)
 
-        root.addWidget(make_field_label(tr("quick_ai.prompt_label")))
+        form.addWidget(make_field_label(tr("quick_ai.prompt_label")))
         self.prompt_edit = QPlainTextEdit(self)
         self.prompt_edit.setPlaceholderText(tr("quick_ai.prompt_placeholder"))
         self.prompt_edit.setMinimumHeight(96)
-        root.addWidget(self.prompt_edit, 1)
+        form.addWidget(self.prompt_edit, 1)
 
         cap_bar = QHBoxLayout()
         self.capture_btn = QPushButton(tr("quick_ai.capture_btn"), self)
@@ -479,7 +481,7 @@ class QuickAiPromptDialog(SilentDialog):
         self.clear_capture_btn.clicked.connect(self.clear_capture)
         cap_bar.addWidget(self.clear_capture_btn)
         cap_bar.addStretch(1)
-        root.addLayout(cap_bar)
+        form.addLayout(cap_bar)
 
         self.preview_box = QFrame(self)
         self.preview_box.setObjectName("Card")
@@ -491,15 +493,17 @@ class QuickAiPromptDialog(SilentDialog):
         self.preview_meta_lbl = QLabel(self.preview_box)
         self.preview_meta_lbl.setObjectName("Hint")
         self.preview_meta_lbl.setWordWrap(True)
-        self.consent_chk = QCheckBox(self.preview_box)
+        self.consent_chk = WrappedCheckBox(parent=self.preview_box)
         self.image_unavail_lbl = QLabel(tr("quick_ai.image_unsupported"), self.preview_box)
         self.image_unavail_lbl.setWordWrap(True)
-        self.image_unavail_lbl.setStyleSheet(f"color: {theme.WARN}; font-size: 11px;")
+        self.image_unavail_lbl.setObjectName("ModalStatusWarn")
         p_lay.addWidget(self.preview_img_lbl)
         p_lay.addWidget(self.preview_meta_lbl)
         p_lay.addWidget(self.consent_chk)
         p_lay.addWidget(self.image_unavail_lbl)
-        root.addWidget(self.preview_box)
+        form.addWidget(self.preview_box)
+        self.form_scroll = self.scroll_body(form)
+        root.addWidget(self.form_scroll, 1)
 
         self.footer = ModalFooter(primary_text=tr("quick_ai.send_btn"), parent=self)
         self.footer.cancel_btn.clicked.connect(self.reject)
@@ -658,13 +662,33 @@ class QuickAiPromptDialog(SilentDialog):
         self.consent_chk.setChecked(False)
         self._refresh_capture_preview()
 
+    def _capture_recipient(self) -> tuple[str, str]:
+        target = self._selected_target()
+        if target.get("kind") == "session":
+            return "session", str((target.get("session") or {}).get("session_id") or "")
+        agent = target.get("agent") or {}
+        return "agent", str(agent.get("id") or agent.get("name") or "auto")
+
+    def _reveal_preview(self) -> None:
+        if self.preview_box.isVisible():
+            # At large text sizes the preview can exceed the viewport. Keep consent visible.
+            bar = self.form_scroll.verticalScrollBar()
+            bar.setValue(bar.maximum())
+
     def _refresh_capture_preview(self) -> None:
         has_cap = self._capture is not None and self._capture.size_bytes > 0
         self.clear_capture_btn.setVisible(has_cap)
         self.preview_box.setVisible(has_cap)
         if not has_cap or self._capture is None:
             self.preview_img_lbl.clear()
+            self._preview_recipient = None
             return
+
+        recipient = self._capture_recipient()
+        if self._preview_recipient != recipient:
+            self.consent_chk.setChecked(False)
+            self._preview_recipient = recipient
+            QTimer.singleShot(0, self._reveal_preview)
 
         pix = QPixmap()
         pix.loadFromData(bytes(self._capture.png_buffer), "PNG")
@@ -679,6 +703,8 @@ class QuickAiPromptDialog(SilentDialog):
         self.preview_meta_lbl.setText(meta)
         self.consent_chk.setText(tr("quick_ai.consent_chk", agent=self._selected_agent_label()))
         img_ok = self._selected_supports_images()
+        if not img_ok:
+            self.consent_chk.setChecked(False)
         self.consent_chk.setVisible(img_ok)
         self.image_unavail_lbl.setVisible(not img_ok)
 
@@ -700,11 +726,16 @@ class QuickAiPromptDialog(SilentDialog):
             "locale": i18n.language,
         }
         if self._capture is not None and self._capture.size_bytes > 0:
+            if self._preview_recipient != self._capture_recipient():
+                self._refresh_capture_preview()
             if not self._selected_supports_images():
                 self._show_error(tr("quick_ai.image_unsupported"))
+                QTimer.singleShot(0, self._reveal_preview)
                 return
             if not self.consent_chk.isChecked():
                 self._show_error(tr("quick_ai.err_no_consent"))
+                self.consent_chk.setFocus()
+                QTimer.singleShot(0, self._reveal_preview)
                 return
             import base64
 

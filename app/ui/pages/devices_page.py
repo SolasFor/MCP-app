@@ -25,7 +25,7 @@ from PyQt6.QtWidgets import (
 from app.core.redaction import SecretRedactor
 from app.core.secret_store import SecretStore
 from app.paths import user_data_dir
-from app.ui.components.cards import EmptyState, SectionHeader
+from app.ui.components.cards import EmptyState, FlowLayout, SectionHeader
 from app.ui.components.context_menu import MenuActionSpec
 from app.ui.components.management_layout import (
     compact_management_button, ManagementPanel, ManagementTabs, SelectionSummary, management_guide_button, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
@@ -88,9 +88,11 @@ class DeviceProfileDialog(SilentDialog):
         self.saved_profile: DeviceProfile | None = None
 
         self.setWindowTitle(tr("devices.dlg.title"))
-        self.setMinimumWidth(580)
+        self.setMinimumWidth(min(580, self.content_bounds().width()))
+        self.resize(740, 650)
         layout = QVBoxLayout(self)
         form = QFormLayout()
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         form.setSpacing(6)
 
         self.id_edit = QLineEdit(self._base.device_id if existing else "")
@@ -153,7 +155,7 @@ class DeviceProfileDialog(SilentDialog):
         self.allow_oauth_chk = QCheckBox(tr("devices.dlg.allow_oauth_clients"))
         self.allow_oauth_chk.setChecked(False if is_new else self._base.allow_oauth_clients)
 
-        perm_row = QHBoxLayout()
+        perm_row = FlowLayout(spacing=8)
         for chk in (
             self.perm_exec,
             self.perm_sftp_r,
@@ -181,8 +183,8 @@ class DeviceProfileDialog(SilentDialog):
         form.addRow(tr("devices.dlg.min_profile"), self.min_profile_combo)
         form.addRow(tr("devices.dlg.clients"), self.clients_edit)
         form.addRow(tr("devices.dlg.perms"), perm_row)
-        form.addRow("", self.allow_oauth_chk)
-        layout.addLayout(form)
+        form.addRow(self.allow_oauth_chk)
+        layout.addWidget(self.scroll_body(form), 1)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel

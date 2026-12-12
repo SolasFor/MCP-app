@@ -921,8 +921,8 @@ class MainWindow(QMainWindow):
         if params and mapped in self._ext_host_pages:
             self._ext_host_pages[mapped].set_open_params(params)
         self.show_page(mapped)
-        if mapped == "settings" and params and params.get("section") in self.settings_page.categories:
-            self.settings_page.show_category(str(params["section"]))
+        if mapped == "settings" and params and isinstance(params.get("section"), str):
+            self.settings_page.show_category(params["section"])
 
     def _sync_extension_integrations(self) -> None:
         ext_mgr = self.extensions_page.manager

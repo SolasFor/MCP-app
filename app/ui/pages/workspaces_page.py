@@ -42,9 +42,7 @@ from app.ui import theme
 from app.ui.components.cards import EmptyState, FlowLayout, SectionHeader
 from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, make_toolbar_menu_button
 from app.ui.components.extension_ui_renderer import (
-    ExtensionDeclarativeDialog,
-    ExtensionUiRenderer,
-    copy_text_to_clipboard,
+    EmbeddedExtensionPane, ExtensionRequests, invoke_extension_action,
 )
 from app.ui.components.management_layout import (
     ManagementTabs, SelectionSummary, inspector_scroll, management_list, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
@@ -620,8 +618,10 @@ class WorkspacesPage(PageScaffold):
         self._inflight_ops: int = 0
         self._closing: bool = False
         self._ext_manager: Any = None
-        self._ext_contrib_tabs: dict[str, tuple[QWidget, ExtensionUiRenderer, Any]] = {}
+        self._ext_contrib_tabs: dict[str, tuple[QWidget, EmbeddedExtensionPane, Any]] = {}
         self._ext_row_menu_specs: list[Any] = []
+        self._ext_menu_requests = ExtensionRequests(self)
+        self._ext_menu_workspace = ""
         self._last_hook_workspace_id: str = ""
 
         self._op_finished.connect(self._on_op_finished)
@@ -1920,6 +1920,9 @@ class WorkspacesPage(PageScaffold):
     def shutdown(self) -> None:
         if self._closing:
             return
+        self._ext_menu_requests.invalidate(close=True)
+        for _, renderer, _ in self._ext_contrib_tabs.values():
+            renderer.shutdown()
         self._review_queue_enabled = lambda: False
         self._deferred_reviews.clear()
         self.deferred_reviews_changed.emit()
@@ -1994,18 +1997,23 @@ class WorkspacesPage(PageScaffold):
         except Exception:  # noqa: BLE001
             tab_specs = []
             menu_specs = []
+        self._ext_menu_requests.invalidate()
         self._ext_row_menu_specs = list(menu_specs)
         desired_keys = {f"ws_ext:{s.extension_id}:{s.id}": s for s in tab_specs}
 
         for key in list(self._ext_contrib_tabs):
             if key not in desired_keys:
-                pane, _renderer, _spec = self._ext_contrib_tabs.pop(key)
+                pane, renderer, _spec = self._ext_contrib_tabs.pop(key)
+                renderer.shutdown()
                 self.detail_tabs.remove_section(pane)
                 pane.hide()
                 pane.deleteLater()
 
         for key, spec in desired_keys.items():
             if key in self._ext_contrib_tabs:
+                pane, renderer, _ = self._ext_contrib_tabs[key]
+                self._ext_contrib_tabs[key] = (pane, renderer, spec)
+                renderer.set_source(ext_manager, spec)
                 continue
             pane = QWidget(self.detail_tabs)
             lay = QVBoxLayout(pane)
@@ -2016,10 +2024,8 @@ class WorkspacesPage(PageScaffold):
             scroll.setWidgetResizable(True)
             scroll.setFrameShape(QFrame.Shape.NoFrame)
             scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            renderer = ExtensionUiRenderer(extension_name=spec.extension_name, parent=scroll)
-            renderer.action_triggered.connect(
-                lambda aid, payload, conf, s=spec: self._on_workspace_ext_ui_action(s, aid, payload, conf)
-            )
+            renderer = EmbeddedExtensionPane(ext_manager, spec, parent=scroll)
+            renderer.navigate_requested.connect(self.open_extension_page_requested.emit)
             renderer.copy_feedback.connect(self.status_message.emit)
             scroll.setWidget(renderer)
             lay.addWidget(scroll, 1)
@@ -2031,13 +2037,14 @@ class WorkspacesPage(PageScaffold):
                 spec.title_en or spec.title,
             )
 
-        if self.isVisible():
-            prof = self._profiles.get(self._selected_id() or "")
-            self._refresh_ext_workspace_tabs(prof)
+        self._refresh_ext_workspace_tabs(self._profiles.get(self._selected_id() or ""))
 
     def _dispatch_workspace_hook_and_tabs(self, prof: WorkspaceProfile | None) -> None:
         if self._ext_manager is None:
             return
+        if self._ext_menu_workspace != (prof.workspace_id if prof else ""):
+            self._ext_menu_requests.invalidate()
+            self._ext_menu_workspace = prof.workspace_id if prof else ""
         if prof is not None and prof.workspace_id != self._last_hook_workspace_id:
             self._last_hook_workspace_id = prof.workspace_id
             try:
@@ -2069,91 +2076,8 @@ class WorkspacesPage(PageScaffold):
             if prof is not None
             else {}
         )
-        locale = i18n.language if i18n.language in ("ru", "en") else LANG_EN
-        t_mode = theme.manager().resolved
-        for _key, (_pane, renderer, spec) in list(self._ext_contrib_tabs.items()):
-            page_id = spec.page_id or spec.id
-            try:
-                tree = self._ext_manager.render_ui_page(
-                    spec.extension_id,
-                    page_id,
-                    locale=locale,
-                    theme_mode=t_mode,
-                    params=params,
-                    timeout_seconds=6.0,
-                )
-                renderer.render_tree(tree, extension_name=spec.extension_name)
-            except Exception:  # noqa: BLE001
-                pass
-
-    def _on_workspace_ext_ui_action(
-        self, spec: Any, action_id: str, payload: dict[str, Any], confirmed: bool
-    ) -> None:
-        if self._ext_manager is None:
-            return
-        prof = self._profiles.get(self._selected_id() or "")
-        merged = dict(payload or {})
-        if prof is not None:
-            merged.setdefault("workspace_id", prof.workspace_id)
-            merged.setdefault("name", prof.name)
-            merged.setdefault("root_path", prof.root_path)
-        page_ref = str(getattr(spec, "page_id", "") or getattr(spec, "id", "") or "")
-        try:
-            res = self._ext_manager.invoke_ui_action(
-                spec.extension_id,
-                page_ref,
-                action_id,
-                merged,
-                locale=i18n.language,
-                theme_mode=theme.manager().resolved,
-                confirmed=confirmed,
-                timeout_seconds=15.0,
-            )
-            copy_text = str(res.get("copy_text") or "")
-            if copy_text:
-                copy_text_to_clipboard(copy_text)
-            msg = str(res.get("message") or "").strip()
-            if msg:
-                self.status_message.emit(msg, "ok" if res.get("ok", True) else "err")
-            nav_page = str(res.get("navigate_page") or "").strip()
-            if nav_page:
-                self.open_extension_page_requested.emit(nav_page)
-                return
-            dialog_spec = res.get("dialog")
-            if isinstance(dialog_spec, dict):
-                def _invoke_modal_action(
-                    child_action_id: str, child_payload: dict[str, Any], child_confirmed: bool = True
-                ) -> dict[str, Any]:
-                    child_merged = dict(child_payload or {})
-                    if prof is not None:
-                        child_merged.setdefault("workspace_id", prof.workspace_id)
-                        child_merged.setdefault("name", prof.name)
-                        child_merged.setdefault("root_path", prof.root_path)
-                    return self._ext_manager.invoke_ui_action(  # type: ignore[union-attr]
-                        spec.extension_id,
-                        page_ref,
-                        child_action_id,
-                        child_merged,
-                        locale=i18n.language,
-                        theme_mode=theme.manager().resolved,
-                        confirmed=child_confirmed,
-                        timeout_seconds=15.0,
-                    )
-
-                dlg = ExtensionDeclarativeDialog(
-                    dialog_spec,
-                    action_invoker=_invoke_modal_action,
-                    parent=self.window() or self,
-                )
-                dlg.navigate_requested.connect(self.open_extension_page_requested.emit)
-                dlg.copy_feedback.connect(self.status_message.emit)
-                dlg.exec()
-                if dlg.was_mutated:
-                    self._refresh_ext_workspace_tabs(prof)
-                return
-            self._refresh_ext_workspace_tabs(prof)
-        except Exception as exc:  # noqa: BLE001
-            self.status_message.emit(str(exc), "err")
+        for _, renderer, _ in self._ext_contrib_tabs.values():
+            renderer.set_workspace(params)
 
     def _on_workspace_ext_menu_action(self, prof: WorkspaceProfile, spec: Any) -> None:
         action_id = str(getattr(spec, "action_id", "") or getattr(spec, "id", "") or "")
@@ -2175,7 +2099,12 @@ class WorkspacesPage(PageScaffold):
             if page_ref:
                 self.open_extension_page_requested.emit(f"ext:{ext_id}:{page_ref}")
             return
-        self._on_workspace_ext_ui_action(spec, action_id, {}, False)
+        invoke_extension_action(
+            self._ext_menu_requests, self._ext_manager, spec, action_id, {}, False,
+            context={"workspace_id": prof.workspace_id, "name": prof.name, "root_path": prof.root_path},
+            timeout=15.0, status=self.status_message.emit, navigate=self.open_extension_page_requested.emit,
+            refresh=lambda: self._refresh_ext_workspace_tabs(self._profiles.get(self._selected_id() or "")),
+        )
 
     def apply_theme(self) -> None:
         self.empty_state.apply_theme()

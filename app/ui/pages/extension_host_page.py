@@ -63,6 +63,7 @@ class ExtensionHostPage(PageScaffold):
         self._manager = manager
         self._generation = 0
         self._workers: list[_AsyncExtCallWorker] = []
+        self._active_dialog: ExtensionDeclarativeDialog | None = None
         self._shutting_down = False
         self._loaded_once = False
         self._needs_refresh_on_show = False
@@ -162,10 +163,22 @@ class ExtensionHostPage(PageScaffold):
 
     def hideEvent(self, event: QHideEvent | None) -> None:  # noqa: N802
         self._auto_timer.stop()
+        # Visibility alone cannot distinguish a reply from a previous visit.
+        if self._busy:
+            self._generation += 1
+            self._busy = False
+            self._needs_refresh_on_show = True
+            self.refresh_btn.setEnabled(True)
+        self._reject_active_dialog()
         super().hideEvent(event)
 
+    def _reject_active_dialog(self) -> None:
+        if self._active_dialog is not None:
+            dialog, self._active_dialog = self._active_dialog, None
+            dialog.reject()
+
     def _on_auto_refresh(self) -> None:
-        if not self._shutting_down and self.isVisible() and not self._busy:
+        if not self._shutting_down and self.isVisible() and not self._busy and self._active_dialog is None:
             self.refresh_now(force=False)
 
     def _start_worker(
@@ -365,25 +378,14 @@ class ExtensionHostPage(PageScaffold):
             self._on_action_err,
         )
 
-    def _invoke_dialog_action_sync(
-        self, action_id: str, payload: dict[str, Any], confirmed: bool = True
-    ) -> dict[str, Any]:
-        return self._manager.invoke_ui_action(
-            self.ext_id,
-            self.page_id,
-            action_id,
-            payload,
-            locale=i18n.language,
-            theme_mode=theme.manager().resolved,
-            confirmed=confirmed,
-            timeout_seconds=20.0,
-        )
-
     def _on_action_ok(self, generation: int, result: dict[str, Any]) -> None:
         if self._shutting_down or generation != self._generation:
             return
         self._busy = False
         self.refresh_btn.setEnabled(True)
+        if not self.isVisible():
+            self._needs_refresh_on_show = True
+            return
         msg = str(result.get("message") or "").strip()
         ok = bool(result.get("ok", True))
         copy_text = str(result.get("copy_text") or "")
@@ -403,14 +405,29 @@ class ExtensionHostPage(PageScaffold):
             return
         dialog_spec = result.get("dialog")
         if isinstance(dialog_spec, dict):
+            manager, ext_id, page_id = self._manager, self.ext_id, self.page_id
+            locale, mode = i18n.language, theme.manager().resolved
+
+            def invoke(aid: str, payload: dict[str, Any], confirmed: bool) -> dict[str, Any]:
+                return manager.invoke_ui_action(
+                    ext_id, page_id, aid, payload, locale=locale, theme_mode=mode,
+                    confirmed=confirmed, timeout_seconds=20.0,
+                )
+
             dlg = ExtensionDeclarativeDialog(
                 dialog_spec,
-                action_invoker=self._invoke_dialog_action_sync,
+                action_invoker=invoke,
                 parent=self.window() or self,
             )
             dlg.navigate_requested.connect(self.navigate_page_requested.emit)
             dlg.copy_feedback.connect(self.status_message.emit)
+            self._active_dialog = dlg
             dlg.exec()
+            if self._active_dialog is not dlg:
+                return
+            self._active_dialog = None
+            if self._shutting_down or not self.isVisible() or generation != self._generation:
+                return
             if dlg.was_mutated or result.get("refresh", True):
                 self.refresh_now(force=True, preserve_drafts=not bool(result.get("clear_drafts")))
             return
@@ -455,6 +472,7 @@ class ExtensionHostPage(PageScaffold):
         self._shutting_down = True
         self._generation += 1
         self._auto_timer.stop()
+        self._reject_active_dialog()
         for worker in list(self._workers):
             if worker.isRunning():
                 worker.wait(1500)

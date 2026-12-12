@@ -3,10 +3,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from functools import partial
+from threading import Event
 from typing import Any
 
-from PyQt6.QtCore import QPointF, QRectF, QSignalBlocker, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPainterPath, QPaintEvent, QPen
+from PyQt6.QtCore import QEvent, QObject, QPointF, QRectF, QSignalBlocker, QSize, Qt, QThreadPool, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPainterPath, QPaintEvent, QPen, QShowEvent
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
@@ -35,7 +36,7 @@ from app.ui.components.safe_spin import SafeSpinBox
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
 from app.ui.components.table import DataTable
 from app.ui.components.toggle_switch import ToggleSwitch
-from app.ui.i18n import tr
+from app.ui.i18n import i18n, tr
 
 
 def _tone_color(tone: str) -> str:
@@ -1178,6 +1179,100 @@ class HomeExtensionWidgetCard(QFrame):
         self._metrics_row.addWidget(_plain_label(message, "Caption"), 1)
 
 
+class _Reply(QObject):
+    """Parentless: a finishing pool job must never touch a deleted widget."""
+
+    ready = pyqtSignal(object, str)
+
+
+_Work = Callable[[], dict[str, Any]]
+_Receive = Callable[[dict[str, Any], str], None]
+
+
+class ExtensionRequests(QObject):
+    """One running request per surface, plus the latest replacement after invalidation."""
+
+    def __init__(self, owner: QWidget) -> None:
+        super().__init__(owner)
+        self.owner = owner
+        self._active: Event | None = None
+        self._receive: _Receive | None = None
+        self._next: tuple[_Work, _Receive] | None = None
+        self._closed = False
+        self._action = False
+        self.dialog: ExtensionDeclarativeDialog | None = None
+        owner.installEventFilter(self)
+
+    def eventFilter(self, obj: QObject | None, event: QEvent | None) -> bool:  # noqa: N802
+        if event is not None and event.type() == QEvent.Type.Hide:
+            self.invalidate()
+        return False
+
+    @property
+    def busy(self) -> bool:
+        return self._receive is not None or self._next is not None or self.dialog is not None
+
+    def invalidate(self, *, close: bool = False) -> None:
+        self._closed |= close
+        self._set_action(False)
+        if self._active:
+            self._active.set()
+        self._receive = None
+        self._next = None
+        if self.dialog is not None:
+            dlg, self.dialog = self.dialog, None
+            dlg.reject()
+
+    def _set_action(self, action: bool) -> None:
+        if action != self._action and isinstance(self.owner, ExtensionUiRenderer):
+            self.owner.setEnabled(not action)
+        self._action = action
+
+    def submit(self, work: _Work, receive: _Receive, *, action: bool = False) -> bool:
+        if self._closed or not self.owner.isVisible() or self.dialog is not None or self._action:
+            return False
+        if self.busy:
+            if not action:
+                return False
+            # Never lose an explicit click to a passive poll. Replace its result,
+            # but serialize the action behind any IPC already in progress.
+            self.invalidate()
+        self._set_action(action)
+        if self._active is not None:
+            self._next = work, receive
+            return True
+        self._start(work, receive)
+        return True
+
+    def _start(self, work: _Work, receive: _Receive) -> None:
+        cancelled = self._active = Event()
+        self._receive = receive
+        reply = _Reply()
+        reply.ready.connect(self._finish, Qt.ConnectionType.QueuedConnection)
+
+        def run() -> None:
+            try:
+                result = {} if cancelled.is_set() else work()
+            except Exception as exc:  # noqa: BLE001
+                reply.ready.emit({}, str(exc) or type(exc).__name__)
+            else:
+                reply.ready.emit(result if isinstance(result, dict) else {}, "")
+
+        QThreadPool.globalInstance().start(run)
+
+    @pyqtSlot(object, str)
+    def _finish(self, result: dict[str, Any], error: str) -> None:
+        self._active = None
+        receive, self._receive = self._receive, None
+        replacement, self._next = self._next, None
+        if replacement:
+            self._start(*replacement)
+            return
+        self._set_action(False)
+        if receive is not None and not self._closed and self.owner.isVisible():
+            receive(result, error)
+
+
 class ExtensionDeclarativeDialog(SilentDialog):
     """Universal modal dialog rendering a declarative SDK 1.5 dialog payload."""
 
@@ -1194,6 +1289,7 @@ class ExtensionDeclarativeDialog(SilentDialog):
         super().__init__(parent)
         self.setModal(True)
         self._action_invoker = action_invoker
+        self._requests = ExtensionRequests(self)
         self.was_mutated = False
         self.last_result: dict[str, Any] | None = None
 
@@ -1287,17 +1383,16 @@ class ExtensionDeclarativeDialog(SilentDialog):
     def _on_action_triggered(self, action_id: str, payload: dict[str, Any], confirmed: bool = False) -> None:
         if self._action_invoker is None:
             return
-        try:
-            result = self._action_invoker(action_id, payload, confirmed)
-        except Exception as exc:
-            SilentMessageBox.warning(
-                self,
-                tr("ext.host.unavailable_title"),
-                tr("ext.host.action_err", reason=str(exc)),
-            )
+        invoke = partial(self._action_invoker, action_id, dict(payload), confirmed)
+        if self._requests.submit(invoke, self._on_action_reply, action=True):
+            self.renderer.setEnabled(False)
+
+    def _on_action_reply(self, result: dict[str, Any], error: str) -> None:
+        self.renderer.setEnabled(True)
+        if error:
+            self._notice_lbl.setText(tr("ext.host.action_err", reason=error))
+            self._notice_lbl.show()
             return
-        if not isinstance(result, dict):
-            result = {}
         self.last_result = result
         self.was_mutated = True
 
@@ -1325,3 +1420,152 @@ class ExtensionDeclarativeDialog(SilentDialog):
 
         if result.get("close_dialog"):
             self.accept()
+
+
+def invoke_extension_action(
+    requests: ExtensionRequests,
+    manager: Any,
+    spec: Any,
+    action_id: str,
+    payload: dict[str, Any],
+    confirmed: bool,
+    *,
+    context: dict[str, Any],
+    timeout: float,
+    status: Callable[[str, str], None],
+    navigate: Callable[[str], None],
+    refresh: Callable[[], None],
+    reset_form: Callable[[], None] | None = None,
+) -> None:
+    """Only the already-authorized manager dispatch runs off the GUI thread."""
+    locale, mode = i18n.language, theme.manager().resolved
+    ext_id, page_id = spec.extension_id, spec.page_id or spec.id
+
+    def invoke(aid: str, data: dict[str, Any], approved: bool) -> dict[str, Any]:
+        return manager.invoke_ui_action(
+            ext_id, page_id, aid, {**context, **data}, locale=locale,
+            theme_mode=mode, confirmed=approved, timeout_seconds=timeout,
+        )
+
+    def complete(result: dict[str, Any], error: str) -> None:
+        if error:
+            status(tr("ext.host.action_err", reason=error), "err")
+            return
+        if reset_form is not None and result.get("ok", True) and result.get("clear_drafts"):
+            reset_form()
+        if result.get("copy_text"):
+            copy_text_to_clipboard(str(result["copy_text"]))
+        if result.get("message"):
+            status(str(result["message"]), "ok" if result.get("ok", True) else "err")
+        if result.get("navigate_page"):
+            navigate(str(result["navigate_page"]))
+            return
+        if isinstance(result.get("dialog"), dict):
+            dlg = ExtensionDeclarativeDialog(result["dialog"], action_invoker=invoke, parent=requests.owner)
+            requests.dialog = dlg
+            dlg.navigate_requested.connect(navigate)
+            dlg.copy_feedback.connect(status)
+            dlg.exec()
+            if requests.dialog is not dlg:
+                return
+            requests.dialog = None
+        refresh()
+
+    requests.submit(partial(invoke, action_id, dict(payload), confirmed), complete, action=True)
+
+
+class EmbeddedExtensionPane(ExtensionUiRenderer):
+    """Shared visible-only SDK mount for Settings, Tasks and Workspaces."""
+
+    navigate_requested = pyqtSignal(str)
+
+    def __init__(
+        self, manager: Any, spec: Any, *, parent: QWidget, summary: bool = False, timeout: float = 15.0
+    ) -> None:
+        super().__init__(extension_name=spec.extension_name, parent=parent)
+        self._manager = manager
+        self._spec = spec
+        self._summary = summary
+        self._timeout = timeout
+        self._requests = ExtensionRequests(self)
+        self._params: dict[str, Any] | None = None
+        self._tree: dict[str, Any] | None = None
+        self.action_triggered.connect(self._act)
+
+    def shutdown(self) -> None:
+        self._requests.invalidate(close=True)
+
+    def showEvent(self, event: QShowEvent | None) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._tree = None
+        self.refresh()
+
+    def set_source(self, manager: Any, spec: Any) -> None:
+        if manager is not self._manager or spec != self._spec:
+            self._manager, self._spec = manager, spec
+            self._reset_source()
+        self.refresh()
+
+    def set_workspace(self, params: dict[str, Any]) -> None:
+        if self._params != params:
+            self._params = dict(params)
+            self._reset_source()
+        self.refresh()
+
+    def _reset_source(self) -> None:
+        self._requests.invalidate()
+        self._reset_form()
+
+    def _reset_form(self) -> None:
+        # A cleared draft changes the displayed form even if the SDK tree is identical.
+        self._tree = None
+        self.clear_drafts()
+
+    def refresh(self) -> None:
+        if not self.isVisible() or self._requests.busy:
+            return
+        spec, manager, params = self._spec, self._manager, self._params
+        locale, mode = i18n.language, theme.manager().resolved
+        if self._summary:
+            fetch = partial(manager.describe_extension_status, spec.extension_id, locale=locale, theme_mode=mode)
+        else:
+            fetch = partial(
+                manager.render_ui_page, spec.extension_id, spec.page_id or spec.id,
+                locale=locale, theme_mode=mode, params=params, timeout_seconds=6.0,
+            )
+        if self._tree is None:
+            self.render_tree({"children": [{"type": "loading"}]}, preserve_drafts=True)
+        self._requests.submit(fetch, partial(self._rendered, locale, mode))
+
+    def _rendered(self, locale: str, mode: str, tree: dict[str, Any], error: str) -> None:
+        if (locale, mode) != (i18n.language, theme.manager().resolved):
+            self.refresh()
+            return
+        if error:
+            self._tree = None
+            self.render_tree(
+                {"children": [{"type": "error", "title": tr("ext.host.unavailable_title")}]},
+                preserve_drafts=True,
+            )
+            retry = QPushButton(tr("ext.host.refresh"), self)
+            retry.clicked.connect(self.refresh)
+            self._root_layout.insertWidget(1, retry)
+            return
+        if tree == self._tree:
+            return
+        self._tree = tree
+        if self._summary:
+            mode = str(tree.get("mode") or "")
+            text = str(tree.get("summary") or self._spec.description or "")
+            self.clear()
+            self._root_layout.addWidget(_plain_label(f"{text} ({mode})" if mode else text, "ServiceDetail"))
+        else:
+            self.render_tree(tree, extension_name=self._spec.extension_name, preserve_drafts=True)
+
+    def _act(self, action_id: str, payload: dict[str, Any], confirmed: bool) -> None:
+        context = {k: v for k, v in (self._params or {}).items() if k != "language"}
+        invoke_extension_action(
+            self._requests, self._manager, self._spec, action_id, payload, confirmed, context=context,
+            timeout=self._timeout, status=self.copy_feedback.emit,
+            navigate=self.navigate_requested.emit, refresh=self.refresh, reset_form=self._reset_form,
+        )

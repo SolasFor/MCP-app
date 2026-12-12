@@ -95,7 +95,9 @@ from app.core.admin_client import AdminApiError, AdminBackendUnavailableError
 from app.core.redaction import SecretRedactor
 from app.ui import icons, theme
 from app.ui.agent_session_snapshot import agent_session_counts
-from app.ui.components.island_workspace import IslandPromptEdit, IslandSearchEdit, IslandTimeline, SessionSelectButton, plain
+from app.ui.components.island_workspace import (
+    IslandPanelText, IslandPromptEdit, IslandSearchEdit, IslandTimeline, SessionSelectButton, plain,
+)
 from app.ui.i18n import i18n, tr
 from backend.activity_bus import (
     ACTIVE_ITEM_STATES,
@@ -548,6 +550,15 @@ def paint_island_chrome(
             sh_path = QPainterPath()
             sh_path.addRoundedRect(sh_rect, bot_r + step * 0.4, bot_r + step * 0.4)
         painter.fillPath(sh_path, QColor(2, 3, 8, alpha))
+
+    # Only compact notification states use the independent activity rim. The open
+    # workspace shares the application's actual gradient and system contrast fallback.
+    if expanded:
+        tokens = theme.manager().tokens
+        painter.fillPath(shape_path, theme.workspace_brush(tokens))
+        painter.strokePath(shape_path, QPen(QColor(tokens.text_strong if tokens.forced_colors else tokens.workspace_outline), 1.0))
+        painter.restore()
+        return shape_path
 
     # 2. Controlled outer neon aura (only when state is active/alert and neon != "off")
     if neon_active and level != "off":
@@ -1047,6 +1058,41 @@ class _ParallelDotsWidget(QWidget):
         painter.end()
 
 
+class _SessionLine(QLabel):
+    """Elide against the actual column left by a localized, variable-width status."""
+
+    def bind(self, value: str) -> None:
+        self.setAccessibleName(value)
+        self.setText(self.fontMetrics().elidedText(value, Qt.TextElideMode.ElideRight, self.width())
+                     if self.isVisible() else value)
+
+    def resizeEvent(self, event: Any) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self.setText(self.fontMetrics().elidedText(self.accessibleName(), Qt.TextElideMode.ElideRight, self.width()))
+
+
+class _WidgetButton(QPushButton):
+    """Keep both actions reachable and expose the full name at any panel width."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+
+    def bind(self, text: str) -> None:
+        self.setAccessibleName(text)
+        self.setToolTip(f"<qt>{escape(text)}</qt>")
+        self._elide()
+
+    def _elide(self) -> None:
+        text = self.fontMetrics().elidedText(self.accessibleName(), Qt.TextElideMode.ElideRight, max(0, self.width() - 20))
+        self.setText(text.replace("&", "&&"))
+
+    def resizeEvent(self, event: Any) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._elide()
+
+
 class _IslandWidgetCard(QFrame):
     """Compact declarative Extension Island Widget card inside Live Hub (LH-04)."""
 
@@ -1066,40 +1112,34 @@ class _IslandWidgetCard(QFrame):
         top.setSpacing(6)
         self.dot = QLabel(self)
         self.dot.setFixedSize(6, 6)
-        self.title_btn = QPushButton(self)
-        self.title_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.title_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.title_btn = _WidgetButton(self)
         self.title_btn.clicked.connect(self._on_open)
-        self.value_lbl = QLabel(self)
+        self.value_lbl = _SessionLine(self)
         self.value_lbl.setTextFormat(Qt.TextFormat.PlainText)
-
-        self.act_btns: list[QPushButton] = []
-        for _ in range(2):
-            ab = QPushButton(self)
-            ab.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            ab.setCursor(Qt.CursorShape.PointingHandCursor)
-            ab.setFixedHeight(20)
-            ab.hide()
-            self.act_btns.append(ab)
-
+        self.value_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         top.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignVCenter)
-        top.addWidget(self.title_btn, 1, Qt.AlignmentFlag.AlignVCenter)
-        top.addWidget(self.value_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
-        for ab in self.act_btns:
-            top.addWidget(ab, 0, Qt.AlignmentFlag.AlignVCenter)
+        top.addWidget(self.title_btn, 3)
+        top.addWidget(self.value_lbl, 2)
         lay.addLayout(top)
 
-        self.sub_lbl = QLabel(self)
+        self.sub_lbl = _SessionLine(self)
         self.sub_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.sub_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.sub_lbl.hide()
         lay.addWidget(self.sub_lbl)
+        actions = QHBoxLayout()
+        self.act_btns = [_WidgetButton(self), _WidgetButton(self)]
+        for ab in self.act_btns:
+            ab.hide()
+            actions.addWidget(ab, 1)
+        lay.addLayout(actions)
 
     def _on_open(self) -> None:
         if self._nav_page_id:
             self.open_clicked.emit(self._nav_page_id)
 
     def bind_card(self, card: dict[str, Any]) -> None:
-        p = ISLAND_PALETTE
+        p = theme.manager().tokens
         self._ext_id = str(card.get("extension_id") or "").strip()
         self._nav_page_id = str(card.get("nav_page_id") or "extensions").strip()
         title = str(card.get("title") or self._ext_id or "Widget").strip()
@@ -1108,22 +1148,12 @@ class _IslandWidgetCard(QFrame):
         tone = str(card.get("tone") or "").strip().lower()
         status = str(card.get("status") or tone or "idle").strip().lower()
         status_colors = {
-            "ok": p.success,
-            "ready": p.success,
-            "running": p.cyan,
-            "accent": p.cyan,
-            "warn": p.attention,
-            "warning": p.attention,
-            "degraded": p.attention,
-            "err": p.error,
-            "error": p.error,
-            "idle": p.idle_dot,
-            "neutral": p.idle_dot,
+            "ok": p.ok, "ready": p.ok, "running": p.focus_ring, "accent": p.focus_ring,
+            "warn": p.warn, "warning": p.warn, "degraded": p.warn, "err": p.err, "error": p.err,
         }
-        dot_c = p.idle_dot if not is_avail else status_colors.get(status, status_colors.get(tone, p.idle_dot))
+        dot_c = p.idle if not is_avail else status_colors.get(status, status_colors.get(tone, p.idle))
         self.dot.setStyleSheet(f"background-color: {dot_c}; border-radius: 3px;")
-        fm = QFontMetrics(self.title_btn.font())
-        self.title_btn.setText(fm.elidedText(title, Qt.TextElideMode.ElideRight, 155))
+        self.title_btn.bind(title)
 
         if not is_avail:
             reason = str(
@@ -1131,11 +1161,11 @@ class _IslandWidgetCard(QFrame):
                 or card.get("unavailable_reason")
                 or tr("island.widgets.unavailable")
             ).strip()
-            self.value_lbl.setText(fm.elidedText(reason, Qt.TextElideMode.ElideRight, 165))
+            self.value_lbl.bind(reason)
             self.sub_lbl.hide()
         else:
             cval = str(card.get("compact_value") or card.get("status") or "").strip()
-            self.value_lbl.setText(fm.elidedText(cval, Qt.TextElideMode.ElideRight, 130))
+            self.value_lbl.bind(cval)
             metrics = card.get("metrics") if isinstance(card.get("metrics"), list) else []
             parts: list[str] = []
             for m in metrics[:3]:
@@ -1152,8 +1182,7 @@ class _IslandWidgetCard(QFrame):
             if not parts and card.get("subtitle"):
                 parts.append(str(card["subtitle"]).strip())
             if parts:
-                sfm = QFontMetrics(self.sub_lbl.font())
-                self.sub_lbl.setText(sfm.elidedText(" · ".join(parts), Qt.TextElideMode.ElideRight, 330))
+                self.sub_lbl.bind(" · ".join(parts))
                 self.sub_lbl.show()
             else:
                 self.sub_lbl.hide()
@@ -1167,14 +1196,14 @@ class _IslandWidgetCard(QFrame):
             if idx < len(actions) and isinstance(actions[idx], dict):
                 act = actions[idx]
                 act_id = str(act.get("id") or act.get("action_id") or "").strip()
-                lbl = str(act.get("label") or act_id).strip()[:18]
+                lbl = str(act.get("label") or act_id).strip()
                 raw_prm = act.get("payload") if isinstance(act.get("payload"), dict) else act.get("params")
                 params = dict(raw_prm or {}) if isinstance(raw_prm, dict) else {}
                 if act.get("dangerous"):
                     params["__dangerous__"] = True
                 ext_id = self._ext_id
                 if ext_id and act_id:
-                    ab.setText(lbl)
+                    ab.bind(lbl)
                     ab.clicked.connect(
                         lambda _c=False, e=ext_id, a=act_id, prm=params: self.action_clicked.emit(e, a, prm)
                     )
@@ -1203,18 +1232,18 @@ class _AgentSessionRow(QFrame):
         self.title_btn.clicked.connect(self._select_current)
         row.addWidget(self.title_btn)
         content = QHBoxLayout(self.title_btn)
-        content.setContentsMargins(9, 6, 9, 6)
+        content.setContentsMargins(10, 8, 10, 8)
         content.setSpacing(8)
         self.dot = QLabel(self.title_btn)
         self.dot.setFixedSize(6, 6)
-        self.caption_lbl = QLabel(self.title_btn)
+        self.caption_lbl = _SessionLine(self.title_btn)
         self.status_lbl = QLabel(self.title_btn)
-        self.detail_lbl = QLabel(self.title_btn)
+        self.detail_lbl = _SessionLine(self.title_btn)
         for label in (self.dot, self.caption_lbl, self.status_lbl, self.detail_lbl):
             label.setTextFormat(Qt.TextFormat.PlainText)
             label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         text = QVBoxLayout()
-        text.setSpacing(1)
+        text.setSpacing(3)
         for label in (self.caption_lbl, self.detail_lbl):
             label.setMinimumWidth(0)
             label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -1250,15 +1279,14 @@ class _AgentSessionRow(QFrame):
         }.get(status, "island.agents.status.unknown")
 
     def _bind_contents(self, sess: dict[str, Any], provider_available: bool, supports_resume: bool) -> None:
-        p = ISLAND_PALETTE
+        p = theme.manager().tokens
         status = str(sess.get("status") or "unknown")
         key = self.status_key(status)
         colors = {
-            "running": p.cyan, "starting": p.cyan,
-            "awaiting_confirmation": p.attention, "disconnected": p.attention,
-            "completed": p.success, "failed": p.error,
+            "running": p.focus_ring, "starting": p.focus_ring, "awaiting_confirmation": p.warn,
+            "disconnected": p.warn, "completed": p.ok, "failed": p.err,
         }
-        color = colors.get(status, p.idle_dot)
+        color = colors.get(status, p.idle)
         self.dot.setStyleSheet(f"background-color: {color}; border-radius: 3px;")
         self.status_lbl.setText(tr(key))
 
@@ -1268,12 +1296,11 @@ class _AgentSessionRow(QFrame):
         detail = " · ".join(str(x) for x in (sess.get("project") or sess.get("workspace"), sess.get("last_event")) if x)
         fm = QFontMetrics(self.title_btn.font())
         self.title_btn.setText(fm.elidedText(label, Qt.TextElideMode.ElideRight, 220).replace("&", "&&"))
-        self.caption_lbl.setText(fm.elidedText(label, Qt.TextElideMode.ElideRight, 265))
+        self.caption_lbl.bind(title)
         self.title_btn.setAccessibleName(label + " · " + tr(key))
-        self.detail_lbl.setText(QFontMetrics(self.detail_lbl.font()).elidedText(detail, Qt.TextElideMode.ElideRight, 295))
+        self.detail_lbl.bind(" · ".join(filter(None, (agent, detail))))
         self.title_btn.setAccessibleDescription(detail)
-        self.detail_lbl.setVisible(bool(detail))
-        self.detail_lbl.setAccessibleName(detail)
+        self.detail_lbl.setVisible(bool(agent or detail))
         # Tooltip text can contain untrusted markup; never pass provider strings as rich text.
         self.setToolTip("<qt>" + "<br>".join(escape(x) for x in (label, tr(key), detail) if x) + "</qt>")
 
@@ -1307,7 +1334,7 @@ class _ApprovalReviewList(QWidget):
         bar.addWidget(self.title, 1)
         bar.addWidget(self.review_btn)
         layout.addLayout(bar)
-        self.status = QLabel(self)
+        self.status = IslandPanelText(self)
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         layout.addWidget(self.status)
@@ -1376,15 +1403,19 @@ class _ApprovalReviewList(QWidget):
         finally:
             self.items.blockSignals(False)
         self.items.setVisible(bool(self.pending_count))
-        if self.pending_count:
-            self.items.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded if self.pending_count > 3 else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            self.items.setFixedHeight(max(26, self.items.sizeHintForRow(0) + 4) * min(3, self.pending_count) + 6)
+        self.fit_rows()
         self.review_btn.setVisible(bool(self.pending_count))
         self._selection_changed()
         self.retranslate()
-        self.show()
+        self.setVisible(normalized != {} or held_focus)
         if held_focus and not self.pending_count:
             self.status.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def fit_rows(self) -> None:
+        if self.pending_count:
+            self.items.doItemsLayout()
+            row_h = max(26, self.items.sizeHintForRow(0) + 4, self.items.fontMetrics().height() + 8)
+            self.items.setFixedHeight(row_h * min(3, self.pending_count) + 6)
 
     def retranslate(self) -> None:
         self.title.setText(tr("island.approvals.title"))
@@ -1393,6 +1424,7 @@ class _ApprovalReviewList(QWidget):
         self.review_btn.setAccessibleName(self.review_btn.text())
         self.status.setText(tr("island.approvals.unavailable" if self._rows is None else "island.approvals.empty"))
         self.status.setVisible(not self.pending_count)
+        self.title.setVisible(self._rows is None or bool(self.pending_count))
 
     def _open_selected_inline(self) -> None:
         key = self._selected_id()
@@ -1558,9 +1590,11 @@ class DynamicIslandWindow(QWidget):
 
         # Cohesive 180-320 ms motion system (Stage 3.5 & LH-09)
         self._anim = QVariantAnimation(self)
-        self._anim.setDuration(155)
+        self._anim.setDuration(240)
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._anim.valueChanged.connect(self._on_anim_size)
+        self._anim.finished.connect(self._finish_morph)
+        self._morphing = False
 
         self._glow_anim = QVariantAnimation(self)
         self._glow_anim.setDuration(220)
@@ -1691,8 +1725,8 @@ class DynamicIslandWindow(QWidget):
         self.expanded_host.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.expanded_host.hide()
         self._exp_layout = QVBoxLayout(self.expanded_host)
-        self._exp_layout.setContentsMargins(4, 5, 4, 5)
-        self._exp_layout.setSpacing(6)
+        self._exp_layout.setContentsMargins(6, 5, 6, 5)
+        self._exp_layout.setSpacing(10)
 
         hdr = QHBoxLayout()
         hdr.setContentsMargins(2, 0, 2, 0)
@@ -1700,7 +1734,7 @@ class DynamicIslandWindow(QWidget):
         self.exp_dot = QLabel(self.expanded_host)
         self.exp_dot.setFixedSize(7, 7)
         self.exp_icon = _McpGlyphWidget(self.expanded_host)
-        self.exp_state_label = QLabel(self.expanded_host)
+        self.exp_state_label = IslandPanelText(self.expanded_host)
         self.exp_state_label.setTextFormat(Qt.TextFormat.PlainText)
 
         self.exp_duration = QLabel(self.expanded_host)
@@ -1730,10 +1764,7 @@ class DynamicIslandWindow(QWidget):
         self.history_for_btn = self._hub_tab_btns["history"]
         hdr.addWidget(self.exp_dot)
         hdr.addWidget(self.server_status_btn)
-        hdr.addWidget(self.exp_state_label)
         hdr.addStretch(1)
-        hdr.addWidget(self.exp_duration)
-        hdr.addWidget(self.switch_box)
         hdr.addWidget(self._hub_tab_btns["now"])
         hdr.addWidget(self.history_for_btn)
         hdr.addWidget(self.collapse_btn)
@@ -1757,7 +1788,7 @@ class DynamicIslandWindow(QWidget):
         content.setAutoFillBackground(False)
         self.body_layout = QVBoxLayout(content)
         self.body_layout.setContentsMargins(0, 0, 3, 0)
-        self.body_layout.setSpacing(5)
+        self.body_layout.setSpacing(12)
         self.body_scroll.setWidget(content)
         self._exp_layout.addWidget(self.body_scroll, 1)
 
@@ -1769,19 +1800,26 @@ class DynamicIslandWindow(QWidget):
 
         self.exp_activity_card = QFrame(self.sec_activity_box)
         card_lay = QVBoxLayout(self.exp_activity_card)
-        card_lay.setContentsMargins(10, 7, 10, 7)
-        card_lay.setSpacing(3)
+        self.exp_activity_card.setObjectName("IslandPanel")
+        card_lay.setContentsMargins(12, 10, 12, 10)
+        card_lay.setSpacing(5)
 
-        self.exp_source_label = QLabel(self.exp_activity_card)
+        self.exp_source_label = IslandPanelText(self.exp_activity_card)
         self.exp_source_label.setTextFormat(Qt.TextFormat.PlainText)
-        card_lay.addWidget(self.exp_source_label)
+        meta = QHBoxLayout()
+        meta.addWidget(self.exp_source_label)
+        meta.addStretch(1)
+        meta.addWidget(self.exp_duration)
+        meta.addWidget(self.switch_box)
+        card_lay.addLayout(meta)
+        card_lay.addWidget(self.exp_state_label)
 
-        self.exp_title = QLabel(self.exp_activity_card)
+        self.exp_title = IslandPanelText(self.exp_activity_card)
         self.exp_title.setTextFormat(Qt.TextFormat.PlainText)
         self.exp_title.setWordWrap(True)
         card_lay.addWidget(self.exp_title)
 
-        self.exp_detail = QLabel(self.exp_activity_card)
+        self.exp_detail = IslandPanelText(self.exp_activity_card)
         self.exp_detail.setTextFormat(Qt.TextFormat.PlainText)
         self.exp_detail.setWordWrap(True)
         card_lay.addWidget(self.exp_detail)
@@ -1790,7 +1828,7 @@ class DynamicIslandWindow(QWidget):
         p_lay = QVBoxLayout(self.exp_preview_frame)
         p_lay.setContentsMargins(8, 4, 8, 4)
         p_lay.setSpacing(0)
-        self.exp_preview_label = QLabel(self.exp_preview_frame)
+        self.exp_preview_label = IslandPanelText(self.exp_preview_frame)
         self.exp_preview_label.setTextFormat(Qt.TextFormat.PlainText)
         self.exp_preview_label.setWordWrap(True)
         p_lay.addWidget(self.exp_preview_label)
@@ -1833,7 +1871,7 @@ class DynamicIslandWindow(QWidget):
         self.sec_agents_box = QWidget(self.expanded_host)
         ag_col = QVBoxLayout(self.sec_agents_box)
         ag_col.setContentsMargins(0, 0, 0, 0)
-        ag_col.setSpacing(5)
+        ag_col.setSpacing(6)
 
         self.approval_queue = _ApprovalReviewList(self.sec_agents_box)
         self.approval_queue.open_requested.connect(self._open_approval_review)
@@ -1842,7 +1880,7 @@ class DynamicIslandWindow(QWidget):
         self.agents_title = QLabel(self.sec_agents_box)
         self.agents_title.setTextFormat(Qt.TextFormat.PlainText)
         ag_col.addWidget(self.agents_title)
-        self.agents_empty_label = QLabel(self.sec_agents_box)
+        self.agents_empty_label = IslandPanelText(self.sec_agents_box)
         self.agents_empty_label.setTextFormat(Qt.TextFormat.PlainText)
         self.agents_empty_label.setWordWrap(True)
         ag_col.addWidget(self.agents_empty_label)
@@ -1868,7 +1906,7 @@ class DynamicIslandWindow(QWidget):
         self.agent_pager.hide()
         ag_col.addWidget(self.agent_pager)
 
-        self.agents_external_label = QLabel(self.sec_agents_box)
+        self.agents_external_label = IslandPanelText(self.sec_agents_box)
         self.agents_external_label.setTextFormat(Qt.TextFormat.PlainText)
         self.agents_external_label.setWordWrap(True)
         ag_col.addWidget(self.agents_external_label)
@@ -1883,15 +1921,16 @@ class DynamicIslandWindow(QWidget):
         srv_col.setSpacing(5)
 
         self.srv_facets_card = QFrame(self.sec_server_box)
+        self.srv_facets_card.setObjectName("IslandPanel")
         sf_lay = QVBoxLayout(self.srv_facets_card)
         sf_lay.setContentsMargins(9, 6, 9, 6)
         sf_lay.setSpacing(3)
-        self.srv_facets_label = QLabel(self.srv_facets_card)
+        self.srv_facets_label = IslandPanelText(self.srv_facets_card)
         self.srv_facets_label.setTextFormat(Qt.TextFormat.PlainText)
         self.srv_facets_label.setWordWrap(True)
-        self.srv_counters_label = QLabel(self.srv_facets_card)
+        self.srv_counters_label = IslandPanelText(self.srv_facets_card)
         self.srv_counters_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.srv_telemetry_label = QLabel(self.srv_facets_card)
+        self.srv_telemetry_label = IslandPanelText(self.srv_facets_card)
         self.srv_telemetry_label.setTextFormat(Qt.TextFormat.PlainText)
         self.srv_telemetry_label.setWordWrap(True)
         sf_lay.addWidget(self.srv_facets_label)
@@ -1915,32 +1954,29 @@ class DynamicIslandWindow(QWidget):
         srv_btns.addWidget(self.srv_pending_lbl)
         srv_col.addLayout(srv_btns)
         self.sec_server_box.hide()
-        self.body_layout.addWidget(self.sec_server_box)
 
         self.detail_box = QWidget()
         dl = QVBoxLayout(self.detail_box)
-        dl.setContentsMargins(5, 2, 5, 2)
-        dl.setSpacing(6)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.setSpacing(8)
         self.detail_back_btn = self._make_btn("", self._back_inline)
-        self.detail_source = QLabel()
-        self.detail_title = QLabel()
-        self.detail_text = QLabel()
+        self.detail_source = IslandPanelText()
+        self.detail_title = IslandPanelText()
+        self.detail_text = IslandPanelText()
         self.detail_status = QLabel()
         self.detail_status.setTextFormat(Qt.TextFormat.PlainText)
         self.preview_caption = QLabel()
-        self.result_preview = QLabel()
+        self.result_preview = IslandPanelText()
         for label in (self.detail_title, self.detail_source, self.detail_text, self.preview_caption, self.result_preview):
             label.setTextFormat(Qt.TextFormat.PlainText)
             label.setWordWrap(True)
         context = QHBoxLayout()
-        self.detail_back_btn.setFixedWidth(27)
-        context.addWidget(self.detail_back_btn)
+        self.detail_back_btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        context.addWidget(self.detail_back_btn, 0, Qt.AlignmentFlag.AlignLeft)
         context.addWidget(self.detail_source, 1)
+        context.addWidget(self.detail_status)
         dl.addLayout(context)
-        headline = QHBoxLayout()
-        headline.addWidget(self.detail_title, 1)
-        headline.addWidget(self.detail_status)
-        dl.addLayout(headline)
+        dl.addWidget(self.detail_title)
         for label in (self.detail_text, self.preview_caption, self.result_preview):
             dl.addWidget(label)
         self.detail_actions = QHBoxLayout()
@@ -1969,6 +2005,7 @@ class DynamicIslandWindow(QWidget):
         self.inline_prompt_row.hide()
         dl.addWidget(self.inline_prompt_row)
         self.body_layout.addWidget(self.detail_box)
+        self.body_layout.addWidget(self.sec_server_box)
         self.detail_box.hide()
         self.timeline = IslandTimeline()
         self.timeline.changed.connect(self._timeline_resized)
@@ -2170,9 +2207,9 @@ class DynamicIslandWindow(QWidget):
             label.setVisible(bool(text))
         self.detail_status.setText(tr(_AgentSessionRow.status_key(state)) if state else "")
         self.detail_status.setVisible(bool(state))
-        colors = {"ready": ISLAND_PALETTE.success, "running": ISLAND_PALETTE.cyan, "failed": ISLAND_PALETTE.error,
-                  "awaiting_confirmation": ISLAND_PALETTE.attention, "disconnected": ISLAND_PALETTE.attention}
-        status_style = f"color:{colors.get(state, ISLAND_PALETTE.text_secondary)};"
+        tokens = theme.manager().tokens
+        colors = {"failed": tokens.err, "awaiting_confirmation": tokens.warn, "disconnected": tokens.warn}
+        status_style = f"color:{colors.get(state, tokens.text_muted)};"
         if self.detail_status.styleSheet() != status_style:
             self.detail_status.setStyleSheet(status_style)
         review = (self.approval_queue._rows or {}).get(key) if kind == "review" and self._hub_section == "now" else None
@@ -2252,7 +2289,7 @@ class DynamicIslandWindow(QWidget):
         self.srv_stop_btn.setEnabled(not busy and self._backend_running)
         self.srv_restart_btn.setEnabled(not busy and self._backend_running)
 
-    def _sync_views(self) -> None:
+    def _sync_views(self, *, relayout: bool = True) -> None:
         now = self._hub_section == "now"
         alert = (self._underlying_state in ("blocked", "connection_lost", "reconnecting", "degraded", "error", "awaiting_confirmation")
                  or self._current_event is not None)
@@ -2267,12 +2304,12 @@ class DynamicIslandWindow(QWidget):
         self.detail_box.setVisible(now and bool(self._detail_kind))
         self._hub_tab_btns["now"].setVisible(not now)
         self.history_for_btn.setVisible(now)
-        self.exp_state_label.setVisible(alert)
-        self.session_search.setVisible(now and bool(self._agent_sessions_data or self.session_search.text()))
+        self.exp_state_label.setVisible(alert and self.exp_state_label.text() not in (tr("island.workspace.title"), self.exp_title.text()))
+        self.session_search.setVisible(overview and bool(self._agent_sessions_data or self.session_search.text()))
         self.timeline.setVisible(not now)
         self._render_detail()
-        if self._expanded and self.isVisible():
-            self._relayout_geometry(animate=False)
+        if relayout and self._expanded and self.isVisible():
+            self._relayout_geometry(animate=self._morphing)
             self.update()
 
     def set_hub_section(self, section: str) -> None:
@@ -2302,6 +2339,7 @@ class DynamicIslandWindow(QWidget):
         """Explicit command-palette entry; background updates never take focus."""
         if not self.approval_queue.initialized:
             self.approval_queue.set_requests(None)
+        self.approval_queue.show()  # Explicit keyboard review also reports a known-empty queue.
         self.set_hub_section("now")
         self.set_expanded(True, animate=False)
         self.show()
@@ -2451,6 +2489,7 @@ class DynamicIslandWindow(QWidget):
         for anim in (self._anim, self._glow_anim, self._pulse_anim):
             if anim.state() == QVariantAnimation.State.Running:
                 anim.stop()
+        self._finish_morph()
 
     def active_timer_count(self) -> int:
         count = 0
@@ -2497,7 +2536,7 @@ class DynamicIslandWindow(QWidget):
         self._density = density if density in ISLAND_DENSITIES else "compact"
         self._idle_mode = idle_mode if idle_mode in ISLAND_IDLE_MODES else "minimal"
         self._idle_pinned = bool(idle_pinned)
-        self._exp_layout.setSpacing(8 if self._density == "comfortable" else 6)
+        self._exp_layout.setSpacing(12 if self._density == "comfortable" else 10)
         self._sync_root_margins()
         self._sync_pulse_animation()
         if self.isVisible():
@@ -2530,13 +2569,17 @@ class DynamicIslandWindow(QWidget):
         if not new_val:
             self._hover_pinned = False
         self._expanded = new_val
+        if new_val:
+            self._glow_anim.stop()
+            self._current_glow_color = QColor(self._target_glow_color)
+        self._sync_pulse_animation()
         self.compact_host.setVisible(not new_val)
         self.expanded_host.setVisible(new_val)
         if new_val:
-            self._sync_views()
+            self._sync_views(relayout=False)
         self._sync_root_margins()
         anim_ok = bool(getattr(theme, "animations_enabled", lambda: True)())
-        self._relayout_geometry(animate=animate and self._animations_enabled and anim_ok)
+        self._relayout_geometry(animate=animate and self._animations_enabled and anim_ok, morph=True)
         self.update()
         self.expand_toggled.emit(new_val)
 
@@ -2616,7 +2659,7 @@ class DynamicIslandWindow(QWidget):
 
         if agent_sessions is not None or external_agents_summary:
             self._external_agents_summary = external_agents_summary
-            self.agents_external_label.setText(external_agents_summary)
+            self.agents_external_label.setText(external_agents_summary.replace(" · ", "\n"))
             self.agents_external_label.setVisible(bool(external_agents_summary))
 
         if server_facets is not None:
@@ -2653,13 +2696,17 @@ class DynamicIslandWindow(QWidget):
 
     def _refresh_server_section_labels(self) -> None:
         sf = self._server_facets
-        line1 = (
-            f"{tr('island.server.backend')}: {sf.get('backend', 'stopped')}  ·  "
-            f"{tr('island.server.tunnel')}: {sf.get('tunnel', 'none')}\n"
-            f"{tr('island.server.endpoint')}: {sf.get('endpoint', 'none')}  ·  "
-            f"{tr('island.server.sse')}: {sf.get('sse', 'stopped')}"
-        )
-        self.srv_facets_label.setText(line1)
+        def facet(name: str) -> str:
+            state = sf.get(name, "")
+            if state in ISLAND_CONNECTION_STATES:
+                return tr("island.conn." + state)
+            if state == "stopping":
+                return tr("extensions.status.stopping")
+            return "—" if state in ("none", "") else state
+
+        self.srv_facets_label.setText("\n".join(
+            f"{tr('island.server.' + name)}:  {facet(name)}" for name in ("backend", "tunnel", "endpoint", "sse")
+        ))
         self.srv_counters_label.setText(
             f"{tr('island.server.uptime')}: {sf.get('uptime', '—')}  ·  "
             f"{tr('island.server.mcp_calls')}: {sf.get('mcp_calls', '0')}  ·  "
@@ -2728,6 +2775,7 @@ class DynamicIslandWindow(QWidget):
         anim_ok = bool(getattr(theme, "animations_enabled", lambda: True)())
         should_pulse = (
             self.isVisible()
+            and not self._expanded
             and self._animations_enabled
             and anim_ok
             and self._neon_level == "expressive"
@@ -2811,7 +2859,10 @@ class DynamicIslandWindow(QWidget):
         dot_hex, icon_name, state_text = self._resolve_state_visuals()
         dot_style = f"background-color: {dot_hex}; border-radius: 3px;"
         self.compact_dot.setStyleSheet(dot_style)
-        self.exp_dot.setStyleSheet(dot_style)
+        tokens = theme.manager().tokens
+        signal = {ISLAND_PALETTE.success: tokens.ok, ISLAND_PALETTE.attention: tokens.warn,
+                  ISLAND_PALETTE.error: tokens.err, ISLAND_PALETTE.idle_dot: tokens.idle}
+        self.exp_dot.setStyleSheet(f"background-color: {signal.get(dot_hex, tokens.focus_ring)}; border-radius: 3px;")
 
         glyph_hex = ISLAND_PALETTE.text_primary if underlying_state == "idle" else dot_hex
         self.compact_icon.set_visual(icon_name=icon_name if underlying_state != "idle" else "", color_hex=glyph_hex)
@@ -3014,12 +3065,13 @@ class DynamicIslandWindow(QWidget):
         self.confirm_btn.setVisible(can_confirm)
         self.reject_btn.setVisible(can_confirm)
         self._sync_server_buttons()
-        self._sync_views()
+        self._sync_views(relayout=False)
 
         anim_ok = bool(getattr(theme, "animations_enabled", lambda: True)())
         do_anim = self.isVisible() and self._animations_enabled and anim_ok
-        target_c1, _, _, _ = resolve_state_neon_colors(underlying_state, expanded=self._expanded)
-        self._transition_glow_color(target_c1, animate=do_anim)
+        # The expanded surface is the application workspace, not the compact neon indicator.
+        target_c1, _, _, _ = resolve_state_neon_colors(underlying_state)
+        self._transition_glow_color(target_c1, animate=do_anim and not self._expanded)
         self._relayout_geometry(animate=do_anim)
         self._sync_pulse_animation()
         self.update()
@@ -3075,7 +3127,7 @@ class DynamicIslandWindow(QWidget):
         for button, key in ((self.agent_prev_btn, "island.agents.prev_page"), (self.agent_next_btn, "island.agents.next_page")):
             button.setToolTip(tr(key))
             button.setAccessibleName(tr(key))
-        self.detail_back_btn.setText("‹")
+        self.detail_back_btn.setText(tr("island.workspace.back"))
         self.detail_back_btn.setToolTip(tr("island.workspace.back"))
         self.detail_back_btn.setAccessibleName(tr("island.workspace.back"))
         self.session_search.setPlaceholderText(tr("island.workspace.search_sessions"))
@@ -3100,62 +3152,78 @@ class DynamicIslandWindow(QWidget):
 
 
     def apply_theme(self) -> None:
-        p = ISLAND_PALETTE
-        app = QApplication.instance()
-        base = QFont(app.font()) if isinstance(app, QApplication) else QFont("Segoe UI")
-        base.setPixelSize(max(12, min(22, base.pixelSize() if base.pixelSize() > 0 else QFontMetrics(base).height() - 2)))
+        p = theme.manager().tokens
+        base = theme.role_font("body")
+        base.setPixelSize(max(12, base.pixelSize()))
         self.setFont(base)
         strong = QFont(base)
         strong.setWeight(QFont.Weight.DemiBold)
+        section = theme.role_font("section")
         self.compact_label.setFont(strong)
-        self.exp_title.setFont(strong)
-        self.exp_state_label.setFont(strong)
-        self.detail_title.setFont(strong)
-        self.approval_queue.title.setFont(strong)
-        self.agents_title.setFont(strong)
-        self.approval_queue.items.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.compact_host.setStyleSheet(f"QLabel {{ color: {ISLAND_PALETTE.text_primary}; background: transparent; }}")
         self.expanded_host.setStyleSheet(
-            f"QWidget {{ color: {p.text_primary}; background: transparent; }}"
-            f"QPushButton {{ color: {p.text_primary}; border: 1px solid {p.hairline}; border-radius: 5px; padding: 2px 7px; }}"
-            f"QPushButton:hover {{ background: {p.elevated_hover}; }} "
-            f"QPushButton:focus, QListWidget:focus, QLineEdit:focus, QComboBox:focus {{ border: 2px solid {p.cyan}; }}"
-            f"QPushButton:disabled {{ color: {p.idle_dot}; }} "
-            f"QListWidget,QComboBox,QLineEdit {{ background: {p.elevated}; color: {p.text_primary}; border: 1px solid {p.hairline}; padding: 3px; }}"
-            f"QListWidget::item:selected {{ color: {p.text_primary}; background: {p.elevated_hover}; }}"
-            f"QAbstractItemView {{ background-color: {p.elevated}; color: {p.text_primary}; selection-background-color: {p.elevated_hover}; }}"
-            f"QScrollArea {{ border: 0; background: transparent; }}"
+            theme.scrollbar_stylesheet(p)
+            + f"QWidget {{ color:{p.text}; background:transparent; }}"
+            f"QFrame#IslandPanel {{background:{p.workspace_panel}; border:1px solid {p.workspace_outline}; border-radius:8px;}}"
+            f"QPushButton {{color:{p.control_text}; background:{p.workspace_panel}; border:1px solid {p.workspace_outline}; border-radius:6px; padding:2px 7px;}}"
+            f"QPushButton:hover {{background:{p.control_hover}; border-color:{p.focus_ring};}}"
+            f"QPushButton:pressed {{background:{p.control_pressed};}}"
+            f"QPushButton:disabled {{color:{p.disabled_text};}}"
+            f"QLineEdit, QPlainTextEdit, QListWidget, QComboBox {{background:{p.workspace_panel}; color:{p.text_strong};"
+            f"border:1px solid {p.workspace_outline}; border-radius:7px; padding:4px 8px; selection-background-color:{p.active}; selection-color:{p.selection_text};}}"
+            f"QListWidget {{padding:1px;}} QListWidget::item {{padding:3px 6px;}}"
+            f"QAbstractItemView {{background:{p.workspace_panel}; color:{p.text}; selection-background-color:{p.active}; selection-color:{p.selection_text};}}"
+            f"QPushButton:focus, QListWidget:focus, QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus {{border-color:{p.focus_ring};}}"
+            "QScrollArea {border:0; background:transparent;}"
         )
-        self.compact_host.setStyleSheet(f"QLabel {{ color: {p.text_primary}; background: transparent; }}")
-        for label in (self.exp_source_label, self.exp_duration, self.exp_detail, self.detail_source,
-                      self.agents_empty_label, self.agents_external_label, self.timeline.caption, self.timeline.empty):
-            label.setStyleSheet(f"color: {p.text_secondary}; background: transparent;")
-        tab_qss = (f"QPushButton {{border: 0; border-bottom: 2px solid transparent; border-radius: 0; padding: 3px 6px; color: {p.text_secondary};}} "
-                   f"QPushButton:checked {{border-bottom-color: {p.cyan}; color: {p.text_primary}; font-weight: 600;}} "
-                   f"QPushButton:focus {{border: 1px solid {p.cyan};}}")
-        for btn in self._hub_tab_btns.values():
-            btn.setStyleSheet(tab_qss)
-        for btn in (self.open_app_btn, self.server_status_btn, self.detail_back_btn):
-            btn.setStyleSheet(f"QPushButton {{border: 0; padding: 3px; color: {p.text_secondary};}} QPushButton:focus {{border: 1px solid {p.cyan};}}")
-        for btn in (self.cancel_btn, self.detail_stop_btn, self.srv_stop_btn):
-            btn.setStyleSheet(f"QPushButton {{color: {p.error};}}")
-        self.session_search.setStyleSheet(f"QLineEdit {{ background:{p.elevated}; color:{p.text_primary}; border:1px solid {p.hairline}; border-radius:7px; padding:5px 9px; }} QLineEdit:focus {{border-color:{p.cyan};}}")
-        self.inline_prompt_input.setStyleSheet(f"QPlainTextEdit {{background:{p.elevated}; color:{p.text_primary}; border:1px solid {p.hairline}; border-radius:8px; padding:4px 6px;}} QPlainTextEdit:focus {{border-color:{p.cyan};}}")
-        self.inline_prompt_input.setFixedHeight(max(55, 2 * QFontMetrics(base).height() + 20))
-        self.inline_prompt_send_btn.setFixedSize(max(34, QFontMetrics(base).height() + 12), max(34, QFontMetrics(base).height() + 12))
-        self.inline_prompt_send_btn.setStyleSheet(f"QPushButton {{background:{p.cyan}; color:{p.bg}; border:1px solid {p.cyan}; border-radius:7px; font-weight:700;}} QPushButton:disabled {{background:{p.elevated};color:{p.text_secondary};border-color:{p.hairline};}} QPushButton:focus {{border:2px solid {p.text_primary};}}")
-        headline = QFont(strong)
-        headline.setPixelSize(base.pixelSize() + 6)
-        self.detail_title.setFont(headline)
-        self.preview_caption.setStyleSheet(f"color:{p.text_secondary};")
-        self.detail_source.setStyleSheet(f"color:{p.text_secondary};")
+        for heading in (self.exp_title, self.agents_title, self.approval_queue.title, self.exp_widgets_hdr, self.detail_title):
+            heading.setFont(section)
+            heading.setStyleSheet(f"color:{p.text_strong};")
+        self.exp_state_label.setFont(strong)
+        self.server_status_btn.setFont(strong)
+        secondary = f"color:{p.text_muted};"
+        for label in (self.exp_source_label, self.exp_duration, self.exp_detail, self.detail_source, self.preview_caption,
+                      self.agents_empty_label, self.agents_external_label, self.timeline.caption, self.timeline.empty,
+                      self.srv_counters_label, self.srv_telemetry_label, self.agent_page_label, self.approval_queue.status):
+            label.setStyleSheet(secondary)
+        button_h = max(28, QFontMetrics(base).height() + 10)
+        for button in self.expanded_host.findChildren(QPushButton):
+            if not isinstance(button, SessionSelectButton):
+                button.setFixedHeight(button_h)
+        for button in (self.prev_btn, self.next_btn, self.collapse_btn, self.agent_prev_btn, self.agent_next_btn):
+            button.setFixedWidth(button_h)
+            button.setStyleSheet("QPushButton {padding:0;}")
+        self.session_search.setMinimumHeight(button_h + 4)
+        for button in (self.open_app_btn, self.server_status_btn, self.detail_back_btn):
+            button.setStyleSheet(
+                f"QPushButton {{background:transparent; color:{p.text_muted if button is self.open_app_btn else p.text_strong}; border:1px solid transparent; padding:2px 4px;}}"
+                f"QPushButton:hover {{background:{p.control_hover}; color:{p.text_strong};}} QPushButton:focus {{border-color:{p.focus_ring};}}"
+            )
         for row in self._agent_rows:
-            row.title_btn.setStyleSheet(f"QPushButton {{background:transparent;border:1px solid transparent;border-radius:7px; padding:0;}} QPushButton:hover {{background:{p.elevated_hover};}} QPushButton:focus {{border:1px solid {p.cyan};}}")
+            row.title_btn.setStyleSheet(
+                f"QPushButton {{background:{p.workspace_panel}; border:1px solid {p.workspace_outline}; border-radius:8px; padding:0;}}"
+                f"QPushButton:hover {{background:{p.control_hover};}} QPushButton:focus {{border-color:{p.focus_ring};}}"
+            )
             row.caption_lbl.setFont(strong)
-            row.detail_lbl.setStyleSheet(f"color:{p.text_secondary};")
+            row.caption_lbl.setStyleSheet(f"color:{p.text_strong};")
+            row.detail_lbl.setStyleSheet(secondary)
+            row.status_lbl.setStyleSheet(secondary)
+        self.inline_prompt_input.setFixedHeight(max(64, 2 * QFontMetrics(base).height() + 22))
+        self.inline_prompt_send_btn.setFixedSize(button_h + 6, button_h + 6)
+        self.inline_prompt_send_btn.setStyleSheet(
+            f"QPushButton {{background:{p.btn_emphasis}; color:{p.btn_emphasis_text}; border:1px solid {p.btn_emphasis_border}; font-weight:700;}}"
+            f"QPushButton:hover {{background:{p.btn_emphasis_hover};}} QPushButton:focus {{border-color:{p.focus_ring};}}"
+            f"QPushButton:disabled {{background:{p.workspace_inset}; color:{p.disabled_text}; border-color:{p.workspace_outline};}}"
+        )
         for btn, key in ((self.collapse_btn, "island.action.collapse"),
                          (self.prev_btn, "island.action.prev"), (self.next_btn, "island.action.next")):
             btn.setAccessibleName(tr(key))
         self.collapse_btn.setText("⌃")
+        self.approval_queue.fit_rows()
+        self._render_agent_page()
+        for widget, data in zip(self._widget_cards, self._widget_cards_data, strict=False):
+            widget.bind_card(data)
+        self._render_detail()
         self.update()
 
     def _compute_desired_body_size(self, avail: QRect) -> QSize:
@@ -3207,10 +3275,28 @@ class DynamicIslandWindow(QWidget):
         target_w = 538 if self._density == "comfortable" else 506
         left, top, right, bottom = self._chrome_margins()
         width = max(100, min(target_w, avail.width() - left - right - 12))
+        # Measure visible controls and wrapped text at the final column width. Fixed
+        # allowances clipped the pager with a search field and left dead space without it.
+        # Flush child size-hint changes before sizing the parent. With a hidden
+        # detail or history page Qt otherwise reuses the previous page's height.
+        if not self.sec_agents_box.isHidden():
+            for row in self._agent_rows:
+                if not row.isHidden():
+                    row.title_btn.layout().activate()
+                    row.layout().activate()
+            self.approval_queue.layout().activate()
+        for page in (self.detail_box, self.sec_server_box, self.timeline, self.sec_agents_box, self.sec_activity_box):
+            if not page.isHidden():
+                page.layout().activate()
         self.body_layout.activate()
-        area_height = self.body_layout.sizeHint().height()
-        outer = 106 + comfort_pad_h + max(0, self.fontMetrics().height() - 15) * 3
-        return QSize(width, min(max(165, outer + area_height), max(75, avail.height() - top - bottom - 20)))
+        root = self._root_layout.contentsMargins()
+        panel = self._exp_layout.contentsMargins()
+        content_width = width + left + right - root.left() - root.right() - panel.left() - panel.right()
+        area_height = max(self.body_layout.minimumSize().height(), self.body_layout.heightForWidth(max(1, content_width)))
+        outer = self._exp_layout.sizeHint().height() - self.body_scroll.sizeHint().height()
+        outer += root.top() + root.bottom() - top - bottom
+        limit = max(75, avail.height() - max(12, self._margin_top) - top - bottom - 8)
+        return QSize(width, min(max(150, outer + area_height + 2), limit))
 
     def _window_rect_for_body_size(self, body_sz: QSize, avail: QRect) -> QRect:
         cl, ct, cr, cb = self._chrome_margins()
@@ -3239,29 +3325,63 @@ class DynamicIslandWindow(QWidget):
         self._target_body_size = body_sz
         return self._window_rect_for_body_size(body_sz, avail)
 
-    def _relayout_geometry(self, *, animate: bool) -> None:
+    def _relayout_geometry(self, *, animate: bool, morph: bool = False) -> None:
         screen = self._target_screen or QGuiApplication.primaryScreen()
         avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 800)
         target_body = self._compute_desired_body_size(avail)
-        self._target_body_size = target_body
         target = self._window_rect_for_body_size(target_body, avail)
+        # A status/uptime tick during a transition must neither snap to the end nor
+        # restart the clock. Reversals, on the other hand, always start at the live frame.
+        if animate and self._anim.state() == QVariantAnimation.State.Running and target == self._target_rect:
+            return
         self._target_rect = target
+        self._target_body_size = target_body
         cur = self.geometry()
+        self._anim.stop()
         if not animate or not self.isVisible() or cur.width() <= 10 or cur == target:
-            if self._anim.state() == QVariantAnimation.State.Running:
-                self._anim.stop()
             self._current_body_size = QSize(target_body)
             self.setGeometry(target)
+            self._finish_morph()
             return
-        start_body = QSize(self._current_body_size)
-        if self._anim.state() == QVariantAnimation.State.Running:
-            cur_val = self._anim.currentValue()
-            if isinstance(cur_val, QSize):
-                start_body = QSize(cur_val)
-            self._anim.stop()
-        self._anim.setStartValue(start_body)
-        self._anim.setEndValue(target_body)
+        if morph or self._morphing:
+            self._morphing = True
+            # Lay out children once, at full width, with no narrow rewrap or
+            # offscreen copy of the conversation during the size animation.
+            self._root_layout.setEnabled(False)
+            self.compact_host.hide()
+            self._position_reveal()
+        left, top, right, bottom = self._chrome_margins()
+        start = QSize(cur.width() - left - right, cur.height() - top - bottom)
+        with QSignalBlocker(self._anim):
+            self._anim.setStartValue(start)
+            self._anim.setEndValue(target_body)
+            self._anim.setCurrentTime(0)
         self._anim.start()
+
+    def _position_reveal(self) -> None:
+        if not self._expanded or not self._morphing:
+            return
+        target = self._target_rect
+        host = QRect(target.left() - self.x(), target.top() - self.y(), target.width(), target.height())
+        panel = host.marginsRemoved(self._root_layout.contentsMargins())
+        self.expanded_host.setGeometry(panel)
+        # Reveal only when the complete anchored panel fits the frame. Before
+        # then no partially hidden action can be clicked or invoked by a key.
+        ready = self.rect().adjusted(5, 3, -5, -5).contains(panel)
+        self.expanded_host.setEnabled(ready)
+        self.expanded_host.setVisible(ready)
+
+    def _finish_morph(self) -> None:
+        if not self._morphing:
+            return
+        self._morphing = False
+        self.expanded_host.setEnabled(True)
+        self.expanded_host.setVisible(self._expanded)
+        self.compact_host.setVisible(not self._expanded)
+        self._root_layout.setEnabled(True)
+        self._root_layout.invalidate()
+        self._root_layout.activate()
+        self.update()
 
     def _on_anim_size(self, value: Any) -> None:
         if isinstance(value, QSize):
@@ -3269,6 +3389,7 @@ class DynamicIslandWindow(QWidget):
             screen = self._target_screen or QGuiApplication.primaryScreen()
             avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 800)
             self.setGeometry(self._window_rect_for_body_size(value, avail))
+            self._position_reveal()
 
     def showEvent(self, event: Any) -> None:  # noqa: N802
         super().showEvent(event)
@@ -3280,6 +3401,11 @@ class DynamicIslandWindow(QWidget):
 
     def hideEvent(self, event: Any) -> None:  # noqa: N802
         super().hideEvent(event)
+        if self._morphing:
+            self._anim.stop()
+            self._current_body_size = QSize(self._target_body_size)
+            self.setGeometry(self._target_rect)
+            self._finish_morph()
         self._hover_timer.stop()
         self._hover_exit_timer.stop()
         if not self._switching_window_flags and self._interactive_input_active:
@@ -3399,15 +3525,8 @@ class DynamicIslandWindow(QWidget):
             event.ignore()
 
     def build_context_menu(self) -> QMenu:
-        p = ISLAND_PALETTE
+        # ThemeManager styles QMenu and every nested native popup on polish/show.
         menu = QMenu(self)
-        menu.setStyleSheet(
-            f"QMenu {{ background-color: {p.elevated}; color: {p.text_primary}; "
-            f"border: 1px solid #28314D; border-radius: 8px; padding: 4px; }}"
-            f"QMenu::item {{ padding: 5px 18px 5px 10px; border-radius: 5px; }}"
-            f"QMenu::item:selected {{ background-color: #1A2440; color: {p.cyan}; }}"
-            f"QMenu::separator {{ height: 1px; background: {p.hairline}; margin: 4px 6px; }}"
-        )
         act_toggle = QAction(
             tr("island.action.collapse" if self._expanded else "island.ctx.expand"),
             menu,
@@ -3417,7 +3536,7 @@ class DynamicIslandWindow(QWidget):
 
         key_action = QAction(tr("island.workspace.keyboard"), menu)
         def keyboard() -> None:
-            self.set_expanded(True)
+            self.set_expanded(True, animate=False)
             self.set_interactive_input_mode(True)
         key_action.triggered.connect(keyboard)
         menu.addAction(key_action)
@@ -3481,7 +3600,7 @@ class DynamicIslandWindow(QWidget):
             style=self._style_mode,
             neon_level=self._neon_level,
             underlying_state=self._underlying_state,
-            expanded=self._expanded,
+            expanded=self._expanded or self._morphing,
             docked_top=self._is_docked_notch(),
             pulse_phase=self._pulse_phase,
             glow_override=self._current_glow_color,

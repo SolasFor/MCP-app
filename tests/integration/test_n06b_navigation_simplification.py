@@ -312,6 +312,57 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         self.assertEqual(w.sidebar.width(), 184)
         w.set_language(LANG_RU)
 
+    def test_about_shares_updates_navigation_and_controller(self) -> None:
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QLabel
+
+        from app import __version__
+        from app.ui.i18n import tr
+        from app.updater.models import OFFICIAL_REPO
+
+        w = self.window
+        page = w.settings_page
+        w.show()
+        w.show_page("settings")
+        with patch.object(w.update_controller, "check_for_updates") as check:
+            for lang, size in ((LANG_RU, (1366, 768)), (LANG_EN, (800, 540))):
+                w.resize(*size)
+                w.set_language(lang)
+                page.show_category("backups")
+                self.app.processEvents()
+                w.open_from_island("settings", {"section": "about"})
+                self.app.processEvents()
+                self.assertEqual(page.current_category, "updates")
+                self.assertNotIn("about", page.category_buttons)
+                self.assertEqual(page.category_combo.findData("about"), -1)
+                self.assertEqual(page.category_combo.currentData(), "updates")
+                self.assertTrue(page.category_buttons["updates"].isChecked())
+                self.assertEqual(page.updates_title.text(), tr("settings.category.updates"))
+                self.assertIn(__version__, page.updater_version_lbl.text())
+                self.assertTrue(page.update_check_on_startup.isVisible())
+                self.assertFalse(page.update_check_on_startup.isChecked())
+                section = page.categories["updates"][1]
+                labels = [label for label in section.findChildren(QLabel) if label.isVisible()]
+                self.assertTrue(any(tr("settings.category.about") in label.text() for label in labels))
+                self.assertTrue(any("MCP App" in label.text() for label in labels))
+                repo, = [label for label in labels if label.text() == f"github.com/{OFFICIAL_REPO}"]
+                self.assertTrue(repo.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByMouse)
+                self.assertTrue(repo.focusPolicy() & Qt.FocusPolicy.TabFocus)
+                QTest.keyClick(repo, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+                self.assertEqual(repo.selectedText(), repo.text())
+                page.show_category("backups")
+                if page.category_combo.isVisible():
+                    QTest.keyClick(page.category_combo, Qt.Key.Key_Down)
+                else:
+                    QTest.keyClick(page.category_buttons["updates"], Qt.Key.Key_Space)
+                self.app.processEvents()
+                self.assertEqual(page.current_category, "updates")
+                self.assertIs(page.update_controller, w.update_controller)
+                check.assert_not_called()
+            QTest.keyClick(page.updater_check_btn, Qt.Key.Key_Space)
+            check.assert_called_once_with(force=True)
+
     def test_n07c_categories_connections_and_log_inspector(self) -> None:
         from PyQt6.QtWidgets import QBoxLayout, QScrollArea
         from app.ui.i18n import tr
@@ -323,7 +374,9 @@ class N06BNavigationSimplificationTests(unittest.TestCase):
         area = page.findChild(QScrollArea)
         self.assertIsNotNone(area)
         controller = page.update_controller
-        self.assertEqual(len(page.categories), 8)
+        self.assertEqual(set(page.categories), {
+            "general", "appearance", "dynamic_island", "components", "logging", "backups", "updates",
+        })
         self.assertIn("dynamic_island", page.categories)
         for size in ((1366, 768), (800, 540)):
             w.resize(*size)

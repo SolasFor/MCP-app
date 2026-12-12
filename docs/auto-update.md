@@ -13,6 +13,10 @@ This document is the current source of truth for updater trust and release signi
   - **Post-90-day manifest refresh without rebuild**: After the 90-day validity window expires on an already-published release `vX.Y.Z`, the owner may refresh ONLY `update-manifest.json`, `update-manifest.json.sig`, `release-manifest-refresh.json`, and `SHA256SUMS.txt` using `tools/prepare_offline_release.ps1 -RefreshReleaseTag vX.Y.Z` (`tools/offline_release.py refresh-sign` / `refresh-verify`) and `.github/workflows/release-offline.yml` (`mode=refresh_manifest`). The refresh flow verifies the prior signed manifest (rejecting revoked/unknown keys), binds cryptographically to the exact published binaries on GitHub Releases (`MCPApp-Setup-X.Y.Z.exe`, `MCPApp-X.Y.Z-portable.zip`, `SBOM.cdx.json`), keeps `version`, `min_supported_version`, `changelog`, and artifact digests/sizes immutable, and asserts asset IDs/SHA-256 of immutable binaries remain untouched.
 - No unsigned manifest or unsigned update package may authorize in-app installation. Missing/invalid trust falls back to the official release page for manual installation.
 
+### About and updates
+
+In Settings > Updates, the installed version and project address appear alongside update controls. Existing links to the About settings section open Updates.
+
 ### Optional startup check
 
 **Settings → Updates → Automatically check for updates** (Russian: **Настройки → Обновления → Автопроверка обновлений**) is off by default. Only the new boolean `update_check_on_startup` enables it. The retired `update_auto_check`, `update_auto_download` and `update_auto_install` flags remain disabled, even on upgrade.

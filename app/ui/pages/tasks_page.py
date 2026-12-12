@@ -29,18 +29,14 @@ from app.paths import user_data_dir
 from app.ui import theme
 from app.ui.components.cards import EmptyState, SectionHeader
 from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, make_toolbar_menu_button
-from app.ui.components.extension_ui_renderer import (
-    ExtensionDeclarativeDialog,
-    ExtensionUiRenderer,
-    copy_text_to_clipboard,
-)
+from app.ui.components.extension_ui_renderer import EmbeddedExtensionPane
 from app.ui.components.management_layout import (
     ManagementTabs, SelectionSummary, management_list, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
 )
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.silent_dialog import SilentMessageBox
 from app.ui.components.table import DataTable
-from app.ui.i18n import LANG_EN, i18n, tr
+from app.ui.i18n import tr
 from app.ui.pages.base import PageScaffold
 from backend.output_stream import OutputSpoolManager
 from backend.tasks.models import (
@@ -121,7 +117,7 @@ class TasksPage(PageScaffold):
         self._known_statuses: dict[str, str] = {}
         self._hooks_primed: bool = False
         self._ext_manager: Any = None
-        self._ext_task_tabs: dict[str, tuple[QWidget, ExtensionUiRenderer, Any]] = {}
+        self._ext_task_tabs: dict[str, tuple[QWidget, EmbeddedExtensionPane, Any]] = {}
         self._build_toolbar()
         list_panel = self._build_collection_tabs()
         self.detail_tabs = ManagementTabs()
@@ -450,9 +446,7 @@ class TasksPage(PageScaffold):
 
     def reload(self) -> None:
         self._reload_tasks()
-        if getattr(self, "_ext_task_tabs_dirty", False):
-            self._ext_task_tabs_dirty = False
-            self._refresh_ext_task_tabs()
+        self._refresh_ext_task_tabs()
 
     def _reload_tasks(self) -> None:
         store = self._open_store()
@@ -805,6 +799,8 @@ class TasksPage(PageScaffold):
     def shutdown(self) -> None:
         """Stop task polling; persisted task execution is owned by the backend."""
         self._poll_timer.stop()
+        for _, renderer, _ in self._ext_task_tabs.values():
+            renderer.shutdown()
 
     def retranslate(self) -> None:
         self.clear_completed_btn.setText(tr("management.reference.clear_completed"))
@@ -847,7 +843,6 @@ class TasksPage(PageScaffold):
         self.art_header.set_texts(tr("tasks.details.artifacts_title"))
         self.detail_tabs.retranslate()
         self.reload()
-        self._refresh_ext_task_tabs()
 
     def _dispatch_task_hook(self, event: str, rec: TaskRecord) -> None:
         if self._ext_manager is None:
@@ -877,13 +872,17 @@ class TasksPage(PageScaffold):
 
         for key in list(self._ext_task_tabs):
             if key not in desired_keys:
-                pane, _renderer, _spec = self._ext_task_tabs.pop(key)
+                pane, renderer, _spec = self._ext_task_tabs.pop(key)
+                renderer.shutdown()
                 self.collection_tabs.remove_section(pane)
                 pane.hide()
                 pane.deleteLater()
 
         for key, spec in desired_keys.items():
             if key in self._ext_task_tabs:
+                pane, renderer, _ = self._ext_task_tabs[key]
+                self._ext_task_tabs[key] = (pane, renderer, spec)
+                renderer.set_source(ext_manager, spec)
                 continue
             pane = QWidget(self.collection_tabs)
             lay = QVBoxLayout(pane)
@@ -894,10 +893,8 @@ class TasksPage(PageScaffold):
             scroll.setWidgetResizable(True)
             scroll.setFrameShape(QFrame.Shape.NoFrame)
             scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            renderer = ExtensionUiRenderer(extension_name=spec.extension_name, parent=scroll)
-            renderer.action_triggered.connect(
-                lambda aid, payload, conf, s=spec: self._on_ext_task_action(s, aid, payload, conf)
-            )
+            renderer = EmbeddedExtensionPane(ext_manager, spec, parent=scroll, timeout=12.0)
+            renderer.navigate_requested.connect(self.open_extension_page_requested.emit)
             renderer.copy_feedback.connect(self.status_message.emit)
             scroll.setWidget(renderer)
             lay.addWidget(scroll, 1)
@@ -913,79 +910,10 @@ class TasksPage(PageScaffold):
         self.collection_tabs.tabBar().setVisible(has_ext)
         if not has_ext:
             self.collection_tabs.setCurrentIndex(0)
-        if self.isVisible():
-            self._ext_task_tabs_dirty = False
-            self._refresh_ext_task_tabs()
-        else:
-            self._ext_task_tabs_dirty = True
 
     def _refresh_ext_task_tabs(self) -> None:
-        if self._ext_manager is None or not self._ext_task_tabs:
-            return
-        locale = i18n.language if i18n.language in ("ru", "en") else LANG_EN
-        t_mode = theme.manager().resolved
-        for _key, (_pane, renderer, spec) in list(self._ext_task_tabs.items()):
-            page_id = spec.page_id or spec.id
-            try:
-                tree = self._ext_manager.render_ui_page(
-                    spec.extension_id,
-                    page_id,
-                    locale=locale,
-                    theme_mode=t_mode,
-                    timeout_seconds=6.0,
-                )
-                renderer.render_tree(tree, extension_name=spec.extension_name)
-            except Exception:  # noqa: BLE001
-                pass
-
-    def _on_ext_task_action(self, spec: Any, action_id: str, payload: dict[str, Any], confirmed: bool) -> None:
-        if self._ext_manager is None:
-            return
-        page_id = spec.page_id or spec.id
-        try:
-            res = self._ext_manager.invoke_ui_action(
-                spec.extension_id,
-                page_id,
-                action_id,
-                payload,
-                locale=i18n.language,
-                theme_mode=theme.manager().resolved,
-                confirmed=confirmed,
-                timeout_seconds=12.0,
-            )
-            copy_text = str(res.get("copy_text") or "")
-            if copy_text:
-                copy_text_to_clipboard(copy_text)
-            msg = str(res.get("message") or "").strip()
-            if msg:
-                self.status_message.emit(msg, "ok" if res.get("ok", True) else "err")
-            nav_page = str(res.get("navigate_page") or "").strip()
-            if nav_page and hasattr(self, "open_extension_page_requested"):
-                self.open_extension_page_requested.emit(nav_page)
-                return
-            dialog_spec = res.get("dialog")
-            if isinstance(dialog_spec, dict):
-                dlg = ExtensionDeclarativeDialog(
-                    dialog_spec,
-                    action_invoker=lambda aid, pl, cf=True: self._ext_manager.invoke_ui_action(  # type: ignore[union-attr]
-                        spec.extension_id,
-                        page_id,
-                        aid,
-                        pl,
-                        locale=i18n.language,
-                        theme_mode=theme.manager().resolved,
-                        confirmed=cf,
-                        timeout_seconds=12.0,
-                    ),
-                    parent=self.window() or self,
-                )
-                if hasattr(self, "open_extension_page_requested"):
-                    dlg.navigate_requested.connect(self.open_extension_page_requested.emit)
-                dlg.copy_feedback.connect(self.status_message.emit)
-                dlg.exec()
-            self._refresh_ext_task_tabs()
-        except Exception as exc:  # noqa: BLE001
-            self.status_message.emit(str(exc), "err")
+        for _, renderer, _ in self._ext_task_tabs.values():
+            renderer.refresh()
 
     def apply_theme(self) -> None:
         self.empty_state.apply_theme()

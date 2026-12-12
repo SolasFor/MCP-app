@@ -21,7 +21,6 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from app import __version__
 from app.config import (
     DEFAULT_FONT_STYLE,
     DEFAULT_UI_FONT_SIZE,
@@ -45,11 +44,7 @@ from app.core.redaction import SecretRedactor
 from app.paths import automation_dir_path, user_data_dir
 from app.ui import icons, theme
 from app.ui.components.cards import Divider, FlowLayout, Section, SettingRow
-from app.ui.components.extension_ui_renderer import (
-    ExtensionDeclarativeDialog,
-    ExtensionUiRenderer,
-    copy_text_to_clipboard,
-)
+from app.ui.components.extension_ui_renderer import EmbeddedExtensionPane
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.safe_spin import SafeSpinBox
 from app.ui.components.silent_dialog import SilentMessageBox
@@ -292,7 +287,6 @@ class SettingsPage(PageScaffold):
             "logging": ("settings.category.logging", self._build_logging_section()),
             "backups": ("settings.category.backups", self._build_backups_section()),
             "updates": ("settings.category.updates", self._build_updates_section()),
-            "about": ("settings.category.about", self._build_about_section()),
         }
         self.category_buttons: dict[str, QPushButton] = {}
         self._category_group = QButtonGroup(self)
@@ -328,7 +322,6 @@ class SettingsPage(PageScaffold):
         self._nav_layout = nav
         self._forms_layout = forms
         self._ext_categories: dict[str, tuple[Any, Section, QPushButton]] = {}
-        self._dirty_ext_categories: set[str] = set()
         self._ext_manager: Any = None
         host = QHBoxLayout()
         host.setSpacing(24)
@@ -361,6 +354,8 @@ class SettingsPage(PageScaffold):
         return self._update_controller
 
     def show_category(self, key: str) -> None:
+        if key == "about":  # Keep existing Settings shortcuts valid.
+            key = "updates"
         if key not in self.categories:
             return
         if key != self.current_category and self._reference_scroll is not None:
@@ -371,9 +366,6 @@ class SettingsPage(PageScaffold):
         self.category_buttons[key].setChecked(True)
         with QSignalBlocker(self.category_combo):
             self.category_combo.setCurrentIndex(self.category_combo.findData(key))
-        if key in self._dirty_ext_categories:
-            self._dirty_ext_categories.discard(key)
-            self._refresh_ext_category_section(key)
 
     def _category_combo_changed(self, _index: int) -> None:
         self.show_category(str(self.category_combo.currentData()))
@@ -397,19 +389,6 @@ class SettingsPage(PageScaffold):
         self._category_layout.setSpacing(16 if compact else 24)
         self.category_nav.setVisible(not narrow)
         self.category_combo.setVisible(narrow)
-
-    def _build_about_section(self) -> Section:
-        section = Section(spacing=8)
-        self.about_title = section.header.title_label
-        version = QLabel(f"MCP App {__version__}")
-        version.setObjectName("SectionTitle")
-        section.body.addWidget(version)
-        repo = QLabel("github.com/SolasFor/MCP-app")
-        repo.setObjectName("ServiceDetail")
-        repo.setWordWrap(True)
-        repo.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        section.body.addWidget(repo)
-        return section
 
     # ------------------------------------------------------------------ sections
     def _build_appearance_section(self) -> Section:
@@ -623,6 +602,14 @@ class SettingsPage(PageScaffold):
         self._startup_check_row = SettingRow("", self.update_check_on_startup)
         u_sec.body.addWidget(Divider())
         u_sec.body.addWidget(self._startup_check_row)
+
+        self._about_row = SettingRow("")
+        self._about_row.subtitle_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
+        self._about_row.subtitle_label.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        u_sec.body.addWidget(Divider())
+        u_sec.body.addWidget(self._about_row)
         return u_sec
 
     def _build_backups_section(self) -> Section:
@@ -1576,6 +1563,8 @@ class SettingsPage(PageScaffold):
     def shutdown(self) -> None:
         """Detach UI callbacks and shut down owned update controller safely on exit."""
         self._shutting_down = True
+        for _, section, _ in self._ext_categories.values():
+            section._ext_renderer.shutdown()  # type: ignore[attr-defined]
         uc = self._update_controller
         for sig, slot in (
             (uc.snapshot_changed, self._apply_updater_snapshot),
@@ -1593,7 +1582,6 @@ class SettingsPage(PageScaffold):
 
     def retranslate(self) -> None:
         self.set_header(tr("settings.title"), tr("settings.lead"))
-        self.about_title.setText(tr("settings.category.about"))
         for key, (label_key, _) in self.categories.items():
             if key in self._ext_categories:
                 spec, section, _btn = self._ext_categories[key]
@@ -1662,6 +1650,7 @@ class SettingsPage(PageScaffold):
             tr("settings.updates.title"),
             "",
         )
+        self._about_row.set_texts(f'{tr("settings.category.about")} · MCP App', f"github.com/{OFFICIAL_REPO}")
         check_title = tr("settings.updates.auto_check")
         check_hint = tr("settings.updates.auto_check_hint")
         self._startup_check_row.set_texts(check_title, check_hint)
@@ -1823,7 +1812,7 @@ class SettingsPage(PageScaffold):
     def apply_theme(self) -> None:
         for key, glyph in (("general", "settings"), ("appearance", "sun"), ("dynamic_island", "island"),
                            ("components", "gateway"), ("logging", "logs"), ("backups", "archive"),
-                           ("updates", "download"), ("about", "info")):
+                           ("updates", "download")):
             self.category_buttons[key].setIcon(icons.vector_icon(glyph, theme.TEXT_MUTED, 17))
         for _key, (spec, _section, btn) in self._ext_categories.items():
             btn.setIcon(icons.vector_icon(spec.icon or "extensions", theme.TEXT_MUTED, 17))
@@ -1881,8 +1870,8 @@ class SettingsPage(PageScaffold):
         for key in list(self._ext_categories):
             if key not in desired:
                 was_current = self.current_category == key
-                self._dirty_ext_categories.discard(key)
                 _spec, section, btn = self._ext_categories.pop(key)
+                section._ext_renderer.shutdown()  # type: ignore[attr-defined]
                 self.categories.pop(key, None)
                 self.category_buttons.pop(key, None)
                 self._category_group.removeButton(btn)
@@ -1906,12 +1895,11 @@ class SettingsPage(PageScaffold):
                 else (spec.title_ru or spec.title or spec.extension_name)
             )
             if key in self._ext_categories:
-                self._ext_categories[key] = (spec, self._ext_categories[key][1], self._ext_categories[key][2])
-                if self.isVisible() and self.current_category == key:
-                    self._dirty_ext_categories.discard(key)
-                    self._refresh_ext_category_section(key)
-                else:
-                    self._dirty_ext_categories.add(key)
+                _, section, btn = self._ext_categories[key]
+                self._ext_categories[key] = (spec, section, btn)
+                section._ext_hub_btn.setText(tr("settings.ext.open_hub"))  # type: ignore[attr-defined]
+                section._ext_mgr_btn.setText(tr("settings.ext.open_owner_cfg"))  # type: ignore[attr-defined]
+                section._ext_renderer.set_source(ext_manager, spec)  # type: ignore[attr-defined]
                 continue
 
             section = Section(spacing=10)
@@ -1919,19 +1907,10 @@ class SettingsPage(PageScaffold):
             meta = dict(getattr(spec, "meta", None) or {})
             inline_render = bool(meta.get("inline_render") and spec.page_id)
 
-            renderer: ExtensionUiRenderer | None = None
-            if inline_render:
-                renderer = ExtensionUiRenderer(extension_name=spec.extension_name, parent=section)
-                renderer.action_triggered.connect(
-                    lambda aid, payload, conf, k=key: self._on_ext_settings_action(k, aid, payload, conf)
-                )
-                renderer.copy_feedback.connect(lambda m, lvl: self.status_message.emit(m, lvl))
-                section.body.addWidget(renderer)
-            else:
-                section._ext_summary = QLabel("")  # type: ignore[attr-defined]
-                section._ext_summary.setObjectName("ServiceDetail")  # type: ignore[attr-defined]
-                section._ext_summary.setWordWrap(True)  # type: ignore[attr-defined]
-                section.body.addWidget(section._ext_summary)  # type: ignore[attr-defined]
+            renderer = EmbeddedExtensionPane(ext_manager, spec, summary=not inline_render, parent=section)
+            renderer.navigate_requested.connect(self.open_extension_page_requested.emit)
+            renderer.copy_feedback.connect(self.status_message.emit)
+            section.body.addWidget(renderer)
 
             btn_row = QHBoxLayout()
             btn_row.setContentsMargins(0, 4, 0, 0)
@@ -1974,102 +1953,5 @@ class SettingsPage(PageScaffold):
             self._nav_layout.insertWidget(max(0, self._nav_layout.count() - 1), btn)
             self._forms_layout.insertWidget(max(0, self._forms_layout.count() - 1), section)
             self._ext_categories[key] = (spec, section, btn)
-            if self.isVisible() and self.current_category == key:
-                self._dirty_ext_categories.discard(key)
-                self._refresh_ext_category_section(key)
-            else:
-                self._dirty_ext_categories.add(key)
         self._sync_category_navigation()
         self._refresh_agent_adapters_summary()
-
-    def _on_ext_settings_action(
-        self, key: str, action_id: str, payload: dict[str, Any], confirmed: bool
-    ) -> None:
-        entry = self._ext_categories.get(key)
-        if not entry or self._ext_manager is None:
-            return
-        spec, _section, _btn = entry
-        page_ref = str(spec.page_id or spec.id)
-        try:
-            res = self._ext_manager.invoke_ui_action(
-                spec.extension_id,
-                page_ref,
-                action_id,
-                payload,
-                locale=i18n.language,
-                theme_mode=theme.manager().resolved,
-                confirmed=confirmed,
-                timeout_seconds=15.0,
-            )
-            copy_text = str(res.get("copy_text") or "")
-            if copy_text:
-                copy_text_to_clipboard(copy_text)
-            msg = str(res.get("message") or "").strip()
-            if msg:
-                self.status_message.emit(msg, "ok" if res.get("ok", True) else "err")
-            nav_page = str(res.get("navigate_page") or "").strip()
-            if nav_page:
-                self.open_extension_page_requested.emit(nav_page)
-                return
-            dialog_spec = res.get("dialog")
-            if isinstance(dialog_spec, dict):
-                dlg = ExtensionDeclarativeDialog(
-                    dialog_spec,
-                    action_invoker=lambda aid, pl, cf=True: self._ext_manager.invoke_ui_action(  # type: ignore[union-attr]
-                        spec.extension_id,
-                        page_ref,
-                        aid,
-                        pl,
-                        locale=i18n.language,
-                        theme_mode=theme.manager().resolved,
-                        confirmed=cf,
-                        timeout_seconds=15.0,
-                    ),
-                    parent=self.window() or self,
-                )
-                dlg.navigate_requested.connect(self.open_extension_page_requested.emit)
-                dlg.copy_feedback.connect(self.status_message.emit)
-                dlg.exec()
-            self._refresh_ext_category_section(key)
-        except Exception as exc:  # noqa: BLE001
-            self.status_message.emit(str(exc), "err")
-
-    def _refresh_ext_category_section(self, key: str) -> None:
-        entry = self._ext_categories.get(key)
-        if not entry or self._ext_manager is None:
-            return
-        spec, section, _btn = entry
-        renderer = getattr(section, "_ext_renderer", None)
-        if isinstance(renderer, ExtensionUiRenderer) and spec.page_id:
-            try:
-                tree = self._ext_manager.render_ui_page(
-                    spec.extension_id,
-                    spec.page_id,
-                    locale=i18n.language,
-                    theme_mode=theme.manager().resolved,
-                    timeout_seconds=6.0,
-                )
-                renderer.render_tree(tree, extension_name=spec.extension_name)
-            except Exception:  # noqa: BLE001
-                pass
-        else:
-            try:
-                st = self._ext_manager.describe_extension_status(
-                    spec.extension_id,
-                    locale=i18n.language,
-                    theme_mode=theme.manager().resolved,
-                )
-                mode_txt = str(st.get("mode") or "")
-                summary = str(st.get("summary") or spec.description or "")
-                line = f"{summary} ({mode_txt})" if mode_txt else summary
-            except Exception as exc:  # noqa: BLE001
-                line = str(exc)
-            lbl = getattr(section, "_ext_summary", None)
-            if isinstance(lbl, QLabel):
-                lbl.setText(line)
-        hub_btn = getattr(section, "_ext_hub_btn", None)
-        if isinstance(hub_btn, QPushButton):
-            hub_btn.setText(tr("settings.ext.open_hub"))
-        mgr_btn = getattr(section, "_ext_mgr_btn", None)
-        if isinstance(mgr_btn, QPushButton):
-            mgr_btn.setText(tr("settings.ext.open_owner_cfg"))

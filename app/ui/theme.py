@@ -316,6 +316,21 @@ QScrollBar::add-page, QScrollBar::sub-page { background: none; }
 """
 
 
+def _scrollbar_values(current: tok.ThemeTokens) -> dict[str, str]:
+    mgr = manager()
+    return {
+        "SCROLL_THUMB": current.scroll_thumb,
+        "SCROLL_THUMB_HOVER": current.scroll_thumb_hover,
+        "SCROLL_EXTENT": f"{tok.SCROLLBAR_EXTENT + max(0, mgr.font_size_delta // 2)}px",
+        "SCROLL_THUMB_MIN": f"{tok.SCROLLBAR_THUMB_MIN}px",
+    }
+
+
+def scrollbar_stylesheet(active: tok.ThemeTokens | None = None) -> str:
+    """Shared scrollbar rules for lightweight overlays without loading the full window style."""
+    return Template(_SHARED_SCROLL_QSS).substitute(_scrollbar_values(active or manager().tokens))
+
+
 _COMBO_POPUP_QSS = """
 QComboBox QAbstractItemView {
     background: $ELEVATED;
@@ -2604,10 +2619,7 @@ def _template_values(current: tok.ThemeTokens, toggle_paths: dict[str, str]) -> 
         "SELECTION_TEXT": current.selection_text,
         "DISABLED_TEXT": current.disabled_text,
         "CONTROL_TEXT": current.control_text,
-        "SCROLL_THUMB": current.scroll_thumb,
-        "SCROLL_THUMB_HOVER": current.scroll_thumb_hover,
-        "SCROLL_EXTENT": f"{tok.SCROLLBAR_EXTENT + max(0, mgr.font_size_delta // 2)}px",
-        "SCROLL_THUMB_MIN": f"{tok.SCROLLBAR_THUMB_MIN}px",
+        **_scrollbar_values(current),
         **{f"SIZE_{role.upper()}": f"{DEFAULT_UI_FONT_SIZE + offset}px"
            for role, offset in tok.FONT_ROLE_OFFSETS.items()},
         "SIDEBAR": current.sidebar,

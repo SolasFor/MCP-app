@@ -4,8 +4,8 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from PyQt6.QtCore import QMimeData, QSignalBlocker, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QKeyEvent, QMouseEvent, QPaintEvent
+from PyQt6.QtCore import QMimeData, QRect, QSignalBlocker, QSize, Qt, pyqtSignal
+from PyQt6.QtGui import QKeyEvent, QMouseEvent, QPainter, QPaintEvent
 from PyQt6.QtWidgets import (
     QComboBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit,
     QPushButton, QStyle, QStyleOptionButton, QStylePainter, QVBoxLayout, QWidget,
@@ -20,6 +20,33 @@ def plain(value: object, limit: int = 200) -> str:
     if not isinstance(value, str):
         return ""
     return " ".join(value.split())[:limit]
+
+
+class IslandPanelText(QLabel):
+    """Plain metadata may include an entire path, CJK title or other unbroken word."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setWordWrap(True)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(0, self.fontMetrics().height())
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802
+        if 0 < width < super().minimumSizeHint().width():
+            flags = Qt.TextFlag.TextWordWrap | Qt.TextFlag.TextWrapAnywhere
+            return self.fontMetrics().boundingRect(QRect(0, 0, width, 10000), flags, self.text()).height()
+        return super().heightForWidth(width)
+
+    def paintEvent(self, event: Any) -> None:  # noqa: N802
+        if self.width() >= super().minimumSizeHint().width():
+            super().paintEvent(event)
+            return
+        painter = QPainter(self)
+        painter.setPen(self.palette().windowText().color())
+        painter.drawText(self.contentsRect(), Qt.TextFlag.TextWordWrap | Qt.TextFlag.TextWrapAnywhere, self.text())
+        painter.end()
 
 
 class SessionSelectButton(QPushButton):
@@ -126,10 +153,8 @@ class IslandTimeline(QWidget):
         self.empty = QLabel()
         self.empty.setWordWrap(True)
         col.addWidget(self.empty)
-        self.detail = QLabel()
-        self.detail.setTextFormat(Qt.TextFormat.PlainText)
+        self.detail = IslandPanelText()
         self.detail.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.detail.setWordWrap(True)
         col.addWidget(self.detail)
         self.combo.currentIndexChanged.connect(self._filter_changed)
         self.retranslate()

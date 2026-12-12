@@ -2,6 +2,7 @@
 import os
 import unittest
 from dataclasses import replace
+from functools import partial
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -12,7 +13,7 @@ from PyQt6.QtWidgets import QApplication
 
 from app.ui import theme
 from app.ui.dynamic_island import DynamicIslandWindow, paint_island_chrome
-from app.ui.tokens import DARK_TOKENS, LIGHT_TOKENS
+from app.ui.tokens import DARK_TOKENS, LIGHT_TOKENS, contrast_ratio
 
 
 class LandscapeIslandTests(unittest.TestCase):
@@ -24,13 +25,20 @@ class LandscapeIslandTests(unittest.TestCase):
         assert isinstance(app, QApplication)
         cls.app = app
 
-    def render(self, level, *, expanded=True, state="idle", handle=False, style="notch"):
-        image = QImage(740, 344, QImage.Format.Format_ARGB32_Premultiplied)
+    def render(self, level, *, expanded=True, state="idle", handle=False, style="notch", phase=0.0):
+        if handle:
+            x, y = (18, 0) if style == "notch" else (8, 5)
+            body = QRectF(x, y, 106, 24)
+            width, height = 106 + 2 * x, 24 + y + 8
+        else:
+            body = QRectF(18, 0, 704, 312)
+            width, height = 740, 344
+        image = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
         image.fill(0)
         painter = QPainter(image)
         try:
             paint_island_chrome(
-                painter, body_rect=QRectF(18, 0, 704, 312), style=style, docked_top=style == "notch",
+                painter, body_rect=body, pulse_phase=phase, style=style, docked_top=style == "notch",
                 expanded=expanded, underlying_state=state, neon_level=level, minimal_idle=handle,
             )
         finally:
@@ -53,14 +61,37 @@ class LandscapeIslandTests(unittest.TestCase):
                 self.assertEqual(self.render("soft", state="error"), soft)
                 self.assertEqual(self.render("soft", state="completed"), soft)
 
-    def test_active_compact_glows_but_minimal_handle_and_forced_colors_do_not(self):
+    def test_active_compact_glows_and_forced_colors_suppress_all_neon(self):
         compact = self.render("soft", expanded=False, state="agent_working")
         self.assertGreater(compact.pixelColor(120, 317).alpha(), 0)
-        for style in ("capsule", "notch"):
-            self.assertEqual(self.render("off", expanded=False, handle=True, style=style),
-                             self.render("expressive", expanded=False, handle=True, style=style))
         with patch.object(theme.manager(), "_tokens", replace(DARK_TOKENS, forced_colors=True)):
             self.assertEqual(self.render("off"), self.render("expressive"))
+            for style in ("capsule", "notch"):
+                self.assertEqual(self.render("off", expanded=False, handle=True, style=style),
+                                 self.render("expressive", expanded=False, handle=True, style=style))
+
+    def test_idle_grip_is_flat_themed_and_static_with_bounded_outside_light(self):
+        for style in ("notch", "capsule"):
+            for tokens in (DARK_TOKENS, LIGHT_TOKENS):
+                with self.subTest(style=style, theme=tokens.name), patch.object(theme.manager(), "_tokens", tokens):
+                    idle = partial(self.render, expanded=False, handle=True, style=style)
+                    off, soft, strong = (idle(level) for level in ("off", "soft", "expressive"))
+                    self.assertEqual(strong, idle("expressive", phase=0.75))
+                    cx = soft.width() // 2
+                    cy = soft.height() - 20
+                    outside = cy + 13
+                    self.assertEqual(off.pixelColor(cx, outside).alpha(), 0)
+                    edge = soft.pixelColor(cx, outside)
+                    self.assertGreater(edge.alpha(), 0)
+                    self.assertGreater(edge.blue(), edge.green())
+                    self.assertGreater(strong.pixelColor(cx, outside).alpha(), edge.alpha())
+                    self.assertEqual(strong.pixelColor(cx, cy + 17).alpha(), 0)
+                    for image in (off, soft):
+                        for x in (cx - 12, cx, cx + 12):
+                            ink = image.pixelColor(x, cy)
+                            surface = image.pixelColor(x, cy - 5)
+                            self.assertEqual(surface.lightness() > 128, tokens.name == "light")
+                            self.assertGreaterEqual(contrast_ratio(ink.name(), surface.name()), 4.5)
 
     @patch("app.ui.dynamic_island.theme.animations_enabled", return_value=True)
     def test_landscape_moves_sideways_first_with_rail_and_pager_aligned(self, _motion):

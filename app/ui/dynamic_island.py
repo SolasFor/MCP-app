@@ -140,8 +140,6 @@ class IslandVisualTokens:
     attention: str = "#FFC46B"
     error: str = "#EE9096"
     idle_dot: str = "#919C99"
-    idle_surface: str = "#262A30"
-    idle_grip: str = "#C0C6D0"
 
 
 ISLAND_PALETTE = IslandVisualTokens()
@@ -440,7 +438,7 @@ def paint_mcp_glyph(painter: QPainter, rect: QRectF, color: QColor) -> None:
     painter.restore()
 
 
-def _paint_idle_handle(painter: QPainter, rect: QRectF, *, docked: bool) -> QPainterPath:
+def _paint_idle_handle(painter: QPainter, rect: QRectF, *, docked: bool, level: str) -> QPainterPath:
     """A single pull affordance. Server status remains available in the passive host's hint."""
     path = QPainterPath()
     if docked:
@@ -458,22 +456,27 @@ def _paint_idle_handle(painter: QPainter, rect: QRectF, *, docked: bool) -> QPai
         path.addRoundedRect(rect, radius, radius)
 
     tokens = theme.manager().tokens
-    surface = QColor(tokens.bg if tokens.forced_colors else ISLAND_PALETTE.idle_surface)
-    ink = QColor(tokens.text_strong if tokens.forced_colors else ISLAND_PALETTE.idle_grip)
-    if not tokens.forced_colors:
-        painter.fillPath(path.translated(0, 1), QColor(0, 0, 0, 32))
-    painter.fillPath(path, surface)
-    if tokens.forced_colors:
-        painter.strokePath(path, QPen(ink, 1.0))
+    if level != "off":
+        # A short falloff fits inside the existing 5 px around the notch ears.
+        _island_edge_light(painter, path, rect, strength=1.6 if level == "expressive" else 1.0, spread=0.9)
+    painter.fillPath(path, QColor(tokens.bg) if tokens.forced_colors else theme.workspace_brush(tokens))
+    outline = tokens.text_strong if tokens.forced_colors else tokens.workspace_outline
+    painter.strokePath(path, QPen(QColor(outline), 1.0))
 
-    painter.translate(rect.center())
-    painter.scale(min(1.0, rect.width() / 56), 1.0)
-    grip = QPainterPath(QPointF(-22, -1))
-    grip.lineTo(-9, -1)
-    grip.cubicTo(-5, -1, -3, 3, 0, 3)
-    grip.cubicTo(3, 3, 5, -1, 9, -1)
-    grip.lineTo(22, -1)
-    painter.strokePath(grip, QPen(ink, 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    # One static horizontal grip, not an arrow or a server/activity indicator.
+    half = min(17.0, rect.width() * 0.25)
+    start = rect.center() - QPointF(half, 0)
+    end = rect.center() + QPointF(half, 0)
+    ink = QColor(tokens.text_strong if tokens.forced_colors else tokens.text_muted)
+    pen = QPen(ink, 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+    if level != "off":
+        grip = _island_edge_gradient(QRectF(start, end))
+        tint = QColor(tokens.text_strong)
+        grip.setStops([(at, _lerp_color(color, tint, 0.25 if tokens.name == "dark" else 0.5))
+                       for at, color in grip.stops()])
+        pen.setBrush(grip)
+    painter.setPen(pen)
+    painter.drawLine(start, end)
     return path
 
 
@@ -504,18 +507,22 @@ def resolve_state_neon_colors(
     return quiet, quiet, quiet, False
 
 
-def _island_edge_light(
-    painter: QPainter, shape: QPainterPath, rect: QRectF, *, strength: float, compact: bool,
-) -> None:
-    """Static, tapered exterior light. The opaque workspace covers the inner half."""
+def _island_edge_gradient(rect: QRectF) -> QLinearGradient:
     glow = QLinearGradient(rect.topLeft(), rect.bottomRight())
     glow.setColorAt(0, QColor("#68BAFF"))
     glow.setColorAt(0.52, QColor("#8099FF"))
     glow.setColorAt(1, QColor("#AC87FF"))
+    return glow
+
+
+def _island_edge_light(
+    painter: QPainter, shape: QPainterPath, rect: QRectF, *, strength: float, spread: float,
+) -> None:
+    """Static, tapered exterior light. The opaque workspace covers the inner half."""
+    glow = _island_edge_gradient(rect)
     painter.save()
     # Stock vector strokes keep this in the existing paint pass. Never sample
     # the desktop, blur the conversation or start a separate glow timer.
-    spread = 1.45 if compact else 2.0
     if rect.top() > 0:
         spread = min(spread, rect.top() / 5)  # Floating: fit the fixed upper inset.
     for radius, opacity in ((10, 0.018), (8, 0.035), (6, 0.065), (4, 0.095), (2.5, 0.13), (1.25, 0.16)):
@@ -544,8 +551,12 @@ def paint_island_chrome(
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
     is_notch = (style in ISLAND_STYLES and style == "notch") or style not in ISLAND_STYLES
+    tokens = theme.manager().tokens
+    level = neon_level if neon_level in ISLAND_NEON_LEVELS else "soft"
+    if tokens.forced_colors:
+        level = "off"
     if minimal_idle and underlying_state == "idle" and not expanded:
-        shape_path = _paint_idle_handle(painter, body_rect, docked=is_notch and docked_top)
+        shape_path = _paint_idle_handle(painter, body_rect, docked=is_notch and docked_top, level=level)
         painter.restore()
         return shape_path
 
@@ -559,10 +570,6 @@ def paint_island_chrome(
         rad = min(22.0, body_rect.height() * 0.5) if expanded else min(body_rect.height() * 0.5, 19.0)
         shape_path.addRoundedRect(body_rect, rad, rad)
 
-    tokens = theme.manager().tokens
-    level = neon_level if neon_level in ISLAND_NEON_LEVELS else "soft"
-    if tokens.forced_colors:
-        level = "off"
     _, _, _, neon_active = resolve_state_neon_colors(underlying_state)
     pulse_boost = 0.85 + 0.15 * math.sin(pulse_phase * math.pi * 2.0) if neon_active and not expanded else 1.0
 
@@ -580,7 +587,7 @@ def paint_island_chrome(
     # not severity, and the open panel never pulses or changes its fill.
     if (expanded or neon_active) and level != "off":
         _island_edge_light(painter, shape_path, body_rect, strength=pulse_boost * (1.6 if level == "expressive" else 1.0),
-                           compact=not expanded)
+                           spread=2.0 if expanded else 1.45)
     if expanded:
         painter.fillPath(shape_path, theme.workspace_brush(tokens))
         painter.strokePath(shape_path, QPen(QColor(tokens.text_strong if tokens.forced_colors else tokens.workspace_outline), 1.0))

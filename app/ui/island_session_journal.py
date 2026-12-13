@@ -36,7 +36,7 @@ def configured_agents(caps: dict[str, Any]) -> frozenset[str]:
     )
 
 
-def reply_state(action: str, sid: str, reply: dict[str, Any]) -> str:
+def reply_state(action: str, sid: str, reply: dict[str, Any], *, bound_cancel: bool = False) -> str:
     """An RPC receipt is not successful execution. Ambiguous/transport loss must not cause a retry."""
     if reply.get("source") == "core" or reply.get("available") is False:
         return "unknown" if reply.get("transport_unavailable") or reply.get("fallback_reason") else "unavailable"
@@ -46,6 +46,14 @@ def reply_state(action: str, sid: str, reply: dict[str, Any]) -> str:
         return "unknown"
     if action == "send_prompt":
         return "accepted" if isinstance(reply.get("task_id"), str) and reply["task_id"].strip() else "unknown"
+    if bound_cancel:
+        pending, cancelled = reply.get("pending"), reply.get("cancelled")
+        if reply.get("ok") is True and (
+            (pending is True and cancelled is False and reply.get("state") == "cancelling")
+            or (pending is False and cancelled is True and reply.get("state") == "cancelled")
+        ):
+            return "accepted"
+        return "unknown"
     if action == "cancel_session" and "cancelled" in reply:
         if reply["cancelled"] is False:
             # The provider accepted a stop request; the session itself has not stopped yet.
@@ -72,6 +80,11 @@ class SessionHandle:
     task: str = ""
     observed_at: float = 0.0
     flags: frozenset[str] = frozenset()
+    cancel_task_id: str = field(default="", repr=False)
+    cancel_key: str = field(default="", repr=False)
+
+    def action_key(self, action: str) -> str:
+        return self.cancel_key if action == "cancel_session" and self.provider == "acp_connector" else self.key
 
 
 class IslandSessionJournal:
@@ -152,10 +165,20 @@ class IslandSessionJournal:
                         self.feedback.clear()
                 h.state, h.task, h.observed_at = state, task, stamp
                 h.flags = frozenset(flag for flag in ACTION_FLAGS.values() if is_provider and not h.retired.is_set() and row.get(flag) is True)
+                # Rotate only the transient stop handle, never the session (and its draft).
+                # A -> B -> A also invalidates a press made during the first A.
+                task_id = row.get("cancel_task_id", "") if h.provider == "acp_connector" and "cancellable" in h.flags else ""
+                if h.cancel_task_id != task_id:
+                    h.cancel_task_id = task_id
+                    h.cancel_key = secrets.token_urlsafe(18) if task_id else ""
                 # A read-only source never inherits capabilities even when a remote ID collides with a provider's.
                 out.append(dict(row, source_kind="provider" if is_provider else "hook", session_key=h.key,
                                 session_label=h.label, action_pending=bool(h.pending),
                                 **{flag: flag in h.flags and not h.pending for flag in ACTION_FLAGS.values()}))
+                out[-1].pop("cancel_task_id", None)
+                if h.provider == "acp_connector":
+                    out[-1]["cancel_key"] = h.cancel_key
+                    out[-1]["cancellable"] = bool(h.cancel_key) and not h.pending
         for slot in set(self._rows) - seen:
             self._rows.pop(slot).retired.set()
         if self.feedback and not any(h.key == self.feedback["session_key"] for h in self._rows.values()):
@@ -165,7 +188,7 @@ class IslandSessionJournal:
     def begin(self, key: str, action: str, provider: str, generation: int) -> SessionHandle | None:
         if not provider or not key or action not in ACTION_FLAGS:
             return None
-        h = next((x for x in self._rows.values() if x.key == key), None)
+        h = next((x for x in self._rows.values() if x.action_key(action) == key), None)
         if (not h or h.provider != provider or h.generation != generation or h.retired.is_set()
                 or ACTION_FLAGS[action] not in h.flags or h.pending):
             return None

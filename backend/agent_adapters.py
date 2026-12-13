@@ -14,7 +14,7 @@ Follows officially documented integration surfaces only:
     hook events are ``unavailable``.
   - **OpenAI Codex CLI** (VERIFIED for ``config.toml`` top-level ``notify`` -> ``agent-turn-complete``
     with ``thread-id`` / ``turn-id``; per-tool / permission ``hooks.json`` events are ``NOT_VERIFIED``).
-- ACP Connector SDK 1.6 stdio agent sessions (OpenCode/Codex & Antigravity; Claude Code ``unavailable``).
+- ACP Connector SDK 1.6 stdio agent sessions (OpenCode & Antigravity; Codex and Claude Code ``unavailable``).
 - Environment-inherited Antigravity ``ConversationService`` availability check
   (never probes ports or scrapes external processes/files).
 
@@ -319,7 +319,7 @@ def describe_agent_integrations(
     - ``unavailable``: CLI/runtime not found and no active/configured session on this host.
     - ``unsupported``: reserved for capabilities not offered by official interfaces (never simulated).
     """
-    codex_cli = bool(shutil.which("codex") or shutil.which("opencode"))
+    codex_cli = bool(shutil.which("codex"))
     claude_cli = bool(shutil.which("claude"))
     agy_cli = bool(shutil.which("agy") or shutil.which("antigravity"))
     agy_conv_env = probe_antigravity_conversation_env()
@@ -350,6 +350,7 @@ def describe_agent_integrations(
             "verified_hook_events": sorted(_VERIFIED_CODEX_HOOK_EVENTS),
             "hook_auth_scope": "activity:hook",
             "unsupported_features": [
+                "acp_stdio_sessions",
                 "passive_process_scraping",
                 "remote_permission_approval",
                 "model_and_progress_percent",
@@ -359,7 +360,7 @@ def describe_agent_integrations(
                 "lifecycle_hooks_ingest": "configured" if "codex" in cfg_set else "installed",
                 "turn_complete_notify_hook": "configured" if "codex" in cfg_set else "installed",
                 "pre_post_tool_hooks": "unsupported",
-                "acp_stdio_sessions": "configured" if "codex" in cfg_set else ("installed" if codex_cli else "unavailable"),
+                "acp_stdio_sessions": "unsupported",
                 "passive_process_scraping": "unsupported",
                 "remote_permission_approval": "unsupported",
                 "model_and_progress_percent": "unsupported",
@@ -369,7 +370,7 @@ def describe_agent_integrations(
                 "lifecycle_hooks_ingest": "available",
                 "turn_complete_notify_hook": "available",
                 "pre_post_tool_hooks": "NOT_VERIFIED",
-                "acp_stdio_sessions": "available",
+                "acp_stdio_sessions": "unavailable",
                 "passive_process_scraping": "unavailable",
                 "remote_permission_approval": "unavailable",
                 "model_and_progress_percent": "unavailable",
@@ -424,7 +425,7 @@ def describe_agent_integrations(
                 "lifecycle_hooks_ingest": "configured" if "antigravity" in cfg_set else ("installed" if agy_cli else "unavailable"),
                 "http_hook_transport": "unsupported",
                 "permission_prompt_hook": "unsupported",
-                "acp_stdio_sessions": "configured" if "antigravity" in cfg_set else ("installed" if agy_cli else "unavailable"),
+                "acp_stdio_sessions": "unknown",
                 "conversation_service_env": "connected" if agy_conv_env else "unavailable",
                 "passive_process_scraping": "unsupported",
                 "remote_permission_approval": "unsupported",
@@ -435,7 +436,7 @@ def describe_agent_integrations(
                 "lifecycle_hooks_ingest": "available",
                 "http_hook_transport": "unavailable",
                 "permission_prompt_hook": "unavailable",
-                "acp_stdio_sessions": "available",
+                "acp_stdio_sessions": "NOT_VERIFIED",
                 "conversation_service_env": "available" if agy_conv_env else "unavailable",
                 "passive_process_scraping": "unavailable",
                 "remote_permission_approval": "unavailable",

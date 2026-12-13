@@ -1,16 +1,17 @@
 """Expanded native panel: geometry timing, palette and synthetic metadata only."""
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QPoint, QRect, Qt, QVariantAnimation
+from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import QApplication
 
 from app.ui import theme
 from app.ui.dynamic_island import DynamicIslandWindow
-from app.ui.i18n import LANG_RU, i18n
+from app.ui.i18n import LANG_RU, i18n, tr
 from app.ui.tokens import DARK_TOKENS, LIGHT_TOKENS
 from backend.activity_bus import ActivityEvent
 
@@ -74,7 +75,7 @@ class ExpandedPanelTests(unittest.TestCase):
         self.assertEqual(w.active_timer_count(), 0)
 
     @patch("app.ui.dynamic_island.theme.animations_enabled", return_value=True)
-    def test_midflight_reverse_retargets_from_actual_frame_and_returns_handle(self, _motion):
+    def test_midflight_reverse_retargets_from_actual_frame_and_restores_status_strip(self, _motion):
         w = self.win
         original = w.geometry()
         w.set_expanded(True)
@@ -86,8 +87,43 @@ class ExpandedPanelTests(unittest.TestCase):
         w._anim.setCurrentTime(w._anim.duration())
         self.assertEqual(w.geometry(), original)
         self.assertTrue(w.compact_host.isVisible())
-        self.assertTrue(w._minimal_idle())
+        self.assertFalse(w._minimal_idle())
+        self.assertTrue(w.compact_divider.isVisible())
+        self.assertTrue(w.compact_prefix.isVisible())
+        self.assertTrue(w.compact_label.isVisible())
+        self.assertEqual(w.compact_prefix.text(), "MCP")
+        self.assertEqual(w.compact_label.text(), tr("island.conn.stopped"))
         self.assertEqual(w.active_timer_count(), 0)
+
+    def test_stopped_status_fits_a_wide_font_at_max_ui_size(self):
+        w = self.win
+        screen = Mock()
+        area = QRect(-800, -280, 800, 540)
+        screen.availableGeometry.return_value = area
+        w.set_layout_preferences(screen=screen, position="top_center", margin_top=0, margin_x=12,
+                                 expand_trigger="click", animations_enabled=False)
+        # Emulate a wide family without relying on Verdana being installed on CI.
+        font = w.compact_label.font()
+        font.setPixelSize(18)
+        font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 6)
+        w.compact_label.setFont(font)
+        w.compact_prefix.setFont(font)
+        self.show_idle()
+        self.app.processEvents()
+        label = w.compact_label
+        self.assertEqual(label.text(), tr("island.conn.stopped"))
+        self.assertLessEqual(label.fontMetrics().horizontalAdvance(label.text()), label.width())
+        self.assertTrue(area.contains(w.geometry()))
+        self.assertLessEqual(abs(w.compact_divider.mapToGlobal(QPoint()).x() - w.geometry().center().x()), 1)
+        self.assertEqual(w.active_timer_count(), 0)
+
+        # On a narrow monitor, take spare space from the short left prefix.
+        area.setWidth(w.width() - 32)
+        self.show_idle()
+        self.app.processEvents()
+        self.assertTrue(area.contains(w.geometry()))
+        for field in (w.compact_prefix, label):
+            self.assertLessEqual(field.fontMetrics().horizontalAdvance(field.text()), field.width())
 
     def test_os_reduced_motion_never_hides_interactive_content(self):
         with patch("app.ui.dynamic_island.theme.animations_enabled", return_value=False):
@@ -159,7 +195,11 @@ class ExpandedPanelTests(unittest.TestCase):
                 self.show_idle()
                 self.app.processEvents()
                 img = w.grab().toImage()
-                pixel = img.pixelColor(round(23 * img.devicePixelRatio()), round(10 * img.devicePixelRatio()))
+                # Sample inside the pill, not in the transparent rounded corner.
+                body, _ = w._surface_rects()
+                dpr = img.devicePixelRatio()
+                pixel = img.pixelColor(round(body.center().x() * dpr), round((body.top() + 5) * dpr))
+                self.assertGreaterEqual(pixel.alpha(), 240)
                 self.assertEqual(pixel.lightness() > 128, tokens.name == "light")
                 self.assertIn(tokens.text_strong, w.expanded_host.styleSheet())
                 self.assertIn(tokens.scroll_thumb, w.expanded_host.styleSheet())

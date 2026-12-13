@@ -43,7 +43,11 @@ from backend.extensions.contributions import (
     parse_manifest_contributions,
 )
 from backend.extensions.hooks import ExtensionHookDispatcher, _BucketLimiter
+from backend.agent_readiness import LIVE_ADAPTERS, MAX_AGE, AgentFacts, RouteFacts
 from backend.extensions.providers import (
+    WORKSPACE_PROVIDER,
+    default_core_fallback,
+    guarded_agent_reads,
     ExtensionServiceProviderRegistry,
     parse_manifest_service_providers,
     validate_diagnostics_supplement,
@@ -221,6 +225,18 @@ def _redact_json_values(value: Any, redactor: SecretRedactor) -> Any:
 DEFAULT_HIDDEN_CATALOG_IDS = frozenset({"git_manager"})
 
 
+class _NoAgentSnapshot(Exception):
+    """An embedded read cannot start a worker to discover a missing observation."""
+
+
+class _AgentControlsRequired(_NoAgentSnapshot):
+    """A standalone management page may probe a provider or open its exclusive archive."""
+
+
+def _no_agent_data(locale: str) -> str:
+    return "No agent snapshot" if locale.startswith("en") else "Нет сведений о сеансе"
+
+
 class ExtensionManager:
     """Orchestrates out-of-process extensions with fail-closed trust, permissions, and rollback."""
 
@@ -247,6 +263,10 @@ class ExtensionManager:
         self._last_integrations_stamp: tuple[str, str] | None = None
         self._own_stamp_transitions: dict[str, tuple[str, str]] = {}
         self._hosts: dict[str, ExtensionProcessHost] = {}
+        # A capability opt-in is not a grant: bind a confirmed running host to its existing epoch.
+        self._snapshot_hosts: dict[str, tuple[ExtensionProcessHost, int, int]] = {}
+        self._latest_observation: object | None = None
+        self._agent_facts = AgentFacts()
         self._host_secret_fp: dict[str, str] = {}
         self._contextual_clients: dict[str, set[str]] = {}
         self._contextual_policy: dict[str, tuple[Any, ...]] = {}
@@ -1735,6 +1755,39 @@ class ExtensionManager:
             self.store.declared_secrets_fingerprint(ext.manifest.id, ext.manifest.secret_keys),
         )
 
+    def _remember_snapshot_host(
+        self, ext: InstalledExtension, host: ExtensionProcessHost, response: dict[str, Any], epoch: int | None,
+    ) -> None:
+        manifest = ext.manifest
+        if (
+            epoch is not None and epoch == self.providers.snapshot_epoch(ext)
+            and response.get("extension_id") == manifest.id
+            and response.get("version") == manifest.version
+            and response.get("api_version") == manifest.api_version
+            and self._hosts.get(manifest.id) is host and host.is_alive()
+        ):
+            self._snapshot_hosts[manifest.id] = (host, epoch, host.restarts)
+
+    def _snapshot_host_locked(self, ext: InstalledExtension) -> ExtensionProcessHost | None:
+        cid = ext.manifest.id
+        binding = self._snapshot_hosts.get(cid)
+        if not binding or self.store.last_load_error or self.store.last_keys_error:
+            return None
+        host, epoch, restarts = binding
+        if (
+            self._hosts.get(cid) is not host or host.restarts != restarts or not host.is_alive()
+            or self.providers.snapshot_epoch(ext) != epoch
+        ):
+            return None
+        return host
+
+    def observe_agent_hooks(self, rows: list[dict[str, Any]]) -> None:
+        self._agent_facts.observe_hooks(rows, generation=self.providers.approval_generation(WORKSPACE_PROVIDER))
+
+    def passive_agent_facts(self) -> dict[str, RouteFacts]:
+        """Local projection only: no store access, launch, probe, CLI, or IPC."""
+        return self._agent_facts.read(generation=self.providers.approval_generation(WORKSPACE_PROVIDER))
+
     def _ensure_host_started_locked(self, ext: InstalledExtension) -> ExtensionProcessHost:
         cid = ext.manifest.id
         try:
@@ -1757,7 +1810,9 @@ class ExtensionManager:
             self._contextual_clients.pop(cid, None)
             self._contextual_profiles.pop(cid, None)
             self._contextual_remote.pop(cid, None)
+            epoch = self.providers.snapshot_epoch(ext)
             initialized = host.start()
+            self._remember_snapshot_host(ext, host, initialized, epoch)
             if contextual and initialized.get("api_version") != ext.manifest.api_version:
                 self._stop_host_locked(cid)
                 raise RuntimeError("Extension did not confirm its declared contextual API version")
@@ -1770,6 +1825,8 @@ class ExtensionManager:
         """Atomically detach worker host from active map under manager lock without waiting on process stop."""
         self._clear_extension_live_ui_state(ext_id)
         host = self._hosts.pop(ext_id, None)
+        if self._snapshot_hosts.pop(ext_id, None) is not None:
+            self._agent_facts = AgentFacts()
         self._host_secret_fp.pop(ext_id, None)
         self._contextual_clients.pop(ext_id, None)
         self._contextual_policy.pop(ext_id, None)
@@ -1865,6 +1922,8 @@ class ExtensionManager:
     ) -> ExtensionProcessHost:
         """Spawn/initialize worker subprocess outside store & manager locks, then re-verify TOCTOU state."""
         self._stop_detached_hosts(detached)
+        epoch = self.providers.approval_generation(WORKSPACE_PROVIDER)
+        initialized: dict[str, Any] = {}
         if not host.is_alive():
             initialized = host.start()
             if contextual and initialized.get("api_version") != expected_api_version:
@@ -1898,6 +1957,8 @@ class ExtensionManager:
                         should_stop = True
                         abort_exc = PermissionError(f"Extension {ext_id!r} is disabled")
                     else:
+                        if initialized:
+                            self._remember_snapshot_host(fresh, host, initialized, epoch)
                         self._host_secret_fp[ext_id] = secret_fp
                         if contextual:
                             self._contextual_policy[ext_id] = self._worker_policy(fresh)
@@ -2286,6 +2347,7 @@ class ExtensionManager:
         *,
         page_id: str | None = None,
         widget_id: str | None = None,
+        rendering: bool = False,
     ) -> tuple[InstalledExtension, ExtensionProcessHost, str]:
         clean = validate_extension_id(ext_id)
         ext = self.store.get(clean, strict=True)
@@ -2322,7 +2384,20 @@ class ExtensionManager:
                     f"Extension {clean!r} lacks permissions {missing_w} for widget {widget_id!r}"
                 )
 
-        host = self._ensure_host_started_locked(ext)
+        passive = rendering and guarded_agent_reads(ext)
+        if passive:
+            embedded = widget_id is not None or any(
+                c.get("type") in ("workspace_section", "task_view") and c.get("page_id") == page_id
+                for c in ext.manifest.contributions
+            )
+            if not embedded:
+                raise _AgentControlsRequired
+            running = self._snapshot_host_locked(ext)
+            if running is None:
+                raise _NoAgentSnapshot
+            host = running
+        else:
+            host = self._ensure_host_started_locked(ext)
         # Re-check freshness immediately after start before RPC dispatch
         fresh = self.store.get(clean, strict=True)
         if fresh is None:
@@ -2336,6 +2411,8 @@ class ExtensionManager:
         if not fresh.enabled:
             self._stop_host_locked(clean)
             raise PermissionError(f"Extension {clean!r} is disabled")
+        if passive and self._snapshot_host_locked(fresh) is not host:
+            raise _NoAgentSnapshot
         if page_id is not None:
             p2 = next((p for p in fresh.manifest.ui_pages if p.id == page_id), None)
             if p2 is None or any(p not in fresh.granted_permissions for p in p2.required_permissions):
@@ -2362,10 +2439,39 @@ class ExtensionManager:
         params: dict[str, Any] | None = None,
         timeout_seconds: float = 10.0,
     ) -> dict[str, Any]:
-        """Fetch, validate, and redact an SDK 1.4 declarative UI tree for an owner-local page."""
+        """Fetch an owner-local page without activating an exclusive agent worker."""
+        return self._render_page(ext_id, page_id, locale=locale, theme_mode=theme_mode,
+                                 params=params, timeout_seconds=timeout_seconds, manage=False)
+
+    def _open_agent_controls(self, ext_id: str, page_id: str, **kwargs: Any) -> dict[str, Any]:
+        """Only called from the native management button or the follow-up to an owner action."""
+        return self._render_page(ext_id, page_id, manage=True, **kwargs)
+
+    def _render_page(
+        self, ext_id: str, page_id: str, *, locale: str, theme_mode: str,
+        params: dict[str, Any] | None, timeout_seconds: float, manage: bool,
+    ) -> dict[str, Any]:
         clean_params = validate_action_payload(params)
         with self.store.lock(), self._lock:
-            _ext, host, owner_scope = self._prepare_ui_dispatch_locked(ext_id, page_id=page_id)
+            try:
+                _ext, host, owner_scope = self._prepare_ui_dispatch_locked(ext_id, page_id=page_id, rendering=not manage)
+            except _AgentControlsRequired:
+                en = locale.startswith("en")
+                notice = (
+                    "Opening controls may reserve the session archive. If the server owns it, use the server."
+                    if en else "Управление может занять архив сеансов. Если он уже занят сервером, работайте через сервер."
+                )
+                tree = validate_ui_tree({
+                    "type": "page", "ui_schema_version": "1.6", "title": _no_agent_data(locale),
+                    "subtitle": notice, "children": [],
+                })
+                tree["_host_controls"] = "closed"
+                return tree
+            except _NoAgentSnapshot:
+                return validate_ui_tree({
+                    "type": "page", "ui_schema_version": "1.6", "title": _no_agent_data(locale),
+                    "children": [],
+                })
         raw = host.request(
             "ui.render",
             {
@@ -2382,6 +2488,10 @@ class ExtensionManager:
             timeout_seconds=timeout_seconds,
         )
         tree = validate_ui_tree(raw, redactor=self._redactor)
+        tree.pop("_host_controls", None)  # never accept this host-only signal from extension content
+        if manage and guarded_agent_reads(_ext):
+            tree["_host_controls"] = "open"
+            tree["refresh_interval_ms"] = 0
         page_act = tree.get("page_activity")
         if isinstance(page_act, dict):
             clean_ext = validate_extension_id(ext_id)
@@ -2420,7 +2530,7 @@ class ExtensionManager:
                     "page_id": page_id,
                     "action_id": action_id,
                     "payload": clean_payload,
-                    "confirmed": bool(confirmed),
+                    "confirmed": confirmed is True,
                     "ui_context": {
                         "origin": "owner_local",
                         "locale": locale,
@@ -2473,7 +2583,7 @@ class ExtensionManager:
             missing = [p for p in spec.required_permissions if p not in ext.granted_permissions]
             if missing:
                 raise PermissionError(f"Extension {clean_ext!r} lacks permissions {missing} for action {clean_aid!r}")
-            if spec.dangerous and not confirmed:
+            if spec.dangerous and confirmed is not True:
                 raise PermissionError(f"Supported action {clean_aid!r} requires explicit owner confirmation")
             target_page = spec.page_id
             kind = spec.kind
@@ -2702,8 +2812,17 @@ class ExtensionManager:
             declared_pages = {p.id for p in ext.manifest.ui_pages}
             declared_actions = {a.id: a for a in ext.manifest.supported_actions}
             granted_perms = set(ext.granted_permissions)
-            host = self._hosts.get(clean)
+            passive = guarded_agent_reads(ext)
+            host = self._snapshot_host_locked(ext) if passive else self._hosts.get(clean)
+            if passive and host is None:
+                return validate_island_widget_payload(
+                    clean, clean_wid, {"title": _no_agent_data(locale), "availability": "unavailable"},
+                    declared_pages=declared_pages, declared_actions=declared_actions,
+                    granted_permissions=granted_perms, redactor=self._redactor,
+                )
             if host is None or not host.is_alive():
+                if passive:
+                    raise RuntimeError("Agent observation unavailable")
                 h_prep, detached, sec_fp, ctx_flag = self._prepare_host_launch_locked(ext)
                 prepared_launch = (h_prep, detached, sec_fp, ctx_flag, ext.manifest.api_version)
                 host = h_prep
@@ -2736,6 +2855,8 @@ class ExtensionManager:
                 or any(p not in fresh.granted_permissions for p in f_spec.required_permissions)
             ):
                 raise PermissionError(f"Permissions changed for island_widget {clean_wid!r}")
+            if passive and self._snapshot_host_locked(fresh) is not host:
+                raise PermissionError("Agent observation source changed")
             declared_pages = {p.id for p in fresh.manifest.ui_pages}
             declared_actions = {a.id: a for a in fresh.manifest.supported_actions}
             granted_perms = set(fresh.granted_permissions)
@@ -2775,7 +2896,12 @@ class ExtensionManager:
     ) -> dict[str, Any]:
         """Fetch and validate an opted-in Home dashboard widget payload."""
         with self.store.lock(), self._lock:
-            ext, host, owner_scope = self._prepare_ui_dispatch_locked(ext_id, widget_id=widget_id)
+            try:
+                ext, host, owner_scope = self._prepare_ui_dispatch_locked(ext_id, widget_id=widget_id, rendering=True)
+            except _NoAgentSnapshot:
+                return validate_dashboard_widget_payload({
+                    "ui_schema_version": "1.6", "title": _no_agent_data(locale), "tone": "neutral", "metrics": [],
+                }, max_metrics=1, redactor=self._redactor)
             max_metrics = ext.manifest.dashboard_widget.max_metrics if ext.manifest.dashboard_widget else 2
         raw = host.request(
             "ui.widget",
@@ -3100,7 +3226,12 @@ class ExtensionManager:
             self._assert_extension_not_revoked_locked(ext)
             if event not in ext.manifest.hooks:
                 return {"handled": False}
-            host = self._ensure_host_started_locked(ext)
+            if guarded_agent_reads(ext):
+                host = self._snapshot_host_locked(ext)
+                if host is None:
+                    return {"handled": False}
+            else:
+                host = self._ensure_host_started_locked(ext)
             owner_scope = hashlib.sha256(f"owner_local:{clean}".encode("utf-8")).hexdigest()
         return host.request(
             "hook.notify",
@@ -3240,7 +3371,13 @@ class ExtensionManager:
         expected_provider_generation: int | None = None,
     ) -> dict[str, Any]:
         """Execute an owner-approved service provider contract with automatic Core fallback."""
+        ticket: object | None = None
+
+        def unavailable() -> dict[str, Any]:
+            return {**default_core_fallback(contract, operation, {}), "snapshot_unavailable": True}
+
         def _invoke(ext_id: str, c_name: str, op_name: str, p: dict[str, Any]) -> dict[str, Any]:
+            nonlocal ticket
             if expected_provider_id is not None and ext_id != expected_provider_id:
                 raise PermissionError("The selected service provider changed")
             clean = validate_extension_id(ext_id)
@@ -3258,6 +3395,15 @@ class ExtensionManager:
                 ext = self.store.get(clean, strict=True)
                 if ext is None:
                     raise KeyError(f"Extension not installed: {clean}")
+                passive = (
+                    c_name == WORKSPACE_PROVIDER and op_name in ("describe_capabilities", "list_sessions")
+                    and expected_provider_generation is not None and guarded_agent_reads(ext)
+                )
+                if passive:
+                    if expected_provider_id != clean or type(expected_provider_generation) is not int:
+                        return unavailable()
+                    # Order by request start, not completion. Never hold this lock over the RPC.
+                    self._latest_observation = ticket = object()
                 self._assert_extension_not_revoked_locked(ext)
                 if not ext.enabled:
                     raise PermissionError(f"Extension {clean!r} is disabled")
@@ -3276,7 +3422,12 @@ class ExtensionManager:
                 if missing:
                     raise PermissionError(f"Extension {clean!r} lacks permissions {missing}")
                 host = self._hosts.get(clean)
-                if host is None or not host.is_alive():
+                if passive:
+                    host = self._snapshot_host_locked(ext)
+                    if host is None:
+                        return unavailable()
+                    p = {"passive_snapshot": 1}
+                elif host is None or not host.is_alive():
                     h_prep, detached, sec_fp, ctx_flag = self._prepare_host_launch_locked(ext)
                     prepared_launch = (h_prep, detached, sec_fp, ctx_flag, ext.manifest.api_version)
                     host = h_prep
@@ -3293,6 +3444,7 @@ class ExtensionManager:
                 )
             # A host launch may block across an owner revoke/reapprove. Never repurpose the old request.
             check_grant()
+            observed_at = time.monotonic()
             try:
                 raw = host.request(
                     "provider.call",
@@ -3321,20 +3473,74 @@ class ExtensionManager:
             out = redacted if isinstance(redacted, dict) else {"value": redacted}
             if c_name == "diagnostics_provider" and op_name == "connection_supplement":
                 return validate_diagnostics_supplement(out)
-            if c_name == "workspace_agent_provider":
+            if c_name == WORKSPACE_PROVIDER:
+                if passive:
+                    check_grant()
+                    with self.store.lock(), self._lock:
+                        if ticket is not self._latest_observation:
+                            return unavailable()
+                        current = self.store.get(clean, strict=True)
+                        if current is None or not current.enabled or c_name not in current.approved_service_providers:
+                            raise PermissionError("Passive observation source changed")
+                        self._assert_extension_not_revoked_locked(current)
+                        if self._snapshot_host_locked(current) is not host:
+                            return unavailable()
+                        marker = out.get("passive_snapshot")
+                        if (
+                            type(marker) is not int or marker != 1 or out.get("source") != clean
+                            or out.get("available") is not True or type(expected_provider_generation) is not int
+                            or not 0 <= time.monotonic() - observed_at < MAX_AGE
+                        ):
+                            return unavailable()
+                        if op_name == "describe_capabilities":
+                            raw_agents = out.get("agents")
+                            if not isinstance(raw_agents, list):
+                                return unavailable()
+                            result = validate_workspace_agent_capabilities(out)
+                            names = [item["id"] for item in result["agents"]]
+                            if (
+                                len(raw_agents) != len(names) or len(set(names)) != len(names)
+                                or set(names) - LIVE_ADAPTERS - {"mock"}
+                            ):
+                                return unavailable()
+                            if not self._agent_facts.replace(
+                                out.get("observations"), generation=expected_provider_generation, now=observed_at,
+                            ):
+                                return unavailable()
+                            facts = self._agent_facts.read(generation=expected_provider_generation)
+                            for item in result["agents"]:
+                                if item["id"] != "mock" and facts[item["id"]].states[-1] != "yes":
+                                    item["readiness"] = "unavailable"
+                            return result
+                        if not isinstance(out.get("sessions"), list):
+                            return unavailable()
                 if op_name == "describe_capabilities":
                     return validate_workspace_agent_capabilities(out)
                 if op_name == "list_sessions":
                     return validate_workspace_agent_sessions(out)
             return out
 
-        return self.providers.call_with_fallback(
+        reply = self.providers.call_with_fallback(
             contract,
             operation,
             params,
             invoker=_invoke,
             fallback=fallback, private_errors=expected_provider_generation is not None,
         )
+        if ticket is not None and type(expected_provider_generation) is int:
+            # Exceptions, validation failures and disconnects also arrive through Core fallback.
+            # Invalidate only this owner's snapshot; hook timestamps and newer results stay intact.
+            with self._lock:
+                if (
+                    ticket is not self._latest_observation
+                    or self.providers.approval_generation(contract) != expected_provider_generation
+                ):
+                    return {**unavailable(), "snapshot_superseded": True}
+                if reply.get("available") is not True or reply.get("source") != expected_provider_id:
+                    self._agent_facts.replace([], generation=expected_provider_generation)
+                    if reply.get("fallback_reason") not in ("PermissionError", "ExtensionTrustStoreError"):
+                        return {**unavailable(), "transport_unavailable": reply.get("transport_unavailable") is True}
+        return reply
 
     def describe_extension_status(
         self,
@@ -3360,8 +3566,9 @@ class ExtensionManager:
                 revoked = True
             trust_err = bool(self.store.last_load_error or self.store.last_keys_error)
             manifest_desc = ext.manifest.description
+            passive_status = guarded_agent_reads(ext)
             can_probe = (
-                ext.enabled
+                ext.enabled and not passive_status
                 and not revoked
                 and not trust_err
                 and (supports_contributions_v15(ext.manifest.api_version) or ext.manifest.ui_components)
@@ -3445,6 +3652,10 @@ class ExtensionManager:
             readiness = "blocked"
         elif not ext.enabled:
             readiness = "disabled"
+        elif passive_status:
+            readiness = "unknown"
+            probe["summary"] = ("No automatic agent check." if locale.startswith("en")
+                                else "Автоматическая проверка агента не запускалась.")
         elif probe.get("state") in ("ready", "degraded", "missing_dependency", "blocked", "disabled"):
             readiness = str(probe["state"])
         elif runtime_st.state == "crashed" or probe_error:
@@ -3529,6 +3740,8 @@ class ExtensionManager:
         with self._lock:
             hosts_to_stop = list(self._hosts.values())
             self._hosts.clear()
+            self._snapshot_hosts.clear()
+            self._agent_facts = AgentFacts()
             self._host_secret_fp.clear()
             self._contextual_clients.clear()
             self._contextual_policy.clear()

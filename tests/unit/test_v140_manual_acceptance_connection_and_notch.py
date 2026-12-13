@@ -364,11 +364,11 @@ class ConnectionModelAndNotchTests(unittest.TestCase):
     def test_notch_geometry_palette_neon_levels_and_idle_compactness(self) -> None:
         self.assertEqual(ISLAND_STYLES, ("notch", "capsule"))
         self.assertEqual(ISLAND_NEON_LEVELS, ("off", "soft", "expressive"))
-        # Retain the approved charcoal/semantic accents and verify that both panel
+        # Reference Obsidian with the existing semantic accents. Both panel
         # surfaces support legible text, independent of decorative neon intensity.
         required = {
-            "bg": "#101414", "elevated": "#191E1F", "text_primary": "#EDF1EF",
-            "text_secondary": "#B3BEBA", "cyan": "#9DD6C2", "electric_blue": "#8CA7A8",
+            "bg": "#08080A", "elevated": "#1D1D1F", "text_primary": "#FFFFFF",
+            "text_secondary": "#9B9BA5", "cyan": "#4CC9F0", "electric_blue": "#8CA7A8",
             "violet": "#A6B4AF", "success": "#8BC6A7", "attention": "#FFC46B", "error": "#EE9096",
         }
         for role, expected in required.items():
@@ -405,16 +405,19 @@ class ConnectionModelAndNotchTests(unittest.TestCase):
                 p.end()
                 middle = img.pixelColor(140, 17)
                 bg = QColor(ISLAND_PALETTE.bg)
-                # Premultiplied alpha on the translucent capsule can round a channel by 1.
+                # At y=17 the reference top-centred 7.5% accent bloom has
+                # fallen to ~4.7%; check its measured colour, not a flat fill.
                 self.assertGreaterEqual(middle.alpha(), 245)
-                self.assertLessEqual(max(abs(x - y) for x, y in zip(middle.getRgb()[:3], bg.getRgb()[:3], strict=True)), 2)
+                expected_rgb = [round(c + (a - c) * 0.046) for c, a in zip(
+                    bg.getRgb()[:3], QColor(ISLAND_PALETTE.cyan).getRgb()[:3], strict=True)]
+                self.assertLessEqual(max(abs(x - y) for x, y in zip(middle.getRgb()[:3], expected_rgb, strict=True)), 2)
                 self.assertEqual(img.pixelColor(0, 63).alpha(), 0)  # Outside the shape remains transparent.
                 self.assertEqual(img.pixelColor(10, 1).alpha() > 0, style_mode == "notch")  # Attached ear vs capsule.
                 rim_levels[neon_lvl] = img.pixelColor(140, 41).lightness()
             self.assertEqual(len(set(rim_levels.values())), 3)
             self.assertGreater(rim_levels["expressive"], rim_levels["soft"])
 
-        # Minimalist Idle: compact notch width, zero verbose "Локальный сервер MCP не запущен" text, zero running animations
+        # A stale notch is rendered as the status capsule without verbose labels or idle animation.
         settings = Settings(
             island_enabled=True,
             island_display_mode="always",
@@ -432,9 +435,15 @@ class ConnectionModelAndNotchTests(unittest.TestCase):
             ctrl._refresh_ui_now()
             self.app.processEvents()
             iw = ctrl.window
-            self.assertFalse(iw.compact_label.isVisible())
+            self.assertTrue(iw.compact_label.isVisible())
+            self.assertTrue(iw.compact_divider.isVisible())
+            self.assertEqual(iw.style_mode, "capsule")
             self.assertNotIn("не запущен", iw.compact_label.text().lower())
-            self.assertLessEqual(iw._current_body_size.width(), 165)
+            self.assertGreaterEqual(iw._current_body_size.width(), 170)
+            # Preserve the compact cap unless the translated status itself needs more room.
+            status_width = iw.compact_label.fontMetrics().horizontalAdvance(iw.compact_label.text())
+            self.assertLessEqual(status_width, iw.compact_label.width())
+            self.assertLessEqual(iw._current_body_size.width(), max(280, 2 * status_width + 60))
             iw.stop_timers_and_animations()
             ctrl._refresh_ui_now()
             self.assertEqual(ctrl.active_timer_count(), 0)
@@ -554,7 +563,7 @@ class ConnectionModelAndNotchTests(unittest.TestCase):
             )
             with patch.object(Settings, "path", return_value=cfg_file):
                 loaded = Settings.load()
-                self.assertEqual(loaded.island_style, "notch")
+                self.assertEqual(loaded.island_style, "capsule")
                 self.assertEqual(loaded.island_neon_level, "soft")
                 self.assertEqual(loaded.island_position, "top_right")
                 self.assertEqual(loaded.island_margin_top, 6)
@@ -570,11 +579,35 @@ class ConnectionModelAndNotchTests(unittest.TestCase):
             try:
                 self.assertIsInstance(sp.island_preview, IslandLivePreviewWidget)
                 sp.show_category("dynamic_island")
+                loaded.island_style, loaded.island_idle_mode = "notch", "minimal"
+                loaded.island_neon_level, loaded.island_idle_pinned = "expressive", True
+                sp.sync_island_settings(loaded)
+                sp.populate_island_widgets_combo([("ext:example:one", "One")], "ext:example:one")
+                for name in ("style_combo", "idle_mode_combo", "idle_pin_toggle", "idle_widget_combo",
+                             "density_combo", "neon_combo"):
+                    self.assertFalse(hasattr(sp, "island_" + name), name)
+                updates: list[dict[str, object]] = []
+                sp.island_settings_changed.connect(updates.append)
+                sp._emit_island_settings()
+                self.assertEqual(len(updates), 1)
+                self.assertEqual(updates[0]["island_margin_top"], 6)
+                for key in ("style", "neon_level", "density", "idle_mode", "idle_pinned", "idle_widget_id"):
+                    self.assertNotIn("island_" + key, updates[0])
+                self.assertTrue(sp.island_preview.state_buttons["idle"].isChecked())
                 for lang in (LANG_RU, LANG_EN):
                     i18n.set_language(lang)
                     sp.retranslate()
-                    pm = sp.island_preview.grab()
-                    self.assertGreater(pm.width(), 100)
+                    for state in ("active", "connecting", "idle"):
+                        sp.island_preview.set_preview_state(state)
+                        with patch("app.ui.pages.settings_page.paint_island_chrome", wraps=paint_island_chrome) as paint:
+                            pm = sp.island_preview.grab()
+                        self.assertGreater(pm.width(), 100)
+                        args = paint.call_args.kwargs
+                        self.assertEqual((args["style"], args["neon_level"]), ("capsule", "soft"))
+                        self.assertFalse(args["docked_top"])
+                        self.assertFalse(args.get("minimal_idle", False))
+                        if state == "idle":
+                            self.assertEqual(args["body_rect"].height(), 36)
             finally:
                 sp.shutdown()
 

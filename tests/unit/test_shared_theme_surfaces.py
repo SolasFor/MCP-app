@@ -112,6 +112,73 @@ class SharedThemeSurfaceTests(unittest.TestCase):
                 win.deleteLater()
                 self.app.processEvents()
 
+    def test_palette_updates_do_not_reuse_stale_switch_or_chevron_images(self):
+        from dataclasses import replace
+
+        active = tokens.DARK_TOKENS
+        previous = replace(active, accent_strong="#596F84", text_muted="#AAB4BE")
+        first = theme._toggle_images(previous)
+        fresh = theme._toggle_images(active)
+        for name in ("TOGGLE_ON", "CHEVRON_DOWN"):
+            self.assertNotEqual(first[name], fresh[name])
+            self.assertNotEqual(Path(first[name]).read_bytes(), Path(fresh[name]).read_bytes())
+        self.assertEqual(theme._toggle_images(active), fresh)
+        image = QImage(fresh["TOGGLE_ON"])
+        self.assertEqual(image.pixelColor(5, 9).name(), active.accent_strong.lower())
+
+    def test_normal_meter_uses_the_island_edge_and_keeps_warning_and_error_thresholds(self):
+        from app.ui.home_telemetry import ActivityChartWidget, MetricLoadBar
+
+        for mode in ("dark", "light"):
+            self.mgr.set_mode(mode, self.app)
+            t = self.mgr.tokens
+            load = MetricLoadBar()
+            load.resize(160, 4)
+            load.set_value(50.0)
+            image = load.grab().toImage()
+            scale = image.devicePixelRatio()
+            left, right = (image.pixelColor(round(scale * x), round(scale * 2)) for x in (6, 73))
+            self.assertGreater(abs(left.red() - right.red()), 25)
+            for color in (left, right):
+                self.assertGreaterEqual(tokens.contrast_ratio(color.name(), t.control), 3)
+            for percent, expected in ((70, t.warn), (90, t.err)):
+                load.set_value(percent)
+                self.assertGreater(pixels(load, expected), 80)
+            chart = ActivityChartWidget()
+            chart.resize(360, 170)
+            chart.set_data(mode="live", buckets=[
+                dict(ts=100 + i * 5, requests=n, errors=int(i == 2)) for i, n in enumerate((1, 3, 2, 4))
+            ])
+            self.assertGreater(pixels(chart, t.err), 5)
+            self.assertEqual(pixels(chart, t.ok), 0)
+            self.assertEqual(chart.buckets[2]["requests"], 2)
+
+    def test_start_and_running_button_have_distinct_emphasis_and_visible_keyboard_focus(self):
+        from app.ui.widgets import repolish
+
+        for mode in ("dark", "light"):
+            self.mgr.set_mode(mode, self.app)
+            t = self.mgr.tokens
+            button = QPushButton("Start")
+            button.setObjectName("Primary")
+            button.setStyleSheet(theme.page_stylesheet(t))
+            button.resize(140, 40)
+            button.show()
+            try:
+                button.setFocus(Qt.FocusReason.TabFocusReason)
+                self.app.processEvents()
+                self.assertGreater(pixels(button, t.text_strong), 500)
+                button.setProperty("running", True)
+                repolish(button)
+                self.app.processEvents()
+                self.assertGreater(pixels(button, t.control), 500)
+                self.assertGreater(pixels(button, t.focus_ring), 20)
+                button.setEnabled(False)
+                self.assertGreater(pixels(button, t.disabled_text), 2)
+            finally:
+                button.close()
+                button.deleteLater()
+
     def test_filter_focus_has_room_and_only_an_underline(self):
         from app.ui.components.management_layout import ReferenceFilterStrip
 

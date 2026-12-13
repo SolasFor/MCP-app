@@ -67,7 +67,7 @@ class LiveHubUnitAndSecurityTests(unittest.TestCase):
         i18n.set_language(LANG_RU)
 
     # ------------------------------------------------------------------ LH-01: Informative Idle & Tool Tagging
-    def test_lh01_informative_idle_modes_pinning_and_no_meaningless_ready(self) -> None:
+    def test_lh01_legacy_modes_never_replace_factual_client_status(self) -> None:
         i18n.set_language(LANG_RU)
         self.assertEqual(tr("island.state.idle"), "Нет активности")
         self.assertNotIn("готов", tr("island.state.idle").lower())
@@ -95,54 +95,28 @@ class LiveHubUnitAndSecurityTests(unittest.TestCase):
         )
         try:
             iw = ctrl.window
-            # 1. minimal: a single edge handle, zero idle timers
-            self.assertTrue(iw.compact_label.isHidden())
-            self.assertLessEqual(iw._current_body_size.width(), 165)
+            self.assertFalse(iw.compact_label.isHidden())
+            self.assertEqual(iw.compact_label.text(), tr("island.conn.stopped"))
+            self.assertIn("остановлен", iw.compact_label.accessibleName().lower())
             self.assertEqual(ctrl.active_timer_count(), 0)
 
-            # 2. server_clients when stopped vs running (never calls authorized clients "online")
-            settings.island_idle_mode = "server_clients"
-            ctrl.apply_settings(settings)
-            self.assertFalse(iw.compact_label.isHidden())
-            self.assertIn("остановлен", iw.compact_label.text().lower())
-
             ctrl.set_backend_state(running=True)
-            ctrl.update_idle_metrics(authorized_clients=4, active_tasks=0)
-            ctrl._refresh_ui_now()
-            lbl_clients = iw.compact_label.text()
-            self.assertIn("4", lbl_clients)
-            self.assertNotIn("online", lbl_clients.lower())
-
-            # 3. active_tasks: honest "Нет активности" when 0, exact count when >0
-            settings.island_idle_mode = "active_tasks"
-            ctrl.apply_settings(settings)
-            self.assertIn("нет активности", iw.compact_label.text().lower())
-            ctrl.update_idle_metrics(authorized_clients=4, active_tasks=2)
-            ctrl._refresh_ui_now()
-            self.assertIn("2", iw.compact_label.text())
-
-            # 4. last_result + pinning indicator without auto-rotation timers
-            settings.island_idle_mode = "last_result"
-            settings.island_idle_pinned = True
-            ctrl.update_idle_metrics(last_result="✓ workspace_list · 12:30")
-            ctrl.apply_settings(settings)
-            self.assertIn("📌", iw.compact_label.text())
-            self.assertIn("workspace_list", iw.compact_label.text())
-            self.assertEqual(iw.active_timer_count(), 0)
-
-            # 5. extension_widget: honest unavailable fallback when unconfigured
-            settings.island_idle_mode = "extension_widget"
-            settings.island_idle_pinned = False
-            ctrl.update_idle_metrics(widget_summary="")
-            ctrl.apply_settings(settings)
-            self.assertIn("виджет", iw.compact_label.text().lower())
-            ctrl.update_idle_metrics(widget_summary="GitHub CI: 2/2 OK")
-            ctrl._refresh_ui_now()
-            self.assertIn("GitHub CI", iw.compact_label.text())
+            ctrl.update_idle_metrics(authorized_clients=4, active_tasks=2, last_result="✓ workspace_list · 12:30",
+                                     widget_summary="GitHub CI: 2/2 OK")
+            for mode in ISLAND_IDLE_MODES:
+                with self.subTest(old=mode):
+                    settings.island_idle_mode = mode
+                    settings.island_idle_pinned = True
+                    ctrl.apply_settings(settings)
+                    self.assertTrue(iw.compact_divider.isVisible())
+                    self.assertEqual(iw.compact_label.text(), "4")
+                    self.assertEqual(iw.compact_label.accessibleName(), tr("island.idle.server_clients_fmt", count=4))
+                    self.assertNotIn("online", iw.compact_label.accessibleName().lower())
+                    self.assertEqual(iw.active_timer_count(), 0)
         finally:
             ctrl.shutdown()
 
-    def test_lh01_minimal_idle_is_quiet_factual_and_yields_to_attention(self) -> None:
+    def test_lh01_status_capsule_is_quiet_factual_and_yields_to_attention(self) -> None:
         settings = Settings(
             island_enabled=True, island_display_mode="always", island_animations_enabled=False,
             island_hide_fullscreen=False, island_idle_mode="minimal",
@@ -164,21 +138,25 @@ class LiveHubUnitAndSecurityTests(unittest.TestCase):
                             underlying_state="idle", backend_running=running, current_event=None,
                             active_count=0, active_index=0, has_real_confirm=False,
                         )
-                        status = tr("island.idle.detail_running" if running else "island.idle.detail_stopped")
+                        status = (tr("island.idle.server_clients_fmt", count=0) if running
+                                  else tr("island.idle.server_stopped"))
                         self.assertIn(status, win.compact_host.toolTip())
                         self.assertIn(status, win.compact_host.accessibleDescription())
                         self.assertEqual(win.compact_host.accessibleName(), tr("island.ctx.expand"))
-                        self.assertTrue(win.compact_label.isHidden())
-                        self.assertTrue(win.compact_icon.isHidden())
+                        self.assertFalse(win.compact_label.isHidden())
+                        self.assertEqual(win.compact_label.text(), "0" if running else tr("island.conn.stopped"))
+                        self.assertEqual(win.compact_icon.isVisible(), running)
                         self.assertTrue(win.compact_dot.isHidden())
-                        self.assertEqual(win._current_body_size.width(), 106)
-                        self.assertEqual(win._current_body_size.height(), 24)
+                        self.assertEqual(win.style_mode, "capsule")
+                        self.assertEqual(win._current_body_size.height(), 36)
+                        if running:
+                            self.assertEqual(win._current_body_size.width(), 170)
                         self.assertEqual(win.active_timer_count(), 0)
                         self.assertEqual(win.focusPolicy(), Qt.FocusPolicy.NoFocus)
                         images.append(win.grab().toImage())
-                # The visible grip is stable; the status is in the tooltip and accessibility tree.
+                # A stopped server is distinguishable from one with zero authorized clients.
                 self.assertEqual(len(images), 2)
-                self.assertEqual(images[0], images[1])
+                self.assertNotEqual(images[0], images[1])
                 for area in (QRect(-1036, -776, 800, 540), QRect(-140, 8, 84, 36)):
                     target = win._window_rect_for_body_size(win._compute_desired_body_size(area), area)
                     self.assertTrue(area.contains(target), (area, target))

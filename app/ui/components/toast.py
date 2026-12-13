@@ -1,14 +1,16 @@
 """Centralized non-blocking toast notifications and silent desktop popup banners."""
 from __future__ import annotations
 
+from html import escape
 from typing import Callable
 
-from PyQt6.QtCore import QRectF, QTimer, Qt
-from PyQt6.QtGui import QColor, QGuiApplication, QPainter, QPainterPath
+from PyQt6.QtCore import QRect, QRectF, QTimer, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QGuiApplication, QPainter, QPainterPath, QScreen, QTextLayout, QTextOption
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
+    QLayout,
     QLabel,
     QPushButton,
     QSizePolicy,
@@ -127,6 +129,53 @@ def _split_title_description(
     return tr(f"toast.title.{norm}"), _sanitize_text(single, max_len=240, redactor=redactor)
 
 
+def _fit_label(label: QLabel, text: str, width: int, limit: int) -> None:
+    """Break long identifiers too. Qt indexes UTF-16, not Python code points."""
+    options = QTextOption()
+    options.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+    layout = QTextLayout(text, label.font(), label)
+    layout.setTextOption(options)
+    raw = text.encode("utf-16-le", errors="replace")
+    lines = []
+    clipped = False
+    layout.beginLayout()
+    for index in range(limit):
+        line = layout.createLine()
+        if not line.isValid():
+            break
+        line.setLineWidth(width)
+        start = line.textStart() * 2
+        end = start + line.textLength() * 2
+        if index == limit - 1 and end < len(raw):
+            tail = raw[start:].decode("utf-16-le")
+            lines.append(label.fontMetrics().elidedText(tail, Qt.TextElideMode.ElideRight, width))
+            clipped = True
+        else:
+            lines.append(raw[start:end].decode("utf-16-le").rstrip())
+    layout.endLayout()
+    label.setText("\n".join(lines))
+    label.setAccessibleName(text)
+    label.setToolTip(f"<qt>{escape(text)}</qt>" if clipped else "")
+
+
+class _ToastButton(QPushButton):
+    """Do not rearm a cancelled press when the pointer moves over replacement content."""
+
+    _cancelled = False
+
+    def cancel_press(self) -> None:
+        self._cancelled = True
+        self.setDown(False)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802, ANN001
+        self._cancelled = False
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802, ANN001
+        if not self._cancelled:
+            super().mouseMoveEvent(event)
+
+
 class _ToastItem(QFrame):
     """Single compact neutral-surface notification card with timer/progress indicator."""
 
@@ -143,8 +192,7 @@ class _ToastItem(QFrame):
         on_action: Callable[[], None] | None,
         on_close: Callable[["_ToastItem"], None],
         on_expire: Callable[["_ToastItem"], None],
-        width_px: int,
-        parent: QWidget,
+        parent: QWidget | None,
     ) -> None:
         super().__init__(parent)
         self.toast_id = toast_id
@@ -154,6 +202,7 @@ class _ToastItem(QFrame):
         self.progress: int | None = progress
         self.closing = False
         self._hovered = False
+        self._revision = 0
         self._on_close = on_close
         self._on_expire = on_expire
         self._on_action = on_action
@@ -168,10 +217,9 @@ class _ToastItem(QFrame):
         self.setProperty("variant", self.variant)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.setFixedWidth(width_px)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
 
-        root = QHBoxLayout(self)
+        self._row = root = QHBoxLayout(self)
         root.setContentsMargins(11, 9, 9, 10)
         root.setSpacing(9)
 
@@ -188,20 +236,20 @@ class _ToastItem(QFrame):
         self._title_lbl.setObjectName("ToastTitle")
         self._title_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self._title_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
-        self._title_lbl.setWordWrap(True)
+        self._title_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         body.addWidget(self._title_lbl)
 
         self._desc_lbl = QLabel(self)
         self._desc_lbl.setObjectName("ToastDesc")
         self._desc_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self._desc_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
-        self._desc_lbl.setWordWrap(True)
+        self._desc_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         body.addWidget(self._desc_lbl)
 
         action_row = QHBoxLayout()
         action_row.setContentsMargins(0, 3, 0, 0)
         action_row.setSpacing(6)
-        self._action_btn = QPushButton(self)
+        self._action_btn = _ToastButton(self)
         self._action_btn.setObjectName("ToastActionBtn")
         self._action_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._action_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -213,7 +261,7 @@ class _ToastItem(QFrame):
 
         root.addLayout(body, 1)
 
-        self._close_btn = QPushButton("", self)
+        self._close_btn = _ToastButton("", self)
         self._close_btn.setObjectName("ToastCloseBtn")
         self._close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._close_btn.setFixedSize(20, 20)
@@ -238,13 +286,37 @@ class _ToastItem(QFrame):
             action_label=action_label,
             on_action=on_action,
         )
-        self.apply_theme()
+
+    def measure_card(self, width: int, max_height: int) -> int:
+        """Measure polished controls at the final width, before making the frame visible."""
+        self.ensurePolished()
+        margins = self._row.contentsMargins() + self.contentsMargins()
+        available = width - margins.left() - margins.right() - 2 * self._row.spacing()
+        body = max(1, available - self._icon_lbl.width() - self._close_btn.width() - 2)
+        height = max_height - margins.top() - margins.bottom() - 5
+        if not self._action_btn.isHidden():
+            action = self._action_btn.fontMetrics().elidedText(
+                self._action_label_raw, Qt.TextElideMode.ElideRight, max(1, body - 24),
+            )
+            self._action_btn.setText(action)
+            self._action_btn.setAccessibleName(self._action_label_raw)
+            height -= self._action_btn.sizeHint().height() + 4
+        line = self._desc_lbl.fontMetrics().lineSpacing()
+        title_lines = 1 if self.desc_text and height < 2 * self._title_lbl.fontMetrics().height() + line else 2
+        _fit_label(self._title_lbl, self.title_text, body, title_lines)
+        if self.desc_text:
+            count = max(1, (height - self._title_lbl.sizeHint().height()) // max(1, line))
+            _fit_label(self._desc_lbl, self.desc_text, body, count)
+        self._row.invalidate()
+        self._row.activate()
+        return self._row.totalSizeHint().height()
 
     def _handle_action_clicked(self) -> None:
+        revision = self._revision
         cb = self._on_action
         if cb is not None:
             cb()
-        if not self.closing and self.variant != TOAST_PROGRESS:
+        if not self.closing and self._revision == revision and self.variant != TOAST_PROGRESS:
             self._on_close(self)
 
     def _handle_close_clicked(self) -> None:
@@ -257,7 +329,8 @@ class _ToastItem(QFrame):
             self._on_expire(self)
 
     def _on_tick(self) -> None:
-        if self.closing or self._hovered:
+        if self.closing or self._hovered or not theme.animations_enabled():
+            self._tick_timer.stop()
             return
         if self.variant == TOAST_PROGRESS and self.progress is None and self._total_ms <= 0:
             self._pulse_pos += 0.04 * self._pulse_dir
@@ -270,7 +343,7 @@ class _ToastItem(QFrame):
             self.update()
             return
         if self._total_ms > 0:
-            self._remaining_ms = max(0, self._remaining_ms - 40)
+            self._remaining_ms = max(0, self._auto_timer.remainingTime())
             self.update()
 
     @property
@@ -296,14 +369,21 @@ class _ToastItem(QFrame):
         action_label: str,
         on_action: Callable[[], None] | None,
     ) -> None:
-        self.variant = normalize_toast_variant(variant)
-        self.setProperty("variant", self.variant)
-        repolish(self)
+        self._revision += 1
+        norm = normalize_toast_variant(variant)
+        # A press that began on the old notification must not activate its replacement.
+        if (self.variant, self.title_text, self.desc_text) != (norm, title, description):
+            self._action_btn.cancel_press()
+            self._close_btn.cancel_press()
+        elif self._on_action is not on_action or self._action_label_raw != action_label:
+            self._action_btn.cancel_press()
+        if norm != self.variant:
+            self.variant = norm
+            self.setProperty("variant", norm)
+            repolish(self)
 
         self.title_text = title
         self.desc_text = description
-        self._title_lbl.setText(title)
-        self._desc_lbl.setText(description)
         self._desc_lbl.setVisible(bool(description))
 
         if progress is not None:
@@ -319,21 +399,18 @@ class _ToastItem(QFrame):
 
         self._total_ms = max(0, int(timeout_ms))
         self._remaining_ms = self._total_ms
-        self._restart_timers()
-        self.apply_theme()
-        self.adjustSize()
-        self.update()
-
-    def _restart_timers(self) -> None:
         self._auto_timer.stop()
-        self._tick_timer.stop()
-        if self.closing:
-            return
-        if self._total_ms > 0 and not self._hovered:
+        if not self.closing and not self._hovered and self._total_ms > 0:
             self._auto_timer.start(self._remaining_ms)
-            if theme.animations_enabled():
-                self._tick_timer.start()
-        elif self.variant == TOAST_PROGRESS and self.progress is None and theme.animations_enabled():
+        self.apply_theme()
+
+    def _sync_visual_timer(self) -> None:
+        """Changing motion settings must never reset the auto-dismiss deadline."""
+        indeterminate = self.variant == TOAST_PROGRESS and self.progress is None
+        animate = not self.closing and not self._hovered and (self._auto_timer.isActive() or indeterminate)
+        if not animate or not theme.animations_enabled():
+            self._tick_timer.stop()
+        elif not self._tick_timer.isActive():
             self._tick_timer.start()
 
     def apply_theme(self) -> None:
@@ -343,6 +420,7 @@ class _ToastItem(QFrame):
         self._close_btn.setToolTip(tr("common.close"))
         self._close_btn.setAccessibleName(tr("common.close"))
         self._accent_color = QColor(color)
+        self._sync_visual_timer()
         self.update()
 
     def start_enter_animation(self) -> None:
@@ -361,7 +439,7 @@ class _ToastItem(QFrame):
         if self._auto_timer.isActive():
             rem = self._auto_timer.remainingTime()
             if rem >= 0:
-                self._remaining_ms = rem
+                self._remaining_ms = max(1, rem)
             self._auto_timer.stop()
         self._tick_timer.stop()
         super().enterEvent(event)
@@ -370,10 +448,7 @@ class _ToastItem(QFrame):
         self._hovered = False
         if not self.closing and self._total_ms > 0 and self._remaining_ms > 0:
             self._auto_timer.start(max(200, self._remaining_ms))
-            if theme.animations_enabled():
-                self._tick_timer.start()
-        elif not self.closing and self.variant == TOAST_PROGRESS and self.progress is None and theme.animations_enabled():
-            self._tick_timer.start()
+        self._sync_visual_timer()
         super().leaveEvent(event)
 
     def paintEvent(self, event) -> None:  # noqa: N802, ANN001
@@ -398,7 +473,7 @@ class _ToastItem(QFrame):
                 painter.drawRect(QRectF(0.0, y, float(w) * frac, bar_h))
             else:
                 seg_w = float(w) * 0.34
-                x = (float(w) - seg_w) * (self._pulse_pos if theme.animations_enabled() else 0.0)
+                x = (float(w) - seg_w) * self._pulse_pos
                 painter.drawRect(QRectF(x, y, seg_w, bar_h))
         elif self._total_ms > 0:
             frac = max(0.0, min(1.0, float(self._remaining_ms) / float(self._total_ms)))
@@ -440,8 +515,7 @@ class ToastManager:
         self._shut_down = False
 
     def _card_width(self) -> int:
-        host_w = max(320, self._host.width())
-        return max(240, min(370, host_w - 36))
+        return max(1, min(370, self._host.width() - 36))
 
     def _resolve_timeout(self, norm_variant: str, timeout_ms: int | None) -> int:
         if timeout_ms is not None:
@@ -517,7 +591,7 @@ class ToastManager:
         while len(active) >= MAX_VISIBLE_TOASTS:
             # Prefer evicting non-progress items first so live progress stays visible.
             victim = next((x for x in active if x.variant != TOAST_PROGRESS), active[0])
-            self._remove_immediately(victim)
+            self._remove_immediately(victim, reposition=False)
             active = self._active_items()
 
         if not toast_id:
@@ -535,14 +609,16 @@ class ToastManager:
             on_action=on_action,
             on_close=self._dismiss,
             on_expire=self._dismiss,
-            width_px=self._card_width(),
             parent=self._container,
         )
         self._items.append(item)
         self._layout.addWidget(item)
         theme.apply_to_widget(self._container)
-        self._container.show()
+        # Qt normally defers showing an inserted child of an already visible layout.
+        # The stack must include this card on its first frame, not on the next event.
+        item.show()
         self.reposition()
+        self._container.show()
         item.start_enter_animation()
         return toast_id
 
@@ -610,7 +686,7 @@ class ToastManager:
     def _finalize_remove(self, item: _ToastItem) -> None:
         self._remove_immediately(item)
 
-    def _remove_immediately(self, item: _ToastItem) -> None:
+    def _remove_immediately(self, item: _ToastItem, *, reposition: bool = True) -> None:
         if item not in self._items:
             return
         self._items.remove(item)
@@ -618,12 +694,12 @@ class ToastManager:
         item.cleanup()
         if not self._items:
             self._container.hide()
-        else:
+        elif reposition:
             self.reposition()
 
     def clear_all(self) -> None:
         for item in list(self._items):
-            self._remove_immediately(item)
+            self._remove_immediately(item, reposition=False)
 
     def shutdown(self) -> None:
         """Stop all timers/animations and dispose every toast widget."""
@@ -641,17 +717,17 @@ class ToastManager:
         if not self._items:
             return
         card_w = self._card_width()
+        count = len(self._items)
+        gaps = self._layout.spacing() * (count - 1)
+        bottom = 38 if self._host.height() >= 240 else 14
+        budget = max(1, self._host.height() - bottom - 12 - gaps)
         for item in self._items:
-            if item.width() != card_w:
-                item.setFixedWidth(card_w)
-                item.adjustSize()
+            item.setFixedSize(card_w, item.measure_card(card_w, budget // count))
+        height = sum(item.height() for item in self._items) + gaps
+        x = max(12, self._host.width() - card_w - 18)
+        y = max(12, self._host.height() - height - bottom)
+        self._container.setGeometry(x, y, card_w, height)
         self._layout.activate()
-        size = self._container.sizeHint()
-        self._container.resize(size)
-        bottom_margin = 38 if self._host.height() >= 240 else 14
-        x = max(12, self._host.width() - size.width() - 18)
-        y = max(12, self._host.height() - size.height() - bottom_margin)
-        self._container.move(x, y)
         self._container.raise_()
 
 
@@ -660,8 +736,10 @@ def silent_popup_available() -> bool:
     return QApplication.platformName() not in ("offscreen", "minimal")
 
 
-class SilentNotificationPopup(QFrame):
-    """Silent frameless desktop notification replacing audible QSystemTrayIcon.showMessage."""
+class SilentNotificationPopup(_ToastItem):
+    """A single passive desktop window; reuse the card's sizing and hover rules."""
+
+    dismissed = pyqtSignal()
 
     def __init__(
         self,
@@ -674,76 +752,98 @@ class SilentNotificationPopup(QFrame):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(
-            parent,
+            toast_id="desktop",
+            title=_sanitize_text(title, max_len=84),
+            description=_sanitize_text(message, max_len=240),
+            variant=variant,
+            timeout_ms=max(1000, timeout_ms),
+            progress=None,
+            action_label="",
+            on_action=None,
+            on_close=lambda _: self.dismiss(),
+            on_expire=lambda _: self.dismiss(),
+            parent=parent,
+        )
+        # Never let a new layout minimum pre-resize the native window at its old origin.
+        self._row.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
+        self.setWindowFlags(
             Qt.WindowType.Tool
             | Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.WindowDoesNotAcceptFocus,
+            | Qt.WindowType.WindowDoesNotAcceptFocus
         )
-        norm = normalize_toast_variant(variant)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setObjectName("Toast")
-        self.setProperty("variant", norm)
         self._on_activate = on_activate
+        self._timer = self._auto_timer
+        self._target_screen: QScreen | None = None
         theme.apply_to_widget(self)
+        self.follow_screen(QGuiApplication.primaryScreen())
+        app = QGuiApplication.instance()
+        if isinstance(app, QGuiApplication):
+            app.screenRemoved.connect(self._screen_removed)
 
-        row = QHBoxLayout(self)
-        row.setContentsMargins(12, 9, 10, 10)
-        row.setSpacing(9)
+    def _screen_removed(self, removed: QScreen) -> None:
+        if self._target_screen is removed:
+            self.follow_screen(QGuiApplication.primaryScreen())
 
-        icon_name, color = _variant_visuals(norm)
-        icon_lbl = QLabel(self)
-        icon_lbl.setPixmap(icons.vector_icon(icon_name, color, 16).pixmap(16, 16))
-        row.addWidget(icon_lbl, 0, Qt.AlignmentFlag.AlignTop)
+    def update_notification(
+        self, title: str, message: str, *, variant: str, timeout_ms: int, screen: QScreen | None = None,
+    ) -> None:
+        self.update_content(
+            title=_sanitize_text(title, max_len=84),
+            description=_sanitize_text(message, max_len=240),
+            variant=variant,
+            timeout_ms=max(1000, timeout_ms),
+            progress=None,
+            action_label="",
+            on_action=None,
+        )
+        self.follow_screen(screen or self._target_screen or QGuiApplication.primaryScreen())
 
-        col = QVBoxLayout()
-        col.setSpacing(2)
-        title_lbl = QLabel(_sanitize_text(title, max_len=84), self)
-        title_lbl.setObjectName("ToastTitle")
-        msg_lbl = QLabel(_sanitize_text(message, max_len=240), self)
-        msg_lbl.setObjectName("ToastDesc")
-        msg_lbl.setWordWrap(True)
-        msg_lbl.setMaximumWidth(300)
-        col.addWidget(title_lbl)
-        col.addWidget(msg_lbl)
-        row.addLayout(col, 1)
-
-        close_btn = QPushButton("", self)
-        close_btn.setObjectName("ToastCloseBtn")
-        close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        close_btn.setIcon(icons.vector_icon("close", theme.TEXT_MUTED, 11))
-        close_btn.setFixedSize(20, 20)
-        close_btn.clicked.connect(self.dismiss)
-        row.addWidget(close_btn, 0, Qt.AlignmentFlag.AlignTop)
-
-        self.adjustSize()
+    def refresh_theme(self) -> None:
+        theme.apply_to_widget(self)
+        self.apply_theme()
         self._reposition_bottom_right()
-        self._timer = QTimer(self)
-        self._timer.setSingleShot(True)
-        self._timer.timeout.connect(self.dismiss)
-        self._timer.start(max(1000, timeout_ms))
+
+    def follow_screen(self, screen: QScreen | None) -> None:
+        if screen is None or self.closing:
+            return
+        if screen is not self._target_screen:
+            if self._target_screen is not None:
+                try:
+                    self._target_screen.availableGeometryChanged.disconnect(self._reposition_bottom_right)
+                except (RuntimeError, TypeError):
+                    pass  # Monitor was removed.
+            self._target_screen = screen
+            screen.availableGeometryChanged.connect(self._reposition_bottom_right)
+        self._reposition_bottom_right()
 
     def _reposition_bottom_right(self) -> None:
-        screen = QGuiApplication.primaryScreen()
-        if screen is None:
-            return
-        geo = screen.availableGeometry()
-        size = self.sizeHint()
-        self.resize(size)
-        self.move(
-            max(geo.left() + 12, geo.right() - size.width() - 18),
-            max(geo.top() + 12, geo.bottom() - size.height() - 18),
+        if self._target_screen is not None and not self.closing:
+            self._fit_area(self._target_screen.availableGeometry())
+
+    def _fit_area(self, area: QRect) -> None:
+        width = max(1, min(370, area.width() - 36))
+        height = self.measure_card(width, area.height() - 36)
+        self.setGeometry(
+            area.x() + max(12, area.width() - width - 18),
+            area.y() + max(12, area.height() - height - 18),
+            width, height,
         )
 
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        if self._on_activate is not None:
-            self._on_activate()
+    def mousePressEvent(self, event) -> None:  # noqa: N802, ANN001
+        callback = self._on_activate
         self.dismiss()
+        if callback is not None:
+            callback()
         super().mousePressEvent(event)
 
     def dismiss(self) -> None:
-        self._timer.stop()
+        if self.closing:
+            return
         self._on_activate = None
-        self.hide()
-        self.deleteLater()
+        self.cleanup()
+        self.dismissed.emit()
+
+    def closeEvent(self, event) -> None:  # noqa: N802, ANN001
+        self.dismiss()
+        super().closeEvent(event)

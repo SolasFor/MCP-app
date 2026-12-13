@@ -60,7 +60,7 @@ class SilentDialog(QDialog):
     def paintEvent(self, event: QPaintEvent | None) -> None:  # noqa: N802
         # Anchor partial repaints to the same window-space brush as the main canvas.
         painter = QPainter(self)
-        painter.fillRect(self.rect(), theme.workspace_brush())
+        theme.paint_workspace(painter, self.rect())
         painter.end()
 
     def scroll_body(self, content: QLayout | QWidget) -> QScrollArea:

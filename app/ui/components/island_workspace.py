@@ -4,13 +4,15 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from PyQt6.QtCore import QMimeData, QRect, QSignalBlocker, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QKeyEvent, QMouseEvent, QPainter, QPaintEvent
+from PyQt6.QtCore import QMimeData, QModelIndex, QRect, QSignalBlocker, QSize, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QKeyEvent, QMouseEvent, QPainter, QPaintEvent, QPen
 from PyQt6.QtWidgets import (
     QComboBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit,
-    QPushButton, QStyle, QStyleOptionButton, QStylePainter, QVBoxLayout, QWidget,
+    QPushButton, QSizePolicy, QStyle, QStyledItemDelegate, QStyleOptionButton, QStyleOptionViewItem,
+    QStylePainter, QVBoxLayout, QWidget,
 )
 
+from app.ui import theme
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.i18n import tr
 from backend.activity_bus import ActivityEvent
@@ -179,6 +181,97 @@ class IslandPromptEdit(QPlainTextEdit):
             self.limit_reached.emit()
             return
         super().insertFromMimeData(source)
+class _TimelineFilter(SafeComboBox):
+    """Native selection and popup; paint one rounded closed field, not a second arrow button."""
+
+    def closed_caption(self) -> tuple[QRect, str]:
+        box = self.rect().adjusted(9, 1, -24, -1)
+        fm = self.fontMetrics()
+        label = self.currentText()
+        if self.currentData() == "" and fm.horizontalAdvance(label) > box.width():
+            label = tr("logs.source.all")
+        return box, fm.elidedText(label, Qt.TextElideMode.ElideRight, max(0, box.width()))
+
+    def sync_description(self) -> None:
+        full = tr("island.workspace.filter") + ": " + self.currentText()
+        self.setAccessibleName(full)
+        self.setToolTip(full)
+
+    def paintEvent(self, event: QPaintEvent | None) -> None:  # noqa: N802
+        p = theme.manager().tokens
+        opened = self.is_popup_open()
+        focused = self.hasFocus() or opened
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        fill = p.control_pressed if opened else p.control_hover if self.underMouse() else p.surface
+        painter.setBrush(QColor(fill))
+        painter.setPen(QPen(QColor(p.focus_ring if focused else p.border_strong), 2 if focused else 1))
+        painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 11, 11)
+        box, label = self.closed_caption()
+        ink = QColor(p.text_strong if self.isEnabled() else p.disabled_text)
+        painter.setPen(ink)
+        painter.drawText(box, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
+        x, y = self.width() - 14, self.height() // 2
+        dy = -2 if opened else 2
+        painter.setPen(QPen(ink, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(x - 4, y - dy, x, y + dy)
+        painter.drawLine(x, y + dy, x + 4, y - dy)
+        painter.end()
+
+
+
+
+class _ReceiptDelegate(QStyledItemDelegate):
+    """Keep each receipt at two lines; reserve time and duration before eliding text."""
+
+    ROLE = int(Qt.ItemDataRole.UserRole) + 1
+
+    @staticmethod
+    def height(font: QFont) -> int:
+        return QFontMetrics(font).height() * 2 + 12
+
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:  # noqa: N802
+        return QSize(0, self.height(option.font))
+
+    def paint(self, painter: QPainter | None, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        record = index.data(self.ROLE)
+        if not painter or not record:
+            return
+        title, source, stamp, duration, error = record
+        p = theme.manager().tokens
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        bounds = option.rect.adjusted(1, 1, -1, -1)
+        painter.setClipRect(bounds)
+        selected = option.state & QStyle.StateFlag.State_Selected
+        focused = option.state & QStyle.StateFlag.State_HasFocus
+        if selected or focused or option.state & QStyle.StateFlag.State_MouseOver:
+            painter.setBrush(QColor(p.control_pressed if selected else p.control_hover))
+            painter.setPen(QPen(QColor(p.focus_ring), 1) if focused else Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(bounds, 10, 10)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(p.err if error else p.focus_ring))
+        painter.drawEllipse(bounds.left() + 9, bounds.center().y() - 3, 6, 6)
+        box = bounds.adjusted(25, 4, -10, -4)
+        line = box.height() // 2
+        for n, (left, right) in enumerate(((title, stamp), (source, duration))):
+            font = QFont(option.font)
+            if n == 0:
+                font.setWeight(QFont.Weight.DemiBold)
+            painter.setFont(font)
+            fm = QFontMetrics(font)
+            reserved = min(fm.horizontalAdvance(right) + 2, box.width() // 2) if right else 0
+            y = box.y() + line * n
+            painter.setPen(QColor(p.text_strong if n == 0 else p.text_muted))
+            width = max(0, box.width() - (reserved + 10 if reserved else 0))
+            painter.drawText(QRect(box.left(), y, width, line), Qt.AlignmentFlag.AlignVCenter,
+                             fm.elidedText(left, Qt.TextElideMode.ElideRight, width))
+            if reserved:
+                painter.setPen(QColor(p.text_muted))
+                painter.drawText(QRect(box.right() - reserved, y, reserved, line),
+                                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                                 fm.elidedText(right, Qt.TextElideMode.ElideLeft, reserved))
+        painter.restore()
 
 
 class IslandTimeline(QWidget):
@@ -186,7 +279,7 @@ class IslandTimeline(QWidget):
 
     changed = pyqtSignal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, header: QHBoxLayout | None = None) -> None:
         super().__init__(parent)
         self._rows: list[dict[str, Any]] | None = []
         self._open_id = ""
@@ -194,22 +287,33 @@ class IslandTimeline(QWidget):
         col = QVBoxLayout(self)
         col.setContentsMargins(2, 2, 2, 2)
         col.setSpacing(6)
-        bar = QHBoxLayout()
+        self.filters = QWidget()
+        bar = QHBoxLayout(self.filters)
+        bar.setContentsMargins(0, 0, 0, 0)
+        bar.setSpacing(8)
         self.caption = QLabel()
-        self.combo = SafeComboBox()
+        self.combo = _TimelineFilter()
         self.combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.combo.setMinimumContentsLength(8)
+        self.combo.setMinimumContentsLength(4)
+        self.combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.combo.setMinimumWidth(88)
         self.caption.setBuddy(self.combo)
         bar.addWidget(self.caption)
         bar.addWidget(self.combo, 1)
-        col.addLayout(bar)
+        if header is None:
+            col.addWidget(self.filters)
+        else:
+            header.addWidget(self.filters, 1)
         self.items = QListWidget()
         self.items.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.items.setWordWrap(True)
+        self.items.setItemDelegate(_ReceiptDelegate(self.items))
+        self.items.setUniformItemSizes(True)
+        self.items.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
+        self.items.setMouseTracking(True)
         self.items.itemClicked.connect(self.open_item)
         self.items.itemActivated.connect(self.open_item)
         col.addWidget(self.items)
-        self.empty = QLabel()
+        self.empty = IslandPanelText()
         self.empty.setWordWrap(True)
         col.addWidget(self.empty)
         self.detail = IslandPanelText()
@@ -219,15 +323,13 @@ class IslandTimeline(QWidget):
         self.retranslate()
 
     def retranslate(self) -> None:
-        self.caption.setText(tr("island.workspace.filter"))
-        self.combo.setAccessibleName(self.caption.text())
         self.items.setAccessibleName(tr("island.workspace.history_label"))
         self._rebuild()
 
     def set_rows(self, rows: list[dict[str, Any]] | None) -> None:
         if rows == self._rows:
             return
-        self._rows = rows
+        self._rows = rows[:128] if rows else []
         self._rebuild()
 
     @staticmethod
@@ -257,6 +359,7 @@ class IslandTimeline(QWidget):
             self.combo.clear()
             for key, label in opts.items():
                 self.combo.addItem(label, key)
+                self.combo.setItemData(self.combo.count() - 1, label, Qt.ItemDataRole.ToolTipRole)
             self.combo.setCurrentIndex(max(0, self.combo.findData(chosen)))
         self._paint_rows()
 
@@ -265,6 +368,7 @@ class IslandTimeline(QWidget):
         self._paint_rows()
 
     def _paint_rows(self) -> None:
+        self.combo.sync_description()
         scope = str(self.combo.currentData() or "")
         rows = self._rows or []
         if scope == "group:errors":
@@ -272,10 +376,9 @@ class IslandTimeline(QWidget):
         elif scope:
             rows = [r for r in rows if self._key(r) == scope]
         current = self.items.currentItem()
-        selected = current.data(Qt.ItemDataRole.UserRole) if current else self._open_id
+        selected = self._open_id or (current.data(Qt.ItemDataRole.UserRole) if current else "")
+        restore = self.detail.hasFocus() or self.items.hasFocus()
         self.items.clear()
-        self.detail.clear()
-        self.detail.hide()
         valid: set[str] = set()
         for row in rows:
             key = row.get("event_id")
@@ -286,31 +389,43 @@ class IslandTimeline(QWidget):
                 continue
             valid.add(key)
             when = event_clock(row.get("occurred_at"))
-            subject = plain(row.get("reference")) or self._key_label(row)
+            subject = " · ".join(filter(None, (self._key_label(row), plain(row.get("reference")))))
             description = " · ".join(filter(None, (title, subject, plain(row.get("duration")))))
             label = "    ".join(filter(None, (when, description)))
             item = QListWidgetItem(label, self.items)
             item.setData(Qt.ItemDataRole.UserRole, key)
             item.setData(Qt.ItemDataRole.AccessibleTextRole, label)
+            item.setData(_ReceiptDelegate.ROLE, [title, subject, when, plain(row.get("duration")),
+                                                row.get("is_error") is True])
             if selected == key:
                 self.items.setCurrentItem(item)
             if self._open_id == key:
                 self._show_detail(row)
         if self._open_id not in valid:
             self._open_id = ""
+            self.detail.clear()
+            self.detail.hide()
         count = self.items.count()
-        self.items.setVisible(bool(count))
-        self.items.setMinimumHeight(max(34, min(5, count) * max(24, self.items.fontMetrics().height() + 7) + 4))
-        self.items.setMaximumHeight(self.items.minimumHeight())
-        self.empty.setText(tr("island.workspace.no_matches" if scope else "island.workspace.no_events"))
+        self.caption.setText(tr("island.history.count", count=count) if count else tr("island.hub.tab.history"))
+        self.items.setVisible(bool(count) and not self._open_id)
+        self.fit_rows()
+        self.empty.setText(tr("island.history.filtered" if scope else "island.history.empty"))
         self.empty.setVisible(not count)
+        if restore and not self._open_id:
+            (self.items if count else self.combo).setFocus(Qt.FocusReason.OtherFocusReason)
         self.changed.emit()
+
+    def fit_rows(self) -> None:
+        visible = min(3, max(1, self.items.count()))
+        self.items.setFixedHeight(_ReceiptDelegate.height(self.items.font()) * visible + 4)
 
     def _show_detail(self, row: dict[str, Any]) -> None:
         stamp = event_clock(row.get("occurred_at"), full=True)
-        metadata = " · ".join(filter(None, (stamp, self._key_label(row), plain(row.get("reference")), plain(row.get("duration")))))
-        pieces = (plain(row.get("title")), metadata, plain(row.get("summary"), 260) or tr("island.workspace.history_safety"))
+        metadata = " · ".join(filter(None, (stamp or tr("island.history.partial"), self._key_label(row),
+                                            plain(row.get("reference")), plain(row.get("duration")))))
+        pieces = (plain(row.get("title")), metadata, plain(row.get("summary"), 260))
         self.detail.setText("\n".join(dict.fromkeys(v for v in pieces if v)))
+        self.items.hide()
         self.detail.show()
 
     def open_item(self, item: QListWidgetItem) -> None:
@@ -318,14 +433,20 @@ class IslandTimeline(QWidget):
         row = next((r for r in self._rows or () if r.get("event_id") == key), None)
         if row is not None:
             self._open_id = key
+            self.items.setCurrentItem(item)
             self._show_detail(row)
+            self.detail.setFocus(Qt.FocusReason.OtherFocusReason)
             self.changed.emit()
 
     def back(self) -> bool:
         if not self._open_id:
             return False
         self._open_id = ""
+        self.detail.clear()
         self.detail.hide()
+        self.items.show()
         self.items.setFocus(Qt.FocusReason.OtherFocusReason)
+        if current := self.items.currentItem():
+            self.items.scrollToItem(current)
         self.changed.emit()
         return True

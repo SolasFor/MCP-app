@@ -1,4 +1,4 @@
-"""Crisp vector line icons and layered green emblem drawn with QPainter."""
+"""Vector line icons and a shared layered mark for the app, tray and Windows shell."""
 from __future__ import annotations
 
 import math
@@ -20,6 +20,22 @@ _TRAY_SIZES = (16, 20, 24, 32, 40, 48, 64)
 _ICO_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 
 
+# Muted island hues hold contrast on both taskbars. The capsule is negative space,
+# not a status light. Keep the master inline so Qt and make_assets need no data file.
+_APP_MARK_SVG = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<defs>
+<linearGradient id="cap">
+<stop offset="0" stop-color="#4383D0"/><stop offset=".52" stop-color="#5E75D4"/><stop offset="1" stop-color="#8861CE"/>
+</linearGradient>
+<linearGradient id="base">
+<stop offset="0" stop-color="#3C75BC"/><stop offset=".52" stop-color="#5D69C1"/><stop offset="1" stop-color="#795EBB"/>
+</linearGradient>
+</defs>
+<path fill="url(#cap)" fill-rule="evenodd" d="M26 5Q32 2 38 5L58 16Q64 20 58 24L38 35Q32 38 26 35L6 24Q0 20 6 16ZM24 16H40A4 4 0 0 1 40 24H24A4 4 0 0 1 24 16Z"/>
+<path fill="url(#base)" d="M8 33L26 43Q32 46 38 43L56 33Q61 30 61 36V38Q61 43 56 46L38 56Q32 60 26 56L8 46Q3 43 3 38V36Q3 30 8 33Z"/>
+</svg>"""
+
+
 @lru_cache(maxsize=1)
 def _custom_base() -> QPixmap | None:
     path = resource_dir() / "assets" / "icon.ico"
@@ -29,7 +45,7 @@ def _custom_base() -> QPixmap | None:
     return None if pixmap.isNull() else pixmap
 
 
-def _draw_logo(p: QPainter, size: int) -> None:
+def _draw_logo(p: QPainter, size: int, *, badged: bool = False) -> None:
     custom = _custom_base()
     if custom is not None:
         p.drawPixmap(
@@ -44,37 +60,9 @@ def _draw_logo(p: QPainter, size: int) -> None:
         )
         return
 
-    # Minimalist stacked emerald diamond emblem matching reference UI
-    cx = size * 0.50
-    rx = size * 0.40
-    ry = size * 0.21
-
-    # Lower stacked chevron layer (muted deep emerald)
-    lower_top = size * 0.50
-    lower_mid = size * 0.68
-    lower_bot = size * 0.86
-    lower = QPolygonF([
-        QPointF(cx - rx, lower_top),
-        QPointF(cx, lower_mid),
-        QPointF(cx + rx, lower_top),
-        QPointF(cx + rx, lower_top + size * 0.08),
-        QPointF(cx, lower_bot),
-        QPointF(cx - rx, lower_top + size * 0.08),
-    ])
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor("#3C8C5D"))
-    p.drawPolygon(lower)
-
-    # Upper crisp diamond (emerald green)
-    cy_top = size * 0.34
-    diamond = QPolygonF([
-        QPointF(cx, cy_top - ry),
-        QPointF(cx + rx, cy_top),
-        QPointF(cx, cy_top + ry),
-        QPointF(cx - rx, cy_top),
-    ])
-    p.setBrush(QColor("#69B78B"))
-    p.drawPolygon(diamond)
+    # Stop the tray mark at the badge centre so the ring clears the lower chevron.
+    extent = size * 0.78 if badged else size
+    QSvgRenderer(QByteArray(_APP_MARK_SVG)).render(p, QRectF(0, 0, extent, extent))
 
 
 def _render(size: int, status_color: str | None, ring_bg: str | None = None) -> QPixmap:
@@ -82,7 +70,7 @@ def _render(size: int, status_color: str | None, ring_bg: str | None = None) -> 
     pixmap.fill(Qt.GlobalColor.transparent)
     p = QPainter(pixmap)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    _draw_logo(p, size)
+    _draw_logo(p, size, badged=bool(status_color))
 
     if status_color:
         diameter = size * 0.44

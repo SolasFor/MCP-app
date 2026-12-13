@@ -6,8 +6,8 @@ from datetime import datetime
 from html import escape
 from typing import Callable
 
-from PyQt6.QtCore import QEvent, QPointF, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QPainter, QTextOption
+from PyQt6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QPainter, QPaintEvent, QTextOption
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QSizePolicy, QStyle, QStyleOptionButton, QVBoxLayout, QWidget
 
 from app.core.logging_manager import parse_log_line
@@ -235,6 +235,20 @@ class NavButton(QPushButton):
             self.setStyleSheet(desired_qss)
         self._sync_height()
         self._sync_label()
+
+    def paintEvent(self, event: QPaintEvent | None) -> None:  # noqa: N802
+        super().paintEvent(event)
+        tokens = theme.manager().tokens
+        if not self.isChecked() or not self.isEnabled() or tokens.forced_colors:
+            return
+        # Keep the selection cue inside (and distinct from) the keyboard focus ring.
+        marker = QRectF(4.0, (self.height() - 16.0) / 2, 3.0, 16.0)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(theme.island_edge_brush(marker.topLeft(), marker.bottomLeft()))
+        painter.drawRoundedRect(marker, 1.5, 1.5)
+        painter.end()
 
     def _sync_height(self) -> None:
         height = max(34, self.fontMetrics().height() + 12)

@@ -223,10 +223,12 @@ class Settings:
     window_maximized: bool = False
     # Dynamic Island & MCP Live Hub (v1.4.0)
     island_enabled: bool = True
-    island_style: str = "notch"               # notch | capsule
-    island_neon_level: str = "soft"           # off | soft | expressive
-    island_density: str = "compact"           # compact | comfortable
-    island_idle_mode: str = "minimal"         # minimal | server_clients | active_tasks | last_result | extension_widget
+    # Keep the five legacy keys readable in old profiles; there is now one
+    # visual preset. Widget subscriptions and behaviour are separate.
+    island_style: str = "capsule"
+    island_neon_level: str = "soft"
+    island_density: str = "compact"
+    island_idle_mode: str = "server_clients"
     island_idle_pinned: bool = False
     island_idle_widget_id: str = ""
     island_display_mode: str = "always"       # always | active_only
@@ -319,6 +321,14 @@ class Settings:
         except OSError:
             pass
         return settings
+
+    def _normalize_island_surface(self) -> None:
+        # A stale in-memory profile can be saved without going through load().
+        self.island_style = Settings.island_style
+        self.island_neon_level = Settings.island_neon_level
+        self.island_density = Settings.island_density
+        self.island_idle_mode = Settings.island_idle_mode
+        self.island_idle_pinned = Settings.island_idle_pinned
 
     def sanitize(self) -> None:
         """Подправить значения, которые могли быть отредактированы вручную."""
@@ -441,21 +451,13 @@ class Settings:
             "island_enabled",
             "island_animations_enabled",
             "island_hide_fullscreen",
-            "island_idle_pinned",
         ):
             if not isinstance(getattr(self, island_bool), bool):
                 setattr(self, island_bool, True)
         for opt_false_bool in ("global_palette_hotkey_enabled", "notifications_quiet_mode"):
             if not isinstance(getattr(self, opt_false_bool), bool):
                 setattr(self, opt_false_bool, False)
-        if not isinstance(self.island_style, str) or self.island_style not in ISLAND_STYLES:
-            self.island_style = "notch"
-        if not isinstance(self.island_neon_level, str) or self.island_neon_level not in ISLAND_NEON_LEVELS:
-            self.island_neon_level = "soft"
-        if not isinstance(self.island_density, str) or self.island_density not in ISLAND_DENSITIES:
-            self.island_density = "compact"
-        if not isinstance(self.island_idle_mode, str) or self.island_idle_mode not in ISLAND_IDLE_MODES:
-            self.island_idle_mode = "minimal"
+        self._normalize_island_surface()
         if not isinstance(self.island_idle_widget_id, str) or (
             self.island_idle_widget_id and not _PINNED_ISLAND_WIDGET_RE.fullmatch(self.island_idle_widget_id)
         ):
@@ -550,6 +552,7 @@ class Settings:
         from app.core.atomic_io import atomic_write_json
 
         target = self.path()
+        self._normalize_island_surface()
         payload = asdict(self)
         payload.pop("migrated_from_provider", None)
         atomic_write_json(target, payload, indent=2, restrict_acl=False)

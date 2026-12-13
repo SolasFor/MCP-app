@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from dataclasses import dataclass, field
+import math
 import re
 import secrets
 import threading
@@ -79,6 +80,14 @@ MAX_SUBSCRIBERS = 16
 SUBSCRIBER_QUEUE_MAX = 128
 
 
+def _wire_time(value: float) -> float:
+    """Never round a local event into the future: the island rejects postdated results."""
+    millis = value * 1_000.0
+    if not math.isfinite(millis):
+        return value
+    return min(value, math.floor(millis) / 1_000.0)
+
+
 def _clean_text(value: Any, *, max_len: int, redactor: SecretRedactor | None = None) -> str:
     if value is None or isinstance(value, bool):
         return ""
@@ -129,6 +138,44 @@ def _clean_small_dict(
     return out
 
 
+def acp_cancel_pair(payload: object) -> tuple[str, str] | None:
+    """Only the connector's exact opaque IDs; never coerce, normalize or shorten a target."""
+    if not isinstance(payload, dict) or set(payload) != {"session_id", "task_id"}:
+        return None
+    sid, tid = payload["session_id"], payload["task_id"]
+    if (not isinstance(sid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", sid)
+            or not isinstance(tid, str) or not re.fullmatch(r"[0-9a-f]{32}", tid)):
+        return None
+    return sid, tid
+
+
+def acp_event_cancel_payload(source: str, event_id: str, target: dict[str, str]) -> dict[str, str]:
+    if (source != "ext:acp_connector" or not event_id.startswith("ext:acp_connector:")
+            or target.get("ext_id") != "acp_connector" or target.get("action_id") != "island_cancel_task"
+            or target.get("event_id") != event_id):
+        return {}
+    payload = {"session_id": target.get("session_id", ""), "task_id": target.get("task_id", "")}
+    return payload if acp_cancel_pair(payload) else {}
+
+
+def extension_cancel_target(event: dict[str, Any], state: str) -> dict[str, str]:
+    """One projection for direct GUI notifications and the admin activity stream."""
+    action = str(event.get("cancel_action_id") or "").strip()
+    if not (event.get("cancellable") and action and state in ACTIVE_ITEM_STATES):
+        return {}
+    ext_id = str(event.get("extension_id") or "").strip()
+    event_id = str(event.get("event_id") or "").strip()
+    target = {"ext_id": ext_id, "action_id": action, "page_id": str(event.get("page_id") or "").strip(),
+              "event_id": event_id}
+    if ext_id == "acp_connector":
+        pair = acp_cancel_pair(event.get("cancel_payload"))
+        if (event.get("cancellable") is not True or action != "island_cancel_task"
+                or not event_id.startswith("ext:acp_connector:") or not pair):
+            return {}
+        target["session_id"], target["task_id"] = pair
+    return target
+
+
 @dataclass(frozen=True)
 class ActivityEvent:
     """Factual, secret-redacted activity event emitted by Core subsystems or SDK 1.6."""
@@ -174,8 +221,8 @@ class ActivityEvent:
             "detail": self.detail,
             "result_preview": self.result_preview,
             "icon": self.icon,
-            "started_at": round(self.started_at, 3) if self.started_at > 0 else 0.0,
-            "updated_at": round(self.updated_at, 3),
+            "started_at": _wire_time(self.started_at) if self.started_at > 0 else 0.0,
+            "updated_at": _wire_time(self.updated_at),
             "duration_ms": self.duration_ms,
             "cancellable": self.cancellable,
             "cancel_kind": self.cancel_kind,
@@ -255,6 +302,11 @@ class ActivityEvent:
             if cancellable and cancel_kind
             else {}
         )
+        if source == "ext:acp_connector" or cancel_target.get("ext_id") == "acp_connector":
+            if (cancel_kind != "extension_action" or raw.get("cancellable") is not True
+                    or cancel_target != raw.get("cancel_target")
+                    or not acp_event_cancel_payload(source, raw_id, cancel_target)):
+                cancel_kind, cancel_target = "", {}
         if not cancel_kind:
             cancellable = False
 
@@ -263,6 +315,8 @@ class ActivityEvent:
         nav_raw = str(raw.get("nav_page_id") or "").strip()
         nav_page_id = nav_raw if _NAV_ID_RE.fullmatch(nav_raw) else ""
         open_params = _clean_small_dict(raw.get("open_params"), max_items=8, max_val_len=128, redactor=redactor)
+        if source == "ext:acp_connector":
+            open_params.pop("task_id", None)  # Navigation and persisted activity never need a cancellation target.
         seq_val = (
             seq_override
             if seq_override is not None
@@ -456,18 +510,8 @@ class ActivityEventBus:
             return None
         page_id = str(ext_event.get("page_id") or "").strip()
         nav_page_id = f"ext:{ext_id}:{page_id}" if page_id else "extensions"
-        cancel_action = str(ext_event.get("cancel_action_id") or "").strip()
-        cancellable = bool(ext_event.get("cancellable", False)) and bool(cancel_action) and state in ACTIVE_ITEM_STATES
-        cancel_target = (
-            {
-                "ext_id": ext_id,
-                "action_id": cancel_action,
-                "page_id": page_id,
-                "event_id": event_id,
-            }
-            if cancellable
-            else {}
-        )
+        cancel_target = extension_cancel_target(ext_event, state)
+        cancellable = bool(cancel_target)
         raw_cat = str(ext_event.get("category") or "").strip().lower()
         with self._lock:
             prev_ev = self._active.get(event_id)

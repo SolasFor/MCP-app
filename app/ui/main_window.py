@@ -91,7 +91,6 @@ from app.ui.pages.extension_host_page import ExtensionHostPage, _AsyncExtCallWor
 from app.ui.update_controller import UpdateUiController
 from app.ui.widgets import StatusRow, repolish
 from app.updater.manager import UpdateManager
-from backend.agent_adapters import describe_agent_integrations
 from backend.monitoring import MetricsRegistry
 from backend.oauth_execution import ExecutionApprovals
 from backend.oauth_store import OAuthStore, canonical_oauth_urls, default_store_path
@@ -403,7 +402,6 @@ class MainWindow(QMainWindow):
         self._agent_snapshot = AgentSessionSnapshot()
         self._agent_query_inflight = False
         self._agent_available = self._agent_supports_resume = False
-        self._agent_integrations: dict[str, dict[str, Any]] | None = None
         self._island_journal = IslandSessionJournal()
         self._agent_grant_generation = 0
         self._next_agent_poll = 0.0
@@ -3026,10 +3024,10 @@ class MainWindow(QMainWindow):
         grant = self._island_grant_generation() if enabled else 0
         authorized = bool(provider) and (provider, grant) == (self._agent_snapshot.provider, self._agent_grant_generation)
         external = external_session_rows(self.live_hub_store.query_activity(category="agents"), i18n.language) if enabled else []
-        ext_summary = " \u00b7 ".join(
-            f"{meta['display_name']}: {tr('island.agent_state.' + meta['readiness_state'])}"
-            for meta in (self._agent_integrations or {}).values()
-        ) if enabled else ""
+        # This projection consumes only pre-filtered native events, never a CLI/environment probe.
+        self.extensions_page.manager.observe_agent_hooks(external)
+        label = "observation only" if i18n.language == LANG_EN else "только наблюдение"
+        ext_summary = " · ".join(f"{name}: {label}" for name in sorted({row["agent_name"] for row in external}))
         self.dynamic_island.update_live_hub_panels(
             agent_sessions=self._island_journal.project(provider, grant, self._agent_snapshot.rows if authorized else [], external),
             history_items=self._island_journal.history(), action_feedback=dict(self._island_journal.feedback),
@@ -3065,17 +3063,15 @@ class MainWindow(QMainWindow):
             # completion must discard stale data and replay one read, not lose the change.
             self._live_hub_agent_gen += 1
             return
-        if not provider and self._agent_integrations is not None:
+        if not provider:
             # Hook-only sessions have no live transport; do not leave old events showing as running.
             self._publish_agent_sessions()
             return
         self._live_hub_agent_gen += 1
         gen = self._live_hub_agent_gen
         self._agent_query_inflight = True
-        need_integrations = self._agent_integrations is None
 
         def _query() -> dict[str, Any]:
-            integrations = describe_agent_integrations() if need_integrations else None
             try:
                 caps = self._call_workspace_agent_provider(
                     "describe_capabilities", {}, expected_provider_id=provider, expected_provider_generation=grant
@@ -3084,9 +3080,15 @@ class MainWindow(QMainWindow):
                     "list_sessions", {}, expected_provider_id=provider, expected_provider_generation=grant
                 ) if caps.get("available") is True else {}
             except (TimeoutError, ConnectionError):
-                return {"integrations": integrations, "transport_unavailable": True}
+                return {"transport_unavailable": True}
             return {
-                "integrations": integrations, "caps": caps, "sessions": sessions,
+                "caps": caps, "sessions": sessions,
+                "snapshot_superseded": any(
+                    r.get("source") == "core" and r.get("snapshot_superseded") is True for r in (caps, sessions)
+                ),
+                "snapshot_unavailable": any(
+                    r.get("source") == "core" and r.get("snapshot_unavailable") is True for r in (caps, sessions)
+                ),
                 "transport_unavailable": any(
                     r.get("source") == "core" and r.get("transport_unavailable") is True
                     for r in (caps, sessions)
@@ -3102,15 +3104,19 @@ class MainWindow(QMainWindow):
             if not self._island_agents_enabled() or (provider, grant) != (self._island_provider_id(), self._island_grant_generation()):
                 self._refresh_live_hub_agents_async()  # immediately clear the former provider
                 return
-            if isinstance(data.get("integrations"), dict):
-                self._agent_integrations = data["integrations"]
+            if data.get("snapshot_superseded") is True:
+                return
             caps, sessions = data.get("caps", {}), data.get("sessions", {})
             self._agent_available = (
                 bool(provider) and caps.get("available") is True and sessions.get("available") is True
                 and isinstance(sessions.get("sessions"), list)
             )
             self._agent_supports_resume = self._agent_available and caps.get("supports_resume") is True
-            if data.get("transport_unavailable") is True:
+            if data.get("snapshot_unavailable") is True:
+                # Keep the last rows and journal, but never act on inconclusive observations.
+                for row in self._agent_snapshot.on_failure(provider):
+                    row["status"] = "unknown"
+            elif data.get("transport_unavailable") is True:
                 self._agent_snapshot.on_failure(provider)
             else:
                 if not self._agent_available:
@@ -3147,6 +3153,11 @@ class MainWindow(QMainWindow):
             self._publish_agent_sessions()  # discard a stale UI intent, never switch to another target
             return
         params = {"session_id": handle.sid}
+        bound_cancel = action == "cancel_session" and provider == "acp_connector"
+        if bound_cancel:
+            # begin() matched the exact opaque action key issued before confirmation.
+            # Snapshot it now; the next provider refresh must never supply a new target.
+            params["task_id"] = handle.cancel_task_id
         if action == "send_prompt":
             params["prompt"] = prompt
         self._publish_agent_sessions()
@@ -3175,7 +3186,10 @@ class MainWindow(QMainWindow):
                 if (row is None or (row["agent_name"], row["project"]) != handle.identity or handle.retired.is_set()
                         or provider != self._island_provider_id() or grant != self._island_grant_generation()):
                     return {"state": "unavailable"}
-                return {"state": reply_state(action, handle.sid, call(action, params))}
+                if bound_cancel and (handle.cancel_key != key or not params["task_id"]
+                                     or row.get("cancel_task_id") != params["task_id"]):
+                    return {"state": "unavailable"}
+                return {"state": reply_state(action, handle.sid, call(action, params), bound_cancel=bound_cancel)}
             finally:
                 params.pop("prompt", None)  # no draft captured in history, logs, or long-lived worker callbacks
 

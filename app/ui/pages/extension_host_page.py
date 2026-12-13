@@ -68,6 +68,7 @@ class ExtensionHostPage(PageScaffold):
         self._loaded_once = False
         self._needs_refresh_on_show = False
         self._busy = False
+        self._action_pending = False
         self._last_tree: dict[str, Any] | None = None
         self._preserve_drafts_on_render = True
         self._dynamic_action_btns: list[QPushButton] = []
@@ -97,7 +98,7 @@ class ExtensionHostPage(PageScaffold):
         self.refresh_btn = QPushButton(tr("ext.host.refresh"), self)
         self.refresh_btn.setObjectName("ManagementAction")
         self.refresh_btn.setFixedHeight(30)
-        self.refresh_btn.clicked.connect(lambda: self.refresh_now(force=True))
+        self.refresh_btn.clicked.connect(lambda: self._request_render(force=True, owner_action=True))
         self.header_actions.addWidget(self.refresh_btn)
 
         self.manage_btn = QPushButton(tr("ext.host.manage"), self)
@@ -163,10 +164,18 @@ class ExtensionHostPage(PageScaffold):
 
     def hideEvent(self, event: QHideEvent | None) -> None:  # noqa: N802
         self._auto_timer.stop()
+        if (self._last_tree or {}).get("_host_controls") == "open":
+            # Re-entering the page is not consent to re-start or re-query an exclusive worker.
+            self._needs_refresh_on_show = True
+            self._last_tree = None
+            self.renderer.hide()
+            self._clear_dynamic_header_actions()
         # Visibility alone cannot distinguish a reply from a previous visit.
         if self._busy:
             self._generation += 1
             self._busy = False
+            self._action_pending = False
+            self.renderer.setEnabled(True)
             self._needs_refresh_on_show = True
             self.refresh_btn.setEnabled(True)
         self._reject_active_dialog()
@@ -222,7 +231,10 @@ class ExtensionHostPage(PageScaffold):
             self.refresh_now(force=True, preserve_drafts=False)
 
     def refresh_now(self, *, force: bool = True, preserve_drafts: bool = True) -> None:
-        if self._shutting_down:
+        self._request_render(force=force, preserve_drafts=preserve_drafts, owner_action=False)
+
+    def _request_render(self, *, force: bool, owner_action: bool, preserve_drafts: bool = True) -> None:
+        if self._shutting_down or self._action_pending or self._active_dialog is not None:
             return
         if self._busy and not force:
             return
@@ -237,8 +249,10 @@ class ExtensionHostPage(PageScaffold):
         pid = self.page_id
         render_params = dict(self._open_params) if self._open_params else None
         self._open_params.clear()
+        manual = owner_action and (self._last_tree or {}).get("_host_controls") in ("open", "closed")
+        render = mgr._open_agent_controls if manual else mgr.render_ui_page
         self._start_worker(
-            lambda: mgr.render_ui_page(
+            lambda: render(
                 ext_id,
                 pid,
                 locale=locale,
@@ -260,7 +274,12 @@ class ExtensionHostPage(PageScaffold):
     def _apply_header_tree_chrome(self, tree: dict[str, Any]) -> None:
         compact = bool(tree.get("compact_header"))
         self.back_btn.setVisible(not compact)
-        self.refresh_btn.setVisible(not compact)
+        mode = tree.get("_host_controls")
+        self.refresh_btn.setVisible(not compact or bool(mode))
+        if mode == "closed":
+            self.refresh_btn.setText("Open controls" if i18n.language == LANG_EN else "Открыть управление")
+        else:
+            self.refresh_btn.setText(tr("ext.host.refresh"))
         self.manage_btn.setVisible(not compact)
 
         fallback_title, fallback_desc = self._localized_spec_texts()
@@ -302,12 +321,14 @@ class ExtensionHostPage(PageScaffold):
                     if act.get("tooltip"):
                         btn.setToolTip(str(act.get("tooltip")))
                 btn.setEnabled(not bool(act.get("disabled")))
-                action_id = str(act.get("id") or act.get("action_id") or "")
-                payload = dict(act.get("payload") or {})
-                confirmed = bool(act.get("confirm"))
+                btn.setAccessibleName(label or btn.toolTip())
                 btn.clicked.connect(
-                    lambda _checked=False, aid=action_id, pl=payload, cf=confirmed: self._on_action_triggered(
-                        aid, pl, cf
+                    lambda _checked=False, spec=act: self.renderer._dispatch_action(
+                        str(spec.get("id") or spec.get("action_id") or ""),
+                        str(spec.get("label") or ""),
+                        dict(spec.get("payload") or {}),
+                        dangerous=bool(spec.get("dangerous")),
+                        confirm=spec.get("confirm"),
                     )
                 )
                 self.header_actions.addWidget(btn)
@@ -356,8 +377,11 @@ class ExtensionHostPage(PageScaffold):
             self.unavailable_state.show()
 
     def _on_action_triggered(self, action_id: str, payload: dict[str, Any], confirmed: bool) -> None:
-        if self._shutting_down:
+        if self._shutting_down or self._busy or self._active_dialog is not None:
             return
+        self._action_pending = True
+        self.renderer.setEnabled(False)
+        self.error_banner.hide()
         locale = i18n.language
         theme_mode = theme.manager().resolved
         mgr = self._manager
@@ -382,6 +406,8 @@ class ExtensionHostPage(PageScaffold):
         if self._shutting_down or generation != self._generation:
             return
         self._busy = False
+        self._action_pending = False
+        self.renderer.setEnabled(True)
         self.refresh_btn.setEnabled(True)
         if not self.isVisible():
             self._needs_refresh_on_show = True
@@ -393,9 +419,9 @@ class ExtensionHostPage(PageScaffold):
             copy_text_to_clipboard(copy_text)
             msg = msg or tr("ext.host.copied")
         if msg:
-            self.status_message.emit(msg, "ok" if ok else "err")
-        if result.get("clear_drafts"):
-            self.renderer.clear_drafts()
+            self.status_message.emit(msg, str(result.get("tone") or ("ok" if ok else "err")))
+        if ok and result.get("clear_drafts"):
+            self.renderer.clear_submitted_drafts()
         nav_tab = str(result.get("navigate_tab") or "").strip()
         if nav_tab:
             self.renderer.navigate_tab(nav_tab)
@@ -429,17 +455,22 @@ class ExtensionHostPage(PageScaffold):
             if self._shutting_down or not self.isVisible() or generation != self._generation:
                 return
             if dlg.was_mutated or result.get("refresh", True):
-                self.refresh_now(force=True, preserve_drafts=not bool(result.get("clear_drafts")))
+                self._request_render(force=True, preserve_drafts=True, owner_action=True)
             return
         if result.get("refresh", True):
-            self.refresh_now(force=True, preserve_drafts=not bool(result.get("clear_drafts")))
+            self._request_render(force=True, preserve_drafts=True, owner_action=True)
 
     def _on_action_err(self, generation: int, reason: str) -> None:
         if self._shutting_down or generation != self._generation:
             return
         self._busy = False
+        self._action_pending = False
+        self.renderer.setEnabled(True)
         self.refresh_btn.setEnabled(True)
-        self.status_message.emit(tr("ext.host.action_err", reason=reason), "err")
+        message = tr("ext.host.action_err", reason=reason)
+        self.error_banner.message_label.setText(message)
+        self.error_banner.show()
+        self.status_message.emit(message, "err")
 
     def retranslate(self) -> None:
         title, desc = self._localized_spec_texts()

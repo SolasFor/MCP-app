@@ -1,9 +1,12 @@
 """Versioned Extension Service Provider contracts (SDK 1.5) with fail-safe Core fallback."""
 from __future__ import annotations
 
+import re
 import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable
+
+from backend.activity_bus import acp_cancel_pair
 
 if TYPE_CHECKING:
     from backend.extensions.models import InstalledExtension
@@ -156,6 +159,15 @@ def validate_workspace_agent_capabilities(payload: Any) -> dict[str, Any]:
     }
 
 
+def acp_session_task(row: dict[str, Any]) -> str:
+    """An older connector's session-wide cancel must not be offered for a new turn."""
+    pair = acp_cancel_pair(row.get("cancel_payload"))
+    if (row.get("cancellable") is True and row.get("state") == "ready" and row.get("task_state") == "running"
+            and pair and pair == (row.get("session_id"), row.get("task_id"))):
+        return pair[1]
+    return ""
+
+
 def validate_workspace_agent_sessions(payload: Any) -> dict[str, Any]:
     """Validate ``workspace_agent_provider:list_sessions`` output."""
     if not isinstance(payload, dict):
@@ -185,6 +197,11 @@ def validate_workspace_agent_sessions(payload: Any) -> dict[str, Any]:
             "updated_at": float(item.get("updated_at") or 0.0) if isinstance(item.get("updated_at"), (int, float)) else 0.0,
             "nav_page_id": str(item.get("nav_page_id") or "")[:96],
         })
+        if payload.get("source") == "acp_connector":
+            task = acp_session_task(item)
+            sessions[-1]["cancellable"] = bool(task)
+            if task:
+                sessions[-1].update(task_id=task, cancel_payload={"session_id": sid, "task_id": task})
     return {
         "source": str(payload.get("source") or "provider")[:64],
         "available": payload.get("available", True) is True,
@@ -292,6 +309,17 @@ def default_core_fallback(contract: str, operation: str, _params: dict[str, Any]
     return {"source": "core"}
 
 
+WORKSPACE_PROVIDER = "workspace_agent_provider"
+
+
+def guarded_agent_reads(ext: InstalledExtension) -> bool:
+    """Legacy ACP can take an exclusive archive on a read. Leave unrelated providers alone."""
+    return any(
+        spec.get("contract") == WORKSPACE_PROVIDER and "passive_snapshot" in spec
+        for spec in ext.manifest.service_providers
+    ) or {"acp_create_session", "acp_list_agents"}.issubset(t.name for t in ext.manifest.tools)
+
+
 class ExtensionServiceProviderRegistry:
     """Manages explicit owner-approved extension Service Providers with automatic Core fallback."""
 
@@ -313,6 +341,27 @@ class ExtensionServiceProviderRegistry:
         """Process-local owner-grant epoch; unchanged syncs do not revoke a painted selection."""
         with self._lock:
             return self._grant_generation.get(contract, 0)
+
+    def snapshot_epoch(self, ext: InstalledExtension) -> int | None:
+        """Optional v1 read contract; never installs or changes an owner grant."""
+        manifest = ext.manifest
+        declaration = next(
+            (s for s in manifest.service_providers if s.get("contract") == WORKSPACE_PROVIDER), {}
+        )
+        flag = declaration.get("passive_snapshot")
+        if (
+            type(flag) is not int or flag != 1 or manifest.api_version != "1.6"
+            or declaration.get("contract_version", "1.0") != "1.0"
+            or not ext.enabled or WORKSPACE_PROVIDER not in ext.approved_service_providers
+            or not set(declaration.get("required_permissions") or ()).issubset(ext.granted_permissions)
+            or not isinstance(ext.package_sha256, str) or re.fullmatch(r"[0-9a-fA-F]{64}", ext.package_sha256) is None
+        ):
+            return None
+        with self._lock:
+            identity = (manifest.id, ext.package_sha256, manifest.version)
+            if self._grant_identity.get(WORKSPACE_PROVIDER) != identity:
+                return None
+            return self._grant_generation.get(WORKSPACE_PROVIDER)
 
     def clear(self) -> None:
         with self._lock:

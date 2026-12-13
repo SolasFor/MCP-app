@@ -7,6 +7,8 @@ from collections import Counter
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any
 
+from backend.extensions.providers import acp_session_task
+
 if TYPE_CHECKING:
     from app.ui.live_hub_model import LiveHubFeedItem
 
@@ -73,6 +75,9 @@ class AgentSessionSnapshot:
             project = _display(raw.get("project_id") or raw.get("workspace_id"), redact, 128)
             own_nav = raw.get("nav_page_id")
             route = own_nav if isinstance(own_nav, str) and allowed_nav and own_nav in allowed_nav else nav
+            cancellable = (unique and supports_cancel and raw.get("cancellable") is True
+                           and state in _ACTIVE | {"queued", "awaiting_confirmation"})
+            task_id = acp_session_task(raw) if provider == "acp_connector" and cancellable else ""
             self.rows.append({
                 "session_id": sid, "agent_name": _display(raw.get("agent"), redact, 48),
                 "title": _display(raw.get("title") or sid, redact, 100),
@@ -80,7 +85,8 @@ class AgentSessionSnapshot:
                 "result_preview": preview, "can_send": can_send, "task_status": task,
                 "last_event": _display(raw.get("last_event"), redact, 180) or preview or (task if task != "unknown" else ""),
                 "nav_page_id": route if state != "disconnected" else "",
-                "cancellable": unique and supports_cancel and raw.get("cancellable") is True and state in _ACTIVE | {"queued", "awaiting_confirmation"},
+                "cancellable": cancellable and (provider != "acp_connector" or bool(task_id)),
+                **({"cancel_task_id": task_id} if task_id else {}),
                 "resumable": unique and supports_resume and raw.get("resumable") is True and state in {
                     "idle", "ready", "completed", "cancelled", "failed", "suspended",
                 },
@@ -92,6 +98,8 @@ class AgentSessionSnapshot:
             dict(row, status="disconnected", cancellable=False, resumable=False, can_send=False, nav_page_id="")
             for row in self.rows
         ] if provider and provider == self.provider else []
+        for row in self.rows:
+            row.pop("cancel_task_id", None)
         self.provider = provider
         return self.rows
 

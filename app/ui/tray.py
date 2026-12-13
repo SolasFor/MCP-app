@@ -81,12 +81,14 @@ class TrayIcon(QSystemTrayIcon):
         self.last_notification = (title, message, variant)
         if not silent_popup_available():
             return
+        rect = self.geometry()
+        screen = QGuiApplication.screenAt(rect.center()) if rect.isValid() else None
+        target = screen or QGuiApplication.primaryScreen()
         if self._active_popup is not None:
-            try:
-                self._active_popup.dismiss()
-            except RuntimeError:
-                pass
-            self._active_popup = None
+            self._active_popup.update_notification(
+                title, message, variant=variant, timeout_ms=timeout_ms, screen=target,
+            )
+            return
         popup = SilentNotificationPopup(
             title,
             message,
@@ -95,10 +97,18 @@ class TrayIcon(QSystemTrayIcon):
             on_activate=self.show_requested.emit,
         )
         self._active_popup = popup
+        popup.dismissed.connect(self._popup_dismissed)
+        popup.follow_screen(target)
         popup.show()
+
+    def _popup_dismissed(self) -> None:
+        if self.sender() is self._active_popup:
+            self._active_popup = None
 
     def _on_theme_changed(self, *_args: object) -> None:
         theme.apply_to_widget(self._menu)
+        if self._active_popup is not None:
+            self._active_popup.refresh_theme()
         self._act_open.setIcon(menu_icon("monitor"))
         self._act_center.setIcon(menu_icon("activity"))
         self._act_copy.setIcon(menu_icon("copy"))

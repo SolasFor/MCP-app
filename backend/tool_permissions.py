@@ -5,6 +5,7 @@ Each OAuth client can have an owner-selected profile overriding the global defau
 """
 from __future__ import annotations
 
+import asyncio
 import inspect
 import itertools
 from collections.abc import Callable, Collection
@@ -194,6 +195,16 @@ def _emit_tool_activity_start(
     return cat, src, title
 
 
+def _record_tool_call(registry: Any, name: str, duration_ms: float, **fields: Any) -> None:
+    """An optional metric must never replace the result or strand the activity card."""
+    if registry is None:
+        return
+    try:
+        registry.record_call(name, duration_ms, **fields)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _emit_tool_activity_end(
     activity_bus: Any,
     *,
@@ -203,13 +214,17 @@ def _emit_tool_activity_end(
     title: str,
     duration_ms: int,
     error: bool,
+    cancelled: bool = False,
     reason: str = "",
 ) -> None:
     if activity_bus is None:
         return
     try:
-        detail_ru = reason or ("Ошибка выполнения" if error else "Выполнено")
-        detail_en = reason or ("Execution failed" if error else "Completed")
+        if cancelled:
+            detail_ru, detail_en = "Вызов отменён", "Call cancelled"
+        else:
+            detail_ru = reason or ("Ошибка выполнения" if error else "Выполнено")
+            detail_en = reason or ("Execution failed" if error else "Completed")
         activity_bus.publish(
             event_id=event_id,
             category=category,
@@ -277,15 +292,15 @@ def make_metrics_middleware(
             )
             try:
                 res = await call_next(ctx)
-            except Exception:
+            except (Exception, asyncio.CancelledError) as exc:
                 dur_ms = (time.monotonic() - t0) * 1000.0
-                if metrics_registry is not None:
-                    metrics_registry.record_call(
-                        clean_name,
-                        dur_ms,
-                        error=True,
-                        known_tool=is_known,
-                    )
+                _record_tool_call(
+                    metrics_registry,
+                    clean_name,
+                    dur_ms,
+                    error=True,
+                    known_tool=is_known,
+                )
                 _emit_tool_activity_end(
                     activity_bus,
                     event_id=ev_id,
@@ -294,6 +309,7 @@ def make_metrics_middleware(
                     title=ev_title,
                     duration_ms=int(dur_ms),
                     error=True,
+                    cancelled=isinstance(exc, asyncio.CancelledError),
                 )
                 raise
             is_err = (
@@ -303,13 +319,13 @@ def make_metrics_middleware(
                 or not is_known
             )
             dur_ms = (time.monotonic() - t0) * 1000.0
-            if metrics_registry is not None:
-                metrics_registry.record_call(
-                    clean_name,
-                    dur_ms,
-                    error=is_err,
-                    known_tool=is_known,
-                )
+            _record_tool_call(
+                metrics_registry,
+                clean_name,
+                dur_ms,
+                error=is_err,
+                known_tool=is_known,
+            )
             _emit_tool_activity_end(
                 activity_bus,
                 event_id=ev_id,
@@ -560,14 +576,14 @@ def make_tool_middleware(
                             or (isinstance(res, dict) and bool(res.get("isError")))
                         )
                         dur_ms = (time.monotonic() - t0) * 1000.0
-                        if metrics_registry is not None:
-                            metrics_registry.record_call(
-                                name,
-                                dur_ms,
-                                error=is_err,
-                                client_id=clean_cid,
-                                known_tool=is_known,
-                            )
+                        _record_tool_call(
+                            metrics_registry,
+                            name,
+                            dur_ms,
+                            error=is_err,
+                            client_id=clean_cid,
+                            known_tool=is_known,
+                        )
                         _emit_tool_activity_end(
                             activity_bus,
                             event_id=ev_id,
@@ -579,16 +595,16 @@ def make_tool_middleware(
                         )
                         return res
                 res = await call_next(ctx)
-            except Exception:
+            except (Exception, asyncio.CancelledError) as exc:
                 dur_ms = (time.monotonic() - t0) * 1000.0
-                if metrics_registry is not None:
-                    metrics_registry.record_call(
-                        str(name or "unknown"),
-                        dur_ms,
-                        error=True,
-                        client_id=clean_cid,
-                        known_tool=is_known,
-                    )
+                _record_tool_call(
+                    metrics_registry,
+                    str(name or "unknown"),
+                    dur_ms,
+                    error=True,
+                    client_id=clean_cid,
+                    known_tool=is_known,
+                )
                 _emit_tool_activity_end(
                     activity_bus,
                     event_id=ev_id,
@@ -597,6 +613,7 @@ def make_tool_middleware(
                     title=ev_title,
                     duration_ms=int(dur_ms),
                     error=True,
+                    cancelled=isinstance(exc, asyncio.CancelledError),
                 )
                 raise
             is_err = (
@@ -605,14 +622,14 @@ def make_tool_middleware(
                 or (isinstance(res, dict) and bool(res.get("isError")))
             )
             dur_ms = (time.monotonic() - t0) * 1000.0
-            if metrics_registry is not None:
-                metrics_registry.record_call(
-                    str(name or "unknown"),
-                    dur_ms,
-                    error=is_err,
-                    client_id=clean_cid,
-                    known_tool=is_known,
-                )
+            _record_tool_call(
+                metrics_registry,
+                str(name or "unknown"),
+                dur_ms,
+                error=is_err,
+                client_id=clean_cid,
+                known_tool=is_known,
+            )
             _emit_tool_activity_end(
                 activity_bus,
                 event_id=ev_id,

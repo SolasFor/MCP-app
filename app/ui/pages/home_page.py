@@ -60,6 +60,7 @@ class HomePage(PageScaffold):
 
         # --- Hero Server Status Card (single card on Home)
         self.hero_card = Card(margins=(18, 14, 18, 14), spacing=0)
+        self.hero_card.setProperty("statusSurface", True)
         self.hero_card.setMinimumHeight(76)
         hero_row = QHBoxLayout()
         hero_row.setContentsMargins(0, 0, 0, 0)

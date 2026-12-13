@@ -436,7 +436,7 @@ class ExtensionApp:
                     if action_entry is None:
                         raise KeyError(f"Unknown UI action: {aid!r}")
                     act_fn, requires_confirm = action_entry
-                    if requires_confirm and not bool(params.get("confirmed", False)):
+                    if requires_confirm and params.get("confirmed") is not True:
                         raise PermissionError(f"UI action {aid!r} requires explicit owner confirmation")
                     payload = params.get("payload") or {}
                     if not isinstance(payload, dict):

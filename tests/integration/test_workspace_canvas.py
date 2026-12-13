@@ -111,7 +111,7 @@ class WorkspaceCanvasTests(unittest.TestCase):
         old = manager.typography_spec()
         self.addCleanup(manager.set_typography, old[0], old[2], old[4], self.app,
                         ui_font_style=old[1], mono_font_style=old[3])
-        for mode, expected in (("dark", "#232b34"), ("light", "#fbfcfd")):
+        for mode, expected in (("dark", "#191b21"), ("light", "#fbfcfe")):
             self.w.set_theme_mode(mode)
             for route in ("home", "security"):
                 self.w.show_page(route)
@@ -155,6 +155,76 @@ class WorkspaceCanvasTests(unittest.TestCase):
             self.assertIsNotNone(terminal_fill)
             self.assertNotEqual(terminal_fill, expected)
             self.assertTrue(self.w.sidebar.button("logs").isChecked())
+
+    def test_island_rail_edge_follows_selection_at_both_widths_and_yields_to_windows(self):
+        for mode in ("dark", "light"):
+            self.w.set_theme_mode(mode)
+            for collapsed in (False, True):
+                self.w.sidebar.set_collapsed(collapsed)
+                self.w.show_page("home")
+                self.tick()
+                button = self.w.sidebar.button("home")
+                center = button.height() // 2
+                selected = button.grab().toImage()
+                top = self.px(selected, 5, center - 5)
+                bottom = self.px(selected, 5, center + 5)
+                with self.subTest(mode=mode, collapsed=collapsed):
+                    self.assertGreater(self.delta(top, bottom), 12)
+                    for color in (top, bottom):
+                        self.assertGreaterEqual(tokens.contrast_ratio(color, theme.manager().tokens.active), 3)
+                    self.w.show_page("settings")
+                    self.tick()
+                    plain = button.grab().toImage()
+                    self.assertLessEqual(self.delta(self.px(plain, 5, center - 5),
+                                                    self.px(plain, 5, center + 5)), 2)
+        cols = dict(window="#000000", text="#ffffff", control="#171717", control_text="#eeeeee",
+                    highlight="#ffff00", highlight_text="#000000", disabled="#a0a0a0", link="#00ffff")
+        with patch.object(theme, "_windows_contrast_colors", return_value=cols):
+            self.w.set_theme_mode("system")
+            self.w.show_page("home")
+            self.tick()
+            button = self.w.sidebar.button("home")
+            self.assertEqual(self.px(button.grab().toImage(), 5, button.height() // 2), cols["highlight"])
+
+    def test_home_distinguishes_server_action_and_status_from_regular_buttons_and_cards(self):
+        page = self.w.home_page
+        for mode in ("dark", "light"):
+            self.w.set_theme_mode(mode)
+            self.tick()
+            palette = theme.manager().tokens
+            status = page.hero_card.grab().toImage()
+            start = page.toggle_btn.grab().toImage()
+            fill = self.px(start, 8, page.toggle_btn.height() // 2)
+            with self.subTest(mode=mode):
+                self.assertGreaterEqual(tokens.contrast_ratio(fill, palette.workspace_panel), 4.5)
+                self.assertGreaterEqual(tokens.contrast_ratio(fill, palette.bg), 4.5)
+                self.assertGreater(self.delta(self.px(status, 28, 6), palette.workspace_panel), 5)
+                self.assertEqual(self.px(page.component_panel.grab().toImage(), 28, 6),
+                                 palette.workspace_panel.lower())
+
+    def test_empty_collections_reveal_the_window_and_keep_short_filter_marks_straight(self):
+        self.w.show_page("tasks")
+        page = self.w.tasks_page
+        for mode in ("light", "dark"):
+            self.w.set_theme_mode(mode)
+            self.tick()
+            empty = page.empty_state
+            with self.subTest(mode=mode, surface="empty-list"):
+                self.assertTrue(empty.isVisibleTo(page))
+                shot = self.w.grab().toImage()
+                pos = empty.mapTo(self.w, QPoint())
+                outside = self.px(shot, pos.x() - 3, pos.y() + 40)
+                inside = self.px(shot, pos.x() + 8, pos.y() + 40)
+                self.assertLessEqual(self.delta(outside, inside), 2)
+                self.assertLess(empty._icon_label.width(), 60)
+                self.assertGreaterEqual(empty._icon_label.width(), 36)
+            with self.subTest(mode=mode, surface="filter-mark"):
+                selected = page.scope_all_btn
+                self.assertTrue(selected.isChecked())
+                image = selected.grab().toImage()
+                for x in (2, selected.width() - 3):
+                    mark = self.px(image, x, selected.height() - 1)
+                    self.assertGreaterEqual(tokens.contrast_ratio(mark, theme.manager().tokens.workspace_panel), 3)
 
     def test_normal_hover_selected_focus_and_disabled_pairs_survive_light_dark_and_forced_colors(self):
         for t in (tokens.DARK_TOKENS, tokens.LIGHT_TOKENS):
@@ -243,7 +313,9 @@ class WorkspaceCanvasTests(unittest.TestCase):
                     page.show_category("dynamic_island")
                     self.tick()
                     self.assertFalse(page._reference_scroll.isAncestorOf(page.category_combo))
-                    for combo in (page.island_monitor_combo, page.island_position_combo, page.island_idle_mode_combo):
+                    self.assertFalse(hasattr(page, "island_idle_mode_combo"))
+                    for combo in (page.island_monitor_combo, page.island_position_combo,
+                                  page.island_display_combo, page.island_expand_combo):
                         self.assertGreaterEqual(combo.width(), min(combo.sizeHint().width(), combo.maximumWidth()))
                 self.assertTrue(page._cf_val.wordWrap())
                 self.assertTrue(page._cf_val.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByMouse)

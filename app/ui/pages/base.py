@@ -19,7 +19,7 @@ class WorkspaceCanvas(QWidget):
     def paintEvent(self, event: QPaintEvent | None) -> None:  # noqa: N802
         painter = QPainter(self)
         # The paint-event clip limits work; the full rect anchors the colours even on a partial repaint.
-        painter.fillRect(self.rect(), theme.workspace_brush())
+        theme.paint_workspace(painter, self.rect())
         painter.end()
 
 

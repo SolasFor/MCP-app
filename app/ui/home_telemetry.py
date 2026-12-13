@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from PyQt6.QtCore import QCoreApplication, QObject, QPointF, QRectF, Qt, QThread, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPainterPath, QPen, QPolygonF
+from PyQt6.QtGui import QColor, QFont, QLinearGradient, QMouseEvent, QPainter, QPainterPath, QPen, QPolygonF
 from PyQt6.QtWidgets import QSizePolicy, QToolTip, QWidget
 
 from app.core.admin_client import LocalAdminClient
@@ -55,14 +55,13 @@ class MetricLoadBar(QWidget):
         painter.setBrush(QColor(theme.CONTROL))
         painter.drawRoundedRect(QRectF(0.0, 0.0, w, h), 2.0, 2.0)
         if self._percent is not None and self._percent > 0.0:
-            if self._percent >= 90.0:
-                fill_hex = theme.ERR
-            elif self._percent >= 70.0:
-                fill_hex = theme.WARN
-            else:
-                fill_hex = theme.OK
             fill_w = max(4.0, w * (self._percent / 100.0))
-            painter.setBrush(QColor(fill_hex))
+            if self._percent >= 90.0:
+                painter.setBrush(QColor(theme.ERR))
+            elif self._percent >= 70.0:
+                painter.setBrush(QColor(theme.WARN))
+            else:
+                painter.setBrush(theme.island_edge_brush(QPointF(), QPointF(fill_w, 0.0)))
             painter.drawRoundedRect(QRectF(0.0, 0.0, min(w, fill_w), h), 2.0, 2.0)
         painter.end()
 
@@ -317,16 +316,22 @@ class ActivityChartWidget(QWidget):
             fill_poly = QPolygonF(
                 [QPointF(pts_only[0].x(), plot_bottom), *pts_only, QPointF(pts_only[-1].x(), plot_bottom)]
             )
-            fill_color = QColor(theme.OK)
-            fill_color.setAlpha(38)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(fill_color)
-            painter.drawPolygon(fill_poly)
+            active = theme.manager().tokens
+            if not active.forced_colors:
+                tint = QColor(active.island_edge[0])
+                tint.setAlpha(52)
+                fill = QLinearGradient(0.0, plot_top, 0.0, plot_bottom)
+                fill.setColorAt(0.0, tint)
+                tint.setAlpha(0)
+                fill.setColorAt(1.0, tint)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(fill)
+                painter.drawPolygon(fill_poly)
 
             path = QPainterPath(pts_only[0])
             for pt in pts_only[1:]:
                 path.lineTo(pt)
-            line_pen = QPen(QColor(theme.OK), 2.0)
+            line_pen = QPen(theme.island_edge_brush(QPointF(left_pad, 0.0), QPointF(left_pad + plot_w, 0.0)), 2.0)
             line_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             line_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
             painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -334,7 +339,7 @@ class ActivityChartWidget(QWidget):
             painter.drawPath(path)
         elif collected_points:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(theme.OK))
+            painter.setBrush(QColor(theme.manager().tokens.island_edge[1]))
             painter.drawEllipse(collected_points[0][1], 3.0, 3.0)
 
         # Overlay error spikes discretely when errors > 0.

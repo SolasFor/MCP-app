@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable
 
-from PyQt6.QtCore import QRectF, QSize, QSignalBlocker, Qt, QUrl, pyqtSignal
+from PyQt6.QtCore import QRectF, QSize, QSignalBlocker, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices, QFont, QGuiApplication, QPainter, QResizeEvent
 from PyQt6.QtWidgets import (
     QButtonGroup,
@@ -24,15 +24,11 @@ from PyQt6.QtWidgets import (
 from app.config import (
     DEFAULT_FONT_STYLE,
     DEFAULT_UI_FONT_SIZE,
-    ISLAND_DENSITIES,
     ISLAND_DISPLAY_MODES,
     ISLAND_EVENT_CATEGORIES,
     ISLAND_EXPAND_TRIGGERS,
-    ISLAND_IDLE_MODES,
-    ISLAND_NEON_LEVELS,
     ISLAND_POSITIONS,
     ISLAND_SOUND_MODES,
-    ISLAND_STYLES,
     LOG_LEVEL_NAMES,
     MAX_UI_FONT_SIZE,
     MIN_UI_FONT_SIZE,
@@ -52,40 +48,29 @@ from app.ui.components.toggle_switch import ToggleSwitch
 from app.ui.i18n import LANG_EN, LANG_RU, LANG_SYSTEM, i18n, tr
 from app.ui.pages.base import PageScaffold
 from app.ui.update_controller import UpdateUiController
-from app.ui.dynamic_island import ISLAND_PALETTE, MINIMAL_IDLE_SIZE, paint_island_chrome, paint_mcp_glyph
+from app.ui.dynamic_island import ISLAND_PALETTE, island_palette, paint_island_chrome, paint_mcp_glyph
 from app.ui.global_hotkey import ALLOWED_GLOBAL_HOTKEY_PRESETS
 from app.updater.manager import UpdateCheckSnapshot, UpdateManager
 from app.updater.models import OFFICIAL_REPO, UpdateBlockReason, UpdateError, UpdateState, parse_semver
-from backend.agent_adapters import describe_agent_integrations
+from backend.agent_readiness import AGENT_NAMES, AgentFacts
 from backend.backup import BackupManager
 
 
 class IslandLivePreviewWidget(QFrame):
-    """Compact live style preview for Notch / Capsule and neon intensity (no fake connections)."""
+    """Preview the fixed capsule in each state without fabricating connections."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("Card")
-        self._style_mode = "notch"
-        self._neon_level = "soft"
-        self._preview_state = "active"
 
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 10, 12, 10)
         root.setSpacing(8)
 
-        txt_col = QVBoxLayout()
-        txt_col.setContentsMargins(0, 0, 0, 0)
-        txt_col.setSpacing(2)
         self.title_lbl = QLabel(self)
         self.title_lbl.setObjectName("FieldLabel")
         self.title_lbl.setWordWrap(True)
-        self.hint_lbl = QLabel(self)
-        self.hint_lbl.setObjectName("ServiceDetail")
-        self.hint_lbl.setWordWrap(True)
-        txt_col.addWidget(self.title_lbl)
-        txt_col.addWidget(self.hint_lbl)
-        root.addLayout(txt_col)
+        root.addWidget(self.title_lbl)
 
         seg_row = QHBoxLayout()
         seg_row.setContentsMargins(0, 0, 0, 0)
@@ -108,7 +93,7 @@ class IslandLivePreviewWidget(QFrame):
             self._state_group.addButton(btn)
             self.state_buttons[st_key] = btn
             s_lay.addWidget(btn)
-        self.state_buttons["active"].setChecked(True)
+        self.state_buttons["idle"].setChecked(True)
         seg_row.addWidget(seg)
         seg_row.addStretch(1)
         root.addLayout(seg_row)
@@ -116,39 +101,28 @@ class IslandLivePreviewWidget(QFrame):
         self.canvas = _IslandPreviewCanvas(self)
         root.addWidget(self.canvas)
 
-    def set_preview_config(self, *, style_mode: str, neon_level: str) -> None:
-        self._style_mode = style_mode if style_mode in ISLAND_STYLES else "notch"
-        self._neon_level = neon_level if neon_level in ISLAND_NEON_LEVELS else "soft"
-        self.canvas.configure(style_mode=self._style_mode, neon_level=self._neon_level, preview_state=self._preview_state)
-
     def set_preview_state(self, state_key: str) -> None:
         if state_key in self.state_buttons:
-            self._preview_state = state_key
             self.state_buttons[state_key].setChecked(True)
-            self.canvas.configure(style_mode=self._style_mode, neon_level=self._neon_level, preview_state=self._preview_state)
+            self.canvas.set_state(state_key)
 
     def retranslate(self) -> None:
         self.title_lbl.setText(tr("settings.island.preview_title"))
-        self.hint_lbl.setText(tr("settings.island.preview_hint"))
         for st_key, btn in self.state_buttons.items():
             btn.setText(tr(f"settings.island.preview_state.{st_key}"))
         self.canvas.update()
 
 
 class _IslandPreviewCanvas(QWidget):
-    """Paints a realistic desktop top bar + live Notch/Capsule chrome sample."""
+    """Draw the same floating capsule as the live island."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setFixedHeight(74)
-        self._style_mode = "notch"
-        self._neon_level = "soft"
-        self._preview_state = "active"
+        self._preview_state = "idle"
 
-    def configure(self, *, style_mode: str, neon_level: str, preview_state: str) -> None:
-        self._style_mode = style_mode
-        self._neon_level = neon_level
-        self._preview_state = preview_state
+    def set_state(self, state: str) -> None:
+        self._preview_state = state
         self.update()
 
     def paintEvent(self, _event: Any) -> None:  # noqa: N802
@@ -169,7 +143,6 @@ class _IslandPreviewCanvas(QWidget):
         painter.drawRoundedRect(QRectF(0.5, 0.5, r.width() - 1.0, top_bar_h + 4.0), 8.0, 8.0)
         painter.fillRect(QRectF(0.5, 8.0, r.width() - 1.0, top_bar_h - 7.5), bar_c)
 
-        is_notch = self._style_mode == "notch"
         u_state = {
             "idle": "idle",
             "connecting": "connecting",
@@ -177,37 +150,46 @@ class _IslandPreviewCanvas(QWidget):
         }.get(self._preview_state, "agent_working")
 
         if self._preview_state == "idle":
-            bw, bh = map(float, MINIMAL_IDLE_SIZE)
+            bw, bh = 170.0, 36.0
         else:
-            bw, bh = (196.0, 32.0) if self._preview_state == "connecting" else (248.0, 38.0)
+            bw, bh = (196.0, 36.0) if self._preview_state == "connecting" else (248.0, 40.0)
         bw = min(bw, max(110.0, r.width() - 56.0))
         bx = (r.width() - bw) * 0.5
-        by = top_bar_h if is_notch else top_bar_h + 7.0
+        by = top_bar_h + 7.0
         body = QRectF(bx, by, bw, bh)
 
         paint_island_chrome(
             painter,
             body_rect=body,
-            style=self._style_mode,
-            neon_level=self._neon_level,
+            style=Settings.island_style,
+            neon_level=Settings.island_neon_level,
             underlying_state=u_state,
             expanded=False,
-            docked_top=is_notch,
-            minimal_idle=self._preview_state == "idle",
+            docked_top=False,
         )
 
-        if self._preview_state != "idle":
-            color = QColor(ISLAND_PALETTE.cyan)
+        if self._preview_state == "idle":
+            # A dash, not a fabricated connection or a made-up client count.
+            font = QFont(self.font())
+            font.setPixelSize(13)
+            font.setWeight(QFont.Weight.DemiBold)
+            painter.setFont(font)
+            painter.setPen(QColor(island_palette().text_primary))
+            painter.drawText(QRectF(bx, by, bw / 2, bh), int(Qt.AlignmentFlag.AlignCenter), "MCP")
+            painter.drawText(QRectF(bx + bw / 2, by, bw / 2, bh), int(Qt.AlignmentFlag.AlignCenter), "—")
+            painter.fillRect(QRectF(body.center().x(), by + 9, 1, 18), QColor(island_palette().hairline))
+        else:
+            color = QColor(island_palette().cyan)
             paint_mcp_glyph(painter, QRectF(body.left() + 12.0, body.center().y() - 7.5, 15.0, 15.0), color)
             painter.setBrush(color)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawEllipse(QRectF(body.right() - 18.0, body.center().y() - 3.5, 7.0, 7.0))
 
             font = QFont(self.font())
-            font.setPixelSize(11)
+            font.setPixelSize(13)
             font.setWeight(QFont.Weight.DemiBold)
             painter.setFont(font)
-            painter.setPen(QColor(ISLAND_PALETTE.text_primary))
+            painter.setPen(QColor(island_palette().text_primary))
             sample_txt = (
                 tr("island.conn.connecting")
                 if self._preview_state == "connecting"
@@ -792,45 +774,6 @@ class SettingsPage(PageScaffold):
             cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
             return cb
 
-        self.island_style_combo = _configure_island_combo(SafeComboBox(), 148)
-        for st_mode in ISLAND_STYLES:
-            self.island_style_combo.addItem("", st_mode)
-        self.island_style_combo.currentIndexChanged.connect(lambda _i: self._emit_island_settings())
-        self._island_style_row = SettingRow("", self.island_style_combo)
-        sec.body.addWidget(self._island_style_row)
-
-        self.island_neon_combo = _configure_island_combo(SafeComboBox(), 148)
-        for n_lvl in ISLAND_NEON_LEVELS:
-            self.island_neon_combo.addItem("", n_lvl)
-        self.island_neon_combo.currentIndexChanged.connect(lambda _i: self._emit_island_settings())
-        self._island_neon_row = SettingRow("", self.island_neon_combo)
-        sec.body.addWidget(self._island_neon_row)
-
-        self.island_density_combo = _configure_island_combo(SafeComboBox(), 148)
-        for d_mode in ISLAND_DENSITIES:
-            self.island_density_combo.addItem("", d_mode)
-        self.island_density_combo.currentIndexChanged.connect(lambda _i: self._emit_island_settings())
-        self._island_density_row = SettingRow("", self.island_density_combo)
-        sec.body.addWidget(self._island_density_row)
-
-        self.island_idle_mode_combo = _configure_island_combo(SafeComboBox(), 156)
-        for im in ISLAND_IDLE_MODES:
-            self.island_idle_mode_combo.addItem("", im)
-        self.island_idle_mode_combo.currentIndexChanged.connect(lambda _i: self._emit_island_settings())
-        self._island_idle_mode_row = SettingRow("", self.island_idle_mode_combo)
-        sec.body.addWidget(self._island_idle_mode_row)
-
-        self.island_idle_pin_toggle = ToggleSwitch()
-        self.island_idle_pin_toggle.toggled.connect(self._emit_island_settings)
-        self._island_idle_pin_row = SettingRow("", self.island_idle_pin_toggle)
-        sec.body.addWidget(self._island_idle_pin_row)
-
-        self.island_idle_widget_combo = _configure_island_combo(SafeComboBox(), 156)
-        self.island_idle_widget_combo.addItem("", "")
-        self.island_idle_widget_combo.currentIndexChanged.connect(lambda _i: self._emit_island_settings())
-        self._island_idle_widget_row = SettingRow("", self.island_idle_widget_combo)
-        sec.body.addWidget(self._island_idle_widget_row)
-
         self.island_display_combo = _configure_island_combo(SafeComboBox(), 156)
         for mode in ISLAND_DISPLAY_MODES:
             self.island_display_combo.addItem("", mode)
@@ -940,7 +883,20 @@ class SettingsPage(PageScaffold):
         self.island_agents_summary.setObjectName("ServiceDetail")
         self.island_agents_summary.setWordWrap(True)
         self.island_agents_summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.island_agents_summary.setTextFormat(Qt.TextFormat.PlainText)
         sec.body.addWidget(self.island_agents_summary)
+        self.agent_facts_details = QPushButton()
+        self.agent_facts_details.setObjectName("Ghost")
+        self.agent_facts_details.setCheckable(True)
+        self.agent_facts_details.toggled.connect(self._refresh_agent_adapters_summary)
+        sec.body.addWidget(self.agent_facts_details, 0, Qt.AlignmentFlag.AlignLeft)
+        # Age only local observations, never poll a provider from Settings.
+        self._facts_timer = QTimer(self)
+        self._facts_timer.setInterval(5000)
+        self._facts_timer.timeout.connect(
+            lambda: self._refresh_agent_adapters_summary() if self.island_agents_summary.isVisible() else None
+        )
+        self._facts_timer.start()
 
         hooks_row = QHBoxLayout()
         hooks_row.setContentsMargins(0, 4, 0, 0)
@@ -972,15 +928,7 @@ class SettingsPage(PageScaffold):
             self.island_monitor_combo.setCurrentIndex(idx if idx >= 0 else 0)
 
     def populate_island_widgets_combo(self, options: list[tuple[str, str]], selected_id: str) -> None:
-        with QSignalBlocker(self.island_idle_widget_combo):
-            self.island_idle_widget_combo.clear()
-            self.island_idle_widget_combo.addItem(tr("settings.island.idle_widget_none"), "")
-            for wid, label in options:
-                self.island_idle_widget_combo.addItem(label, wid)
-            if selected_id and self.island_idle_widget_combo.findData(selected_id) < 0:
-                self.island_idle_widget_combo.addItem(selected_id, selected_id)
-            idx = self.island_idle_widget_combo.findData(selected_id)
-            self.island_idle_widget_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        """Compatibility slot for MainWindow. Expanded widget pins are independent of the fixed idle face."""
 
     def set_hotkey_status(self, status: str, hotkey: str) -> None:
         self._last_hotkey_status = (status, hotkey)
@@ -994,12 +942,6 @@ class SettingsPage(PageScaffold):
     def sync_island_settings(self, settings: Settings) -> None:
         controls: tuple[Any, ...] = (
             self.island_enabled_toggle,
-            self.island_style_combo,
-            self.island_neon_combo,
-            self.island_density_combo,
-            self.island_idle_mode_combo,
-            self.island_idle_pin_toggle,
-            self.island_idle_widget_combo,
             self.island_display_combo,
             self.island_monitor_combo,
             self.island_position_combo,
@@ -1022,15 +964,7 @@ class SettingsPage(PageScaffold):
             hk_val = getattr(settings, "global_palette_hotkey", "Ctrl+Alt+Space")
             if hk_val and self.global_palette_hotkey_combo.findData(hk_val) < 0:
                 self.global_palette_hotkey_combo.addItem(hk_val, hk_val)
-            w_val = getattr(settings, "island_idle_widget_id", "")
-            if w_val and self.island_idle_widget_combo.findData(w_val) < 0:
-                self.island_idle_widget_combo.addItem(w_val, w_val)
             for combo, val in (
-                (self.island_style_combo, getattr(settings, "island_style", "notch")),
-                (self.island_neon_combo, getattr(settings, "island_neon_level", "soft")),
-                (self.island_density_combo, getattr(settings, "island_density", "compact")),
-                (self.island_idle_mode_combo, getattr(settings, "island_idle_mode", "minimal")),
-                (self.island_idle_widget_combo, w_val),
                 (self.island_display_combo, settings.island_display_mode),
                 (self.island_position_combo, settings.island_position),
                 (self.island_expand_combo, settings.island_expand_trigger),
@@ -1039,7 +973,6 @@ class SettingsPage(PageScaffold):
             ):
                 idx = combo.findData(val)
                 combo.setCurrentIndex(idx if idx >= 0 else 0)
-            self.island_idle_pin_toggle.setChecked(bool(getattr(settings, "island_idle_pinned", False)))
             self.island_margin_top_spin.setValue(int(settings.island_margin_top))
             self.island_margin_x_spin.setValue(int(settings.island_margin_x))
             self.island_animations_toggle.setChecked(bool(settings.island_animations_enabled))
@@ -1049,30 +982,17 @@ class SettingsPage(PageScaffold):
             enabled_cats = set(settings.island_categories)
             for cat, sw in self.island_category_toggles.items():
                 sw.setChecked(cat in enabled_cats)
-            self.island_preview.set_preview_config(
-                style_mode=str(self.island_style_combo.currentData() or "notch"),
-                neon_level=str(self.island_neon_combo.currentData() or "soft"),
-            )
         finally:
             for w in controls:
                 w.blockSignals(False)
 
     def _emit_island_settings(self, *_args: Any) -> None:
-        style_val = str(self.island_style_combo.currentData() or "notch")
-        neon_val = str(self.island_neon_combo.currentData() or "soft")
-        self.island_preview.set_preview_config(style_mode=style_val, neon_level=neon_val)
         selected_cats = [
             cat for cat in ISLAND_EVENT_CATEGORIES if self.island_category_toggles[cat].isChecked()
         ]
         self.island_settings_changed.emit(
             {
                 "island_enabled": self.island_enabled_toggle.isChecked(),
-                "island_style": style_val,
-                "island_neon_level": neon_val,
-                "island_density": str(self.island_density_combo.currentData() or "compact"),
-                "island_idle_mode": str(self.island_idle_mode_combo.currentData() or "minimal"),
-                "island_idle_pinned": self.island_idle_pin_toggle.isChecked(),
-                "island_idle_widget_id": str(self.island_idle_widget_combo.currentData() or ""),
                 "island_display_mode": str(self.island_display_combo.currentData() or "always"),
                 "island_monitor": str(self.island_monitor_combo.currentData() or "primary"),
                 "island_position": str(self.island_position_combo.currentData() or "top_center"),
@@ -1090,32 +1010,42 @@ class SettingsPage(PageScaffold):
         )
 
     def _refresh_agent_adapters_summary(self) -> None:
-        cfg_agents: set[str] = set()
-        ext_mgr = getattr(self, "_ext_manager", None)
-        if ext_mgr is not None:
-            try:
-                for item in ext_mgr.list_extensions():
-                    if bool(item.get("enabled")) and str(item.get("category") or "") == "agents":
-                        cfg_agents.update({"codex", "antigravity"})
-                        break
-            except Exception:  # noqa: BLE001
-                pass
-        info = describe_agent_integrations(configured_agents=cfg_agents)
-        lines: list[str] = []
-        for key in ("codex", "claude_code", "antigravity"):
-            entry = info.get(key) or {}
-            name = str(entry.get("display_name") or key)
-            r_state = str(entry.get("readiness_state") or "unavailable")
-            r_label = tr(f"island.agent_state.{r_state}")
-            cli_txt = tr("settings.island.agent_cli_yes" if entry.get("cli_detected") else "settings.island.agent_cli_no")
-            caps = entry.get("capabilities") or {}
-            avail = [k for k, v in caps.items() if v == "available"]
-            not_ver = [k for k, v in caps.items() if v == "NOT_VERIFIED"]
-            unsup = list(entry.get("unsupported_features") or [k for k, v in caps.items() if v not in ("available", "NOT_VERIFIED")])
-            extra = f" | NOT_VERIFIED: {', '.join(not_ver)}" if not_ver else ""
-            lines.append(
-                f"• {name} [{r_label} · {cli_txt}] — OK: {', '.join(avail)}{extra} | {tr('island.agent_state.unsupported')}: {', '.join(unsup)}"
-            )
+        en = i18n.language == LANG_EN
+        details = self.agent_facts_details.isChecked()
+        self.agent_facts_details.setText(
+            ("Hide details" if details else "Route details") if en
+            else ("Скрыть сведения" if details else "Сведения о маршрутах")
+        )
+        getter = getattr(getattr(self, "_ext_manager", None), "passive_agent_facts", None)
+        rows = getter() if callable(getter) else AgentFacts().read(generation=0)
+        names = (
+            ("Detected", "Connected", "Authorized", "ACP", "Real session") if en
+            else ("Обнаружен", "Подключён", "Разрешён", "ACP", "Живой сеанс")
+        )
+        labels = {"yes": "yes", "no": "no", "unknown": "?", "stale": "stale"} if en else {
+            "yes": "да", "no": "нет", "unknown": "?", "stale": "устарело",
+        }
+        lines = []
+        for key, name in AGENT_NAMES.items():
+            row = rows[key]
+            if details:
+                values = " · ".join(f"{k}: {labels[v]}" for k, v in zip(names, row.states, strict=True))
+                source = {"adapter": "adapter" if en else "адаптер", "none": "no data" if en else "нет данных",
+                          "hook": "hook" if en else "событие",
+                          "owner_snapshot": "local owner" if en else "локальный владелец"}[row.source]
+                age = "" if row.age is None else (f", {row.age}s ago" if en else f", {row.age} с назад")
+                lines.append(f"{name} ({source}{age})\n{values}")
+            elif row.states[3] == "no":
+                lines.append(f"{name}: " + ("observation only" if en else "только наблюдение"))
+            elif row.states[4] == "yes":
+                lines.append(f"{name}: " + ("local session open" if en else "локальный сеанс открыт"))
+            elif "stale" in row.states:
+                lines.append(f"{name}: " + ("stale data" if en else "данные устарели"))
+            else:
+                lines.append(f"{name}: " + ("no confirmed session" if en else "сеанс не подтверждён"))
+        if details:
+            lines.append("? = unverified. No access is granted here." if en
+                         else "? = нет подтверждения. Сведения не дают права доступа.")
         self.island_agents_summary.setText("\n".join(lines))
 
     # ------------------------------------------------------------------ updater wiring
@@ -1704,40 +1634,6 @@ class SettingsPage(PageScaffold):
             tr("settings.island.enabled_hint"),
         )
         self.island_preview.retranslate()
-        self._island_style_row.set_texts(
-            tr("settings.island.style_label"),
-            tr("settings.island.style_hint"),
-        )
-        for idx, st_mode in enumerate(ISLAND_STYLES):
-            self.island_style_combo.setItemText(idx, tr(f"settings.island.style.{st_mode}"))
-        self._island_neon_row.set_texts(
-            tr("settings.island.neon_label"),
-            tr("settings.island.neon_hint"),
-        )
-        for idx, n_lvl in enumerate(ISLAND_NEON_LEVELS):
-            self.island_neon_combo.setItemText(idx, tr(f"settings.island.neon.{n_lvl}"))
-        self._island_density_row.set_texts(
-            tr("settings.island.density_label"),
-            tr("settings.island.density_hint"),
-        )
-        for idx, d_mode in enumerate(ISLAND_DENSITIES):
-            self.island_density_combo.setItemText(idx, tr(f"settings.island.density.{d_mode}"))
-        self._island_idle_mode_row.set_texts(
-            tr("settings.island.idle_mode_label"),
-            tr("settings.island.idle_mode_hint"),
-        )
-        for idx, im in enumerate(ISLAND_IDLE_MODES):
-            self.island_idle_mode_combo.setItemText(idx, tr(f"settings.island.idle_mode.{im}"))
-        self._island_idle_pin_row.set_texts(
-            tr("settings.island.idle_pin_label"),
-            tr("settings.island.idle_pin_hint"),
-        )
-        self._island_idle_widget_row.set_texts(
-            tr("settings.island.idle_widget_label"),
-            tr("settings.island.idle_widget_hint"),
-        )
-        if self.island_idle_widget_combo.count() > 0 and self.island_idle_widget_combo.itemData(0) == "":
-            self.island_idle_widget_combo.setItemText(0, tr("settings.island.idle_widget_none"))
         self._island_display_row.set_texts(
             tr("settings.island.display_mode_label"),
             tr("settings.island.display_mode_hint"),
@@ -1826,7 +1722,6 @@ class SettingsPage(PageScaffold):
             self.logging_auto_rotate,
             self.logging_archive_enabled,
             self.island_enabled_toggle,
-            self.island_idle_pin_toggle,
             self.island_animations_toggle,
             self.island_fullscreen_toggle,
             self.notifications_quiet_toggle,

@@ -30,7 +30,7 @@ class OAuthReviews(unittest.TestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
-        path = Path(td.name)
+        path = Path(td.name).resolve(strict=True)
         self.store = OAuthStore(path / "oauth.sqlite3", "https://test.invalid", "https://test.invalid/mcp")
         self.store.bind_owner("synthetic-owner")
         self.approvals = ExecutionApprovals(self.store)

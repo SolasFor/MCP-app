@@ -531,7 +531,8 @@ class _AdminEndpoints:
                 sub_handle, initial, unsubscribe = self._activity_subscribe_with_snapshot()
                 queue = sub_handle.queue
             else:
-                assert self._activity_subscribe is not None and self._activity_snapshot is not None
+                if self._activity_subscribe is None or self._activity_snapshot is None:
+                    return JSONResponse({"error": "Activity stream not configured"}, status_code=501)
                 queue, unsubscribe = self._activity_subscribe()
                 initial = await asyncio.to_thread(self._activity_snapshot)
         except RuntimeError as exc:
@@ -576,8 +577,6 @@ class _AdminEndpoints:
                         yield f"event: activity\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
                     except asyncio.TimeoutError:
                         yield ": keepalive\n\n"
-            except asyncio.CancelledError:
-                pass
             finally:
                 unsubscribe()
 

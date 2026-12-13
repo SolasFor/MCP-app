@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any
 
 from backend.extensions.providers import acp_session_task
+from backend.agent_compatibility import requires_task_bound_cancel
 
 if TYPE_CHECKING:
     from app.ui.live_hub_model import LiveHubFeedItem
@@ -77,7 +78,7 @@ class AgentSessionSnapshot:
             route = own_nav if isinstance(own_nav, str) and allowed_nav and own_nav in allowed_nav else nav
             cancellable = (unique and supports_cancel and raw.get("cancellable") is True
                            and state in _ACTIVE | {"queued", "awaiting_confirmation"})
-            task_id = acp_session_task(raw) if provider == "acp_connector" and cancellable else ""
+            task_id = acp_session_task(raw) if requires_task_bound_cancel(provider) and cancellable else ""
             self.rows.append({
                 "session_id": sid, "agent_name": _display(raw.get("agent"), redact, 48),
                 "title": _display(raw.get("title") or sid, redact, 100),
@@ -85,7 +86,7 @@ class AgentSessionSnapshot:
                 "result_preview": preview, "can_send": can_send, "task_status": task,
                 "last_event": _display(raw.get("last_event"), redact, 180) or preview or (task if task != "unknown" else ""),
                 "nav_page_id": route if state != "disconnected" else "",
-                "cancellable": cancellable and (provider != "acp_connector" or bool(task_id)),
+                "cancellable": cancellable and (not requires_task_bound_cancel(provider) or bool(task_id)),
                 **({"cancel_task_id": task_id} if task_id else {}),
                 "resumable": unique and supports_resume and raw.get("resumable") is True and state in {
                     "idle", "ready", "completed", "cancelled", "failed", "suspended",

@@ -22,7 +22,7 @@ from app.ui.main_window import MainWindow
 from backend.extensions.packaging import file_sha256
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-ACP_ZIP_PATH = Path(r"D:\Coding\ACP Connector\dist\acp_connector-0.3.0-dev.zip")
+ACP_ZIP_PATH = Path(os.environ.get("MCPAPP_TEST_ACP_ZIP", str(Path(os.environ.get("MCPAPP_TEST_ACP_ROOT", r"D:\Coding\ACP Connector")) / "dist" / "acp_connector-0.3.0-dev.zip")))
 
 
 _APP: QApplication | None = None
@@ -207,8 +207,11 @@ class LiveHubEndToEndIntegrationTests(unittest.TestCase):
             caps = self.win._call_workspace_agent_provider("describe_capabilities", {})
             self.assertTrue(caps.get("available"))
             self.assertFalse(caps.get("supports_image_attachments", True))
+            existing_host = self.win.extensions_page.manager._hosts.get(acp_id)
             w_card = self.win.extensions_page.manager.render_island_widget(acp_id, "acp_sessions", locale="ru")
-            self.assertEqual(w_card["availability"], "ready")
+            # A cold passive observation must not acquire the ACP archive.
+            self.assertEqual(w_card["availability"], "unavailable")
+            self.assertIs(self.win.extensions_page.manager._hosts.get(acp_id), existing_host)
 
         # 4. Settings 800x540 zero horizontal scroll in RU & EN + DEMO preview paint
         self.win.resize(800, 540)

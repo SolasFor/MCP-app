@@ -385,7 +385,7 @@ class R05ToR07ExtensionArchitectureTests(unittest.TestCase):
         self.assertEqual(len(self.win.settings_page.categories), base_cats)
 
     def test_real_acp_connector_package_mounts_when_present(self) -> None:
-        acp_zip = (Path(os.environ.get("MCPAPP_TEST_ACP_ROOT", r"D:\Coding\ACP Connector")) / "dist" / "acp_connector-0.3.0-dev.zip")
+        acp_zip = Path(os.environ.get("MCPAPP_TEST_ACP_ZIP", str((Path(os.environ.get("MCPAPP_TEST_ACP_ROOT", r"D:\Coding\ACP Connector")) / "dist" / "acp_connector-0.3.0-dev.zip"))))
         if not acp_zip.is_file():
             self.skipTest("ACP Connector local dist ZIP not present")
         mgr = self.win.extensions_page.manager
@@ -402,10 +402,22 @@ class R05ToR07ExtensionArchitectureTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(self.win.workspaces_page.detail_tabs.count(), 7)
         self.assertEqual(self.win.tasks_page.collection_tabs.count(), 2)
+        existing_host = mgr._hosts.get("acp_connector")
         st = mgr.describe_extension_status("acp_connector", locale="ru")
-        self.assertIn(st["readiness"], ("ready", "degraded"))
-        self.assertTrue(any(d["name"] == "Antigravity" for d in st["dependencies"]))
-        self.assertTrue(any(d["name"] == "OpenCode" for d in st["dependencies"]))
+        # Passive status must not open the exclusive ACP session archive.
+        self.assertEqual(st["readiness"], "unknown")
+        self.assertEqual(st["dependencies"], [])
+        self.assertIs(mgr._hosts.get("acp_connector"), existing_host)
+        closed = mgr.render_ui_page("acp_connector", "acp_hub", locale="ru")
+        self.assertEqual(closed.get("_host_controls"), "closed")
+        self.assertIs(mgr._hosts.get("acp_connector"), existing_host)
+        tree = mgr._open_agent_controls(
+            "acp_connector", "acp_hub", locale="ru", theme_mode="dark",
+            params=None, timeout_seconds=10.0,
+        )
+        self.assertEqual(tree.get("_host_controls"), "open")
+        providers = next(n for n in tree["children"] if n.get("id") == "providers")
+        self.assertEqual({i["title"] for i in providers["items"]}, {"OpenCode", "Antigravity"})
 
 
 if __name__ == "__main__":

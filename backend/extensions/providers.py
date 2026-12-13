@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable
 
 from backend.activity_bus import acp_cancel_pair
+from backend.agent_compatibility import requires_task_bound_cancel
 
 if TYPE_CHECKING:
     from backend.extensions.models import InstalledExtension
@@ -197,7 +198,7 @@ def validate_workspace_agent_sessions(payload: Any) -> dict[str, Any]:
             "updated_at": float(item.get("updated_at") or 0.0) if isinstance(item.get("updated_at"), (int, float)) else 0.0,
             "nav_page_id": str(item.get("nav_page_id") or "")[:96],
         })
-        if payload.get("source") == "acp_connector":
+        if requires_task_bound_cancel(payload.get("source")):
             task = acp_session_task(item)
             sessions[-1]["cancellable"] = bool(task)
             if task:

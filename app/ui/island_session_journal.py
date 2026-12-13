@@ -9,6 +9,8 @@ import threading
 import time
 from typing import Any
 
+from backend.agent_compatibility import requires_task_bound_cancel
+
 
 ACTION_FLAGS = {"send_prompt": "can_send", "cancel_session": "cancellable", "resume_session": "resumable"}
 _SOURCES = {
@@ -84,7 +86,7 @@ class SessionHandle:
     cancel_key: str = field(default="", repr=False)
 
     def action_key(self, action: str) -> str:
-        return self.cancel_key if action == "cancel_session" and self.provider == "acp_connector" else self.key
+        return self.cancel_key if action == "cancel_session" and requires_task_bound_cancel(self.provider) else self.key
 
 
 class IslandSessionJournal:
@@ -167,7 +169,7 @@ class IslandSessionJournal:
                 h.flags = frozenset(flag for flag in ACTION_FLAGS.values() if is_provider and not h.retired.is_set() and row.get(flag) is True)
                 # Rotate only the transient stop handle, never the session (and its draft).
                 # A -> B -> A also invalidates a press made during the first A.
-                task_id = row.get("cancel_task_id", "") if h.provider == "acp_connector" and "cancellable" in h.flags else ""
+                task_id = row.get("cancel_task_id", "") if requires_task_bound_cancel(h.provider) and "cancellable" in h.flags else ""
                 if h.cancel_task_id != task_id:
                     h.cancel_task_id = task_id
                     h.cancel_key = secrets.token_urlsafe(18) if task_id else ""
@@ -176,7 +178,7 @@ class IslandSessionJournal:
                                 session_label=h.label, action_pending=bool(h.pending),
                                 **{flag: flag in h.flags and not h.pending for flag in ACTION_FLAGS.values()}))
                 out[-1].pop("cancel_task_id", None)
-                if h.provider == "acp_connector":
+                if requires_task_bound_cancel(h.provider):
                     out[-1]["cancel_key"] = h.cancel_key
                     out[-1]["cancellable"] = bool(h.cancel_key) and not h.pending
         for slot in set(self._rows) - seen:

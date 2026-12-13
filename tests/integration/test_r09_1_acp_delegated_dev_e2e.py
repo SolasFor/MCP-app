@@ -199,7 +199,9 @@ class R091AcpDelegatedDevE2ETests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.app = self.__class__.app
         self.acp_root = Path(os.environ.get("MCPAPP_TEST_ACP_ROOT", r"D:\Coding\ACP Connector"))
-        self.acp_zip = self.acp_root / "dist" / "acp_connector-0.3.0-dev.zip"
+        self.acp_zip = Path(os.environ.get(
+            "MCPAPP_TEST_ACP_ZIP", str(self.acp_root / "dist" / "acp_connector-0.3.0-dev.zip")
+        ))
         if not self.acp_zip.is_file():
             self.skipTest("Built ACP Connector ZIP not found")
         self.settings_path = self.root / "settings.json"
@@ -508,8 +510,8 @@ class R091AcpDelegatedDevE2ETests(unittest.TestCase):
         )
         active_ctx = {"val": ctx_chatgpt}
 
-        def _ready_oc_summary(data_dir, cfg, *, secret_getter=None):
-            del data_dir, secret_getter
+        def _ready_oc_summary(data_dir, cfg, *, secret_getter=None, passive=False):
+            del data_dir, secret_getter, passive
             max_m = str(cfg.get("max_execution_mode") or "plan_only")
             sup = ["plan_only", "controlled_workspace"]
             if max_m == "owner_extended" and cfg.get("owner_extended_confirmed") is True:

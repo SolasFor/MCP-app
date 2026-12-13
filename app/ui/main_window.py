@@ -92,6 +92,7 @@ from app.ui.update_controller import UpdateUiController
 from app.ui.widgets import StatusRow, repolish
 from app.updater.manager import UpdateManager
 from backend.monitoring import MetricsRegistry
+from backend.agent_compatibility import requires_task_bound_cancel
 from backend.oauth_execution import ExecutionApprovals
 from backend.oauth_store import OAuthStore, canonical_oauth_urls, default_store_path
 from backend.provider_telemetry import ProviderTelemetryService
@@ -3153,7 +3154,7 @@ class MainWindow(QMainWindow):
             self._publish_agent_sessions()  # discard a stale UI intent, never switch to another target
             return
         params = {"session_id": handle.sid}
-        bound_cancel = action == "cancel_session" and provider == "acp_connector"
+        bound_cancel = action == "cancel_session" and requires_task_bound_cancel(provider)
         if bound_cancel:
             # begin() matched the exact opaque action key issued before confirmation.
             # Snapshot it now; the next provider refresh must never supply a new target.

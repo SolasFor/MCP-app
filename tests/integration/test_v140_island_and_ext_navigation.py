@@ -23,7 +23,7 @@ from app.ui.main_window import MainWindow
 from backend.extensions.packaging import file_sha256
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-ACP_ZIP_PATH = Path(r"D:\Coding\ACP Connector\dist\acp_connector-0.3.0-dev.zip")
+ACP_ZIP_PATH = Path(os.environ.get("MCPAPP_TEST_ACP_ZIP", str(Path(os.environ.get("MCPAPP_TEST_ACP_ROOT", r"D:\Coding\ACP Connector")) / "dist" / "acp_connector-0.3.0-dev.zip")))
 
 _QAPP: QApplication | None = None
 
@@ -340,7 +340,12 @@ class V140IslandAndExtensionNavigationIntegrationTests(unittest.TestCase):
         _pump(180)
 
         # Jump from Dynamic Island directly to acp_hub with open_params
-        tree = ext_mgr.render_ui_page("acp_connector", "acp_hub", locale="en", theme_mode="dark")
+        closed = ext_mgr.render_ui_page("acp_connector", "acp_hub", locale="en", theme_mode="dark")
+        self.assertEqual(closed.get("_host_controls"), "closed")
+        tree = ext_mgr._open_agent_controls(
+            "acp_connector", "acp_hub", locale="en", theme_mode="dark",
+            params=None, timeout_seconds=10.0,
+        )
         sessions_node = next(c for c in tree["children"] if c.get("id") == "sessions")
         self.assertGreaterEqual(len(sessions_node["items"]), 1)
         sid = str(sessions_node["items"][0]["action_payload"]["session_id"])

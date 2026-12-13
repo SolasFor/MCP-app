@@ -12,6 +12,9 @@ import time
 from typing import Any, Callable
 
 from app.core.redaction import SecretRedactor
+from backend.agent_compatibility import (
+    is_bound_cancel_action, is_bound_cancel_event_id, is_bound_cancel_source, requires_task_bound_cancel,
+)
 
 ACTIVITY_CATEGORIES: frozenset[str] = frozenset(
     {
@@ -150,8 +153,8 @@ def acp_cancel_pair(payload: object) -> tuple[str, str] | None:
 
 
 def acp_event_cancel_payload(source: str, event_id: str, target: dict[str, str]) -> dict[str, str]:
-    if (source != "ext:acp_connector" or not event_id.startswith("ext:acp_connector:")
-            or target.get("ext_id") != "acp_connector" or target.get("action_id") != "island_cancel_task"
+    if (not is_bound_cancel_source(source) or not is_bound_cancel_event_id(event_id)
+            or not requires_task_bound_cancel(target.get("ext_id")) or not is_bound_cancel_action(target.get("action_id"))
             or target.get("event_id") != event_id):
         return {}
     payload = {"session_id": target.get("session_id", ""), "task_id": target.get("task_id", "")}
@@ -167,10 +170,10 @@ def extension_cancel_target(event: dict[str, Any], state: str) -> dict[str, str]
     event_id = str(event.get("event_id") or "").strip()
     target = {"ext_id": ext_id, "action_id": action, "page_id": str(event.get("page_id") or "").strip(),
               "event_id": event_id}
-    if ext_id == "acp_connector":
+    if requires_task_bound_cancel(ext_id):
         pair = acp_cancel_pair(event.get("cancel_payload"))
-        if (event.get("cancellable") is not True or action != "island_cancel_task"
-                or not event_id.startswith("ext:acp_connector:") or not pair):
+        if (event.get("cancellable") is not True or not is_bound_cancel_action(action)
+                or not is_bound_cancel_event_id(event_id) or not pair):
             return {}
         target["session_id"], target["task_id"] = pair
     return target
@@ -302,7 +305,7 @@ class ActivityEvent:
             if cancellable and cancel_kind
             else {}
         )
-        if source == "ext:acp_connector" or cancel_target.get("ext_id") == "acp_connector":
+        if is_bound_cancel_source(source) or requires_task_bound_cancel(cancel_target.get("ext_id")):
             if (cancel_kind != "extension_action" or raw.get("cancellable") is not True
                     or cancel_target != raw.get("cancel_target")
                     or not acp_event_cancel_payload(source, raw_id, cancel_target)):
@@ -315,7 +318,7 @@ class ActivityEvent:
         nav_raw = str(raw.get("nav_page_id") or "").strip()
         nav_page_id = nav_raw if _NAV_ID_RE.fullmatch(nav_raw) else ""
         open_params = _clean_small_dict(raw.get("open_params"), max_items=8, max_val_len=128, redactor=redactor)
-        if source == "ext:acp_connector":
+        if is_bound_cancel_source(source):
             open_params.pop("task_id", None)  # Navigation and persisted activity never need a cancellation target.
         seq_val = (
             seq_override

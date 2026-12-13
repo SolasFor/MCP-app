@@ -12,6 +12,10 @@ Event-driven architecture:
 """
 from __future__ import annotations
 
+from backend.agent_compatibility import (
+    is_bound_cancel_source, is_session_snapshot_widget, requires_task_bound_cancel,
+)
+
 import atexit
 import codecs
 from collections import deque
@@ -2750,7 +2754,7 @@ class DynamicIslandWindow(QWidget):
     def _no_acp_snapshot(card: dict[str, Any]) -> bool:
         # The host fallback supplies a title; ACP's passive renderer supplies
         # a status. Neither observation is a failure or evidence of zero sessions.
-        if (card.get("extension_id") != "acp_connector" or card.get("widget_id") != "acp_sessions"
+        if (not is_session_snapshot_widget(card.get("extension_id"), card.get("widget_id"))
                 or card.get("availability") != "unavailable"
                 or any(card.get(k) for k in ("availability_reason", "unavailable_reason", "subtitle",
                                              "compact_value", "metrics", "items", "actions"))):
@@ -6095,7 +6099,7 @@ class DynamicIslandController(QObject):
         if cur_ev.cancel_kind == "extension_action" and self._extension_action_invoker is not None:
             ext_id = str(cur_ev.cancel_target.get("ext_id") or "").strip()
             act_id = str(cur_ev.cancel_target.get("action_id") or "").strip()
-            if ext_id == "acp_connector" or cur_ev.source == "ext:acp_connector":
+            if requires_task_bound_cancel(ext_id) or is_bound_cancel_source(cur_ev.source):
                 payload = acp_event_cancel_payload(cur_ev.source, cur_ev.event_id, cur_ev.cancel_target)
                 if not payload:
                     return

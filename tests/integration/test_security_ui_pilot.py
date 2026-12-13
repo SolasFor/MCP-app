@@ -399,5 +399,3 @@ class SecurityPilotTests(unittest.TestCase):
         self.assertEqual(p.access_profile.currentData(), "allowlist")
         QTest.keyClick(p.access_profile, Qt.Key.Key_Tab)
         self.assertIs(self.app.focusWidget(), p.allowlist_btn)
-
-

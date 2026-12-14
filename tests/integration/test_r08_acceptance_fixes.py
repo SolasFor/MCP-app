@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
 import time
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -73,7 +74,7 @@ class R08AcceptanceFixesTests(unittest.TestCase):
             if not st_owner.get("browser_found"):
                 self.skipTest("Chromium (Edge/Chrome) executable not installed on host")
 
-            server = HTTPServer(("127.0.0.1", 0), _SecretHandler)
+            server = ThreadingHTTPServer(("127.0.0.1", 0), _SecretHandler)
             port = server.server_address[1]
             t = threading.Thread(target=server.serve_forever, daemon=True)
             t.start()
@@ -84,14 +85,18 @@ class R08AcceptanceFixesTests(unittest.TestCase):
             ns_b = ("https://issuer.local", "https://mcp.local")
             try:
                 # 1. test-a opens a session and navigates to local test page
-                nav_a = mgr.call_tool(
-                    "browser_automation",
-                    "browser_open_url",
-                    {"url": f"http://127.0.0.1:{port}/", "profile": "shared_name"},
-                    client_id="test-a",
-                    client_profile="full",
-                    caller_namespace=ns_a,
-                )["result"]
+                # A browser may pre-open an idle socket before sending its real request.
+                # That socket must not monopolize the loopback fixture.
+                with socket.create_connection(("127.0.0.1", port), timeout=2) as idle:
+                    nav_a = mgr.call_tool(
+                        "browser_automation",
+                        "browser_open_url",
+                        {"url": f"http://127.0.0.1:{port}/", "profile": "shared_name"},
+                        client_id="test-a",
+                        client_profile="full",
+                        caller_namespace=ns_a,
+                    )["result"]
+                    idle.shutdown(socket.SHUT_WR)
                 self.assertTrue(nav_a["opened"])
                 sid_a = nav_a["session_id"]
 
@@ -202,7 +207,12 @@ class R08AcceptanceFixesTests(unittest.TestCase):
             root = Path(tmp)
             mgr = self._make_ext_mgr(root)
             mgr.install_official("system_monitor", enable_after_install=True)
-            mgr.install_official("docker_manager", enable_after_install=True)
+            # The real worker inherits this empty directory, not the runner's Docker
+            # daemon. Keep the actual RPC deadline and the validated provider boundary.
+            docker_bin = root / "docker-bin"
+            docker_bin.mkdir()
+            with patch.dict(os.environ, {"PATH": str(docker_bin)}):
+                mgr.install_official("docker_manager", enable_after_install=True)
             acp_zip = (Path(os.environ.get("MCPAPP_TEST_ACP_ROOT", r"D:\Coding\ACP Connector")) / "dist" / "acp_connector-0.3.0-dev.zip")
             has_acp = acp_zip.is_file()
             if has_acp:
@@ -226,8 +236,36 @@ class R08AcceptanceFixesTests(unittest.TestCase):
             # Approved docker_manager -> honest missing/reachable supplement
             mgr.set_service_provider_approved("docker_manager", "diagnostics_provider", True)
             dm = mgr.call_service_provider("diagnostics_provider", "connection_supplement", {"locale": "en"})
-            self.assertEqual(dm["source"], "docker_manager")
+            self.assertEqual(dm["source"], "docker_manager", dm.get("fallback_reason"))
             self.assertGreaterEqual(len(dm["checks"]), 2)
+            self.assertEqual({c["name"]: c["ok"] for c in dm["checks"]}, {"Docker CLI": False, "Docker Daemon": False})
+
+            # Supply only deterministic version/info responses, through the same worker.
+            if os.name == "nt":
+                cli = docker_bin / "docker.cmd"
+                cli.write_text(
+                    '@echo off\nif "%1"=="version" (\n  echo {"Version":"synthetic"}\n  exit /b 0\n)\n'
+                    'if not "%1"=="info" exit /b 1\necho "synthetic-server"\n',
+                    encoding="ascii",
+                )
+            else:
+                cli = docker_bin / "docker"
+                cli.write_text(
+                    '#!/bin/sh\ncase "$1" in\nversion) echo \'{"Version":"synthetic"}\';;\n'
+                    'info) echo synthetic-server;;\n*) exit 1;;\nesac\n',
+                    encoding="ascii",
+                )
+                cli.chmod(0o700)
+            online = mgr.call_service_provider("diagnostics_provider", "connection_supplement", {"locale": "en"})
+            self.assertEqual(online["source"], "docker_manager", online.get("fallback_reason"))
+            checks = {c["name"]: c for c in online["checks"]}
+            self.assertTrue(checks["Docker CLI"]["ok"])
+            self.assertTrue(checks["Docker Daemon"]["ok"])
+            self.assertEqual(checks["Docker Daemon"]["detail"], "Server synthetic-server")
+            with patch.object(mgr._hosts["docker_manager"], "request", side_effect=TimeoutError("fixture timeout")):
+                timed_out = mgr.call_service_provider("diagnostics_provider", "connection_supplement", {})
+            self.assertEqual(timed_out["source"], "core")
+            self.assertIn("fallback_reason", timed_out)
 
             if has_acp:
                 mgr.set_service_provider_approved("acp_connector", "diagnostics_provider", True)

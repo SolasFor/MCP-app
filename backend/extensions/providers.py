@@ -1,9 +1,13 @@
 """Versioned Extension Service Provider contracts (SDK 1.5) with fail-safe Core fallback."""
 from __future__ import annotations
 
+import re
 import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable
+
+from backend.activity_bus import acp_cancel_pair
+from backend.agent_compatibility import requires_task_bound_cancel
 
 if TYPE_CHECKING:
     from backend.extensions.models import InstalledExtension
@@ -92,6 +96,121 @@ def validate_diagnostics_supplement(payload: Any) -> dict[str, Any]:
     }
 
 
+def validate_workspace_agent_capabilities(payload: Any) -> dict[str, Any]:
+    """Validate ``workspace_agent_provider:describe_capabilities`` output."""
+    if not isinstance(payload, dict):
+        raise ValueError("workspace_agent_provider capabilities must be a JSON object")
+    raw_agents = payload.get("agents") or []
+    if not isinstance(raw_agents, list) or len(raw_agents) > 16:
+        raise ValueError("workspace_agent_provider 'agents' must contain 0..16 items")
+    agents: list[dict[str, Any]] = []
+    for item in raw_agents:
+        if not isinstance(item, dict):
+            continue
+        aid = str(item.get("id") or "").strip().lower()[:48]
+        if not aid:
+            continue
+        models_raw = item.get("models") or []
+        models = [str(m).strip()[:128] for m in models_raw if isinstance(m, str) and str(m).strip()][:32] if isinstance(models_raw, list) else []
+        modes_raw = item.get("supported_modes") or ["plan_only"]
+        modes = [str(m).strip()[:48] for m in modes_raw if isinstance(m, str) and str(m).strip()][:6] if isinstance(modes_raw, list) else ["plan_only"]
+        agents.append({
+            "id": aid,
+            "name": str(item.get("name") or aid).strip()[:80],
+            "readiness": str(item.get("readiness") or "unavailable").strip().lower()[:32],
+            "models": models,
+            "default_model": str(item.get("default_model") or "").strip()[:128],
+            "supported_modes": modes,
+            "supports_images": bool(item.get("supports_images", False)),
+            "requires_workspace": bool(item.get("requires_workspace", aid != "mock")),
+        })
+
+    raw_ws = payload.get("workspaces") or []
+    workspaces: list[dict[str, str]] = []
+    if isinstance(raw_ws, list):
+        for w in raw_ws[:64]:
+            if isinstance(w, dict) and str(w.get("id") or "").strip():
+                workspaces.append({
+                    "id": str(w.get("id")).strip()[:128],
+                    "path": str(w.get("path") or "").strip()[:320],
+                    "mode_ceiling": str(w.get("mode_ceiling") or "plan_only").strip()[:48],
+                })
+
+    raw_modes = payload.get("allowed_modes") or ["plan_only"]
+    allowed_modes = (
+        [str(m).strip()[:48] for m in raw_modes if isinstance(m, str) and str(m).strip()][:6]
+        if isinstance(raw_modes, list)
+        else ["plan_only"]
+    )
+    return {
+        "source": str(payload.get("source") or "provider")[:64],
+        "available": payload.get("available", True) is True,
+        "provider_title": str(payload.get("provider_title") or "Agent Provider")[:80],
+        "nav_page_id": str(payload.get("nav_page_id") or "")[:96],
+        "default_agent": str(payload.get("default_agent") or "auto")[:48],
+        "default_mode": str(payload.get("default_mode") or "plan_only")[:48],
+        "max_mode": str(payload.get("max_mode") or "plan_only")[:48],
+        "allowed_modes": allowed_modes or ["plan_only"],
+        "agents": agents,
+        "workspaces": workspaces,
+        "supports_cancel": payload.get("supports_cancel") is True,
+        "supports_resume": payload.get("supports_resume") is True,
+        "supports_image_attachments": bool(payload.get("supports_image_attachments", False)),
+        "policy_summary": str(payload.get("policy_summary") or "")[:240],
+    }
+
+
+def acp_session_task(row: dict[str, Any]) -> str:
+    """An older connector's session-wide cancel must not be offered for a new turn."""
+    pair = acp_cancel_pair(row.get("cancel_payload"))
+    if (row.get("cancellable") is True and row.get("state") == "ready" and row.get("task_state") == "running"
+            and pair and pair == (row.get("session_id"), row.get("task_id"))):
+        return pair[1]
+    return ""
+
+
+def validate_workspace_agent_sessions(payload: Any) -> dict[str, Any]:
+    """Validate ``workspace_agent_provider:list_sessions`` output."""
+    if not isinstance(payload, dict):
+        raise ValueError("workspace_agent_provider sessions must be a JSON object")
+    raw_list = payload.get("sessions") or []
+    if not isinstance(raw_list, list):
+        raise ValueError("workspace_agent_provider 'sessions' must be a list")
+    sessions: list[dict[str, Any]] = []
+    for item in raw_list[:32]:
+        if not isinstance(item, dict):
+            continue
+        sid = item.get("session_id")
+        if not isinstance(sid, str) or not sid or len(sid) > 128 or not sid.isprintable() or sid != sid.strip():
+            continue
+        sessions.append({
+            "session_id": sid,
+            "title": str(item.get("title") or sid[:10]).strip()[:100],
+            "agent": str(item.get("agent") or "").strip()[:48],
+            "model": str(item.get("model") or "").strip()[:128],
+            "project_id": str(item.get("project_id") or "").strip()[:128],
+            "execution_mode": str(item.get("execution_mode") or "plan_only").strip()[:48],
+            "state": str(item.get("state") or "unknown").strip().lower()[:32],
+            "task_state": str(item.get("task_state") or "").strip().lower()[:32],
+            "result_preview": str(item.get("result_preview") or "").strip()[:240],
+            "cancellable": item.get("cancellable") is True,
+            "resumable": item.get("resumable") is True,
+            "updated_at": float(item.get("updated_at") or 0.0) if isinstance(item.get("updated_at"), (int, float)) else 0.0,
+            "nav_page_id": str(item.get("nav_page_id") or "")[:96],
+        })
+        if requires_task_bound_cancel(payload.get("source")):
+            task = acp_session_task(item)
+            sessions[-1]["cancellable"] = bool(task)
+            if task:
+                sessions[-1].update(task_id=task, cancel_payload={"session_id": sid, "task_id": task})
+    return {
+        "source": str(payload.get("source") or "provider")[:64],
+        "available": payload.get("available", True) is True,
+        "nav_page_id": str(payload.get("nav_page_id") or "")[:96],
+        "sessions": sessions,
+    }
+
+
 def parse_manifest_service_providers(
     raw_list: Any,
     *,
@@ -165,10 +284,41 @@ def default_core_fallback(contract: str, operation: str, _params: dict[str, Any]
     if contract == "metrics_provider":
         return {"source": "core", "items": []}
     if contract == "workspace_agent_provider":
+        if operation == "describe_capabilities":
+            return {
+                "source": "core",
+                "available": False,
+                "operation": operation,
+                "provider_title": "",
+                "nav_page_id": "",
+                "default_agent": "",
+                "default_mode": "plan_only",
+                "max_mode": "plan_only",
+                "allowed_modes": ["plan_only"],
+                "agents": [],
+                "workspaces": [],
+                "supports_cancel": False,
+                "supports_resume": False,
+                "supports_image_attachments": False,
+                "policy_summary": "",
+            }
+        if operation == "list_sessions":
+            return {"source": "core", "available": False, "operation": operation, "nav_page_id": "", "sessions": []}
         return {"source": "core", "available": False, "operation": operation}
     if contract == "task_handler":
         return {"source": "core", "tasks": [], "operation": operation}
     return {"source": "core"}
+
+
+WORKSPACE_PROVIDER = "workspace_agent_provider"
+
+
+def guarded_agent_reads(ext: InstalledExtension) -> bool:
+    """Legacy ACP can take an exclusive archive on a read. Leave unrelated providers alone."""
+    return any(
+        spec.get("contract") == WORKSPACE_PROVIDER and "passive_snapshot" in spec
+        for spec in ext.manifest.service_providers
+    ) or {"acp_create_session", "acp_list_agents"}.issubset(t.name for t in ext.manifest.tools)
 
 
 class ExtensionServiceProviderRegistry:
@@ -179,9 +329,44 @@ class ExtensionServiceProviderRegistry:
         self._available: dict[str, list[ServiceProviderSpec]] = {}
         self._approved: dict[str, str] = {}
         self._last_errors: dict[str, str] = {}
+        self._grant_identity: dict[str, tuple[str, str, str]] = {}
+        self._grant_generation: dict[str, int] = {}
+
+    def _install_grants(self, current: dict[str, tuple[str, str, str]]) -> None:
+        for contract in set(self._grant_identity) | set(current):
+            if self._grant_identity.get(contract) != current.get(contract):
+                self._grant_generation[contract] = self._grant_generation.get(contract, 0) + 1
+        self._grant_identity = current
+
+    def approval_generation(self, contract: str) -> int:
+        """Process-local owner-grant epoch; unchanged syncs do not revoke a painted selection."""
+        with self._lock:
+            return self._grant_generation.get(contract, 0)
+
+    def snapshot_epoch(self, ext: InstalledExtension) -> int | None:
+        """Optional v1 read contract; never installs or changes an owner grant."""
+        manifest = ext.manifest
+        declaration = next(
+            (s for s in manifest.service_providers if s.get("contract") == WORKSPACE_PROVIDER), {}
+        )
+        flag = declaration.get("passive_snapshot")
+        if (
+            type(flag) is not int or flag != 1 or manifest.api_version != "1.6"
+            or declaration.get("contract_version", "1.0") != "1.0"
+            or not ext.enabled or WORKSPACE_PROVIDER not in ext.approved_service_providers
+            or not set(declaration.get("required_permissions") or ()).issubset(ext.granted_permissions)
+            or not isinstance(ext.package_sha256, str) or re.fullmatch(r"[0-9a-fA-F]{64}", ext.package_sha256) is None
+        ):
+            return None
+        with self._lock:
+            identity = (manifest.id, ext.package_sha256, manifest.version)
+            if self._grant_identity.get(WORKSPACE_PROVIDER) != identity:
+                return None
+            return self._grant_generation.get(WORKSPACE_PROVIDER)
 
     def clear(self) -> None:
         with self._lock:
+            self._install_grants({})
             self._available.clear()
             self._approved.clear()
             self._last_errors.clear()
@@ -196,6 +381,7 @@ class ExtensionServiceProviderRegistry:
         with self._lock:
             avail: dict[str, list[ServiceProviderSpec]] = {}
             approved: dict[str, str] = {}
+            identity: dict[str, tuple[str, str, str]] = {}
             for ext in sorted(extensions, key=lambda e: e.manifest.id):
                 if not ext.enabled:
                     continue
@@ -217,6 +403,8 @@ class ExtensionServiceProviderRegistry:
                     avail.setdefault(spec.contract, []).append(spec)
                     if spec.contract in owner_approved and spec.contract not in approved:
                         approved[spec.contract] = spec.extension_id
+                        identity[spec.contract] = (spec.extension_id, ext.package_sha256, ext.manifest.version)
+            self._install_grants(identity)
             self._available = avail
             self._approved = approved
 
@@ -240,6 +428,7 @@ class ExtensionServiceProviderRegistry:
         *,
         invoker: Callable[[str, str, str, dict[str, Any]], dict[str, Any]],
         fallback: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None,
+        private_errors: bool = False,
     ) -> dict[str, Any]:
         """Invoke the owner-approved provider for `contract`, falling back to Core on error."""
         clean_params = dict(params or {})
@@ -257,10 +446,14 @@ class ExtensionServiceProviderRegistry:
             out.setdefault("source", ext_id)
             return out
         except Exception as exc:  # noqa: BLE001
+            # Provider error messages may echo owner prompts. Pinned Island calls expose only a class.
+            detail = type(exc).__name__ if private_errors else str(exc) or type(exc).__name__
             with self._lock:
-                self._last_errors[contract] = f"{ext_id}: {type(exc).__name__}: {exc}"
+                self._last_errors[contract] = f"{ext_id}: {detail}" if private_errors else f"{ext_id}: {type(exc).__name__}: {exc}"
             res_fb = fb(contract, operation, clean_params)
             if isinstance(res_fb, dict):
                 res_fb = dict(res_fb)
-                res_fb["fallback_reason"] = str(exc) or type(exc).__name__
+                res_fb["fallback_reason"] = detail
+                if contract == "workspace_agent_provider":
+                    res_fb["transport_unavailable"] = isinstance(exc, (TimeoutError, ConnectionError))
             return res_fb

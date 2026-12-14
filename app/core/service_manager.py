@@ -275,9 +275,12 @@ class ServiceManager(QObject):
 
         self._token_storage_error = ""
         self._admin_token = secrets.token_urlsafe(32)
+        self._activity_hook_token = secrets.token_urlsafe(32)
         self._admin_port = 0
         self._redactor.register(self._admin_token, allow_short=True)
+        self._redactor.register(self._activity_hook_token, allow_short=True)
         self._logging.register_secret(self._admin_token)
+        self._logging.register_secret(self._activity_hook_token)
         self._token = self._load_or_create_token()
         if self._token:
             self._redactor.register(self._token, allow_short=True)
@@ -977,6 +980,7 @@ class ServiceManager(QObject):
             "MCP_OWNER_SECRET_B64": owner_b64,
             "MCP_ADMIN_PORT": str(self._admin_port),
             "MCP_ADMIN_TOKEN": self._admin_token,
+            "MCP_ACTIVITY_HOOK_TOKEN": self._activity_hook_token,
             "MCP_LANGUAGE": str(getattr(s, "language", "ru") or "ru"),
             "MCP_PUBLIC_URL": ident.oauth_resource_url,
             "MCP_PATH": s.mcp_path,
@@ -1123,7 +1127,11 @@ class ServiceManager(QObject):
     def admin_client(self) -> LocalAdminClient | None:
         if not self.server.is_alive() or self._admin_port <= 0:
             return None
-        return LocalAdminClient(port=self._admin_port, token=self._admin_token)
+        return LocalAdminClient(
+            port=self._admin_port,
+            token=self._admin_token,
+            hook_token=self._activity_hook_token,
+        )
 
 
     def _start_server(self) -> None:
@@ -1587,6 +1595,7 @@ class ServiceManager(QObject):
         if not self._want_running or self._blocked_reason:
             return
         if ok and self.server.is_alive():
+            was_running = self.server.state == ProcState.RUNNING
             self.server.mark_health(True)
             self._server_wait.stop()
             self._bad_health[SERVER] = 0
@@ -1608,6 +1617,8 @@ class ServiceManager(QObject):
                         self._start_tunnel()
                 elif not self.is_quick and not self.tunnel.is_alive():
                     self._start_tunnel()
+                elif not was_running and self.public_url and not (self._fresh_ok("public", time.monotonic()) and self._fresh_ok("auth", time.monotonic())):
+                    self.health.probe_public_now()
         elif self.server.is_alive() and not self._server_wait.isActive():
             self._bad_health[SERVER] += 1
             if self._bad_health[SERVER] >= HEALTH_DEGRADE_THRESHOLD:

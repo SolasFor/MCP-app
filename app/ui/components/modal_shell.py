@@ -4,12 +4,14 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
-from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QAction, QDragEnterEvent, QDragLeaveEvent, QDropEvent, QGuiApplication, QWheelEvent
+from PyQt6.QtCore import QPoint, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QAction, QDragEnterEvent, QDragLeaveEvent, QDropEvent, QGuiApplication, QShowEvent, QWheelEvent
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QDialog,
+    QDialogButtonBox,
+    QFormLayout,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -30,12 +32,52 @@ from app.ui.i18n import tr
 from app.ui.widgets import repolish
 
 
-def make_field_label(text: str, parent: QWidget | None = None) -> QLabel:
+def make_field_label(
+    text: str, parent: QWidget | None = None, *, buddy: QWidget | None = None,
+) -> QLabel:
     """Create a compact muted field label placed cleanly above modal inputs."""
     lbl = QLabel(text, parent)
     lbl.setObjectName("ModalFieldLabel")
     lbl.setWordWrap(True)
+    if buddy is not None:
+        lbl.setBuddy(buddy)
+        buddy.setAccessibleName(text)
     return lbl
+
+
+class WrappedCheckBox(QCheckBox):
+    """A single clickable, keyboard-accessible control with a wrapping plain caption."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._caption = QLabel(self)
+        self._caption.setTextFormat(Qt.TextFormat.PlainText)
+        self._caption.setWordWrap(True)
+        self._caption.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._row = QHBoxLayout(self)
+        self._row.addWidget(self._caption)
+        self.setText(text)
+
+    def showEvent(self, event: QShowEvent | None) -> None:  # noqa: N802
+        super().showEvent(event)
+        # Let Qt measure the themed indicator (switch or square) after polish.
+        self._row.setContentsMargins(super().sizeHint().width() + 8, 3, 2, 3)
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        self.setAccessibleName(text)
+        self._caption.setText(text)
+
+    def text(self) -> str:
+        return self._caption.text()
+
+    def hitButton(self, pos: QPoint) -> bool:  # noqa: N802
+        return self.rect().contains(pos)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return self._row.sizeHint().expandedTo(super().sizeHint())
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return self._row.minimumSize().expandedTo(super().sizeHint())
 
 
 class ModalSegmentBar(QWidget):
@@ -96,9 +138,12 @@ class CollapsibleSection(QWidget):
 
     toggled = pyqtSignal(bool)
 
-    def __init__(self, title: str, *, expanded: bool = False, parent: QWidget | None = None) -> None:
+    def __init__(
+        self, title: str, *, expanded: bool = False, resize_dialog: bool = True, parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._expanded = bool(expanded)
+        self._resize_dialog = resize_dialog
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 2, 0, 0)
@@ -132,7 +177,7 @@ class CollapsibleSection(QWidget):
         self.toggled.emit(self._expanded)
         self.updateGeometry()
         top = self.window()
-        if isinstance(top, QDialog):
+        if self._resize_dialog and isinstance(top, QDialog):
             top.adjustSize()
 
     def is_expanded(self) -> bool:
@@ -469,6 +514,53 @@ class StructuredKeyValueEditor(QWidget):
         return plain, new_secrets, preserved_refs
 
 
+class ModalNotice(QFrame):
+    """A visible outcome or warning, with a second cue independent of color."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(14, 10, 14, 10)
+        row.setSpacing(12)
+        self.icon = QLabel(self)
+        self.icon.setFixedSize(22, 22)
+        row.addWidget(self.icon)
+        text = QVBoxLayout()
+        text.setSpacing(2)
+        self.title_label = QLabel(self)
+        self.title_label.setObjectName("ModalNoticeTitle")
+        self.detail_label = QLabel(self)
+        self.detail_label.setObjectName("ModalNoticeDetail")
+        for label in (self.title_label, self.detail_label):
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setWordWrap(True)
+            text.addWidget(label)
+        row.addLayout(text, 1)
+        self.count_label = QLabel(self)
+        self.count_label.setObjectName("ModalNoticeCount")
+        self.count_label.setTextFormat(Qt.TextFormat.PlainText)
+        row.addWidget(self.count_label)
+        theme.manager().theme_changed.connect(self._refresh_icon)
+
+    def set_content(self, title: str, detail: str, *, variant: str = "warn", count: str = "") -> None:
+        self.setObjectName({"ok": "ModalNoticeOk", "warn": "ModalNoticeWarn"}.get(variant, "ModalNotice"))
+        self.title_label.setText(title)
+        self.detail_label.setText(detail)
+        self.count_label.setText(count)
+        self.count_label.setVisible(bool(count))
+        self.setAccessibleName(" · ".join(filter(None, (title, count, detail))))
+        self._refresh_icon()
+        repolish(self)
+        repolish(self.count_label)
+
+    def _refresh_icon(self) -> None:
+        icon, color = {
+            "ModalNoticeOk": ("check_circle", theme.OK),
+            "ModalNoticeWarn": ("warning", theme.WARN),
+        }.get(self.objectName(), ("info", theme.TEXT_MUTED))
+        self.icon.setPixmap(icons.vector_icon(icon, color, 22).pixmap(22, 22))
+
+
 class ModalFooter(QWidget):
     """Consistent modal footer with divider, optional left button, Cancel, and Primary action."""
 
@@ -497,7 +589,8 @@ class ModalFooter(QWidget):
 
         self.cancel_btn = QPushButton(cancel_text or tr("common.cancel"), self)
         self.cancel_btn.setObjectName("ModalSecondary")
-        self.cancel_btn.setAutoDefault(False)
+        # A focused Cancel must own Return, not forward it to the primary action.
+        self.cancel_btn.setAutoDefault(True)
         self.cancel_btn.setMinimumHeight(34)
 
         self.primary_btn = QPushButton(primary_text, self)
@@ -509,6 +602,13 @@ class ModalFooter(QWidget):
         row.addWidget(self.cancel_btn)
         row.addWidget(self.primary_btn)
         outer.addLayout(row)
+
+    def prefer_cancel(self) -> None:
+        """Sensitive actions require deliberate activation, never implicit Return."""
+        self.primary_btn.setDefault(False)
+        self.primary_btn.setAutoDefault(False)
+        self.cancel_btn.setDefault(True)
+        self.cancel_btn.setFocus()
 
 
 class ModalHeaderBar(QWidget):
@@ -540,7 +640,7 @@ class ModalHeaderBar(QWidget):
         text_col.setContentsMargins(0, 0, 0, 0)
         text_col.setSpacing(2)
         self.title_label = QLabel(title, self)
-        self.title_label.setObjectName("ModalItemTitle")
+        self.title_label.setObjectName("ModalTitle" if icon_name else "ModalWindowTitle")
         self.title_label.setTextFormat(Qt.TextFormat.PlainText)
         self.title_label.setWordWrap(True)
         self.subtitle_label = QLabel(subtitle, self)
@@ -549,7 +649,10 @@ class ModalHeaderBar(QWidget):
         self.subtitle_label.setWordWrap(True)
         self.subtitle_label.setVisible(bool(subtitle))
         text_col.addWidget(self.title_label)
-        text_col.addWidget(self.subtitle_label)
+        self.subtitle_row = QHBoxLayout()
+        self.subtitle_row.setSpacing(4)
+        self.subtitle_row.addWidget(self.subtitle_label)
+        text_col.addLayout(self.subtitle_row)
         row.addLayout(text_col, 1)
 
         self.badge = Badge(badge_text, variant=badge_variant)
@@ -581,7 +684,42 @@ class ModalHeaderBar(QWidget):
             self.badge.set_variant(badge_variant)
 
     def apply_theme(self) -> None:
-        self.icon_tile.setPixmap(icons.vector_icon(self._icon_name, theme.TEXT_STRONG, 20).pixmap(20, 20))
+        self.icon_tile.setVisible(bool(self._icon_name))
+        if self._icon_name:
+            self.icon_tile.setPixmap(icons.vector_icon(self._icon_name, theme.TEXT_STRONG, 20).pixmap(20, 20))
+
+
+class ProfileForm(QVBoxLayout):
+    """Scrollable form sections between a stable profile heading and action row."""
+
+    def __init__(self, dialog: SilentDialog, header: ModalHeaderBar) -> None:
+        super().__init__(dialog)
+        self.setContentsMargins(16, 14, 16, 14)
+        self.addWidget(header)
+        self.addWidget(Divider(dialog))
+        self._body = QVBoxLayout()
+        self._body.setSpacing(16)
+        self._body.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.addWidget(dialog.scroll_body(self._body), 1)
+
+    def section(self, title: str) -> QFormLayout:
+        form = QFormLayout()
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        form.setSpacing(8)
+        heading = QLabel(title)
+        heading.setObjectName("ModalItemTitle")
+        heading.setTextFormat(Qt.TextFormat.PlainText)
+        form.addRow(heading)
+        self._body.addLayout(form)
+        return form
+
+    def add_actions(self, buttons: QDialogButtonBox) -> None:
+        self.addWidget(Divider())
+        save = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        if save is not None:
+            save.setObjectName("ModalPrimary")
+            save.setText(tr("common.save"))
+        self.addWidget(buttons)
 
 
 class ParameterValueRow(QFrame):
@@ -605,6 +743,7 @@ class ParameterValueRow(QFrame):
         self._copy_reset_timer.setSingleShot(True)
         self._copy_reset_timer.timeout.connect(self._reset_copy_icon)
 
+        self.value_label = self._make_value(label, value, monospace, multiline_card)
         if multiline_card:
             self.setObjectName("ModalInfoCard")
             outer = QVBoxLayout(self)
@@ -622,11 +761,6 @@ class ParameterValueRow(QFrame):
                 self.copy_btn = self._make_copy_btn()
                 top.addWidget(self.copy_btn, 0)
             outer.addLayout(top)
-            self.value_label = QLabel(value or "—", self)
-            self.value_label.setObjectName("ModalMonoCode" if monospace else "ReferenceValue")
-            self.value_label.setTextFormat(Qt.TextFormat.PlainText)
-            self.value_label.setWordWrap(True)
-            self.value_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             outer.addWidget(self.value_label)
         else:
             self.setObjectName("ReferenceKV")
@@ -638,12 +772,6 @@ class ParameterValueRow(QFrame):
             self.key_label.setObjectName("Hint")
             self.key_label.setTextFormat(Qt.TextFormat.PlainText)
             self.key_label.setWordWrap(True)
-            self.value_label = QLabel(value or "—", self)
-            self.value_label.setObjectName("ModalMonoCode" if monospace else "ReferenceValue")
-            self.value_label.setTextFormat(Qt.TextFormat.PlainText)
-            self.value_label.setWordWrap(True)
-            self.value_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            self.value_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             row.addWidget(self.key_label, 2)
             row.addWidget(self.value_label, 3)
             self.copy_btn = None
@@ -651,15 +779,36 @@ class ParameterValueRow(QFrame):
                 self.copy_btn = self._make_copy_btn()
                 row.addWidget(self.copy_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
+    def _make_value(self, label: str, value: str, monospace: bool, multiline: bool) -> QLabel | QPlainTextEdit:
+        # A word-wrapping QLabel still reserves the entire width of an unbroken
+        # identifier. Use a native wrapping, selectable text view in that case.
+        if any(len(word) > 32 for word in value.split()):
+            text = QPlainTextEdit(self)
+            text.setPlainText(value)
+            text.setReadOnly(True)
+            text.setObjectName("ModalLongValue")
+            text.setAccessibleName(label)
+            text.setTabChangesFocus(True)
+            text.setFixedHeight(max(88, self.fontMetrics().height() * 5 + 12))
+            return text
+        field = QLabel(value or "—", self)
+        field.setObjectName("ModalMonoCode" if monospace else "ReferenceValue")
+        field.setTextFormat(Qt.TextFormat.PlainText)
+        field.setWordWrap(True)
+        field.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        if not multiline:
+            field.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        return field
+
     def _make_copy_btn(self) -> QPushButton:
         btn = QPushButton("", self)
         btn.setObjectName("IconBtn")
-        btn.setAutoDefault(False)
+        btn.setAutoDefault(True)
         btn.setFixedSize(26, 26)
         btn.setIconSize(QSize(13, 13))
         btn.setIcon(icons.vector_icon("copy", theme.TEXT_MUTED, 13))
         btn.setToolTip(tr("common.copy"))
-        btn.setAccessibleName(tr("common.copy"))
+        btn.setAccessibleName(tr("modal.copy_item", name=self.key_label.text()))
         btn.clicked.connect(self._copy_value)
         return btn
 
@@ -745,11 +894,11 @@ class StructuredInfoDialog(SilentDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.setMinimumWidth(460)
-        self.setMaximumWidth(640)
-        screen = self.screen()
-        max_h = screen.availableGeometry().height() - 80 if screen is not None else 680
-        self.resize(520, min(620, max(320, max_h)))
+        bounds = self.content_bounds()
+        self.setMinimumWidth(min(460, bounds.width()))
+        self.setMaximumWidth(min(640, bounds.width()))
+        self.setMaximumHeight(bounds.height())
+        self.resize(min(520, bounds.width()), min(620, bounds.height()))
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(18, 16, 18, 14)
@@ -763,9 +912,6 @@ class StructuredInfoDialog(SilentDialog):
             badge_variant=badge_variant,
             parent=self,
         )
-        outer.addWidget(self.header_bar)
-        outer.addWidget(Divider(self))
-
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -775,6 +921,8 @@ class StructuredInfoDialog(SilentDialog):
         body.setContentsMargins(0, 0, 4, 0)
         body.setSpacing(10)
 
+        body.addWidget(self.header_bar)
+        body.addWidget(Divider(body_w))
         self.param_list = StructuredParameterList(body_w)
         for label, value, copyable in rows:
             self.param_list.add_row(
@@ -810,7 +958,7 @@ class StructuredInfoDialog(SilentDialog):
         self.details_section: CollapsibleSection | None = None
         self.details_edit: QPlainTextEdit | None = None
         if details_text:
-            sec = CollapsibleSection(details_title or tr("modal.details.toggle"), expanded=False, parent=body_w)
+            sec = CollapsibleSection(details_title or tr("modal.details.toggle"), resize_dialog=False, parent=body_w)
             edit = QPlainTextEdit(details_text, sec)
             edit.setObjectName("ConsoleLog")
             edit.setReadOnly(True)
@@ -832,7 +980,7 @@ class StructuredInfoDialog(SilentDialog):
         if copy_report_text:
             copy_btn = QPushButton(tr("modal.copy_report"), self.footer)
             copy_btn.setObjectName("ModalSecondary")
-            copy_btn.setAutoDefault(False)
+            copy_btn.setAutoDefault(True)
             copy_btn.setMinimumHeight(34)
 
             def _copy_report() -> None:
@@ -845,11 +993,11 @@ class StructuredInfoDialog(SilentDialog):
         self.footer.cancel_btn.setVisible(show_cancel)
         if danger_primary:
             self.footer.primary_btn.setObjectName("Danger")
-            self.footer.primary_btn.setDefault(False)
-            self.footer.primary_btn.setAutoDefault(False)
             if show_cancel:
-                self.footer.cancel_btn.setDefault(True)
-                self.footer.cancel_btn.setFocus()
+                self.footer.prefer_cancel()
+            else:
+                self.footer.primary_btn.setDefault(False)
+                self.footer.primary_btn.setAutoDefault(False)
         self.footer.cancel_btn.clicked.connect(self.reject)
         self.footer.primary_btn.clicked.connect(self.accept)
         outer.addWidget(self.footer)

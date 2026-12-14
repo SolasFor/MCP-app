@@ -195,7 +195,7 @@ class GenerateSSHKeyDialog(SilentDialog):
 
         self.error_lbl = QLabel()
         self.error_lbl.setWordWrap(True)
-        self.error_lbl.setStyleSheet("color: #f87171; font-weight: 500;")
+        self.error_lbl.setObjectName("ModalStatusErr")
         self.error_lbl.hide()
         lay.addWidget(self.error_lbl)
 
@@ -375,7 +375,7 @@ class HostKeyRotationDialog(SilentDialog):
 
         self.error_lbl = QLabel()
         self.error_lbl.setWordWrap(True)
-        self.error_lbl.setStyleSheet("color: #f87171; font-weight: 500;")
+        self.error_lbl.setObjectName("ModalStatusErr")
         self.error_lbl.hide()
         lay.addWidget(self.error_lbl)
 

@@ -1,0 +1,152 @@
+{
+  "id": "sdk16_demo",
+  "name": "SDK 1.6 Navigation & Island Demo",
+  "titles": {
+    "ru": "Демо SDK 1.6 (Навигация и Остров)",
+    "en": "SDK 1.6 Navigation & Island Demo"
+  },
+  "version": "1.0.0",
+  "api_version": "1.6",
+  "entrypoint": "main.py",
+  "description": "Minimal reference extension demonstrating SDK 1.6 pinnable navigation pages, bounded page activity indicators, declarative actions, and Dynamic Island events.",
+  "descriptions": {
+    "ru": "Минимальное демонстрационное расширение SDK 1.6: закрепляемая страница навигации, индикатор активности, декларативные действия и события Dynamic Island.",
+    "en": "Minimal reference extension demonstrating SDK 1.6 pinnable navigation pages, bounded page activity indicators, declarative actions, and Dynamic Island events."
+  },
+  "author": "MCP-app",
+  "category": "templates",
+  "publisher": "MCP App",
+  "official": false,
+  "permissions": ["read_metrics"],
+  "default_permissions": ["read_metrics"],
+  "min_profile": "allowlist",
+  "dynamic_island": true,
+  "tools": [
+    {
+      "name": "demo_ping",
+      "description": "Health check tool for the SDK 1.6 demo extension.",
+      "descriptions": {
+        "ru": "Инструмент проверки готовности демо-расширения SDK 1.6.",
+        "en": "Health check tool for the SDK 1.6 demo extension."
+      },
+      "permission": "read_metrics",
+      "read_only": true,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "label": {"type": "string"}
+        }
+      }
+    }
+  ],
+  "ui_pages": [
+    {
+      "id": "overview",
+      "title": "SDK 1.6 Demo",
+      "titles": {
+        "ru": "Демо SDK 1.6",
+        "en": "SDK 1.6 Demo"
+      },
+      "icon": "activity",
+      "description": "Demonstrates pinnable Sidebar tab, page activity badge, and Dynamic Island lifecycle events.",
+      "descriptions": {
+        "ru": "Демонстрация закрепляемой вкладки, индикатора активности страницы и событий Dynamic Island.",
+        "en": "Demonstrates pinnable Sidebar tab, page activity badge, and Dynamic Island lifecycle events."
+      },
+      "refresh_interval_ms": 0,
+      "required_permissions": ["read_metrics"],
+      "pinnable": true,
+      "show_in_navigation": true
+    }
+  ],
+  "contributions": [
+    {
+      "id": "demo_nav_page",
+      "type": "navigation_page",
+      "target": "sidebar.extensions",
+      "page_id": "overview",
+      "title": "SDK 1.6 Demo",
+      "titles": {
+        "ru": "Демо SDK 1.6",
+        "en": "SDK 1.6 Demo"
+      },
+      "icon": "activity",
+      "order": 90,
+      "pinnable": true,
+      "required_permissions": ["read_metrics"],
+      "default_enabled": true
+    },
+    {
+      "id": "demo_island_source",
+      "type": "island_source",
+      "target": "global.dynamic_island",
+      "title": "SDK 1.6 Demo Island Events",
+      "titles": {
+        "ru": "События Dynamic Island (Демо SDK 1.6)",
+        "en": "SDK 1.6 Demo Island Events"
+      },
+      "icon": "activity",
+      "required_permissions": ["read_metrics"],
+      "default_enabled": true
+    },
+    {
+      "id": "demo_widget",
+      "type": "island_widget",
+      "target": "global.dynamic_island",
+      "widget_id": "demo_widget",
+      "page_id": "overview",
+      "title": "SDK 1.6 Demo Widget",
+      "titles": {
+        "ru": "Виджет Демо SDK 1.6",
+        "en": "SDK 1.6 Demo Widget"
+      },
+      "descriptions": {
+        "ru": "Компактная карточка состояния, действий и истории для Live Hub.",
+        "en": "Compact status, actions, and history card for Live Hub."
+      },
+      "icon": "activity",
+      "order": 50,
+      "pinnable": true,
+      "required_permissions": ["read_metrics"],
+      "default_enabled": true
+    }
+  ],
+  "supported_actions": [
+    {
+      "id": "start_demo_task",
+      "title": "Start Activity",
+      "titles": {"ru": "Запустить задачу", "en": "Start Activity"},
+      "page_id": "overview",
+      "kind": "ui_action",
+      "icon": "play",
+      "required_permissions": ["read_metrics"]
+    },
+    {
+      "id": "complete_demo_task",
+      "title": "Complete Activity",
+      "titles": {"ru": "Завершить задачу", "en": "Complete Activity"},
+      "page_id": "overview",
+      "kind": "ui_action",
+      "icon": "check",
+      "required_permissions": ["read_metrics"]
+    },
+    {
+      "id": "cancel_demo_task",
+      "title": "Cancel Activity",
+      "titles": {"ru": "Отменить задачу", "en": "Cancel Activity"},
+      "page_id": "overview",
+      "kind": "cancel_task",
+      "icon": "stop",
+      "required_permissions": ["read_metrics"]
+    },
+    {
+      "id": "open_demo_overview",
+      "title": "Open Demo Page",
+      "titles": {"ru": "Открыть страницу демо", "en": "Open Demo Page"},
+      "page_id": "overview",
+      "kind": "open_page",
+      "icon": "activity",
+      "required_permissions": ["read_metrics"]
+    }
+  ]
+}

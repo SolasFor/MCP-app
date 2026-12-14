@@ -16,7 +16,7 @@ from typing import Any
 
 from backend.extensions.sdk import ExtensionApp, OwnerUiContext
 
-app = ExtensionApp("docker_manager", "1.2.0", api_version="1.5")
+app = ExtensionApp("docker_manager", "1.2.0", api_version="1.6")
 
 _SAFE_REF_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.:/@-]{0,127}$")
 _FULL_CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -770,6 +770,77 @@ def action_approve_container_delete(ui_ctx: OwnerUiContext, payload: dict[str, A
             else f"Выдано одноразовое разрешение (180 с) на удаление контейнера {short_id}{name_note} (force={force})."
         ),
         "refresh": True,
+    }
+
+
+@app.island_widget("docker_containers")
+def render_docker_island_widget(ui_ctx: OwnerUiContext) -> dict[str, Any]:
+    is_en = ui_ctx.locale == "en"
+    st = docker_status()
+    cli_ok = bool(st.get("cli_available"))
+    daemon_ok = bool(st.get("daemon_reachable"))
+    if not cli_ok or not daemon_ok:
+        reason = (
+            ("Docker CLI not found" if not cli_ok else "Docker daemon unreachable")
+            if is_en
+            else ("Docker CLI не найден" if not cli_ok else "Демон Docker недоступен")
+        )
+        return {
+            "ui_schema_version": "1.6",
+            "title": "Docker",
+            "subtitle": reason,
+            "icon": "gateway",
+            "availability": "unavailable",
+            "availability_reason": reason,
+            "status": "Unavailable" if is_en else "Недоступен",
+            "compact_value": "Docker: off" if is_en else "Docker: недоступен",
+            "tone": "neutral",
+            "metrics": [],
+            "items": [],
+            "actions": [
+                {
+                    "id": "open_docker_page",
+                    "label": "Open" if is_en else "Открыть",
+                    "icon": "gateway",
+                    "variant": "ghost",
+                }
+            ],
+        }
+    cont_res = docker_containers(all_containers=True)
+    containers = list(cont_res.get("containers") or [])
+    running = sum(1 for c in containers if str(c.get("State") or "").lower() == "running")
+    rows = [
+        {
+            "id": f"c_{idx}",
+            "title": str(c.get("Names") or c.get("ID") or "container")[:48],
+            "status": str(c.get("State") or "unknown")[:24],
+            "tone": "ok" if str(c.get("State") or "").lower() == "running" else "neutral",
+            "page_id": "docker",
+        }
+        for idx, c in enumerate(containers[:3])
+    ]
+    return {
+        "ui_schema_version": "1.6",
+        "title": "Docker",
+        "subtitle": f"{running}/{len(containers)} running" if is_en else f"Активно: {running} из {len(containers)}",
+        "icon": "gateway",
+        "availability": "ready",
+        "status": f"{running} running" if is_en else f"Запущено: {running}",
+        "compact_value": f"Docker · {running}/{len(containers)}",
+        "tone": "ok" if running > 0 else "neutral",
+        "metrics": [
+            {"label": "Running" if is_en else "Активно", "value": str(running), "tone": "ok" if running else "neutral"},
+            {"label": "Total" if is_en else "Всего", "value": str(len(containers)), "tone": "neutral"},
+        ],
+        "items": rows,
+        "actions": [
+            {
+                "id": "open_docker_page",
+                "label": "Manage" if is_en else "Управление",
+                "icon": "gateway",
+                "variant": "secondary",
+            }
+        ],
     }
 
 

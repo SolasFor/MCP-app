@@ -10,6 +10,7 @@ from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLineEdit, QMenu, QPlainTextEdi
 from app.core.logging_manager import LOG_COMPONENTS, get_logging_manager
 from app.ui import icons, theme
 from app.ui.components.cards import Badge
+from app.ui.components.context_menu import OverflowButton, menu_icon
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.i18n import tr
 from app.ui.widgets import LogView
@@ -59,8 +60,7 @@ class LogViewerWidget(QWidget):
             self.level_combo.addItem("", key)
         self.level_combo.currentIndexChanged.connect(lambda _i: self.log_view.set_filters(level=str(self.level_combo.currentData() or "ALL")))
         top.addWidget(self.level_combo)
-        self.more_sources = QPushButton("…")
-        self.more_sources.setObjectName("ManagementAction")
+        self.more_sources = OverflowButton("ManagementAction")
         self.more_sources.setFixedSize(34, 34)
         self.more_sources.setProperty("iconOnly", True)
         self.more_sources.clicked.connect(self._open_menu)
@@ -140,9 +140,26 @@ class LogViewerWidget(QWidget):
 
     def _open_menu(self) -> None:
         menu = QMenu(self.more_sources)
-        menu.addAction(tr("logs.copy"), lambda: self.copy_requested.emit(self.log_view.plain_text(), self.more_sources))
-        menu.addAction(tr("logs.open_folder"), self.open_logs_folder)
-        menu.addAction(tr("logs.tab.audit"), self.audit_requested.emit)
+        editor = self.log_view if self.ext_logs_view.isHidden() else self.ext_logs_view
+        selected = editor.textCursor().hasSelection()
+
+        def copy_displayed() -> None:
+            cursor = editor.textCursor()
+            # A refresh during the nested menu loop must never silently expand
+            # a selection into the whole document or expose another source.
+            if editor.isHidden() or (selected and not cursor.hasSelection()):
+                return
+            text = cursor.selection().toPlainText() if selected else editor.toPlainText()
+            if text:
+                self.copy_requested.emit(text, self.more_sources)
+
+        label = tr("logs.copy_selection" if selected else "logs.copy_visible")
+        copy = menu.addAction(menu_icon("copy"), label)
+        copy.setEnabled(not editor.document().isEmpty())
+        copy.triggered.connect(copy_displayed)
+        menu.addSeparator()
+        menu.addAction(menu_icon("folder"), tr("logs.open_folder"), self.open_logs_folder)
+        menu.addAction(menu_icon("shield"), tr("logs.open_audit"), self.audit_requested.emit)
         menu.exec(self.more_sources.mapToGlobal(self.more_sources.rect().bottomLeft()))
         menu.deleteLater()
 

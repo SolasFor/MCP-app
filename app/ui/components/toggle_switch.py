@@ -77,21 +77,22 @@ class ToggleSwitch(QAbstractButton):
 
         enabled = self.isEnabled() or bool(self.property("referenceReadOnly"))
         checked = self.isChecked()
+        quiet = bool(self.property("quietTrack"))
         t = self._thumb_pos if self._anim.state() == QVariantAnimation.State.Running else (1.0 if checked else 0.0)
 
         y = (self.height() - _TRACK_H) / 2.0
-        track_rect = QRectF(0.0, y, float(_TRACK_W), float(_TRACK_H))
+        track_rect = QRectF(2.0, y, float(_TRACK_W), float(_TRACK_H))
         radius = _TRACK_H / 2.0
 
         if enabled:
             off_color = QColor(theme.CONTROL)
-            on_color = QColor(theme.OK)
+            on_color = QColor(theme.TEXT_MUTED if quiet else theme.OK)
             track_color = QColor(
                 round(off_color.red() + (on_color.red() - off_color.red()) * t),
                 round(off_color.green() + (on_color.green() - off_color.green()) * t),
                 round(off_color.blue() + (on_color.blue() - off_color.blue()) * t),
             )
-            painter.setPen(QPen(QColor(theme.OK if checked else theme.BORDER), 1.0))
+            painter.setPen(QPen(on_color if checked else QColor(theme.BORDER), 1.0))
             painter.setBrush(track_color)
             painter.drawRoundedRect(track_rect, radius, radius)
         else:
@@ -102,12 +103,13 @@ class ToggleSwitch(QAbstractButton):
             painter.drawRoundedRect(track_rect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
 
         if enabled and self.hasFocus():
-            painter.setPen(QPen(QColor(theme.ACCENT), 1.5))
+            focus = theme.manager().tokens.focus_ring
+            painter.setPen(QPen(QColor(focus), 1.5))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(track_rect.adjusted(-1.0, -1.0, 1.0, 1.0), radius + 1.0, radius + 1.0)
 
         knob = _TRACK_H - 4.0
-        knob_x = 2.0 + (_TRACK_W - knob - 4.0) * t
+        knob_x = track_rect.x() + 2.0 + (_TRACK_W - knob - 4.0) * t
         knob_y = y + 2.0
         painter.setPen(Qt.PenStyle.NoPen)
         if enabled:

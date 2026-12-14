@@ -480,9 +480,14 @@ class AcceptanceWave2GuiTests(unittest.TestCase):
         for mode in (theme.THEME_LIGHT, theme.THEME_DARK, theme.THEME_SYSTEM):
             self.window.set_theme_mode(mode)
             self.app.processEvents()
-        self.window.set_language(LANG_EN)
-        self.assertEqual(sec.access_label.text(), tr("home.access.label"))
-        self.window.set_language(LANG_RU)
+        for lang in (LANG_EN, LANG_RU):
+            self.window.set_language(lang)
+            with self.subTest(language=lang):
+                self.assertEqual(sec.policy_header.title_label.text(), tr("security.pilot.default_title"))
+                self.assertEqual(sec.access_label.text(), tr("security.pilot.profile_label"))
+                self.assertIs(sec.access_label.buddy(), sec.access_profile)
+                self.assertEqual(sec.access_profile.accessibleName(), sec.access_label.text())
+                self.assertFalse(sec.source_notice.isHidden())
 
         audit_jsonl = self.policy_path.with_name("desktop_policy_audit.jsonl")
         self.assertTrue(audit_jsonl.is_file())

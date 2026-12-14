@@ -5,7 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from PyQt6.QtCore import QPoint, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QIODevice, QPoint, QSaveFile, QSignalBlocker, Qt, QThreadPool, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -29,18 +29,14 @@ from app.paths import user_data_dir
 from app.ui import theme
 from app.ui.components.cards import EmptyState, SectionHeader
 from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, make_toolbar_menu_button
-from app.ui.components.extension_ui_renderer import (
-    ExtensionDeclarativeDialog,
-    ExtensionUiRenderer,
-    copy_text_to_clipboard,
-)
+from app.ui.components.extension_ui_renderer import EmbeddedExtensionPane
 from app.ui.components.management_layout import (
     ManagementTabs, SelectionSummary, management_list, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
 )
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.silent_dialog import SilentMessageBox
 from app.ui.components.table import DataTable
-from app.ui.i18n import LANG_EN, i18n, tr
+from app.ui.i18n import tr
 from app.ui.pages.base import PageScaffold
 from backend.output_stream import OutputSpoolManager
 from backend.tasks.models import (
@@ -55,6 +51,37 @@ from backend.tasks.models import (
     TaskRecord,
 )
 from backend.tasks.store import TaskStore
+
+
+_PREVIEW_INPUT_BYTES = 256 * 1024
+_PREVIEW_CHARS = 32000
+
+
+def _artifact_source(root: Path, task_id: str, name: str) -> Path:
+    base = root.resolve()
+    folder = (base / task_id).resolve()
+    target = (folder / name).resolve()
+    if (not task_id or Path(task_id).name != task_id or not name or Path(name).name != name
+            or folder.parent != base or target.parent != folder or not target.is_file()):
+        raise FileNotFoundError("Task artifact is unavailable")
+    return target
+
+
+def _save_redacted_artifact(root: Path, task_id: str, name: str, dest: Path, redactor: SecretRedactor) -> None:
+    source = _artifact_source(root, task_id, name)
+    if source == dest.resolve():
+        raise ValueError("The export destination is the source artifact")
+    # Canonical task artifacts are UTF-8 (normally result.json). Scrub the complete
+    # retained artifact in one pass: registered secrets and multiline rules can span chunks.
+    content = redactor.redact_text(source.read_bytes().decode("utf-8")).encode("utf-8")
+    output = QSaveFile(str(dest))
+    if not output.open(QIODevice.OpenModeFlag.WriteOnly):
+        raise OSError("Could not open export destination")
+    if output.write(content) != len(content):
+        output.cancelWriting()
+        raise OSError("Could not write export")
+    if not output.commit():
+        raise OSError("Could not finish export")
 
 
 class TasksPage(PageScaffold):
@@ -84,12 +111,13 @@ class TasksPage(PageScaffold):
         self._artifacts_dir = artifacts_dir or (base_dir / "artifacts")
         self._redactor = redactor or SecretRedactor()
         self._scope = "all"  # all | active | history
+        self._has_any_tasks = False
         self._records: dict[str, TaskRecord] = {}
         self._row_task_ids: list[str] = []
         self._known_statuses: dict[str, str] = {}
         self._hooks_primed: bool = False
         self._ext_manager: Any = None
-        self._ext_task_tabs: dict[str, tuple[QWidget, ExtensionUiRenderer, Any]] = {}
+        self._ext_task_tabs: dict[str, tuple[QWidget, EmbeddedExtensionPane, Any]] = {}
         self._build_toolbar()
         list_panel = self._build_collection_tabs()
         self.detail_tabs = ManagementTabs()
@@ -172,6 +200,7 @@ class TasksPage(PageScaffold):
         self.table.itemSelectionChanged.connect(self._on_selected)
         table_lay.addWidget(self.table, 1)
         self.empty_state = EmptyState("tasks")
+        self.empty_state.cta_button.clicked.connect(self._clear_filters)
         self.collection_tabs.add_section(
             management_list(self.table_card, self.empty_state),
             "tasks.tab.queue",
@@ -180,8 +209,8 @@ class TasksPage(PageScaffold):
         return self.collection_tabs
 
     def _build_detail_tabs(self) -> None:
-        logs_pane = QWidget()
-        logs_lay = QVBoxLayout(logs_pane)
+        self._logs_pane = QWidget()
+        logs_lay = QVBoxLayout(self._logs_pane)
         logs_lay.setContentsMargins(10, 10, 10, 10)
         logs_lay.setSpacing(6)
         self.logs_header = SectionHeader()
@@ -195,7 +224,7 @@ class TasksPage(PageScaffold):
         self.logs_view.setObjectName("ConsoleLog")
         self.logs_view.setReadOnly(True)
         logs_lay.addWidget(self.logs_view, 1)
-        self.detail_tabs.add_section(logs_pane, "tasks.details.output_title", self.logs_header, controls=True)
+        self.detail_tabs.add_section(self._logs_pane, "tasks.details.output_title", self.logs_header, controls=True)
 
         art_pane = QWidget()
         art_lay = QVBoxLayout(art_pane)
@@ -213,7 +242,23 @@ class TasksPage(PageScaffold):
         self.detail_tabs.add_section(art_pane, "tasks.details.artifacts_title", self.art_header, controls=True)
 
     def _apply_search_filter(self, query: str) -> None:
-        self.table.filter_rows(query)
+        visible = self.table.filter_rows(query)
+        self.table_card.setVisible(bool(visible))
+        self.empty_state.setVisible(not visible)
+        if visible:
+            return
+        filtered = bool(query.strip() or self._scope != "all" or self.status_combo.currentData())
+        if filtered and self._has_any_tasks:
+            self.empty_state.set_content(tr("tasks.filters.no_match"), tr("tasks.filters.hint"), tr("tasks.filters.reset"))
+        else:
+            self.empty_state.set_content(tr("tasks.empty.title"), tr("tasks.empty.desc"))
+
+    def _clear_filters(self) -> None:
+        with QSignalBlocker(self.search_edit), QSignalBlocker(self.status_combo):
+            self.search_edit.clear()
+            self.status_combo.setCurrentIndex(0)
+        self.scope_all_btn.setChecked(True)
+        self._set_scope("all")
 
     def _make_scope_btn(self, scope: str) -> QPushButton:
         btn = QPushButton()
@@ -299,14 +344,6 @@ class TasksPage(PageScaffold):
                 label=tr("tasks.purge.90d"),
                 icon_name="trash",
                 callback=lambda: self.purge_old_tasks(older_than_days=90),
-            ),
-            MenuActionSpec(
-                key="purge_all_inactive",
-                label=tr("tasks.purge.all"),
-                icon_name="trash",
-                danger=True,
-                separator_before=True,
-                callback=lambda: self.purge_old_tasks(older_than_days=None),
             ),
         ]
         return [
@@ -401,15 +438,16 @@ class TasksPage(PageScaffold):
 
     def reload(self) -> None:
         self._reload_tasks()
+        self._refresh_ext_task_tabs()
 
     def _reload_tasks(self) -> None:
         store = self._open_store()
         if store is None:
             self._records = {}
             self._row_task_ids = []
+            self._has_any_tasks = False
             self.table.setRowCount(0)
-            self.table_card.hide()
-            self.empty_state.show()
+            self._apply_search_filter(self.search_edit.text())
             self._on_selected()
             return
 
@@ -419,6 +457,7 @@ class TasksPage(PageScaffold):
         except Exception:
             all_rows = []
 
+        self._has_any_tasks = bool(all_rows)
         for rec in all_rows:
             prev = self._known_statuses.get(rec.task_id)
             if self._hooks_primed and prev is None:
@@ -443,13 +482,10 @@ class TasksPage(PageScaffold):
 
         if not records:
             self.table.setRowCount(0)
-            self.table_card.hide()
-            self.empty_state.show()
+            self._apply_search_filter(self.search_edit.text())
             self._on_selected()
             return
 
-        self.empty_state.hide()
-        self.table_card.show()
         selected_id = self._selected_task_id()
         self.table.setRowCount(len(records))
         restore_row = 0
@@ -481,9 +517,13 @@ class TasksPage(PageScaffold):
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(8, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(8, 42)
-        self.table.filter_rows(self.search_edit.text())
-        if self.table.rowCount() > 0:
+        self._apply_search_filter(self.search_edit.text())
+        if self.table.isRowHidden(restore_row):
+            restore_row = next((r for r in range(self.table.rowCount()) if not self.table.isRowHidden(r)), -1)
+        if restore_row >= 0:
             self.table.selectRow(restore_row)
+        else:
+            self.table.clearSelection()
         self._on_selected()
 
     def _on_selected(self) -> None:
@@ -513,7 +553,9 @@ class TasksPage(PageScaffold):
             out_text = page.text
         if not out_text and rec.error:
             out_text = self._redactor.redact_text(rec.error)
-        self.logs_view.setPlainText(out_text or tr("tasks.details.no_output"))
+        rendered = out_text or tr("tasks.details.no_output")
+        if self.logs_view.toPlainText() != rendered:
+            self.logs_view.setPlainText(rendered)
 
         prev_name = str(self.artifact_combo.currentData() or "")
         self.artifact_combo.blockSignals(True)
@@ -536,13 +578,18 @@ class TasksPage(PageScaffold):
         if not tid or not name:
             self.artifact_view.setPlainText(tr("tasks.details.no_artifacts"))
             return
-        target = (self._artifacts_dir / tid / Path(name).name).resolve()
-        expected_dir = (self._artifacts_dir / tid).resolve()
-        if target.parent != expected_dir or not target.is_file():
+        try:
+            target = _artifact_source(self._artifacts_dir, tid, name)
+            with target.open("rb") as stream:
+                raw = stream.read(_PREVIEW_INPUT_BYTES + 1)
+        except (OSError, ValueError):
             self.artifact_view.setPlainText(tr("tasks.details.no_artifacts"))
             return
-        raw = target.read_text(encoding="utf-8", errors="replace")[:32000]
-        self.artifact_view.setPlainText(self._redactor.redact_text(raw))
+        if len(raw) > _PREVIEW_INPUT_BYTES:
+            self.artifact_view.setPlainText(tr("tasks.artifact.large_preview"))
+            return
+        cleaned = self._redactor.redact_text(raw.decode("utf-8", errors="replace"))
+        self.artifact_view.setPlainText(cleaned[:_PREVIEW_CHARS])
 
     # ------------------------------------------------------------------ task actions
     def _select_task_row(self, task_id: str) -> None:
@@ -576,8 +623,14 @@ class TasksPage(PageScaffold):
         SilentMessageBox.information(self, tr("tasks.menu.details"), body)
 
     def _focus_task_log(self, task_id: str) -> None:
+        if task_id not in self._row_task_ids:
+            return
         self._select_task_row(task_id)
+        self.detail_tabs.setCurrentWidget(self._logs_pane)
+        self._refresh_details()
         self.logs_view.setFocus()
+        scroll = self.logs_view.verticalScrollBar()
+        scroll.setValue(scroll.maximum())
 
     def _copy_task_id(self, task_id: str) -> None:
         cb = QApplication.clipboard()
@@ -619,21 +672,40 @@ class TasksPage(PageScaffold):
             self.restart_task(tid)
 
     def export_task_artifact(self, tid: str) -> None:
+        if tid not in self._row_task_ids:
+            return
         self._select_task_row(tid)
         self.export_selected_artifact()
 
     def export_selected_artifact(self) -> None:
-        text = self.artifact_view.toPlainText()
-        if not text:
+        tid = self._selected_task_id()
+        name = str(self.artifact_combo.currentData() or "")
+        rec = self._records.get(tid) if tid else None
+        if not tid or not name or rec is None or not any(ref.get("name") == name for ref in rec.artifact_refs):
             return
-        cb = QApplication.clipboard()
-        if cb is not None:
-            cb.setText(text)
-        name = str(self.artifact_combo.currentData() or "artifact.json")
-        path, _ = QFileDialog.getSaveFileName(self, tr("tasks.btn.export"), name, "All Files (*)")
-        if path:
-            Path(path).write_text(text, encoding="utf-8")
-        self.status_message.emit(tr("tasks.toast.exported"), "ok")
+        destination, _ = QFileDialog.getSaveFileName(self, tr("tasks.btn.export"), name, "All Files (*)")
+        if not destination:
+            return
+        root, redactor = self._artifacts_dir, self._redactor
+        done = self.status_message
+        ok_text = tr("tasks.export.saved")
+        error_text = tr("tasks.export.failed")
+        unsupported_text = tr("tasks.export.unsupported")
+
+        def export() -> None:
+            try:
+                _save_redacted_artifact(root, tid, name, Path(destination), redactor)
+                text, level = ok_text, "ok"
+            except UnicodeDecodeError:
+                text, level = unsupported_text, "err"
+            except (OSError, ValueError, RuntimeError, MemoryError):
+                text, level = error_text, "err"
+            try:
+                done.emit(text, level)
+            except RuntimeError:
+                pass  # The page can close while an already confirmed file save finishes.
+
+        QThreadPool.globalInstance().start(export)
 
     def delete_inactive_task(self, tid: str, *, confirm: bool = True) -> dict | None:
         store = self._open_store()
@@ -719,6 +791,8 @@ class TasksPage(PageScaffold):
     def shutdown(self) -> None:
         """Stop task polling; persisted task execution is owned by the backend."""
         self._poll_timer.stop()
+        for _, renderer, _ in self._ext_task_tabs.values():
+            renderer.shutdown()
 
     def retranslate(self) -> None:
         self.clear_completed_btn.setText(tr("management.reference.clear_completed"))
@@ -728,7 +802,8 @@ class TasksPage(PageScaffold):
         self.scope_history_btn.setText(tr("tasks.scope.history"))
         self.search_edit.setPlaceholderText(tr("tasks.search"))
         self.refresh_btn.setText(tr("clients.refresh"))
-        self.list_menu_btn.setToolTip(tr("tasks.purge.menu"))
+        self.list_menu_btn.setToolTip(tr("common.actions"))
+        self.list_menu_btn.setAccessibleName(tr("common.actions"))
 
         cur_status = self.status_combo.currentData()
         self.status_combo.blockSignals(True)
@@ -761,7 +836,6 @@ class TasksPage(PageScaffold):
         self.art_header.set_texts(tr("tasks.details.artifacts_title"))
         self.detail_tabs.retranslate()
         self.reload()
-        self._refresh_ext_task_tabs()
 
     def _dispatch_task_hook(self, event: str, rec: TaskRecord) -> None:
         if self._ext_manager is None:
@@ -791,13 +865,17 @@ class TasksPage(PageScaffold):
 
         for key in list(self._ext_task_tabs):
             if key not in desired_keys:
-                pane, _renderer, _spec = self._ext_task_tabs.pop(key)
+                pane, renderer, _spec = self._ext_task_tabs.pop(key)
+                renderer.shutdown()
                 self.collection_tabs.remove_section(pane)
                 pane.hide()
                 pane.deleteLater()
 
         for key, spec in desired_keys.items():
             if key in self._ext_task_tabs:
+                pane, renderer, _ = self._ext_task_tabs[key]
+                self._ext_task_tabs[key] = (pane, renderer, spec)
+                renderer.set_source(ext_manager, spec)
                 continue
             pane = QWidget(self.collection_tabs)
             lay = QVBoxLayout(pane)
@@ -808,10 +886,8 @@ class TasksPage(PageScaffold):
             scroll.setWidgetResizable(True)
             scroll.setFrameShape(QFrame.Shape.NoFrame)
             scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            renderer = ExtensionUiRenderer(extension_name=spec.extension_name, parent=scroll)
-            renderer.action_triggered.connect(
-                lambda aid, payload, conf, s=spec: self._on_ext_task_action(s, aid, payload, conf)
-            )
+            renderer = EmbeddedExtensionPane(ext_manager, spec, parent=scroll, timeout=12.0)
+            renderer.navigate_requested.connect(self.open_extension_page_requested.emit)
             renderer.copy_feedback.connect(self.status_message.emit)
             scroll.setWidget(renderer)
             lay.addWidget(scroll, 1)
@@ -827,75 +903,10 @@ class TasksPage(PageScaffold):
         self.collection_tabs.tabBar().setVisible(has_ext)
         if not has_ext:
             self.collection_tabs.setCurrentIndex(0)
-        self._refresh_ext_task_tabs()
 
     def _refresh_ext_task_tabs(self) -> None:
-        if self._ext_manager is None or not self._ext_task_tabs:
-            return
-        locale = i18n.language if i18n.language in ("ru", "en") else LANG_EN
-        t_mode = theme.manager().resolved
-        for _key, (_pane, renderer, spec) in list(self._ext_task_tabs.items()):
-            page_id = spec.page_id or spec.id
-            try:
-                tree = self._ext_manager.render_ui_page(
-                    spec.extension_id,
-                    page_id,
-                    locale=locale,
-                    theme_mode=t_mode,
-                    timeout_seconds=6.0,
-                )
-                renderer.render_tree(tree, extension_name=spec.extension_name)
-            except Exception:  # noqa: BLE001
-                pass
-
-    def _on_ext_task_action(self, spec: Any, action_id: str, payload: dict[str, Any], confirmed: bool) -> None:
-        if self._ext_manager is None:
-            return
-        page_id = spec.page_id or spec.id
-        try:
-            res = self._ext_manager.invoke_ui_action(
-                spec.extension_id,
-                page_id,
-                action_id,
-                payload,
-                locale=i18n.language,
-                theme_mode=theme.manager().resolved,
-                confirmed=confirmed,
-                timeout_seconds=12.0,
-            )
-            copy_text = str(res.get("copy_text") or "")
-            if copy_text:
-                copy_text_to_clipboard(copy_text)
-            msg = str(res.get("message") or "").strip()
-            if msg:
-                self.status_message.emit(msg, "ok" if res.get("ok", True) else "err")
-            nav_page = str(res.get("navigate_page") or "").strip()
-            if nav_page and hasattr(self, "open_extension_page_requested"):
-                self.open_extension_page_requested.emit(nav_page)
-                return
-            dialog_spec = res.get("dialog")
-            if isinstance(dialog_spec, dict):
-                dlg = ExtensionDeclarativeDialog(
-                    dialog_spec,
-                    action_invoker=lambda aid, pl, cf=True: self._ext_manager.invoke_ui_action(  # type: ignore[union-attr]
-                        spec.extension_id,
-                        page_id,
-                        aid,
-                        pl,
-                        locale=i18n.language,
-                        theme_mode=theme.manager().resolved,
-                        confirmed=cf,
-                        timeout_seconds=12.0,
-                    ),
-                    parent=self.window() or self,
-                )
-                if hasattr(self, "open_extension_page_requested"):
-                    dlg.navigate_requested.connect(self.open_extension_page_requested.emit)
-                dlg.copy_feedback.connect(self.status_message.emit)
-                dlg.exec()
-            self._refresh_ext_task_tabs()
-        except Exception as exc:  # noqa: BLE001
-            self.status_message.emit(str(exc), "err")
+        for _, renderer, _ in self._ext_task_tabs.values():
+            renderer.refresh()
 
     def apply_theme(self) -> None:
         self.empty_state.apply_theme()

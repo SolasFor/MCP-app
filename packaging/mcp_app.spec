@@ -34,6 +34,7 @@ for _meta_pkg in ("mcp", "pydantic", "paramiko", "cryptography"):
 # часть модулей через importlib — PyInstaller их не видит без подсказки.
 hiddenimports = [
     "backend.server",
+    "backend.github_monitor",
     "backend.managed_servers",
     "backend.process_runner",
     "backend.output_stream",

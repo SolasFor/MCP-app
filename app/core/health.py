@@ -116,6 +116,7 @@ class HealthMonitor(QObject):
         self._next_provider = 0.0
         self._next_public = 0.0
         self._next_auth = 0.0
+        self._auth_confirmed = False
         self._check_tunnel = False
 
     @property
@@ -151,6 +152,7 @@ class HealthMonitor(QObject):
         self._public_origin, self._public_path, self._auth_path = origin, public_path, auth_path
         self._next_public = 0.0
         self._next_auth = 0.0
+        self._auth_confirmed = False
 
     def start(self) -> None:
         self._active = True
@@ -158,6 +160,7 @@ class HealthMonitor(QObject):
         self._next_provider = 0.0
         self._next_public = 0.0
         self._next_auth = 0.0
+        self._auth_confirmed = False
         self._timer.start()
 
     def _abort_replies(self) -> None:
@@ -171,6 +174,7 @@ class HealthMonitor(QObject):
         self._generation += 1
         self._timer.stop()
         self._check_tunnel = False
+        self._auth_confirmed = False
         self._abort_replies()
 
     def probe_public_now(self) -> None:
@@ -267,6 +271,13 @@ class HealthMonitor(QObject):
                 outcome = "connect_error"
             observation = HealthObservation(target, outcome, int(status) if status is not None else None,
                                             (time.monotonic() - started) * 1000, time.monotonic(), generation)
+            if target == "auth" or (target == "public" and protected and self._public_path == self._auth_path):
+                if observation.ok:
+                    self._auth_confirmed = True
+                elif outcome in ("timeout", "dns_error", "connect_error", "http_error"):
+                    self._next_auth = min(self._next_auth, observation.checked_at + self._public_interval_s)
+            elif target == "public" and observation.ok and not self._auth_confirmed and self._public_path != self._auth_path:
+                self._next_auth = min(self._next_auth, observation.checked_at + 0.5)
             self.observed.emit(observation)
             if target == "public" and protected and self._public_path == self._auth_path:
                 self.observed.emit(

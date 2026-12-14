@@ -334,6 +334,7 @@ def run_gui(argv: list[str]) -> int:
     if tray_available:
         tray = TrayIcon(manager, settings, should_notify=lambda: not window.isVisible())
         tray.show_requested.connect(window.show_and_raise)
+        tray.activity_center_requested.connect(window.open_activity_center)
         tray.quit_requested.connect(app.quit)
         window.task_notification.connect(tray.notify_task_event)
         tray.show()
@@ -364,6 +365,8 @@ def run_gui(argv: list[str]) -> int:
     if not (minimized and tray_available):
         window.show_and_raise()
     QTimer.singleShot(0, window.workspaces_page.start_autostart_servers)
+    if settings.update_check_on_startup is True:
+        window.schedule_startup_auto_check()
     if settings.start_services_on_launch and settings.active_provider != PROVIDER_NONE:
         QTimer.singleShot(0, manager.start_all)
 

@@ -174,14 +174,15 @@ class UiTokensAndI18nTests(unittest.TestCase):
         self.assertEqual(mgr.mono_font_style, "")
         self.assertIn("font-size: 13px;", theme.page_stylesheet())
 
-    def test_builtin_tool_descriptions_cover_all_73_tools_ru_and_en(self) -> None:
+    def test_builtin_tool_descriptions_cover_all_74_tools_ru_and_en(self) -> None:
         all_tools = set(DEFAULT_REGISTRY.registered_names()) | {
             "run_local_command",
             "run_ssh_command",
             "read_workspace_file",
             "write_workspace_file",
         }
-        self.assertEqual(len(all_tools), 73)
+        self.assertEqual(len(all_tools), 74)
+        self.assertIn("codex_review", all_tools)
         try:
             for lang in (LANG_RU, LANG_EN):
                 i18n.set_language(lang)

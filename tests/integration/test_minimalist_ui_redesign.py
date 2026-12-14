@@ -251,11 +251,15 @@ class MinimalistUiRedesignTests(unittest.TestCase):
                 re.search(r"\b(QPropertyAnimation|QGraphicsOpacityEffect)\b", src),
                 f"Forbidden animation found in {py}",
             )
+            allowed_variant_anim = {
+                (ui_root / "components" / "toggle_switch.py").resolve(),
+                (ui_root / "dynamic_island.py").resolve(),
+            }
             if "QVariantAnimation" in src:
-                self.assertEqual(
+                self.assertIn(
                     py.resolve(),
-                    (ui_root / "components" / "toggle_switch.py").resolve(),
-                    f"QVariantAnimation is only allowed in toggle_switch.py, found in {py}",
+                    allowed_variant_anim,
+                    f"QVariantAnimation is only allowed in toggle_switch.py and dynamic_island.py, found in {py}",
                 )
 
 

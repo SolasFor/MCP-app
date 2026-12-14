@@ -139,6 +139,55 @@ class DesktopComputerUseIntegrationTests(unittest.TestCase):
         self.assertEqual(self.window._desktop_indicator_btn.property("desktopState"), "blocked")
         self.assertFalse(sec.desktop_clear_stop_btn.isHidden())
 
+    def test_security_indicator_names_all_states_and_only_navigates_to_policy(self) -> None:
+        from types import SimpleNamespace
+        from app.ui.i18n import tr
+
+        w = self.window
+        store = w.security_page._desktop_store
+        button = w._desktop_indicator_btn
+        w.resize(800, 540)
+        w.show()
+        cases = {
+            "off": (False, False, False, False, False),
+            "view": (True, True, False, False, False),
+            "control": (True, True, True, False, False),
+            "active": (True, True, True, False, True),
+            "blocked": (True, True, True, True, True),  # an emergency stop outranks an activity badge
+            "unknown": None,
+        }
+        for lang, name in ((LANG_RU, "\u0414\u043e\u0441\u0442\u0443\u043f \u043a \u041f\u041a"), (LANG_EN, "Computer Use")):
+            w.set_language(lang)
+            labels = set()
+            for state, flags in cases.items():
+                with self.subTest(lang=lang, state=state):
+                    if flags is None:
+                        policy = patch.object(store, "load", side_effect=OSError("unavailable"))
+                        active = False
+                    else:
+                        enabled, view, control, stop, active = flags
+                        policy = patch.object(store, "load", return_value=SimpleNamespace(
+                            enabled=enabled, allow_screen_capture=view, allow_input_control=control, emergency_stop=stop,
+                        ))
+                    with policy, patch.object(store, "read_activity", return_value={"active": active}):
+                        w._refresh_desktop_indicator()
+                        self.app.processEvents()
+                        label = button.text()
+                        labels.add(label)
+                        self.assertIn(name, label)
+                        self.assertEqual(button.accessibleName(), label)
+                        self.assertEqual(button.property("desktopState"), state)
+                        self.assertFalse(button.isHidden())
+                        self.assertGreaterEqual(button.width(), button.sizeHint().width())
+                        self.assertIn(tr(f"topbar.desktop_{state}_hint"), button.accessibleDescription())
+                        self.assertIn(tr("topbar.desktop_open_security"), button.toolTip())
+            self.assertEqual(len(labels), len(cases))
+        w.show_page("home")
+        policy_before = store.load()
+        button.click()
+        self.assertEqual(w._current_page_id, "security")
+        self.assertEqual(store.load(), policy_before)
+
     def test_mcp_desktop_tools_pipeline_and_image_content(self) -> None:
         import asyncio
         from mcp.server.auth.provider import AccessToken

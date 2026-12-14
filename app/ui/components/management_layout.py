@@ -3,9 +3,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from html import escape
+from itertools import islice
 
-from PyQt6.QtCore import QModelIndex, QRect, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QFont, QPainter, QResizeEvent, QWheelEvent
+from PyQt6 import sip
+from PyQt6.QtCore import QEvent, QModelIndex, QRect, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QAction, QColor, QFont, QFontMetrics, QPainter, QResizeEvent, QWheelEvent
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -31,11 +33,17 @@ from PyQt6.QtWidgets import (
 
 from app.ui import icons, theme
 from app.ui.components.cards import FlowLayout, SectionHeader
-from app.ui.components.context_menu import AppContextMenu
+from app.ui.components.context_menu import AppContextMenu, OverflowButton
 from app.ui.components.silent_dialog import SilentDialog
 from app.ui.components.table import DataTable, TableCellCombo
 from app.ui.components.wheel_guard import install_tab_wheel_guard
 from app.ui.i18n import tr
+
+
+def _start_live_timer(timer: QTimer | None) -> None:
+    # Qt can dispatch teardown signals after SIP cleared Python attributes or deleted a child timer.
+    if timer is not None and not sip.isdeleted(timer):
+        timer.start(0)
 
 
 class ManagementPanel(QFrame):
@@ -112,9 +120,16 @@ class ReferenceToolbar(ManagementPanel):
         menu = QMenu(self.filter_button)
         for control in self._filters:
             if isinstance(control, QComboBox):
-                submenu = menu.addMenu(control.currentText() or tr("management.reference.filter"))
+                title = control.currentText() or tr("management.reference.filter")
+                name = control.accessibleName()
+                submenu = menu.addMenu(f"{name}: {title}" if name and name != title else title)
+                submenu.setEnabled(control.isEnabled())
+                model = control.model()
                 for index in range(control.count()):
                     action = submenu.addAction(control.itemText(index))
+                    flags = model.index(index, control.modelColumn(), control.rootModelIndex()).flags()
+                    action.setEnabled(control.isEnabled() and bool(flags & Qt.ItemFlag.ItemIsEnabled)
+                                      and bool(flags & Qt.ItemFlag.ItemIsSelectable))
                     action.setCheckable(True)
                     action.setChecked(index == control.currentIndex())
                     action.triggered.connect(lambda _checked=False, c=control, i=index: c.setCurrentIndex(i))
@@ -142,7 +157,7 @@ class ReferenceFilterStrip(QWidget):
         self.buttons: dict[str, QPushButton] = {}
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(18)
+        row.setSpacing(6)  # Each tab now has horizontal breathing room for its focus fill.
         for key, label in self._choices:
             button = QPushButton(tr(label))
             button.setObjectName("ReferenceFilterTab")
@@ -437,80 +452,94 @@ class ReferenceRowDelegate(QStyledItemDelegate):
         self.title_column = title_column
         self.fields = fields
 
+    _LINE_GAP = 3
+    _MIN_HEIGHT = 60
+
+    def _title_font(self, base: QFont) -> QFont:
+        font = theme.role_font("body", base)
+        if font.weight() < QFont.Weight.DemiBold:
+            font.setWeight(QFont.Weight.DemiBold)
+        return font
+
+    def compact_height(self, base: QFont) -> int:
+        device = self.table.viewport()
+        title_h = QFontMetrics(self._title_font(base), device).height()
+        caption_h = QFontMetrics(theme.role_font("caption", base), device).height()
+        return max(self._MIN_HEIGHT, title_h + caption_h + self._LINE_GAP + 18)
+
     def paint(self, painter: QPainter | None, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         if painter is None:
             return
-        if not self.table.property("referenceCompact"):
-            super().paint(painter, option, index)
-            return
         tone = index.data(Qt.ItemDataRole.UserRole + 42)
-        if tone in ("ok", "warn", "err", "idle", "info"):
-            painter.save()
-            rect = option.rect
-            selected = bool(option.state & QStyle.StateFlag.State_Selected)
-            painter.fillRect(rect, QColor(theme.ACTIVE if selected else theme.SURFACE))
-            painter.setPen(QColor(theme.HAIRLINE))
-            painter.drawLine(rect.bottomLeft(), rect.bottomRight())
-            color = QColor({"ok": theme.OK, "warn": theme.WARN, "err": theme.ERR, "idle": theme.TEXT_MUTED, "info": theme.REFERENCE_BLUE}[tone])
-            font = QFont(option.font)
-            font.setPixelSize(11)
-            painter.setFont(font)
-            label = painter.fontMetrics().elidedText(str(index.data(Qt.ItemDataRole.DisplayRole) or ""), Qt.TextElideMode.ElideRight, max(0, rect.width() - 26))
-            width = painter.fontMetrics().horizontalAdvance(label)
-            x = max(rect.x() + 4, rect.right() - width - 17)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(color)
-            painter.drawEllipse(QRect(x, rect.center().y() - 3, 7, 7))
-            painter.setPen(color)
-            painter.drawText(QRect(x + 13, rect.y(), width + 2, rect.height()), Qt.AlignmentFlag.AlignVCenter, label)
-            painter.restore()
-            return
-        if index.column() != self.title_column:
+        status = tone in ("ok", "warn", "err", "idle", "info")
+        if not self.table.property("referenceCompact") or (not status and index.column() != self.title_column):
             super().paint(painter, option, index)
             return
-        painter.save()
+
+        tokens = theme.manager().tokens
         rect = option.rect
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
-        painter.fillRect(rect, QColor(theme.ACTIVE if selected else theme.SURFACE))
-        painter.setPen(QColor(theme.HAIRLINE))
+        enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
+        hot = enabled and bool(option.state & QStyle.StateFlag.State_MouseOver)
+        background = tokens.active if selected else tokens.control_hover if hot else tokens.workspace_panel
+        foreground = tokens.selection_text if selected else tokens.text_strong if enabled else tokens.text_muted
+        secondary = tokens.selection_text if selected else tokens.text_muted
+        painter.save()
+        painter.fillRect(rect, QColor(background))
+        painter.setPen(QColor(tokens.hairline))
         painter.drawLine(rect.bottomLeft(), rect.bottomRight())
-        title_font = QFont(option.font)
-        title_font.setPixelSize(13)
-        title_font.setWeight(QFont.Weight.DemiBold)
-        painter.setFont(title_font)
-        painter.setPen(QColor(theme.TEXT_STRONG))
-        tile_icon = self.table.property("referenceIcon") or ""
-        left = 12
-        if tile_icon and self.table.window().width() > 1000:
-            tile = QRect(rect.x() + 12, rect.y() + (rect.height() - 29) // 2, 29, 29)
+        caption_font = theme.role_font("caption", option.font)
+        if status:
+            color = {"ok": tokens.ok, "warn": tokens.warn, "err": tokens.err,
+                     "idle": tokens.text_muted, "info": theme.REFERENCE_BLUE}[tone]
+            if selected and tokens.forced_colors:
+                color = tokens.selection_text
+            painter.setFont(caption_font)
+            fm = painter.fontMetrics()
+            label = fm.elidedText(str(index.data() or ""), Qt.TextElideMode.ElideRight, max(0, rect.width() - 26))
+            width = fm.horizontalAdvance(label)
+            x = max(rect.x() + 4, rect.right() - width - 17)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(theme.ACTIVE))
-            painter.drawRoundedRect(tile, 6, 6)
-            icons.vector_icon(str(tile_icon), theme.TEXT_STRONG, 16).paint(painter, tile.adjusted(6, 6, -7, -7))
-            painter.setPen(QColor(theme.TEXT_STRONG))
-            left = 51
-        width = max(0, rect.width() - left - 12)
-        value = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
-        fm = painter.fontMetrics()
-        painter.drawText(QRect(rect.x() + left, rect.y() + 9, width, 20),
-                         Qt.AlignmentFlag.AlignVCenter, fm.elidedText(value, Qt.TextElideMode.ElideRight, width))
-        sub = []
-        for col in self.fields:
-            item = self.table.item(index.row(), col)
-            if item is not None and item.text():
-                sub.append(item.text())
-        caption_font = QFont(option.font)
-        caption_font.setPixelSize(11)
-        painter.setFont(caption_font)
-        painter.setPen(QColor(theme.TEXT_MUTED))
-        caption = painter.fontMetrics().elidedText("  ·  ".join(sub), Qt.TextElideMode.ElideRight, width)
-        painter.drawText(QRect(rect.x() + left, rect.y() + 30, width, 20), Qt.AlignmentFlag.AlignVCenter, caption)
+            painter.setBrush(QColor(color if enabled else tokens.text_muted))
+            painter.drawEllipse(QRect(x, rect.center().y() - 3, 7, 7))
+            painter.setPen(QColor(secondary if selected or not enabled else color))
+            painter.drawText(QRect(x + 13, rect.y(), width + 2, rect.height()), Qt.AlignmentFlag.AlignVCenter, label)
+        else:
+            left = 12
+            tile_icon = self.table.property("referenceIcon") or ""
+            if tile_icon and self.table.window().width() > 1000:
+                tile = QRect(rect.x() + left, rect.y() + (rect.height() - 29) // 2, 29, 29)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(tokens.active))
+                painter.drawRoundedRect(tile, 6, 6)
+                icons.vector_icon(str(tile_icon), tokens.selection_text, 16).paint(painter, tile.adjusted(6, 6, -7, -7))
+                left = 51
+            width = max(0, rect.width() - left - 12)
+            title_font = self._title_font(option.font)
+            painter.setFont(title_font)
+            fm = painter.fontMetrics()
+            caption_h = QFontMetrics(caption_font, self.table.viewport()).height()
+            y = rect.y() + max(0, (rect.height() - fm.height() - caption_h - self._LINE_GAP) // 2)
+            painter.setPen(QColor(foreground))
+            painter.drawText(QRect(rect.x() + left, y, width, fm.height()), Qt.AlignmentFlag.AlignVCenter,
+                             fm.elidedText(str(index.data() or ""), Qt.TextElideMode.ElideRight, width))
+            y += fm.height() + self._LINE_GAP
+            pieces = []
+            for col in self.fields:
+                item = self.table.item(index.row(), col)
+                if item is not None and item.text():
+                    pieces.append(item.text())
+            painter.setFont(caption_font)
+            painter.setPen(QColor(secondary))
+            painter.drawText(QRect(rect.x() + left, y, width, caption_h), Qt.AlignmentFlag.AlignVCenter,
+                             painter.fontMetrics().elidedText("  ·  ".join(pieces), Qt.TextElideMode.ElideRight, width))
+        # The table owns the rounded focus frame; selection already spans the entire row.
         painter.restore()
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:  # noqa: N802
         size = super().sizeHint(option, index)
         if self.table.property("referenceCompact"):
-            size.setHeight(max(60, size.height()))
+            size.setHeight(max(size.height(), self.compact_height(option.font)))
         return size
 
 
@@ -550,9 +579,9 @@ class SelectionSummary(QWidget):
         self.all_columns.setCheckable(True)
         self.all_columns.setObjectName("ManagementAction")
         self.all_columns.toggled.connect(self._apply_columns)
+        self.all_columns.toggled.connect(self._schedule_refresh)
         identity.addWidget(self.title)
-        self.menu_button = QPushButton()
-        self.menu_button.setObjectName("ReferenceInspectorMenu")
+        self.menu_button = OverflowButton("ReferenceInspectorMenu")
         self.menu_button.setFixedSize(28, 28)
         self.menu_button.clicked.connect(self._open_menu)
         self.all_columns.hide()
@@ -635,6 +664,11 @@ class SelectionSummary(QWidget):
         for column in compact_columns:
             if column != table.columnCount() - 1:
                 table.setItemDelegateForColumn(column, self.row_delegate)
+        self._metric_timer = QTimer(self)
+        self._metric_timer.setSingleShot(True)
+        self._metric_timer.setInterval(0)
+        self._metric_timer.timeout.connect(self._reflow_compact)
+        table.installEventFilter(self)
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setSingleShot(True)
         self._refresh_timer.setInterval(0)
@@ -679,7 +713,6 @@ class SelectionSummary(QWidget):
             menu.insertAction(first, action)
             menu.insertSeparator(first)
         menu.exec_clamped(self.menu_button.mapToGlobal(self.menu_button.rect().bottomLeft()))
-        menu.deleteLater()
 
     def set_reference_fields(self, provider: Callable[[int], list[tuple[str, str]]]) -> None:
         self._reference_fields = provider
@@ -734,8 +767,12 @@ class SelectionSummary(QWidget):
         self.action_host.updateGeometry()
         self.action_host.adjustSize()
 
+    def _live_table(self) -> DataTable | None:
+        table = getattr(self, "table", None)
+        return table if table is not None and not sip.isdeleted(table) else None
+
     def _schedule_refresh(self, *_args: object) -> None:
-        self._refresh_timer.start()
+        _start_live_timer(getattr(self, "_refresh_timer", None))
 
     def _apply_columns(self, expanded: bool) -> None:
         self.table.setProperty("referenceCompact", not expanded)
@@ -755,10 +792,34 @@ class SelectionSummary(QWidget):
             self.table._sync_metrics()
             height = self.table.verticalHeader().defaultSectionSize()
         else:
-            height = max(60, self.table.fontMetrics().height() * 2 + 18)
+            height = self.row_delegate.compact_height(self.table.font())
             self.table.verticalHeader().setDefaultSectionSize(height)
         for row in range(self.table.rowCount()):
-            self.table.setRowHeight(row, height)
+            if self.table.rowHeight(row) != height:
+                self.table.setRowHeight(row, height)
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802, ANN001
+        if sip.isdeleted(self) or sip.isdeleted(watched):
+            return False
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange) and watched is self._live_table():
+            _start_live_timer(getattr(self, "_metric_timer", None))
+        return super().eventFilter(watched, event)
+
+    def _fit_compact_rows(self) -> None:
+        visible = (r for r in range(self.table.rowCount()) if not self.table.isRowHidden(r))
+        heights = [self.table.rowHeight(r) for r in islice(visible, 7)]
+        chrome = self.table.horizontalHeader().height() + 6
+        if self.table.minimum_rows:
+            # Filtering to one match should not leave a tall, empty panel.
+            self.table.setMinimumHeight(chrome + sum(heights[:self.table.minimum_rows]))
+        self.table.setMaximumHeight(max(self.table.minimumHeight(), 100, chrome + sum(heights)))
+
+    def _reflow_compact(self) -> None:
+        table = self._live_table()
+        if table is not None and table.property("referenceCompact"):
+            self._apply_row_height()
+            self._fit_compact_rows()
+            self.table.updateGeometry()
 
     def _value(self, row: int, col: int) -> str:
         widget = self.table.cellWidget(row, col)
@@ -779,10 +840,11 @@ class SelectionSummary(QWidget):
         )
 
     def refresh(self) -> None:
+        if self._live_table() is None:
+            return
         self.all_columns.setText(tr("management.all_columns"))
         self.menu_button.setToolTip(tr("common.actions"))
         self.menu_button.setAccessibleName(tr("common.actions"))
-        self.menu_button.setIcon(icons.vector_icon("more", theme.TEXT_MUTED, 17))
         glyph = self.table.property("referenceIcon")
         if glyph:
             self.avatar.setPixmap(icons.vector_icon(str(glyph), theme.TEXT_STRONG, 19).pixmap(19, 19))
@@ -797,9 +859,7 @@ class SelectionSummary(QWidget):
                     layout.setStretch(layout.indexOf(self.table), 0)
             if self._list_spacer is not None:
                 self._list_spacer.show()
-            visible = [r for r in range(self.table.rowCount()) if not self.table.isRowHidden(r)]
-            height = self.table.horizontalHeader().height() + sum(self.table.rowHeight(r) for r in visible[:7]) + 6
-            self.table.setMaximumHeight(max(self.table.minimumHeight(), 100, height))
+            self._fit_compact_rows()
         else:
             if layout is not None:
                 layout.setAlignment(self.table, Qt.AlignmentFlag(0))
@@ -810,6 +870,7 @@ class SelectionSummary(QWidget):
             self.table.setMaximumHeight(16777215)
         self.table.updateGeometry()
         shown = sum(not self.table.isRowHidden(r) for r in range(self.table.rowCount()))
+        self.visible_row_count = shown
         self.record_count.setText(tr("management.reference.count", count=shown))
         self.record_count.setVisible(bool(shown) and self._list_spacer is not None and not self.table.isHidden())
         if self._list_spacer is not None:
@@ -860,6 +921,17 @@ class SelectionSummary(QWidget):
                 label, value = data[index]
                 key.setText(label)
                 val.setText(value[:300] or "—")
+
+
+def inspector_scroll(content: QWidget) -> QScrollArea:
+    """Allow wrapped toolbar rows to stay reachable in a short inspector."""
+    area = QScrollArea()
+    area.setObjectName("ReferenceOverview")
+    area.setWidgetResizable(True)
+    area.setFrameShape(QFrame.Shape.NoFrame)
+    area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    area.setWidget(content)
+    return area
 
 
 def collection_with_toolbar(toolbar: QWidget, collection: QWidget) -> QWidget:
@@ -942,8 +1014,9 @@ def selection_inspector(summary: SelectionSummary, detail: QWidget, *,
 class AdaptiveManagementSplit(QSplitter):
     """Two panes on wide canvases, stacked on narrow ones; never recreate children."""
 
-    def __init__(self, primary: QWidget, inspector: QWidget) -> None:
+    def __init__(self, primary: QWidget, inspector: QWidget, *, wide_from: int = 650) -> None:
         super().__init__(Qt.Orientation.Vertical)
+        self._wide_from = wide_from
         self.setChildrenCollapsible(False)
         self.setHandleWidth(18)
         self.addWidget(primary)
@@ -958,26 +1031,84 @@ class AdaptiveManagementSplit(QSplitter):
             tabs = inspector.findChild(ManagementTabs)
             if tabs is not None:
                 tabs.currentChanged.connect(lambda _index: self._fit_reference_inspector())
-            summary = inspector.findChild(SelectionSummary)
-            if summary is not None:
-                summary.table.itemSelectionChanged.connect(lambda: QTimer.singleShot(0, self._fit_reference_inspector))
+            self._summaries = inspector.findChildren(SelectionSummary)
+            self._selection_hint = QLabel(primary)
+            self._selection_hint.setObjectName("ManagementListHint")
+            self._selection_hint.setProperty("muted", True)
+            self._selection_hint.setWordWrap(True)
+            self._selection_hint.setTextFormat(Qt.TextFormat.PlainText)
+            self._selection_hint.hide()
+            primary_layout = primary.layout()
+            if isinstance(primary_layout, QVBoxLayout):
+                primary_layout.addWidget(self._selection_hint)
+            self._state_timer = QTimer(self)
+            self._state_timer.setSingleShot(True)
+            self._state_timer.timeout.connect(self._fit_reference_inspector)
+            for entry in self._summaries:
+                entry.selection_changed.connect(self._queue_inspector_fit)
+                entry.table.installEventFilter(self)
+            for collection in primary.findChildren(ManagementTabs):
+                collection.currentChanged.connect(self._queue_inspector_fit)
+            self._queue_inspector_fit()
         else:
             self.addWidget(inspector)
         self.setStretchFactor(0, 96)
         self.setStretchFactor(1, 145)
+        self._ratios: dict[Qt.Orientation, float] = {}
+        self.splitterMoved.connect(self._remember_ratio)
         self.setSizes([300, 220])
 
+    def _queue_inspector_fit(self, *_args: object) -> None:
+        _start_live_timer(getattr(self, "_state_timer", None))
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802, ANN001
+        if sip.isdeleted(self) or sip.isdeleted(watched):
+            return False
+        if event.type() in (QEvent.Type.ShowToParent, QEvent.Type.HideToParent,
+                            QEvent.Type.Show, QEvent.Type.Hide):
+            self._queue_inspector_fit()
+        return super().eventFilter(watched, event)
+
+    def _remember_ratio(self, _position: int, _index: int) -> None:
+        sizes = self.sizes()
+        if len(sizes) == 2 and all(sizes):
+            self._ratios[self.orientation()] = sizes[0] / sum(sizes)
+
     def _fit_reference_inspector(self) -> None:
-        host = self._reference_host
-        if host is None:
+        host = getattr(self, "_reference_host", None)
+        if host is None or sip.isdeleted(host):
             return
-        shell = self.widget(1)
-        layout = shell.layout() if shell is not None else None
-        if layout is None or shell is None:
+        primary, shell = self.widget(0), self.widget(1)
+        if primary is None or shell is None:
             return
-        host.setMinimumHeight(0)
-        host.setMaximumHeight(16777215)
-        layout.setAlignment(host, Qt.AlignmentFlag(0))
+        # isVisibleTo(primary) ignores the window visibility, but respects inactive tabs
+        # and the collection's own empty/error view. Never replace that view's actions.
+        active = next((s for s in self._summaries
+                       if not sip.isdeleted(s) and (table := s._live_table()) is not None and table.isVisibleTo(primary)), None)
+        selected = active is not None and active.has_selection()
+        if selected == shell.isHidden():
+            shell.setVisible(selected)
+            if selected:
+                self._size_panes()
+        hint = ""
+        if active is not None and not selected:
+            if active.visible_row_count:
+                hint = tr("management.select_item_hint")
+            elif active.table.rowCount():
+                hint = tr("management.filtered_empty")
+        self._selection_hint.setText(hint)
+        self._selection_hint.setVisible(bool(hint))
+
+    def _size_panes(self) -> None:
+        if self.widget(1).isHidden():
+            return
+        wide = self.orientation() == Qt.Orientation.Horizontal
+        extent = (self.width() if wide else self.height()) - self.handleWidth()
+        compact = self.window().width() <= 1000
+        default = (0.9 / 2.2 if compact else 0.96 / 2.41) if wide else 0.58
+        ratio = self._ratios.get(self.orientation(), default)
+        if extent > 0:
+            self.setSizes([round(extent * ratio), round(extent * (1 - ratio))])
 
     def resizeEvent(self, event: QResizeEvent | None) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -988,15 +1119,13 @@ class AdaptiveManagementSplit(QSplitter):
         compact = self.window().width() <= 1000
         self.setHandleWidth(12 if compact else 18)
         required = sum(w.minimumWidth() for w in (primary, inspector)) + self.handleWidth()
-        wide = self.width() >= max(650, required)
+        wide = self.width() >= max(self._wide_from, required)
         orientation = Qt.Orientation.Horizontal if wide else Qt.Orientation.Vertical
         if self.orientation() != orientation:
             self.setOrientation(orientation)
-        extent = (self.width() if wide else self.height()) - self.handleWidth()
-        ratio = (0.9 / 2.2 if compact else 0.96 / 2.41) if wide else 0.58
-        self.setSizes([int(extent * ratio), int(extent * (1 - ratio))])
+        self._size_panes()
         self._fit_reference_inspector()
 
 
-def management_split(primary: QWidget, inspector: QWidget) -> QSplitter:
-    return AdaptiveManagementSplit(primary, inspector)
+def management_split(primary: QWidget, inspector: QWidget, *, wide_from: int = 650) -> QSplitter:
+    return AdaptiveManagementSplit(primary, inspector, wide_from=wide_from)

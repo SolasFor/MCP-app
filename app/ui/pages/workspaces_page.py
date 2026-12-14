@@ -16,7 +16,6 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QDialogButtonBox,
     QFileDialog,
-    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -40,19 +39,20 @@ from app.core.redaction import SecretRedactor
 from app.core.secret_store import SecretStore
 from app.paths import user_data_dir
 from app.ui import theme
-from app.ui.components.cards import EmptyState, SectionHeader
+from app.ui.components.cards import EmptyState, FlowLayout, SectionHeader
+from app.ui.components.codex_review import OwnerReviews, ReviewDialog
 from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, make_toolbar_menu_button
 from app.ui.components.extension_ui_renderer import (
-    ExtensionDeclarativeDialog,
-    ExtensionUiRenderer,
-    copy_text_to_clipboard,
+    EmbeddedExtensionPane, ExtensionRequests, invoke_extension_action,
 )
 from app.ui.components.management_layout import (
-    ManagementTabs, SelectionSummary, management_list, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
+    ManagementTabs, SelectionSummary, inspector_scroll, management_list, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
 )
 from app.ui.components.safe_combo import SafeComboBox
+from app.ui.components.modal_shell import ModalHeaderBar, ProfileForm
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
 from app.ui.components.table import DataTable
+from app.ui.deferred_manifest_reviews import DeferredManifestReviews
 from app.ui.i18n import LANG_EN, i18n, tr
 from app.ui.manifest_reapproval_dialog import ManifestReapprovalDialog
 from app.ui.pages.base import PageScaffold
@@ -71,7 +71,7 @@ from backend.servers.manager import ServerManager
 from backend.servers.models import ServerProfile
 from backend.servers.store import ServerConfigStore
 from backend.tasks.store import TaskStore
-from backend.workspaces.discovery import ManifestDriftError, verify_manifest_digests
+from backend.workspaces.discovery import ManifestDriftError, compute_registry_fingerprint, verify_manifest_digests
 from backend.workspaces.history import WorkspaceHistory
 from backend.workspaces.manager import WorkspaceManager
 from backend.workspaces.models import (
@@ -175,11 +175,12 @@ class WorkspaceProfileDialog(SilentDialog):
         self.saved_profile: WorkspaceProfile | None = None
 
         self.setWindowTitle(tr("workspaces.dlg.title_add" if is_new else "workspaces.dlg.title_edit"))
-        self.setMinimumWidth(620)
+        self.setMinimumWidth(min(620, self.content_bounds().width()))
+        self.resize(760, 650)
 
-        layout = QVBoxLayout(self)
-        form = QFormLayout()
-        form.setSpacing(8)
+        self.header_bar = ModalHeaderBar(icon_name="", title=self.windowTitle(), parent=self)
+        layout = ProfileForm(self, self.header_bar)
+        form = layout.section(tr("modal.identity"))
 
         self.id_edit = QLineEdit(self._base.workspace_id)
         self.id_edit.setObjectName("UiInput")
@@ -192,6 +193,7 @@ class WorkspaceProfileDialog(SilentDialog):
 
         root_row = QHBoxLayout()
         self.root_edit = QLineEdit(self._base.root_path)
+        self.root_edit.setAccessibleName(tr("workspaces.dlg.root"))
         self.root_edit.setObjectName("UiInput")
         self.browse_btn = QPushButton(tr("workspaces.dlg.browse"))
         self.browse_btn.clicked.connect(self._browse_root)
@@ -202,23 +204,20 @@ class WorkspaceProfileDialog(SilentDialog):
         root_row.addWidget(self.detect_btn)
         form.addRow(tr("workspaces.dlg.root"), root_row)
 
-        meta_row = QHBoxLayout()
+        form = layout.section(tr("modal.environment"))
         self.lang_edit = QLineEdit(self._base.language)
         self.lang_edit.setObjectName("UiInput")
         self.git_root_edit = QLineEdit(self._base.git_root)
         self.git_root_edit.setObjectName("UiInput")
-        meta_row.addWidget(self.lang_edit, 1)
-        meta_row.addWidget(self.git_root_edit, 2)
-        form.addRow(f"{tr('workspaces.dlg.lang')} / {tr('workspaces.dlg.git_root')}", meta_row)
+        form.addRow(tr("workspaces.dlg.lang"), self.lang_edit)
+        form.addRow(tr("workspaces.dlg.git_root"), self.git_root_edit)
 
-        env_paths = QHBoxLayout()
         self.venv_edit = QLineEdit(self._base.python_venv)
         self.venv_edit.setObjectName("UiInput")
         self.node_edit = QLineEdit(self._base.node_path)
         self.node_edit.setObjectName("UiInput")
-        env_paths.addWidget(self.venv_edit, 1)
-        env_paths.addWidget(self.node_edit, 1)
-        form.addRow(f"{tr('workspaces.dlg.venv')} / {tr('workspaces.dlg.node')}", env_paths)
+        form.addRow(tr("workspaces.dlg.venv"), self.venv_edit)
+        form.addRow(tr("workspaces.dlg.node"), self.node_edit)
 
         self.commands_edit = QPlainTextEdit(
             "\n".join(f"{k}={v}" for k, v in sorted(self._base.commands.items()))
@@ -234,7 +233,8 @@ class WorkspaceProfileDialog(SilentDialog):
         self.linked_servers_edit.setObjectName("UiInput")
         form.addRow(tr("workspaces.dlg.linked_servers"), self.linked_servers_edit)
 
-        perm_row = QHBoxLayout()
+        form = layout.section(tr("modal.access"))
+        perm_row = FlowLayout(spacing=8)
         self.perm_read = QCheckBox(tr("workspaces.dlg.perm_read"))
         self.perm_read.setChecked(self._base.permissions.read)
         self.perm_write = QCheckBox(tr("workspaces.dlg.perm_write"))
@@ -247,23 +247,21 @@ class WorkspaceProfileDialog(SilentDialog):
         self.perm_git.setChecked(self._base.permissions.git)
         for cb in (self.perm_read, self.perm_write, self.perm_delete, self.perm_execute, self.perm_git):
             perm_row.addWidget(cb)
-        form.addRow("", perm_row)
+        form.addRow(perm_row)
 
-        opts_row = QHBoxLayout()
+        opts_row = FlowLayout(spacing=8)
         self.trust_hooks_check = QCheckBox(tr("workspaces.dlg.trust_hooks"))
         self.trust_hooks_check.setChecked(self._base.trust_git_hooks)
         self.enabled_check = QCheckBox(tr("workspaces.dlg.enabled"))
         self.enabled_check.setChecked(self._base.enabled)
         opts_row.addWidget(self.trust_hooks_check)
         opts_row.addWidget(self.enabled_check)
-        opts_row.addStretch(1)
-        form.addRow("", opts_row)
+        form.addRow(opts_row)
 
         self.allow_oauth_check = QCheckBox(tr("workspaces.dlg.allow_oauth_clients"))
         self.allow_oauth_check.setChecked(self._base.allow_oauth_clients)
-        form.addRow("", self.allow_oauth_check)
+        form.addRow(self.allow_oauth_check)
 
-        access_row = QHBoxLayout()
         self.min_profile_combo = SafeComboBox()
         for mp in WORKSPACE_MIN_PROFILES:
             self.min_profile_combo.addItem(mp, mp)
@@ -273,21 +271,20 @@ class WorkspaceProfileDialog(SilentDialog):
         self.allowed_clients_edit = QLineEdit(", ".join(self._base.allowed_clients))
         self.allowed_clients_edit.setObjectName("UiInput")
         self.allowed_clients_edit.setPlaceholderText(tr("workspaces.dlg.allowed_clients_ph"))
-        access_row.addWidget(self.min_profile_combo, 1)
-        access_row.addWidget(self.allowed_clients_edit, 2)
-        form.addRow(
-            f"{tr('workspaces.dlg.min_profile')} / {tr('workspaces.dlg.allowed_clients')}",
-            access_row,
-        )
+        form.addRow(tr("workspaces.dlg.min_profile"), self.min_profile_combo)
+        form.addRow(tr("workspaces.dlg.allowed_clients"), self.allowed_clients_edit)
 
+        form = layout.section(tr("modal.variables"))
         self.plain_env_edit = QPlainTextEdit(
             "\n".join(f"{k}={v}" for k, v in sorted(self._base.env.items()))
         )
-        self.plain_env_edit.setFixedHeight(48)
+        self.plain_env_edit.setFixedHeight(68)
+        self.plain_env_edit.setTabChangesFocus(True)
         form.addRow(tr("workspaces.dlg.plain_env"), self.plain_env_edit)
 
         self.secret_env_edit = QPlainTextEdit()
-        self.secret_env_edit.setFixedHeight(48)
+        self.secret_env_edit.setFixedHeight(68)
+        self.secret_env_edit.setTabChangesFocus(True)
         existing_secrets = sorted(self._base.env_secret_refs)
         self.secret_env_edit.setPlaceholderText(
             f"{tr('workspaces.dlg.secret_hint')} ({', '.join(existing_secrets)})"
@@ -296,13 +293,18 @@ class WorkspaceProfileDialog(SilentDialog):
         )
         form.addRow(tr("workspaces.dlg.secret_env"), self.secret_env_edit)
 
-        layout.addLayout(form)
+        self.allow_oauth_check.toggled.connect(self._update_access_summary)
+        self._update_access_summary(self.allow_oauth_check.isChecked())
+
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
         buttons.accepted.connect(self._on_accept)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        layout.add_actions(buttons)
+
+    def _update_access_summary(self, enabled: bool) -> None:
+        self.header_bar.set_content(subtitle=tr("modal.workspace_active" if enabled else "modal.access_disabled"))
 
     def _browse_root(self) -> None:
         path = QFileDialog.getExistingDirectory(self, tr("workspaces.dlg.root"))
@@ -532,6 +534,7 @@ class WorkspacesPage(PageScaffold):
     config_changed = pyqtSignal()
     status_message = pyqtSignal(str, str)
     open_extension_page_requested = pyqtSignal(str)
+    deferred_reviews_changed = pyqtSignal()
     _op_finished = pyqtSignal(str, object, str, str)
 
     def __init__(
@@ -549,6 +552,8 @@ class WorkspacesPage(PageScaffold):
         redactor: SecretRedactor | None = None,
         admin_client_provider: Callable[[], LocalAdminClient | None] | None = None,
         backend_running_checker: Callable[[], bool] | None = None,
+        review_queue_enabled: Callable[[], bool] | None = None,
+        review_approvals: Callable[[], Any] = lambda: None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(scroll=False, parent=parent)
@@ -563,6 +568,8 @@ class WorkspacesPage(PageScaffold):
         self._redactor = redactor or SecretRedactor()
         self._admin_client_provider = admin_client_provider
         self._backend_running_checker = backend_running_checker
+        self._review_queue_enabled = review_queue_enabled or (lambda: False)
+        self._deferred_reviews = DeferredManifestReviews()
 
         ws_secret_store = SecretStore(secrets_dir) if secrets_dir is not None else None
         srv_secret_store = SecretStore(servers_secrets_dir) if servers_secrets_dir is not None else None
@@ -603,6 +610,7 @@ class WorkspacesPage(PageScaffold):
             coordinator=self.coordinator,
             server_manager=self.server_manager,
         )
+        self.codex_reviews = OwnerReviews(self.manager, approvals=review_approvals, parent=self)
         self._profiles: dict[str, WorkspaceProfile] = {}
         self._server_profiles: dict[str, ServerProfile] = {}
         self._snapshot: WorkspaceServersSnapshot | None = None
@@ -613,8 +621,10 @@ class WorkspacesPage(PageScaffold):
         self._inflight_ops: int = 0
         self._closing: bool = False
         self._ext_manager: Any = None
-        self._ext_contrib_tabs: dict[str, tuple[QWidget, ExtensionUiRenderer, Any]] = {}
+        self._ext_contrib_tabs: dict[str, tuple[QWidget, EmbeddedExtensionPane, Any]] = {}
         self._ext_row_menu_specs: list[Any] = []
+        self._ext_menu_requests = ExtensionRequests(self)
+        self._ext_menu_workspace = ""
         self._last_hook_workspace_id: str = ""
 
         self._op_finished.connect(self._on_op_finished)
@@ -684,6 +694,8 @@ class WorkspacesPage(PageScaffold):
         if isinstance(detail_layout, QVBoxLayout):
             detail_layout.insertWidget(1, self.unlinked_summary)
         self.unlinked_summary.hide()
+        self.unlinked_summary.selection_changed.connect(self._sync_active_inspector_detail)
+        self.selection_summary.selection_changed.connect(self._sync_active_inspector_detail)
         self.collection_tabs.currentChanged.connect(self._sync_collection_inspector)
         self.content.addWidget(management_split(collection_with_toolbar(self.collection_toolbar, list_panel), detail_host), 1)
 
@@ -769,26 +781,25 @@ class WorkspacesPage(PageScaffold):
         ws_srv_lay = QVBoxLayout(ws_srv_pane)
         ws_srv_lay.setContentsMargins(10, 10, 10, 10)
         ws_srv_lay.setSpacing(6)
-        self.servers_header = SectionHeader()
+        server_actions = FlowLayout(spacing=6)
         self.ws_add_server_btn = self._make_btn(self.add_server_for_selected_workspace, obj="Accent")
         self.ws_tpl_server_btn = self._make_btn(self.add_template_server_for_selected_workspace)
         self.ws_link_server_btn = self._make_btn(self.prompt_link_server_to_selected_workspace)
-        self.servers_header.right_box.addWidget(self.ws_add_server_btn)
-        self.servers_header.right_box.addWidget(self.ws_tpl_server_btn)
-        self.servers_header.right_box.addWidget(self.ws_link_server_btn)
-        ws_srv_lay.addWidget(self.servers_header)
+        server_actions.addWidget(self.ws_add_server_btn)
+        server_actions.addWidget(self.ws_tpl_server_btn)
+        server_actions.addWidget(self.ws_link_server_btn)
+        ws_srv_lay.addLayout(server_actions)
         self.ws_servers_card = QWidget()
         ws_card_lay = QVBoxLayout(self.ws_servers_card)
         ws_card_lay.setContentsMargins(0, 0, 0, 0)
         ws_card_lay.setSpacing(0)
-        self.ws_servers_table = DataTable(["", "", "", "", "", "", "", "", ""])
-        self.ws_servers_table.setMinimumHeight(110)
+        self.ws_servers_table = DataTable(["", "", "", "", "", "", "", "", ""], minimum_rows=3)
         self.ws_servers_table.itemSelectionChanged.connect(self._on_ws_server_selected)
         self.ws_servers_table.set_row_menu_provider(self._build_ws_server_menu)
         ws_card_lay.addWidget(self.ws_servers_table, 1)
         self.ws_servers_empty = EmptyState("servers")
         ws_srv_lay.addWidget(management_list(self.ws_servers_card, self.ws_servers_empty), 1)
-        self.detail_tabs.insert_section(0, ws_srv_pane, "workspaces.details.servers_title", self.servers_header, controls=True)
+        self.detail_tabs.insert_section(0, inspector_scroll(ws_srv_pane), "workspaces.details.servers_title")
 
         logs_pane = QWidget()
         logs_lay = QVBoxLayout(logs_pane)
@@ -881,6 +892,7 @@ class WorkspacesPage(PageScaffold):
             if self._snapshot is None:
                 self._profiles = {}
                 self._server_profiles = {}
+        self._reconcile_deferred_reviews()
         for secret in self.store.collect_secret_values():
             self._redactor.register(secret)
         for secret in self.server_store.collect_secret_values():
@@ -895,7 +907,7 @@ class WorkspacesPage(PageScaffold):
         if not self._profiles:
             self.table.setRowCount(0)
             self.table_card.hide()
-            self.empty_state.show()
+            self.empty_state.setVisible(not self._config_error)
             return
         self.empty_state.hide()
         self.table_card.show()
@@ -930,7 +942,7 @@ class WorkspacesPage(PageScaffold):
         if not unlinked:
             self.unlinked_table.setRowCount(0)
             self.unlinked_table_card.hide()
-            self.unlinked_empty_state.show()
+            self.unlinked_empty_state.setVisible(not self._config_error)
             return
         self.unlinked_empty_state.hide()
         self.unlinked_table_card.show()
@@ -1029,11 +1041,22 @@ class WorkspacesPage(PageScaffold):
     def _sync_collection_inspector(self, index: int) -> None:
         self.selection_summary.setVisible(index == 0)
         self.unlinked_summary.setVisible(index == 1)
+        self._sync_active_inspector_detail()
         if index == 1:
             self._on_unlinked_server_selected()
             self.detail_tabs.setCurrentIndex(min(5, self.detail_tabs.count() - 1))
         elif self.detail_tabs.currentIndex() in (4, 5):
             self.detail_tabs.setCurrentIndex(0)
+
+    def _sync_active_inspector_detail(self, *_args: object) -> None:
+        summary = self.unlinked_summary if self.collection_tabs.currentIndex() == 1 else self.selection_summary
+        selected = summary.has_selection()
+        self.detail_tabs.setVisible(selected)
+        host = summary.parentWidget()
+        if host is not None:
+            spacer = host.findChild(QWidget, "ReferenceEmptySpacer")
+            if spacer is not None:
+                spacer.setVisible(not selected)
 
     def _on_unlinked_server_selected(self) -> None:
         if self.collection_tabs.currentIndex() != 1:
@@ -1106,6 +1129,13 @@ class WorkspacesPage(PageScaffold):
             self.list_menu_btn.mapToGlobal(self.list_menu_btn.rect().bottomLeft())
         )
 
+    def _open_codex_review(self, profile: WorkspaceProfile) -> None:
+        dialog = ReviewDialog(self.codex_reviews, profile, self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
     def _build_row_menu(self, row: int) -> list[MenuActionSpec]:
         wid = self._row_id(row)
         if not wid or wid not in self._profiles:
@@ -1117,6 +1147,12 @@ class WorkspacesPage(PageScaffold):
                 label=tr("workspaces.btn.edit"),
                 callback=lambda w=wid: self._edit_workspace(w),
                 icon_name="edit",
+            ),
+            MenuActionSpec(
+                key="codex_review",
+                label=tr("codex.title"),
+                callback=lambda p=prof: self._open_codex_review(p),
+                icon_name="bot",
             ),
             MenuActionSpec(
                 key="copy_id",
@@ -1315,19 +1351,91 @@ class WorkspacesPage(PageScaffold):
             self.save_profile(dlg.saved_profile)
             self.select_workspace(dlg.saved_profile.workspace_id)
 
-    def _reapprove_workspace_manifests(self, wid: str) -> bool:
-        try:
-            dlg = ManifestReapprovalDialog(self.coordinator, wid, parent=self)
-            if dlg.exec() and dlg.commit_result is not None:
-                updated = dlg.commit_result["workspace"]
-                self.config_changed.emit()
-                self.status_message.emit(
-                    tr("workspaces.toast.manifests_reapproved", name=updated.name), "ok"
-                )
-                self.reload()
-                self.select_workspace(wid)
-                return True
+    def _review_source_available(self) -> bool:
+        return bool(
+            not self._closing and self._review_queue_enabled() and self._snapshot is not None
+            and not self._config_error
+        )
+
+    def _reconcile_deferred_reviews(self) -> None:
+        if not self._deferred_reviews.active():
+            return
+        if not self._review_source_available():
+            self._deferred_reviews.clear()
+        else:
+            registry = compute_registry_fingerprint(self._profiles, self._server_profiles)
+            self._deferred_reviews.reconcile(registry)
+        self.deferred_reviews_changed.emit()
+
+    def deferred_review_rows(self) -> list[dict[str, Any]] | None:
+        """Only previously deferred owner reviews. Reading never scans manifests or runs tasks."""
+        if not self._review_source_available():
+            self._deferred_reviews.clear()
+            return None
+        return [
+            {
+                "request_id": key, "source_label": tr("nav.workspaces"),
+                "action_label": tr("island.approvals.manifest_action"),
+                "workspace_label": self._redactor.redact_text(review.workspace_id), "can_open": True,
+            }
+            for key, review in self._deferred_reviews.active().items()
+        ]
+
+    def _finish_manifest_review(self, dlg: ManifestReapprovalDialog, wid: str) -> bool:
+        if not dlg.exec() or dlg.commit_result is None:
             return False
+        updated = dlg.commit_result["workspace"]
+        self.config_changed.emit()
+        self.status_message.emit(tr("workspaces.toast.manifests_reapproved", name=updated.name), "ok")
+        self.reload()
+        self.select_workspace(wid)
+        return True
+
+    def open_deferred_review(self, key: str, *, before_show: Callable[[], None] | None = None) -> bool:
+        """Consume one local handle, verify live drift, then open (never approve) the native dialog."""
+        if not self._review_source_available():
+            self._deferred_reviews.clear()
+            return False
+        ticket = self._deferred_reviews.take(key)
+        if not ticket:
+            return False
+        self.deferred_reviews_changed.emit()
+        identity, expires = ticket
+        wid = identity.workspace_id
+        try:
+            profile = self.store.get_workspace(wid)
+            if profile is None or not profile.enabled:
+                return False
+            dlg = ManifestReapprovalDialog(self.coordinator, wid, parent=self)
+        except Exception:  # unreadable/revoked source: never open an unverified review
+            return False
+        try:
+            if dlg.review_identity != identity or time.monotonic() >= expires or not self._review_source_available():
+                return False
+            if before_show is not None:
+                before_show()
+            self._finish_manifest_review(dlg, wid)
+            return True  # shown, not necessarily approved; original task/server is never resumed
+        finally:
+            dlg.deleteLater()
+
+    def _reapprove_workspace_manifests(self, wid: str, *, operation_requested: bool = False) -> bool:
+        self._deferred_reviews.forget(wid)
+        self.deferred_reviews_changed.emit()
+        profile = self._profiles.get(wid)
+        allow_defer = bool(operation_requested and self._review_source_available() and profile and profile.enabled)
+        try:
+            dlg = ManifestReapprovalDialog(self.coordinator, wid, parent=self, allow_defer=allow_defer)
+            try:
+                if self._finish_manifest_review(dlg, wid):
+                    return True
+                identity = dlg.review_identity if dlg.deferred and allow_defer else None
+                if identity and identity.workspace_id == wid and self._review_source_available():
+                    self._deferred_reviews.defer(identity)
+                    self.deferred_reviews_changed.emit()
+                return False  # cancel and defer both abort the initiating operation
+            finally:
+                dlg.deleteLater()
         except Exception as exc:
             SilentMessageBox.warning(self, tr("workspaces.title"), str(exc))
             return False
@@ -1679,7 +1787,7 @@ class WorkspacesPage(PageScaffold):
             if not target_wid:
                 SilentMessageBox.warning(self, tr("servers.title"), str(exc))
                 return False
-            if not self._reapprove_workspace_manifests(target_wid):
+            if not self._reapprove_workspace_manifests(target_wid, operation_requested=True):
                 return False
             refreshed_srv = self.server_store.load_profiles(strict=False).get(name)
             if refreshed_srv is None:
@@ -1770,7 +1878,7 @@ class WorkspacesPage(PageScaffold):
                     check_unexpected_significant=True,
                 )
             except ManifestDriftError:
-                if not self._reapprove_workspace_manifests(wid):
+                if not self._reapprove_workspace_manifests(wid, operation_requested=True):
                     return False
                 prof = self._profiles.get(wid) or self.store.get_workspace(wid)
                 if prof is None:
@@ -1825,6 +1933,14 @@ class WorkspacesPage(PageScaffold):
         self.reload()
 
     def shutdown(self) -> None:
+        if self._closing:
+            return
+        self._ext_menu_requests.invalidate(close=True)
+        for _, renderer, _ in self._ext_contrib_tabs.values():
+            renderer.shutdown()
+        self._review_queue_enabled = lambda: False
+        self._deferred_reviews.clear()
+        self.deferred_reviews_changed.emit()
         self._poll_timer.stop()
         self.wait_for_pending_ops(timeout=3.0)
         with self._pending_lock:
@@ -1832,6 +1948,7 @@ class WorkspacesPage(PageScaffold):
             pending = list(self._pending_threads)
         for t in pending:
             t.join(timeout=0.5)
+        self.codex_reviews.shutdown()
         self.server_manager.close()
         self.manager.close()
         self._local_runner.close()
@@ -1882,7 +1999,6 @@ class WorkspacesPage(PageScaffold):
         self.ws_servers_empty.set_content(tr("workspaces.servers.empty_title"), tr("workspaces.servers.empty_desc"))
         self.tree_header.set_texts(tr("workspaces.details.tree_title"))
         self.git_header.set_texts(tr("workspaces.details.git_title"))
-        self.servers_header.set_texts(tr("workspaces.details.servers_title"))
         self.logs_header.set_texts(tr("workspaces.details.server_logs_title"))
         self.info_header.set_texts(tr("workspaces.details.server_info_title"))
         self.detail_tabs.retranslate()
@@ -1897,18 +2013,23 @@ class WorkspacesPage(PageScaffold):
         except Exception:  # noqa: BLE001
             tab_specs = []
             menu_specs = []
+        self._ext_menu_requests.invalidate()
         self._ext_row_menu_specs = list(menu_specs)
         desired_keys = {f"ws_ext:{s.extension_id}:{s.id}": s for s in tab_specs}
 
         for key in list(self._ext_contrib_tabs):
             if key not in desired_keys:
-                pane, _renderer, _spec = self._ext_contrib_tabs.pop(key)
+                pane, renderer, _spec = self._ext_contrib_tabs.pop(key)
+                renderer.shutdown()
                 self.detail_tabs.remove_section(pane)
                 pane.hide()
                 pane.deleteLater()
 
         for key, spec in desired_keys.items():
             if key in self._ext_contrib_tabs:
+                pane, renderer, _ = self._ext_contrib_tabs[key]
+                self._ext_contrib_tabs[key] = (pane, renderer, spec)
+                renderer.set_source(ext_manager, spec)
                 continue
             pane = QWidget(self.detail_tabs)
             lay = QVBoxLayout(pane)
@@ -1919,10 +2040,8 @@ class WorkspacesPage(PageScaffold):
             scroll.setWidgetResizable(True)
             scroll.setFrameShape(QFrame.Shape.NoFrame)
             scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            renderer = ExtensionUiRenderer(extension_name=spec.extension_name, parent=scroll)
-            renderer.action_triggered.connect(
-                lambda aid, payload, conf, s=spec: self._on_workspace_ext_ui_action(s, aid, payload, conf)
-            )
+            renderer = EmbeddedExtensionPane(ext_manager, spec, parent=scroll)
+            renderer.navigate_requested.connect(self.open_extension_page_requested.emit)
             renderer.copy_feedback.connect(self.status_message.emit)
             scroll.setWidget(renderer)
             lay.addWidget(scroll, 1)
@@ -1934,12 +2053,14 @@ class WorkspacesPage(PageScaffold):
                 spec.title_en or spec.title,
             )
 
-        prof = self._profiles.get(self._selected_id() or "")
-        self._refresh_ext_workspace_tabs(prof)
+        self._refresh_ext_workspace_tabs(self._profiles.get(self._selected_id() or ""))
 
     def _dispatch_workspace_hook_and_tabs(self, prof: WorkspaceProfile | None) -> None:
         if self._ext_manager is None:
             return
+        if self._ext_menu_workspace != (prof.workspace_id if prof else ""):
+            self._ext_menu_requests.invalidate()
+            self._ext_menu_workspace = prof.workspace_id if prof else ""
         if prof is not None and prof.workspace_id != self._last_hook_workspace_id:
             self._last_hook_workspace_id = prof.workspace_id
             try:
@@ -1971,91 +2092,8 @@ class WorkspacesPage(PageScaffold):
             if prof is not None
             else {}
         )
-        locale = i18n.language if i18n.language in ("ru", "en") else LANG_EN
-        t_mode = theme.manager().resolved
-        for _key, (_pane, renderer, spec) in list(self._ext_contrib_tabs.items()):
-            page_id = spec.page_id or spec.id
-            try:
-                tree = self._ext_manager.render_ui_page(
-                    spec.extension_id,
-                    page_id,
-                    locale=locale,
-                    theme_mode=t_mode,
-                    params=params,
-                    timeout_seconds=6.0,
-                )
-                renderer.render_tree(tree, extension_name=spec.extension_name)
-            except Exception:  # noqa: BLE001
-                pass
-
-    def _on_workspace_ext_ui_action(
-        self, spec: Any, action_id: str, payload: dict[str, Any], confirmed: bool
-    ) -> None:
-        if self._ext_manager is None:
-            return
-        prof = self._profiles.get(self._selected_id() or "")
-        merged = dict(payload or {})
-        if prof is not None:
-            merged.setdefault("workspace_id", prof.workspace_id)
-            merged.setdefault("name", prof.name)
-            merged.setdefault("root_path", prof.root_path)
-        page_ref = str(getattr(spec, "page_id", "") or getattr(spec, "id", "") or "")
-        try:
-            res = self._ext_manager.invoke_ui_action(
-                spec.extension_id,
-                page_ref,
-                action_id,
-                merged,
-                locale=i18n.language,
-                theme_mode=theme.manager().resolved,
-                confirmed=confirmed,
-                timeout_seconds=15.0,
-            )
-            copy_text = str(res.get("copy_text") or "")
-            if copy_text:
-                copy_text_to_clipboard(copy_text)
-            msg = str(res.get("message") or "").strip()
-            if msg:
-                self.status_message.emit(msg, "ok" if res.get("ok", True) else "err")
-            nav_page = str(res.get("navigate_page") or "").strip()
-            if nav_page:
-                self.open_extension_page_requested.emit(nav_page)
-                return
-            dialog_spec = res.get("dialog")
-            if isinstance(dialog_spec, dict):
-                def _invoke_modal_action(
-                    child_action_id: str, child_payload: dict[str, Any], child_confirmed: bool = True
-                ) -> dict[str, Any]:
-                    child_merged = dict(child_payload or {})
-                    if prof is not None:
-                        child_merged.setdefault("workspace_id", prof.workspace_id)
-                        child_merged.setdefault("name", prof.name)
-                        child_merged.setdefault("root_path", prof.root_path)
-                    return self._ext_manager.invoke_ui_action(  # type: ignore[union-attr]
-                        spec.extension_id,
-                        page_ref,
-                        child_action_id,
-                        child_merged,
-                        locale=i18n.language,
-                        theme_mode=theme.manager().resolved,
-                        confirmed=child_confirmed,
-                        timeout_seconds=15.0,
-                    )
-
-                dlg = ExtensionDeclarativeDialog(
-                    dialog_spec,
-                    action_invoker=_invoke_modal_action,
-                    parent=self.window() or self,
-                )
-                dlg.navigate_requested.connect(self.open_extension_page_requested.emit)
-                dlg.copy_feedback.connect(self.status_message.emit)
-                dlg.exec()
-                if dlg.was_mutated:
-                    self._refresh_ext_workspace_tabs(prof)
-                return
-            self._refresh_ext_workspace_tabs(prof)
-        except Exception as exc:  # noqa: BLE001
-            self.status_message.emit(str(exc), "err")
+        for _, renderer, _ in self._ext_contrib_tabs.values():
+            renderer.set_workspace(params)
 
     def _on_workspace_ext_menu_action(self, prof: WorkspaceProfile, spec: Any) -> None:
         action_id = str(getattr(spec, "action_id", "") or getattr(spec, "id", "") or "")
@@ -2077,7 +2115,12 @@ class WorkspacesPage(PageScaffold):
             if page_ref:
                 self.open_extension_page_requested.emit(f"ext:{ext_id}:{page_ref}")
             return
-        self._on_workspace_ext_ui_action(spec, action_id, {}, False)
+        invoke_extension_action(
+            self._ext_menu_requests, self._ext_manager, spec, action_id, {}, False,
+            context={"workspace_id": prof.workspace_id, "name": prof.name, "root_path": prof.root_path},
+            timeout=15.0, status=self.status_message.emit, navigate=self.open_extension_page_requested.emit,
+            refresh=lambda: self._refresh_ext_workspace_tabs(self._profiles.get(self._selected_id() or "")),
+        )
 
     def apply_theme(self) -> None:
         self.empty_state.apply_theme()

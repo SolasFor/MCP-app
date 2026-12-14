@@ -281,7 +281,8 @@ class ExtensionsSecurityUnitTests(unittest.TestCase):
         self.assertTrue(check_api_compatibility("1.3")[0])
         self.assertTrue(check_api_compatibility("1.4")[0])
         self.assertTrue(check_api_compatibility("1.5")[0])
-        self.assertFalse(check_api_compatibility("1.6")[0])
+        self.assertTrue(check_api_compatibility("1.6")[0])
+        self.assertFalse(check_api_compatibility("1.7")[0])
 
     def test_contextual_worker_requires_matching_sdk_handshake(self) -> None:
         priv, pub = generate_signing_keypair()

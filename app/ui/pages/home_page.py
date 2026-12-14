@@ -60,6 +60,7 @@ class HomePage(PageScaffold):
 
         # --- Hero Server Status Card (single card on Home)
         self.hero_card = Card(margins=(18, 14, 18, 14), spacing=0)
+        self.hero_card.setProperty("statusSurface", True)
         self.hero_card.setMinimumHeight(76)
         hero_row = QHBoxLayout()
         hero_row.setContentsMargins(0, 0, 0, 0)
@@ -82,6 +83,9 @@ class HomePage(PageScaffold):
         self._hero_healthy = False
         self.status_title_lbl = QLabel()
         self.status_title_lbl.setObjectName("HeroStatusTitle")
+        self.status_title_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.status_title_lbl.setWordWrap(True)
+        status_line.addWidget(self.hero_dot, 0, Qt.AlignmentFlag.AlignVCenter)
         status_line.addWidget(self.status_title_lbl, 1)
         left_col.addLayout(status_line)
 
@@ -92,11 +96,14 @@ class HomePage(PageScaffold):
         self.local_addr_lbl.setObjectName("ServiceDetail")
         self.local_addr_lbl.setContentsMargins(0, 0, 0, 0)
         address_line = QHBoxLayout()
+        address_line.setContentsMargins(self.hero_dot.width() + status_line.spacing(), 0, 0, 0)
         address_line.setSpacing(8)
         address_line.addWidget(self.local_addr_lbl, 1)
 
         self.tunnel_status_lbl = QLabel()
         self.tunnel_status_lbl.setObjectName("Hint")
+        self.tunnel_status_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.tunnel_status_lbl.setWordWrap(True)
         self.tunnel_status_lbl.setContentsMargins(0, 0, 0, 0)
         address_line.addWidget(self.tunnel_status_lbl)
         left_col.addLayout(address_line)
@@ -108,7 +115,6 @@ class HomePage(PageScaffold):
         self.toggle_btn.setMinimumHeight(34)
         self.toggle_btn.setIconSize(QSize(13, 13))
         self.toggle_btn.clicked.connect(self.toggle_requested.emit)
-        hero_row.addWidget(self.hero_dot, 0, Qt.AlignmentFlag.AlignVCenter)
         hero_row.addWidget(self.toggle_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self.hero_card.body.addLayout(hero_row)
         self.content.addWidget(self.hero_card)
@@ -129,10 +135,11 @@ class HomePage(PageScaffold):
         self.metrics_title = QLabel()
         self.metrics_title.setObjectName("SectionTitle")
         metrics_header = QHBoxLayout()
-        metrics_header.addWidget(self.metrics_title, 1)
+        metrics_header.addWidget(self.metrics_title)
         self.metrics_tag = QLabel()
         self.metrics_tag.setObjectName("Hint")
-        metrics_header.addWidget(self.metrics_tag)
+        self.metrics_tag.setWordWrap(True)
+        metrics_header.addWidget(self.metrics_tag, 1)
         self.content.addLayout(metrics_header)
         self.metrics_strip = QFrame()
         self.metrics_strip.setObjectName("HomeKpiRow")
@@ -358,6 +365,12 @@ class HomePage(PageScaffold):
         snap = payload.get("snapshot")
         offline = payload.get("offline") or {}
         fetched_at = payload.get("fetched_at")
+        show_metrics = state in ("live", "stale") and isinstance(snap, dict)
+        self.metrics_tag.setAlignment(Qt.AlignmentFlag.AlignVCenter | (
+            Qt.AlignmentFlag.AlignRight if show_metrics else Qt.AlignmentFlag.AlignLeft
+        ))
+        for widget in (self.metrics_title, self.metrics_strip, self.activity_panel):
+            widget.setVisible(show_metrics)
 
         if state == "stale" and isinstance(snap, dict):
             ts_raw = float(fetched_at or snap.get("collected_at") or time.time())
@@ -588,9 +601,12 @@ class HomePage(PageScaffold):
         # Stopped or Starting (never show stale/zero server telemetry as live)
         is_starting = state == "starting"
         self.metrics_tag.setStyleSheet("")
-        self.metrics_tag.setText(
-            tr("home.telemetry.starting_tag" if is_starting else "home.telemetry.stopped_tag")
-        )
+        if state == "stopped":
+            self.metrics_tag.setText(tr("home.telemetry.after_start"))
+        elif is_starting:
+            self.metrics_tag.setText(tr("home.telemetry.waiting_server"))
+        else:
+            self.metrics_tag.setText(tr("home.telemetry.source_unavailable"))
         for key in ("cpu", "ram", "uptime", "requests"):
             self.metric_values[key].setText("—")
         self.metric_bars["cpu"].set_value(None)
@@ -779,6 +795,7 @@ class HomePage(PageScaffold):
 
     def apply_theme(self) -> None:
         self.error_banner.apply_theme()
+        self.emergency_btn.setIcon(icons.vector_icon("warning", theme.ERR, 16))
         self._refresh_toggle_icon()
         self._refresh_hero_icon()
         self._render_recent()

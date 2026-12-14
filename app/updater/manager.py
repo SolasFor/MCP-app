@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
 import shutil
@@ -37,6 +38,7 @@ from app.updater.models import (
 )
 from app.updater.network import (
     ReleaseInfo,
+    _fetch_bounded_bytes,
     download_verified_asset,
     fetch_latest_release_info,
     fetch_release_text_asset,
@@ -180,8 +182,31 @@ class UpdateManager:
     def cancel(self) -> None:
         self._cancel_event.set()
 
+    def _startup_allowed(self) -> bool:
+        return (
+            self._settings.update_check_on_startup is True
+            and not self._cancel_event.is_set()
+            and self._policy.auto_install_permitted()
+            and self._policy.require_manifest_expiry
+        )
+
     def should_auto_check(self, now: float | None = None) -> bool:
-        return False
+        """One opt-in attempt per 24 hours, including offline and manual attempts."""
+        if not self._startup_allowed() or self.snapshot().state not in (UpdateState.IDLE, UpdateState.BLOCKED):
+            return False
+        try:
+            active, invalid = _load_strict_boot_state(self._state_path)
+            if invalid is not None or active is not None:
+                return False
+            state = UpdaterPersistentState.load(self._state_path)
+            parse_semver(state.highest_seen_version)
+            if has_live_pending_handoff(self._updates_dir, consumed_ids=set(state.consumed_handoff_ids)):
+                return False
+            last = state.last_check_at
+            current = time.time() if now is None else now
+            return last == 0 or (math.isfinite(last) and last > 0 and current - last >= 24 * 60 * 60)
+        except (OSError, TypeError, ValueError, OverflowError, UpdateError):
+            return False
 
     def _fetch_verified_release_manifest(
         self,
@@ -229,13 +254,47 @@ class UpdateManager:
         fetch_bytes: Callable[[str], bytes] | None = None,
     ) -> UpdateCheckSnapshot:
         """Query official stable GitHub release, verify signed manifest, and update state."""
-        env = self._environment()
-        if not force and not self.should_auto_check():
-            return self.snapshot()
+        if force:
+            self._cancel_event.clear()
+            return self._check_release(fetch_bytes=fetch_bytes)
 
-        self._cancel_event.clear()
+        # A background attempt must not replace staging, offer an unsigned GitHub
+        # fallback, or continue fetching metadata after opt-out / shutdown.
+        previous = self.snapshot()
+        lock_path = self._updates_dir / ".updater.lock"
+        if not self._startup_allowed() or any(is_reparse_or_symlink(p) for p in (lock_path, *lock_path.parents)):
+            return previous
+
+        def read_metadata(url: str) -> bytes:
+            if not self._startup_allowed():
+                raise UpdateError(UpdateBlockReason.CANCELLED, "Startup version check cancelled")
+            return (fetch_bytes or _fetch_bounded_bytes)(url)
+
+        try:
+            with acquire_updater_lock(lock_path):
+                if not self.should_auto_check():
+                    return previous
+                result = self._check_release(fetch_bytes=read_metadata, startup=True)
+                if result.manifest is not None and self._startup_allowed():
+                    return result
+        except (OSError, TypeError, ValueError, OverflowError, UpdateError):
+            # Inaccessible storage, another updater or a malformed response: no alert.
+            pass
+        with self._lock:
+            self._snapshot = previous
+            self._latest_release_assets = {}
+        return previous
+
+    def _check_release(
+        self, *, fetch_bytes: Callable[[str], bytes] | None, startup: bool = False,
+    ) -> UpdateCheckSnapshot:
+        env = self._environment()
         st = UpdaterPersistentState.load(self._state_path)
         st.last_check_at = time.time()
+        if startup:
+            # Persist before the first request. An offline restart must not create
+            # another attempt, and a failed reservation must not contact GitHub.
+            st.save(self._state_path)
 
         reported = ""
         with self._lock:

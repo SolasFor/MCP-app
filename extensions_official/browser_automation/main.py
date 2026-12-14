@@ -12,7 +12,7 @@ try:
 except ImportError:
     from session_manager import IsolatedCdpSessionManager, find_chromium_binary
 
-app = ExtensionApp("browser_automation", "1.2.0", api_version="1.5")
+app = ExtensionApp("browser_automation", "1.2.0", api_version="1.6")
 
 _MGR: IsolatedCdpSessionManager | None = None
 
@@ -382,6 +382,70 @@ def action_open_url(ui_ctx: OwnerUiContext, payload: dict[str, Any]) -> dict[str
             else f"Открыто {res.get('url')} в сессии {res.get('session_id')} ({res.get('title') or 'без заголовка'})."
         ),
         "refresh": True,
+    }
+
+
+@app.island_widget("browser_tasks")
+def render_browser_island_widget(ui_ctx: OwnerUiContext) -> dict[str, Any]:
+    is_en = ui_ctx.locale == "en"
+    bin_path = find_chromium_binary()
+    if not bin_path:
+        msg = "Chromium/Edge not detected" if is_en else "Chromium/Edge не найден"
+        return {
+            "ui_schema_version": "1.6",
+            "title": "Browser CDP",
+            "subtitle": msg,
+            "icon": "connections",
+            "availability": "unavailable",
+            "availability_reason": msg,
+            "status": "Unavailable" if is_en else "Недоступно",
+            "compact_value": "CDP: off",
+            "tone": "neutral",
+            "metrics": [],
+            "items": [],
+            "actions": [
+                {
+                    "id": "open_browser_page",
+                    "label": "Open" if is_en else "Открыть",
+                    "icon": "connections",
+                    "variant": "ghost",
+                }
+            ],
+        }
+    scope = f"ui:{ui_ctx.owner_scope}" if ui_ctx.owner_scope else "ui:owner"
+    active_list = _sessions().list_sessions(scope)
+    cnt = len(active_list)
+    rows = [
+        {
+            "id": f"b_{idx}",
+            "title": str(s.get("title") or s.get("url") or s.get("session_id") or "Session")[:48],
+            "status": "Active" if is_en else "Активна",
+            "tone": "accent",
+            "page_id": "browser",
+        }
+        for idx, s in enumerate(active_list[:3])
+    ]
+    return {
+        "ui_schema_version": "1.6",
+        "title": "Browser CDP",
+        "subtitle": f"Isolated sessions: {cnt}" if is_en else f"Изолированных сессий: {cnt}",
+        "icon": "connections",
+        "availability": "ready",
+        "status": (f"{cnt} active" if is_en else f"Активно: {cnt}") if cnt else ("Idle" if is_en else "Нет сессий"),
+        "compact_value": f"CDP · {cnt}",
+        "tone": "accent" if cnt > 0 else "ok",
+        "metrics": [
+            {"label": "Sessions" if is_en else "Сессий", "value": str(cnt), "tone": "accent" if cnt else "neutral"}
+        ],
+        "items": rows,
+        "actions": [
+            {
+                "id": "open_browser_page",
+                "label": "Open" if is_en else "Открыть",
+                "icon": "connections",
+                "variant": "secondary",
+            }
+        ],
     }
 
 

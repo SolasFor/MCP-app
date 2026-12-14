@@ -20,7 +20,7 @@ PREVIEW_BASE = ROOT / "build" / "interactive_preview"
 PREVIEW_APPDATA = PREVIEW_BASE / "appdata"
 PREVIEW_DEMO_WS = PREVIEW_BASE / "demo-workspace"
 PREVIEW_NOTES_WS = PREVIEW_BASE / "demo-notes-workspace"
-EXPECTED_ACP_CONNECTOR_SHA256 = "224da076c3f88c598c916310bcc85a226f393c74573a6393e9c26af2451584db"
+EXPECTED_ACP_CONNECTOR_SHA256 = "bb4157466af471e6615e1d9a1a62e3904e85f8f947a355cd996d5b328516d35f"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 os.environ["APPDATA"] = str(PREVIEW_APPDATA)
@@ -183,15 +183,17 @@ def main() -> int:
                     enable_after_install=True,
                 )
             elif getattr(cur_ext, "package_sha256", "") != actual_sha:
-                ext_mgr.update_zip(
+                ext_mgr.uninstall("acp_connector")
+                ext_mgr.install_zip(
                     ACP_ZIP,
                     expected_sha256=actual_sha,
                     owner_confirmed=True,
+                    enable_after_install=True,
                 )
 
         if is_fresh:
             marker.write_text(
-                json.dumps({"version": 1, "stage": "R09", "seeded_at": time.time(), "acp_sha256": expected_sha}),
+                json.dumps({"version": 1, "stage": "R09.1", "seeded_at": time.time(), "acp_sha256": expected_sha}),
                 encoding="utf-8",
             )
 

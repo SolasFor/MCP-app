@@ -9,7 +9,25 @@ from typing import Any
 from app.core.redaction import SecretRedactor
 
 UI_SCHEMA_VERSION = "1.4"
-SUPPORTED_UI_SCHEMA_VERSIONS = frozenset({"1.4", "1.5"})
+SUPPORTED_UI_SCHEMA_VERSIONS = frozenset({"1.4", "1.5", "1.6"})
+MAX_ISLAND_EVENT_BYTES = 8_192
+MAX_PAGE_ACTIVITY_BYTES = 4_096
+ALLOWED_ISLAND_EXTENSION_STATES = frozenset({
+    "running",
+    "background_task",
+    "agent_working",
+    "completed",
+    "error",
+    "clear",
+})
+FORBIDDEN_ISLAND_EXTENSION_STATES = frozenset({
+    "awaiting_confirmation",
+    "approval_required",
+    "system_confirm",
+    "client_connecting",
+    "connection_lost",
+})
+ALLOWED_PAGE_ACTIVITY_STATES = frozenset({"none", "active", "attention", "error"})
 
 MAX_PAYLOAD_BYTES = 262_144
 MAX_ACTION_PAYLOAD_BYTES = 65_536
@@ -102,6 +120,8 @@ ALLOWED_ICONS = frozenset({
     "play",
     "stop",
     "close",
+    "pin",
+    "activity",
 })
 FORBIDDEN_KEYS = frozenset({
     "html",
@@ -117,6 +137,18 @@ FORBIDDEN_KEYS = frozenset({
     "eval",
     "style",
     "qss",
+    "qwidget",
+    "pyqt",
+    "pyside",
+    "import_module",
+    "pin_page",
+    "unpin_page",
+    "sidebar_order",
+    "pinned_pages",
+    "auto_pin",
+    "force_pinned",
+    "system_confirm",
+    "grant_permission",
 })
 
 
@@ -645,7 +677,7 @@ class _TreeValidator:
                     "tone": _clean_tone(raw_hs.get("tone"), default="neutral"),
                 }
             header_actions = self._validate_action_list(node.get("header_actions"), field_name="page.header_actions", limit=4)
-            return {
+            page_out: dict[str, Any] = {
                 "type": "page",
                 "ui_schema_version": ver,
                 "title": title,
@@ -657,6 +689,22 @@ class _TreeValidator:
                 "refresh_interval_ms": refresh_ms,
                 "children": self._validate_children(node.get("children"), depth),
             }
+            raw_act = node.get("page_activity")
+            if raw_act is not None:
+                if not isinstance(raw_act, dict):
+                    raise UiSchemaError("page.page_activity must be an object")
+                st = str(raw_act.get("state") or "none").strip().lower()
+                if st not in ALLOWED_PAGE_ACTIVITY_STATES:
+                    raise UiSchemaError(f"Unsupported page_activity.state: {st!r}")
+                cnt_raw = raw_act.get("count", 0)
+                if isinstance(cnt_raw, bool) or not isinstance(cnt_raw, int) or not (0 <= cnt_raw <= 99):
+                    raise UiSchemaError("page_activity.count must be an integer 0..99")
+                page_out["page_activity"] = {
+                    "state": st,
+                    "count": cnt_raw,
+                    "tooltip": _clean_text(raw_act.get("tooltip"), field_name="page_activity.tooltip", max_len=100, redactor=self.redactor),
+                }
+            return page_out
         if ntype == "divider":
             return {"type": "divider"}
         if ntype == "list":
@@ -916,4 +964,306 @@ def validate_dashboard_widget_payload(
         "status": _clean_text(raw.get("status"), field_name="widget.status", max_len=120, redactor=redactor),
         "tone": _clean_tone(raw.get("tone"), default="neutral"),
         "metrics": metrics,
+    }
+
+
+def validate_page_activity_payload(
+    ext_id: str,
+    raw: Any,
+    *,
+    declared_pages: set[str],
+    redactor: SecretRedactor | None = None,
+) -> dict[str, Any]:
+    """Validate and sanitize an SDK 1.6 bounded page activity indicator notification."""
+    if not isinstance(raw, dict):
+        raise UiSchemaError("Page activity payload must be a JSON object")
+    _reject_forbidden_keys(raw)
+    _enforce_byte_limit(raw, MAX_PAGE_ACTIVITY_BYTES, "ui.page_activity")
+    pid = validate_ui_id(raw.get("page_id"), field_name="page_activity.page_id")
+    if pid not in declared_pages:
+        raise UiSchemaError(f"Undeclared page_id {pid!r} for extension {ext_id!r}")
+    state = str(raw.get("state") or "none").strip().lower()
+    if state not in ALLOWED_PAGE_ACTIVITY_STATES:
+        raise UiSchemaError(f"Unsupported page activity state: {state!r}")
+    cnt = raw.get("count", 0)
+    if isinstance(cnt, bool) or not isinstance(cnt, int) or not (0 <= cnt <= 99):
+        raise UiSchemaError("Page activity count must be an integer 0..99")
+    return {
+        "extension_id": ext_id,
+        "page_id": pid,
+        "nav_page_id": f"ext:{ext_id}:{pid}",
+        "state": state,
+        "count": cnt,
+        "tooltip": _clean_text(raw.get("tooltip"), field_name="page_activity.tooltip", max_len=100, redactor=redactor),
+        "tooltip_ru": _clean_text(raw.get("tooltip_ru"), field_name="page_activity.tooltip_ru", max_len=100, redactor=redactor),
+        "tooltip_en": _clean_text(raw.get("tooltip_en"), field_name="page_activity.tooltip_en", max_len=100, redactor=redactor),
+    }
+
+
+def validate_extension_island_event(
+    ext_id: str,
+    ext_name: str,
+    raw: Any,
+    *,
+    declared_pages: set[str],
+    declared_actions: dict[str, Any],
+    granted_permissions: set[str],
+    redactor: SecretRedactor | None = None,
+) -> dict[str, Any]:
+    """Validate, namespace, and redact an SDK 1.6 Dynamic Island event emitted by an extension worker.
+
+    Strictly forbids system/confirmation spoofing, undeclared action/page routing, and oversized payloads.
+    """
+    if not isinstance(raw, dict):
+        raise UiSchemaError("Dynamic Island extension event must be a JSON object")
+    _reject_forbidden_keys(raw)
+    _enforce_byte_limit(raw, MAX_ISLAND_EVENT_BYTES, "ui.island_event")
+    local_id = validate_ui_id(raw.get("event_id"), field_name="island_event.event_id")
+    state = str(raw.get("state") or "").strip().lower()
+    if state in FORBIDDEN_ISLAND_EXTENSION_STATES:
+        raise UiSchemaError(f"Extension {ext_id!r} is forbidden from emitting system/confirmation state {state!r}")
+    if state not in ALLOWED_ISLAND_EXTENSION_STATES:
+        raise UiSchemaError(f"Unsupported Dynamic Island extension state: {state!r}")
+    if "progress_percent" in raw or "percent" in raw:
+        raise UiSchemaError("Unverified progress percentages are not accepted in Dynamic Island extension events")
+
+    is_clear = state == "clear"
+    title = _clean_text(
+        raw.get("title"),
+        field_name="island_event.title",
+        max_len=100,
+        required=not is_clear,
+        redactor=redactor,
+    )
+    title_ru = _clean_text(raw.get("title_ru"), field_name="island_event.title_ru", max_len=100, redactor=redactor)
+    title_en = _clean_text(raw.get("title_en"), field_name="island_event.title_en", max_len=100, redactor=redactor)
+    detail = _clean_text(raw.get("detail"), field_name="island_event.detail", max_len=180, redactor=redactor)
+    detail_ru = _clean_text(raw.get("detail_ru"), field_name="island_event.detail_ru", max_len=180, redactor=redactor)
+    detail_en = _clean_text(raw.get("detail_en"), field_name="island_event.detail_en", max_len=180, redactor=redactor)
+    result_preview = _clean_text(
+        raw.get("result_preview"),
+        field_name="island_event.result_preview",
+        max_len=320,
+        allow_multiline=True,
+        redactor=redactor,
+    )
+    icon = validate_ui_icon(raw.get("icon"), default="puzzle")
+
+    page_id = ""
+    nav_page_id = "extensions"
+    if raw.get("page_id"):
+        page_id = validate_ui_id(raw.get("page_id"), field_name="island_event.page_id")
+        if page_id not in declared_pages:
+            raise UiSchemaError(f"Island event references undeclared page_id {page_id!r} for {ext_id!r}")
+        nav_page_id = f"ext:{ext_id}:{page_id}"
+    open_params = validate_action_payload(raw.get("open_params"))
+    _enforce_byte_limit(open_params, 2048, "island_event.open_params")
+
+    cancel_action_id = ""
+    cancel_page_id = ""
+    cancel_payload: dict[str, Any] = {}
+    if raw.get("cancel_action_id"):
+        cancel_action_id = validate_ui_id(raw.get("cancel_action_id"), field_name="island_event.cancel_action_id")
+        act_spec = declared_actions.get(cancel_action_id)
+        if act_spec is None or getattr(act_spec, "kind", "") != "cancel_task":
+            raise UiSchemaError(
+                f"Island cancel_action_id {cancel_action_id!r} must be declared in manifest supported_actions with kind='cancel_task'"
+            )
+        req_perms = set(getattr(act_spec, "required_permissions", ()) or ())
+        if not req_perms.issubset(granted_permissions):
+            raise UiSchemaError(f"Extension {ext_id!r} lacks granted permissions for cancel action {cancel_action_id!r}")
+        cancel_page_id = str(getattr(act_spec, "page_id", "") or page_id)
+        cancel_payload = validate_action_payload(raw.get("cancel_payload"))
+        _enforce_byte_limit(cancel_payload, 2048, "island_event.cancel_payload")
+
+    duration_ms: float | None = None
+    if raw.get("duration_ms") is not None:
+        d_val = _clean_number(raw.get("duration_ms"), field_name="island_event.duration_ms")
+        assert d_val is not None
+        if d_val < 0.0:
+            raise UiSchemaError("island_event.duration_ms must be >= 0")
+        duration_ms = round(d_val, 1)
+
+    category = str(raw.get("category") or "extensions").strip().lower()
+    if category not in ("extensions", "agents"):
+        category = "extensions"
+
+    return {
+        "event_id": f"ext:{ext_id}:{local_id}",
+        "local_event_id": local_id,
+        "source": "extension",
+        "category": category,
+        "extension_id": ext_id,
+        "extension_name": ext_name,
+        "state": state,
+        "title": title,
+        "title_ru": title_ru,
+        "title_en": title_en,
+        "detail": detail,
+        "detail_ru": detail_ru,
+        "detail_en": detail_en,
+        "result_preview": result_preview,
+        "icon": icon,
+        "page_id": page_id,
+        "nav_page_id": nav_page_id,
+        "open_params": open_params,
+        "cancellable": bool(cancel_action_id and state in ("running", "background_task", "agent_working")),
+        "cancel_action_id": cancel_action_id,
+        "cancel_page_id": cancel_page_id,
+        "cancel_payload": cancel_payload,
+        "duration_ms": duration_ms,
+    }
+
+
+MAX_ISLAND_WIDGET_BYTES = 6144
+ALLOWED_ISLAND_WIDGET_AVAILABILITY = frozenset({"ready", "degraded", "unavailable"})
+
+
+def validate_widget_updated_payload(ext_id: str, raw: Any) -> dict[str, Any]:
+    """Validate an event-driven ``ui.widget_updated`` notification from an SDK 1.6 worker."""
+    if not isinstance(raw, dict):
+        raise UiSchemaError("ui.widget_updated payload must be a JSON object")
+    _reject_forbidden_keys(raw)
+    _enforce_byte_limit(raw, 1024, "ui.widget_updated")
+    wid = validate_ui_id(raw.get("widget_id"), field_name="widget_updated.widget_id")
+    return {
+        "extension_id": ext_id,
+        "widget_id": wid,
+        "full_widget_id": f"ext:{ext_id}:{wid}",
+        "state": "widget_updated",
+    }
+
+
+def validate_island_widget_payload(
+    ext_id: str,
+    widget_id: str,
+    raw: Any,
+    *,
+    declared_pages: set[str],
+    declared_actions: dict[str, Any],
+    granted_permissions: set[str],
+    redactor: SecretRedactor | None = None,
+) -> dict[str, Any]:
+    """Validate, sanitize, and bound a declarative SDK 1.6 Live Hub / Dynamic Island widget payload."""
+    if not isinstance(raw, dict):
+        raise UiSchemaError("Island widget payload must be a JSON object")
+    _reject_forbidden_keys(raw)
+    _enforce_byte_limit(raw, MAX_ISLAND_WIDGET_BYTES, "ui.island_widget")
+    if "progress_percent" in raw or "percent" in raw:
+        raise UiSchemaError("Unverified progress percentages are not accepted in island widgets")
+
+    ver = str(raw.get("ui_schema_version") or "1.6").strip()
+    if ver not in SUPPORTED_UI_SCHEMA_VERSIONS:
+        raise UiSchemaError(f"Unsupported ui_schema_version in island widget: {ver!r}")
+
+    availability = str(raw.get("availability") or "ready").strip().lower()
+    if availability not in ALLOWED_ISLAND_WIDGET_AVAILABILITY:
+        raise UiSchemaError(f"Unsupported island widget availability: {availability!r}")
+
+    title = _clean_text(raw.get("title"), field_name="island_widget.title", max_len=80, required=True, redactor=redactor)
+    subtitle = _clean_text(raw.get("subtitle"), field_name="island_widget.subtitle", max_len=140, redactor=redactor)
+    avail_reason = _clean_text(
+        raw.get("availability_reason"),
+        field_name="island_widget.availability_reason",
+        max_len=160,
+        redactor=redactor,
+    )
+    status = _clean_text(raw.get("status"), field_name="island_widget.status", max_len=64, redactor=redactor)
+    compact_value = _clean_text(
+        raw.get("compact_value"),
+        field_name="island_widget.compact_value",
+        max_len=48,
+        redactor=redactor,
+    )
+    tone = _clean_tone(raw.get("tone"), default="neutral")
+    icon = validate_ui_icon(raw.get("icon"), default="extensions")
+
+    raw_metrics = raw.get("metrics") or []
+    if not isinstance(raw_metrics, list) or len(raw_metrics) > 3:
+        raise UiSchemaError("Island widget metrics must contain 0..3 entries")
+    metrics: list[dict[str, Any]] = []
+    for m_item in raw_metrics:
+        if not isinstance(m_item, dict):
+            raise UiSchemaError("Island widget metric must be an object")
+        _reject_forbidden_keys(m_item)
+        metrics.append({
+            "label": _clean_text(m_item.get("label"), field_name="metric.label", max_len=40, required=True, redactor=redactor),
+            "value": _clean_text(str(m_item.get("value") if m_item.get("value") is not None else ""), field_name="metric.value", max_len=48, required=True, redactor=redactor),
+            "tone": _clean_tone(m_item.get("tone"), default="neutral"),
+        })
+
+    raw_items = raw.get("items") or []
+    if not isinstance(raw_items, list) or len(raw_items) > 4:
+        raise UiSchemaError("Island widget items must contain 0..4 entries")
+    items: list[dict[str, Any]] = []
+    for idx, r_item in enumerate(raw_items):
+        if not isinstance(r_item, dict):
+            raise UiSchemaError("Island widget item must be an object")
+        _reject_forbidden_keys(r_item)
+        iid = validate_ui_id(r_item.get("id") or f"row_{idx}", field_name="island_widget.item.id")
+        nav_page_id = ""
+        if r_item.get("page_id"):
+            pid = validate_ui_id(r_item.get("page_id"), field_name="island_widget.item.page_id")
+            if pid not in declared_pages:
+                raise UiSchemaError(f"Island widget item references undeclared page_id {pid!r}")
+            nav_page_id = f"ext:{ext_id}:{pid}"
+        open_params = validate_action_payload(r_item.get("open_params"))
+        _enforce_byte_limit(open_params, 1024, "island_widget.item.open_params")
+        items.append({
+            "id": iid,
+            "title": _clean_text(r_item.get("title"), field_name="item.title", max_len=80, required=True, redactor=redactor),
+            "subtitle": _clean_text(r_item.get("subtitle"), field_name="item.subtitle", max_len=120, redactor=redactor),
+            "status": _clean_text(r_item.get("status"), field_name="item.status", max_len=36, redactor=redactor),
+            "tone": _clean_tone(r_item.get("tone"), default="neutral"),
+            "nav_page_id": nav_page_id,
+            "open_params": open_params,
+        })
+
+    raw_actions = raw.get("actions") or []
+    if not isinstance(raw_actions, list) or len(raw_actions) > 3:
+        raise UiSchemaError("Island widget actions must contain 0..3 entries")
+    actions: list[dict[str, Any]] = []
+    for a_item in raw_actions:
+        if not isinstance(a_item, dict):
+            raise UiSchemaError("Island widget action must be an object")
+        _reject_forbidden_keys(a_item)
+        aid = validate_ui_id(a_item.get("id"), field_name="island_widget.action.id")
+        act_spec = declared_actions.get(aid)
+        if act_spec is None:
+            raise UiSchemaError(
+                f"Island widget action {aid!r} must be declared in manifest supported_actions for {ext_id!r}"
+            )
+        req_perms = set(getattr(act_spec, "required_permissions", ()) or ())
+        if not req_perms.issubset(granted_permissions):
+            raise UiSchemaError(f"Extension {ext_id!r} lacks granted permissions for widget action {aid!r}")
+        a_payload = validate_action_payload(a_item.get("payload"))
+        _enforce_byte_limit(a_payload, 1024, "island_widget.action.payload")
+        variant = str(a_item.get("variant") or "secondary").strip().lower()
+        if variant not in ("primary", "secondary", "ghost", "danger"):
+            variant = "secondary"
+        actions.append({
+            "id": aid,
+            "label": _clean_text(a_item.get("label"), field_name="action.label", max_len=36, required=True, redactor=redactor),
+            "icon": validate_ui_icon(a_item.get("icon"), default="") if a_item.get("icon") else "",
+            "variant": variant,
+            "dangerous": bool(getattr(act_spec, "dangerous", False)),
+            "payload": a_payload,
+        })
+
+    return {
+        "ui_schema_version": ver,
+        "extension_id": ext_id,
+        "widget_id": widget_id,
+        "full_widget_id": f"ext:{ext_id}:{widget_id}",
+        "title": title,
+        "subtitle": subtitle,
+        "icon": icon,
+        "availability": availability,
+        "availability_reason": avail_reason,
+        "status": status,
+        "compact_value": compact_value,
+        "tone": tone,
+        "metrics": metrics,
+        "items": items,
+        "actions": actions,
     }

@@ -1,10 +1,13 @@
 """Loopback-only authenticated HTTP client for communicating with the local Admin REST API."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import http.client
 import json
-import urllib.parse
+import socket
+import threading
 from typing import Any
+import urllib.parse
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -25,10 +28,66 @@ class AdminApiError(RuntimeError):
         self.status_code = status_code
 
 
+class _CancellableHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection registering its underlying socket prior to blocking TCP connect/read."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        timeout: float,
+        stop_event: threading.Event | None = None,
+        on_socket_created: Callable[[http.client.HTTPConnection, socket.socket], None] | None = None,
+    ) -> None:
+        super().__init__(host, port, timeout=timeout)
+        self._stop_event = stop_event
+        self._on_socket_created = on_socket_created
+
+    def connect(self) -> None:
+        if self._stop_event is not None and self._stop_event.is_set():
+            raise OSError("SSE stream connection cancelled before connect")
+        infos = socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)
+        if not infos:
+            raise OSError(f"Cannot resolve loopback host {self.host!r}:{self.port}")
+        last_err: OSError | None = None
+        for af, socktype, proto, _canon, sa in infos:
+            sock: socket.socket | None = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                if self.timeout is not None:
+                    sock.settimeout(float(self.timeout))
+                if self._on_socket_created is not None:
+                    self._on_socket_created(self, sock)
+                if self._stop_event is not None and self._stop_event.is_set():
+                    sock.close()
+                    raise OSError("SSE stream connection cancelled during socket setup")
+                sock.connect(sa)
+                self.sock = sock
+                return
+            except OSError as exc:
+                last_err = exc
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                if self._stop_event is not None and self._stop_event.is_set():
+                    break
+        raise last_err or OSError(f"Failed to connect to {self.host}:{self.port}")
+
+
 class LocalAdminClient:
     """Strictly loopback-only REST client for GUI <-> backend Admin API control calls."""
 
-    def __init__(self, *, port: int, token: str, host: str = "127.0.0.1") -> None:
+    def __init__(
+        self,
+        *,
+        port: int,
+        token: str,
+        host: str = "127.0.0.1",
+        hook_token: str = "",
+    ) -> None:
         clean_host = (host or "127.0.0.1").strip().lower()
         if clean_host not in _LOOPBACK_HOSTS:
             raise ValueError(f"Admin API host must be loopback, got {host!r}")
@@ -39,6 +98,7 @@ class LocalAdminClient:
         self._host = clean_host
         self._port = int(port)
         self._token = token
+        self._hook_token = (hook_token or "").strip()
         self._host_header = f"[{clean_host}]:{self._port}" if ":" in clean_host else f"{clean_host}:{self._port}"
 
     def _request_raw(
@@ -48,13 +108,16 @@ class LocalAdminClient:
         *,
         body: dict[str, Any] | None = None,
         timeout: float = 15.0,
+        bearer_override: str | None = None,
     ) -> tuple[int, str]:
+        eff_token = self._token if bearer_override is None else bearer_override
         headers: dict[str, str] = {
             "Host": self._host_header,
-            "Authorization": f"Bearer {self._token}",
             "Accept": "application/json",
             "Connection": "close",
         }
+        if eff_token:
+            headers["Authorization"] = f"Bearer {eff_token}"
         payload: bytes | None = None
         if body is not None:
             payload = json.dumps(body).encode("utf-8")
@@ -109,8 +172,15 @@ class LocalAdminClient:
         *,
         body: dict[str, Any] | None = None,
         timeout: float = 15.0,
+        bearer_override: str | None = None,
     ) -> dict[str, Any]:
-        _status, text = self._request_raw(method, path, body=body, timeout=timeout)
+        _status, text = self._request_raw(
+            method,
+            path,
+            body=body,
+            timeout=timeout,
+            bearer_override=bearer_override,
+        )
         parsed = json.loads(text) if text.strip() else {}
         if not isinstance(parsed, dict):
             raise AdminApiError(502, "Unexpected non-object response from Admin API")
@@ -356,3 +426,78 @@ class LocalAdminClient:
         self, payload: dict[str, Any], *, timeout: float = 5.0
     ) -> dict[str, Any]:
         return self._request_json("POST", "/api/v1/security/desktop-policy", body=payload, timeout=timeout)
+
+    # ------------------------------------------------------------------ Activity & Dynamic Island (v1.4.0)
+    def activity_snapshot(self, *, timeout: float = 2.5) -> dict[str, Any]:
+        return self._request_json("GET", "/api/v1/activity/snapshot", timeout=timeout)
+
+    def activity_agents(self, *, timeout: float = 2.5) -> dict[str, Any]:
+        return self._request_json("GET", "/api/v1/activity/agents", timeout=timeout)
+
+    def post_agent_hook(
+        self,
+        payload: dict[str, Any],
+        *,
+        hook_token: str = "",
+        timeout: float = 3.0,
+    ) -> dict[str, Any]:
+        """Post an agent lifecycle hook using ONLY an isolated least-privilege hook token."""
+        eff_hook_token = (hook_token or self._hook_token).strip()
+        return self._request_json(
+            "POST",
+            "/api/v1/activity/agent-hook",
+            body=payload,
+            timeout=timeout,
+            bearer_override=eff_hook_token,
+        )
+
+    def cancel_task(self, task_id: str, *, timeout: float = 5.0) -> dict[str, Any]:
+        q_tid = urllib.parse.quote(task_id, safe="")
+        return self._request_json("POST", f"/api/v1/tasks/{q_tid}/cancel", body={}, timeout=timeout)
+
+    def open_activity_stream(
+        self,
+        *,
+        connect_timeout: float = 5.0,
+        read_timeout: float = 30.0,
+        stop_event: threading.Event | None = None,
+        on_socket_created: Callable[[http.client.HTTPConnection, socket.socket], None] | None = None,
+    ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
+        """Open a long-lived loopback SSE stream for push activity events without polling."""
+        conn: http.client.HTTPConnection | None = None
+        try:
+            conn = _CancellableHTTPConnection(
+                self._host,
+                self._port,
+                timeout=max(0.5, float(connect_timeout)),
+                stop_event=stop_event,
+                on_socket_created=on_socket_created,
+            )
+            conn.connect()
+            conn.request(
+                "GET",
+                "/api/v1/activity/stream",
+                headers={
+                    "Host": self._host_header,
+                    "Authorization": f"Bearer {self._token}",
+                    "Accept": "text/event-stream",
+                    "Cache-Control": "no-cache",
+                },
+            )
+            resp = conn.getresponse()
+            if int(resp.status) >= 400:
+                text = resp.read(2048).decode("utf-8", errors="replace")
+                conn.close()
+                raise AdminApiError(int(resp.status), text or f"Admin SSE HTTP {resp.status}")
+            if conn.sock is not None:
+                conn.sock.settimeout(max(1.0, float(read_timeout)))
+            return conn, resp
+        except AdminApiError:
+            raise
+        except (http.client.HTTPException, ConnectionError, TimeoutError, OSError) as exc:
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            raise AdminBackendUnavailableError(f"Backend Admin SSE unreachable: {exc}") from exc

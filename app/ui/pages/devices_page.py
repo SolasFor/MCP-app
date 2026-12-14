@@ -11,7 +11,6 @@ from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
     QDialogButtonBox,
-    QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -25,13 +24,14 @@ from PyQt6.QtWidgets import (
 from app.core.redaction import SecretRedactor
 from app.core.secret_store import SecretStore
 from app.paths import user_data_dir
-from app.ui.components.cards import EmptyState, SectionHeader
+from app.ui.components.cards import EmptyState, FlowLayout, SectionHeader
 from app.ui.components.context_menu import MenuActionSpec
 from app.ui.components.management_layout import (
     compact_management_button, ManagementPanel, ManagementTabs, SelectionSummary, management_guide_button, collection_with_toolbar, management_split, management_toolbar, selection_inspector,
 )
 from app.ui.components.safe_combo import SafeComboBox
 from app.ui.components.safe_spin import SafeSpinBox
+from app.ui.components.modal_shell import ModalHeaderBar, ProfileForm
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
 from app.ui.components.table import DataTable
 from app.ui.i18n import tr
@@ -88,10 +88,11 @@ class DeviceProfileDialog(SilentDialog):
         self.saved_profile: DeviceProfile | None = None
 
         self.setWindowTitle(tr("devices.dlg.title"))
-        self.setMinimumWidth(580)
-        layout = QVBoxLayout(self)
-        form = QFormLayout()
-        form.setSpacing(6)
+        self.setMinimumWidth(min(580, self.content_bounds().width()))
+        self.resize(740, 650)
+        self.header_bar = ModalHeaderBar(icon_name="", title=self.windowTitle(), parent=self)
+        layout = ProfileForm(self, self.header_bar)
+        form = layout.section(tr("modal.identity"))
 
         self.id_edit = QLineEdit(self._base.device_id if existing else "")
         self.id_edit.setObjectName("UiInput")
@@ -153,7 +154,7 @@ class DeviceProfileDialog(SilentDialog):
         self.allow_oauth_chk = QCheckBox(tr("devices.dlg.allow_oauth_clients"))
         self.allow_oauth_chk.setChecked(False if is_new else self._base.allow_oauth_clients)
 
-        perm_row = QHBoxLayout()
+        perm_row = FlowLayout(spacing=8)
         for chk in (
             self.perm_exec,
             self.perm_sftp_r,
@@ -168,6 +169,8 @@ class DeviceProfileDialog(SilentDialog):
         form.addRow(tr("devices.dlg.id"), self.id_edit)
         form.addRow(tr("devices.dlg.name"), self.name_edit)
         form.addRow(tr("devices.dlg.group"), self.group_edit)
+
+        form = layout.section(tr("modal.authentication"))
         form.addRow(tr("devices.dlg.host"), self.host_edit)
         form.addRow(tr("devices.dlg.port"), self.port_spin)
         form.addRow(tr("devices.dlg.user"), self.user_edit)
@@ -175,21 +178,30 @@ class DeviceProfileDialog(SilentDialog):
         form.addRow(tr("devices.dlg.key_path"), self.key_path_edit)
         form.addRow(tr("devices.dlg.password"), self.password_edit)
         form.addRow(tr("devices.dlg.known_hosts"), self.known_hosts_edit)
+
+        form = layout.section(tr("modal.restrictions"))
         form.addRow(tr("devices.dlg.sftp_roots"), self.sftp_roots_edit)
         form.addRow(tr("devices.dlg.commands"), self.commands_edit)
         form.addRow(tr("devices.dlg.services"), self.services_edit)
+
+        form = layout.section(tr("modal.access"))
         form.addRow(tr("devices.dlg.min_profile"), self.min_profile_combo)
         form.addRow(tr("devices.dlg.clients"), self.clients_edit)
         form.addRow(tr("devices.dlg.perms"), perm_row)
-        form.addRow("", self.allow_oauth_chk)
-        layout.addLayout(form)
+        form.addRow(self.allow_oauth_chk)
+        self.allow_oauth_chk.toggled.connect(self._update_access_summary)
+        self._update_access_summary(self.allow_oauth_chk.isChecked())
+
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
         buttons.accepted.connect(self._on_accept)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        layout.add_actions(buttons)
+
+    def _update_access_summary(self, enabled: bool) -> None:
+        self.header_bar.set_content(subtitle=tr("modal.device_active" if enabled else "modal.access_disabled"))
 
     def _build_profile_from_inputs(self) -> DeviceProfile:
         dev_id = self.id_edit.text().strip()
@@ -379,15 +391,19 @@ class DevicesPage(PageScaffold):
         q = self.search_input.text().strip().lower()
         try:
             all_rows = self.manager.list_devices()["devices"]
-            self.corrupt_banner.hide()
+            read_failed = False
         except ValueError:
             all_rows = []
-            self.corrupt_banner.show()
+            read_failed = True
+        self.corrupt_banner.setVisible(read_failed)
         self._devices = [d for d in all_rows if self._matches_device_filter(d, q)]
-        self.empty_state.set_content(tr("devices.empty.title"), tr("devices.empty.desc"))
+        if all_rows and q and not self._devices:
+            self.empty_state.set_content(tr("management.filtered_empty"), "")
+        else:
+            self.empty_state.set_content(tr("devices.empty.title"), tr("devices.empty.desc"))
         has_rows = bool(self._devices)
         self.table.setVisible(has_rows)
-        self.empty_state.setVisible(not has_rows)
+        self.empty_state.setVisible(not has_rows and not read_failed)
         self.table.setRowCount(len(self._devices))
         for row, dev in enumerate(self._devices):
             enabled_perms = [k for k, v in dev["permissions"].items() if v]

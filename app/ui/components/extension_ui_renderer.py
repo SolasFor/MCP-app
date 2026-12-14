@@ -3,10 +3,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from functools import partial
+from threading import Event
 from typing import Any
 
-from PyQt6.QtCore import QPointF, QRectF, QSignalBlocker, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPaintEvent, QPen
+from PyQt6.QtCore import QEvent, QObject, QPointF, QRectF, QSignalBlocker, QSize, Qt, QThreadPool, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPainterPath, QPaintEvent, QPen, QShowEvent, QTextOption
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
@@ -27,7 +28,7 @@ from PyQt6.QtWidgets import (
 
 from app.ui import icons, theme
 from app.ui.components.cards import Badge, Divider, EmptyState, ErrorBanner, FlowLayout
-from app.ui.components.context_menu import AppContextMenu, MenuActionSpec
+from app.ui.components.context_menu import AppContextMenu, MenuActionSpec, OverflowButton
 from app.ui.components.management_layout import ManagementTabs
 from app.ui.components.modal_shell import CollapsibleSection, ModalFooter, ModalHeaderBar
 from app.ui.components.safe_combo import SafeComboBox
@@ -35,7 +36,7 @@ from app.ui.components.safe_spin import SafeSpinBox
 from app.ui.components.silent_dialog import SilentDialog, SilentMessageBox
 from app.ui.components.table import DataTable
 from app.ui.components.toggle_switch import ToggleSwitch
-from app.ui.i18n import tr
+from app.ui.i18n import i18n, tr
 
 
 def _tone_color(tone: str) -> str:
@@ -59,6 +60,25 @@ def _plain_label(text: str = "", obj_name: str = "", *, wrap: bool = True) -> QL
     if obj_name:
         lbl.setObjectName(obj_name)
     return lbl
+
+
+class _DirectoryConfirmation(SilentMessageBox):
+    """Keep the original selectable text, even for a single long path component."""
+
+    def __init__(self, *, detailed_text: str, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        path = QPlainTextEdit(self)
+        path.setReadOnly(True)
+        path.setTabChangesFocus(True)
+        path.setPlainText(detailed_text)
+        path.setWordWrapMode(QTextOption.WrapMode.WrapAnywhere)
+        path.setMinimumHeight(80)
+        path.setMaximumHeight(136)
+        body = self.layout()
+        if not isinstance(body, QVBoxLayout):
+            raise RuntimeError("Cannot display directory confirmation")
+        body.insertWidget(1, path)
+        self.resize(self.width(), min(self.height() + 116, self.maximumHeight()))
 
 
 def copy_text_to_clipboard(text: str) -> None:
@@ -179,16 +199,39 @@ class _ClickableListRow(QFrame):
     clicked = pyqtSignal()
     context_requested = pyqtSignal(object)
 
-    def __init__(self, *, interactive: bool = False, parent: QWidget | None = None) -> None:
+    def __init__(self, *, has_action: bool, has_menu: bool, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._interactive = interactive
+        self._has_action = has_action
+        self._has_menu = has_menu
         self._press_pos = None
+        interactive = has_action or has_menu
         self.setProperty("interactive", interactive)
-        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.customContextMenuRequested.connect(self.context_requested.emit)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus if interactive else Qt.FocusPolicy.NoFocus)
+        if has_menu:
+            self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            self.customContextMenuRequested.connect(self.context_requested.emit)
+
+    def keyPressEvent(self, event: QKeyEvent | None) -> None:  # noqa: N802
+        if event is not None and self.isEnabled():
+            key = event.key()
+            mods = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+            primary = self._has_action and not mods and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space)
+            menu = self._has_menu and (
+                (key == Qt.Key.Key_Menu and not mods)
+                or (key == Qt.Key.Key_F10 and mods == Qt.KeyboardModifier.ShiftModifier)
+            )
+            if primary or menu:
+                if not event.isAutoRepeat():
+                    if primary:
+                        self.clicked.emit()
+                    else:
+                        self.context_requested.emit(self.rect().center())
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent | None) -> None:  # noqa: N802
-        if event is not None and event.button() == Qt.MouseButton.LeftButton and self._interactive:
+        if event is not None and event.button() == Qt.MouseButton.LeftButton and self._has_action:
             self._press_pos = event.position()
             event.accept()
             return
@@ -198,7 +241,7 @@ class _ClickableListRow(QFrame):
         if (
             event is not None
             and event.button() == Qt.MouseButton.LeftButton
-            and self._interactive
+            and self._has_action
             and self._press_pos is not None
             and self.rect().contains(event.position().toPoint())
         ):
@@ -226,6 +269,7 @@ class ExtensionUiRenderer(QWidget):
         self._saved_tab_ids: dict[int, str] = {}
         self._draft_values: dict[str, Any] = {}
         self._dirty_fields: set[str] = set()
+        self._submitted_form: str | None = None
 
     def set_extension_name(self, name: str) -> None:
         self._extension_name = name
@@ -242,6 +286,11 @@ class ExtensionUiRenderer(QWidget):
         for key in list(self._dirty_fields):
             if key.startswith(prefix):
                 self._dirty_fields.discard(key)
+
+    def clear_submitted_drafts(self) -> None:
+        """Clear only the accepted form, preserving in-progress drafts for other sessions."""
+        self.clear_drafts(self._submitted_form)
+        self._submitted_form = None
 
     def clear(self) -> None:
         for idx, (tab_w, ids) in enumerate(self._tab_widgets):
@@ -388,12 +437,7 @@ class ExtensionUiRenderer(QWidget):
         return tabs
 
     def _make_menu_button(self, actions: list[dict[str, Any]], parent: QWidget) -> QPushButton:
-        btn = QPushButton(parent)
-        btn.setObjectName("ExtUiIconBtn")
-        btn.setIcon(icons.vector_icon("more", theme.TEXT_MUTED, 15))
-        btn.setIconSize(QSize(15, 15))
-        btn.setToolTip(tr("common.actions"))
-        btn.setAccessibleName(tr("common.actions"))
+        btn = OverflowButton("ExtUiIconBtn", parent)
 
         def _open_menu() -> None:
             specs = self._menu_specs_from_actions(actions)
@@ -502,7 +546,7 @@ class ExtensionUiRenderer(QWidget):
             aid = str(item.get("action_id") or "").strip()
             apayload = dict(item.get("action_payload") or {})
             menu_actions = list(item.get("menu_actions") or [])
-            row = _ClickableListRow(interactive=bool(aid or menu_actions), parent=host)
+            row = _ClickableListRow(has_action=bool(aid), has_menu=bool(menu_actions), parent=host)
             row.setObjectName("ExtUiPlainRow" if variant == "plain" else "ExtUiCardRow")
             row.setProperty("selected", bool(item.get("selected", False)))
             row_lay = QHBoxLayout(row)
@@ -520,7 +564,9 @@ class ExtensionUiRenderer(QWidget):
             text_col.setSpacing(2)
             title_lbl = _plain_label(str(item.get("title") or ""), "SettingTitle")
             text_col.addWidget(title_lbl)
+            row.setAccessibleName(title_lbl.text())
             sub_txt = str(item.get("subtitle") or "").strip()
+            row.setAccessibleDescription(sub_txt)
             if sub_txt:
                 text_col.addWidget(_plain_label(sub_txt, "Hint"))
             meta_txt = str(item.get("meta") or "").strip()
@@ -596,6 +642,9 @@ class ExtensionUiRenderer(QWidget):
         if st:
             hdr.addWidget(Badge(st, variant=_tone_badge_variant(str(node.get("tone") or "neutral")), parent=frame))
 
+        lay.addLayout(hdr)
+        tools = QWidget(frame)
+        actions = FlowLayout(tools, margin=0, spacing=6)
         copy_txt = str(node.get("copy_text") or "").strip()
         if copy_txt:
             copy_btn = QPushButton(str(node.get("copy_label") or tr("ext.host.copy")), frame)
@@ -604,10 +653,13 @@ class ExtensionUiRenderer(QWidget):
             copy_btn.setIcon(icons.vector_icon("copy", theme.TEXT_MUTED, 14))
             copy_btn.setIconSize(QSize(14, 14))
             copy_btn.clicked.connect(partial(self._copy_to_clipboard, copy_txt))
-            hdr.addWidget(copy_btn)
+            actions.addWidget(copy_btn)
         for act in node.get("actions") or []:
-            hdr.addWidget(self._build_action_button(act))
-        lay.addLayout(hdr)
+            actions.addWidget(self._build_action_button(act))
+        if actions.count():
+            lay.addWidget(tools)
+        else:
+            tools.hide()
 
         turns = list(node.get("turns") or [])
         for turn in turns:
@@ -777,6 +829,9 @@ class ExtensionUiRenderer(QWidget):
         elif ftype == "select":
             combo = SafeComboBox(host)
             combo.setObjectName("UiInput")
+            combo.setSizeAdjustPolicy(SafeComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(5)
+            combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             for opt in node.get("options") or []:
                 combo.addItem(str(opt.get("label") or opt.get("value") or ""), str(opt.get("value") or ""))
             idx = combo.findData(str(val or ""))
@@ -832,6 +887,8 @@ class ExtensionUiRenderer(QWidget):
             ctrl_widget = le
             getter = le.text
 
+        if ctrl_widget is not None:
+            ctrl_widget.setAccessibleName(str(node.get("label") or placeholder or fid))
         help_text = str(node.get("help_text") or "").strip()
         if help_text:
             lay.addWidget(_plain_label(help_text, "Caption"))
@@ -839,7 +896,7 @@ class ExtensionUiRenderer(QWidget):
 
     def _build_form(self, node: dict[str, Any]) -> QWidget:
         flat = bool(node.get("flat", False))
-        columns = int(node.get("columns") or 1)
+        columns = 1 if self.property("compactForms") else int(node.get("columns") or 1)
         form_id = str(node.get("id") or node.get("action_id") or "")
         frame = QFrame(self)
         frame.setObjectName("ExtUiSection")
@@ -860,6 +917,8 @@ class ExtensionUiRenderer(QWidget):
             grid.setContentsMargins(0, 0, 0, 0)
             grid.setHorizontalSpacing(10)
             grid.setVerticalSpacing(6)
+            grid.setColumnStretch(0, 1)
+            grid.setColumnStretch(1, 1)
             row_idx = 0
             col_idx = 0
             for fnode in fields:
@@ -899,21 +958,30 @@ class ExtensionUiRenderer(QWidget):
                 continue
 
             def _sync_dependent(
-                _idx: int = 0,
+                _idx: int | None = None,
                 p_combo: SafeComboBox = parent_w,
                 c_combo: SafeComboBox = child_w,
                 omap: dict[str, list[dict[str, str]]] = opts_map,
                 child_key: str = f"{form_id}:{fid}" if form_id else fid,
+                locked: bool = bool(fnode.get("disabled")),
             ) -> None:
                 pval = str(p_combo.currentData() or "")
                 new_opts = omap.get(pval) or omap.get("*") or []
-                prev_val = str(c_combo.currentData() or self._draft_values.get(child_key) or "")
+                prev_val = str(c_combo.currentData() or "")
+                if _idx is None:
+                    prev_val = str(self._draft_values.get(child_key, prev_val))
+                else:
+                    # A different route cannot inherit the destination from the previous route.
+                    self._draft_values.pop(child_key, None)
+                    self._dirty_fields.discard(child_key)
+                    prev_val = ""
                 with QSignalBlocker(c_combo):
                     c_combo.clear()
                     for opt in new_opts:
                         c_combo.addItem(str(opt.get("label") or opt.get("value") or ""), str(opt.get("value") or ""))
                     found = c_combo.findData(prev_val)
                     c_combo.setCurrentIndex(found if found >= 0 else 0)
+                c_combo.setEnabled(not locked and len(new_opts) > 1)
 
             parent_w.currentIndexChanged.connect(_sync_dependent)
             _sync_dependent()
@@ -975,8 +1043,7 @@ class ExtensionUiRenderer(QWidget):
                 SilentMessageBox.warning(self, self._extension_name or tr("extensions.title"), tr("ext.host.required_field", field=fnode.get("label") or fid))
                 return
             payload[fid] = val
-        self.clear_drafts(form_id or None)
-        self._dispatch_action(action_id, label, payload, dangerous=dangerous, confirm=confirm)
+        self._dispatch_action(action_id, label, payload, dangerous=dangerous, confirm=confirm, form_id=form_id)
 
     def _build_action_button(self, node: dict[str, Any]) -> QPushButton:
         icon_only = bool(node.get("icon_only", False))
@@ -1020,6 +1087,7 @@ class ExtensionUiRenderer(QWidget):
         *,
         dangerous: bool = False,
         confirm: dict[str, str] | None = None,
+        form_id: str | None = None,
     ) -> None:
         confirmed = False
         if confirm is not None or dangerous:
@@ -1029,9 +1097,16 @@ class ExtensionUiRenderer(QWidget):
                 label=label,
                 ext=self._extension_name or tr("extensions.title"),
             )
-            if SilentMessageBox.question(self, title, msg) != SilentMessageBox.StandardButton.Yes:
+            folder = payload.get("root_path") or payload.get("project_path")
+            if isinstance(folder, str) and folder:
+                headline = msg.removesuffix("\n" + folder).strip() or label
+                choice = _DirectoryConfirmation.question(self, title, headline, detailed_text=folder)
+            else:
+                choice = SilentMessageBox.question(self, title, msg)
+            if choice != SilentMessageBox.StandardButton.Yes:
                 return
             confirmed = True
+        self._submitted_form = form_id or None
         self.action_triggered.emit(action_id, payload, confirmed)
 
     def _build_progress(self, node: dict[str, Any]) -> QWidget:
@@ -1153,6 +1228,100 @@ class HomeExtensionWidgetCard(QFrame):
         self._metrics_row.addWidget(_plain_label(message, "Caption"), 1)
 
 
+class _Reply(QObject):
+    """Parentless: a finishing pool job must never touch a deleted widget."""
+
+    ready = pyqtSignal(object, str)
+
+
+_Work = Callable[[], dict[str, Any]]
+_Receive = Callable[[dict[str, Any], str], None]
+
+
+class ExtensionRequests(QObject):
+    """One running request per surface, plus the latest replacement after invalidation."""
+
+    def __init__(self, owner: QWidget) -> None:
+        super().__init__(owner)
+        self.owner = owner
+        self._active: Event | None = None
+        self._receive: _Receive | None = None
+        self._next: tuple[_Work, _Receive] | None = None
+        self._closed = False
+        self._action = False
+        self.dialog: ExtensionDeclarativeDialog | None = None
+        owner.installEventFilter(self)
+
+    def eventFilter(self, obj: QObject | None, event: QEvent | None) -> bool:  # noqa: N802
+        if event is not None and event.type() == QEvent.Type.Hide:
+            self.invalidate()
+        return False
+
+    @property
+    def busy(self) -> bool:
+        return self._receive is not None or self._next is not None or self.dialog is not None
+
+    def invalidate(self, *, close: bool = False) -> None:
+        self._closed |= close
+        self._set_action(False)
+        if self._active:
+            self._active.set()
+        self._receive = None
+        self._next = None
+        if self.dialog is not None:
+            dlg, self.dialog = self.dialog, None
+            dlg.reject()
+
+    def _set_action(self, action: bool) -> None:
+        if action != self._action and isinstance(self.owner, ExtensionUiRenderer):
+            self.owner.setEnabled(not action)
+        self._action = action
+
+    def submit(self, work: _Work, receive: _Receive, *, action: bool = False) -> bool:
+        if self._closed or not self.owner.isVisible() or self.dialog is not None or self._action:
+            return False
+        if self.busy:
+            if not action:
+                return False
+            # Never lose an explicit click to a passive poll. Replace its result,
+            # but serialize the action behind any IPC already in progress.
+            self.invalidate()
+        self._set_action(action)
+        if self._active is not None:
+            self._next = work, receive
+            return True
+        self._start(work, receive)
+        return True
+
+    def _start(self, work: _Work, receive: _Receive) -> None:
+        cancelled = self._active = Event()
+        self._receive = receive
+        reply = _Reply()
+        reply.ready.connect(self._finish, Qt.ConnectionType.QueuedConnection)
+
+        def run() -> None:
+            try:
+                result = {} if cancelled.is_set() else work()
+            except Exception as exc:  # noqa: BLE001
+                reply.ready.emit({}, str(exc) or type(exc).__name__)
+            else:
+                reply.ready.emit(result if isinstance(result, dict) else {}, "")
+
+        QThreadPool.globalInstance().start(run)
+
+    @pyqtSlot(object, str)
+    def _finish(self, result: dict[str, Any], error: str) -> None:
+        self._active = None
+        receive, self._receive = self._receive, None
+        replacement, self._next = self._next, None
+        if replacement:
+            self._start(*replacement)
+            return
+        self._set_action(False)
+        if receive is not None and not self._closed and self.owner.isVisible():
+            receive(result, error)
+
+
 class ExtensionDeclarativeDialog(SilentDialog):
     """Universal modal dialog rendering a declarative SDK 1.5 dialog payload."""
 
@@ -1169,6 +1338,7 @@ class ExtensionDeclarativeDialog(SilentDialog):
         super().__init__(parent)
         self.setModal(True)
         self._action_invoker = action_invoker
+        self._requests = ExtensionRequests(self)
         self.was_mutated = False
         self.last_result: dict[str, Any] | None = None
 
@@ -1176,35 +1346,39 @@ class ExtensionDeclarativeDialog(SilentDialog):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        self._header_host = QWidget(self)
+        self._scroll = QScrollArea(self)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(0)
+        self._header_host = QWidget(content)
         self._header_layout = QVBoxLayout(self._header_host)
         self._header_layout.setContentsMargins(20, 16, 20, 8)
         self._header_layout.setSpacing(0)
-        root.addWidget(self._header_host)
-
-        self._notice_lbl = QLabel("", self)
+        content_layout.addWidget(self._header_host)
+        self._notice_lbl = QLabel("", content)
         self._notice_lbl.setObjectName("Caption")
         self._notice_lbl.setWordWrap(True)
         self._notice_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self._notice_lbl.setContentsMargins(20, 8, 20, 4)
         self._notice_lbl.setVisible(False)
-        root.addWidget(self._notice_lbl)
-
-        self._scroll = QScrollArea(self)
-        self._scroll.setWidgetResizable(True)
-        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.renderer = ExtensionUiRenderer(parent=self)
+        content_layout.addWidget(self._notice_lbl)
+        self.renderer = ExtensionUiRenderer(parent=content)
         self.renderer.setContentsMargins(20, 8, 20, 12)
         self.renderer.action_triggered.connect(self._on_action_triggered)
         self.renderer.copy_feedback.connect(self._on_copy_feedback)
-        self._scroll.setWidget(self.renderer)
+        content_layout.addWidget(self.renderer, 1)
+        self._scroll.setWidget(content)
         root.addWidget(self._scroll, 1)
 
         footer = ModalFooter(primary_text=tr("ext.host.close"), parent=self)
         footer.setContentsMargins(20, 4, 20, 16)
         footer.cancel_btn.setVisible(False)
         footer.primary_btn.clicked.connect(self.accept)
+        self._footer = footer
         root.addWidget(footer)
 
         self.apply_dialog_spec(dialog_spec)
@@ -1213,9 +1387,10 @@ class ExtensionDeclarativeDialog(SilentDialog):
         title = str(dialog_spec.get("title") or "")
         self.setWindowTitle(title or "Extension")
         width = max(420, min(760, int(dialog_spec.get("width") or 560)))
-        self.setMinimumWidth(width)
-        self.setMaximumWidth(min(860, width + 120))
-        self.setMaximumHeight(720)
+        bounds = self.content_bounds()
+        self.setMinimumWidth(min(width, bounds.width()))
+        self.setMaximumWidth(min(860, width + 120, bounds.width()))
+        self.setMaximumHeight(min(720, bounds.height()))
 
         while self._header_layout.count():
             item = self._header_layout.takeAt(0)
@@ -1236,8 +1411,14 @@ class ExtensionDeclarativeDialog(SilentDialog):
             parent=self._header_host,
         )
         self._header_layout.addWidget(header)
+        if badge_text and header.minimumSizeHint().width()+64>min(width,bounds.width()):
+            header.badge.hide()
+            self._header_layout.addWidget(Badge(badge_text,variant=badge_variant,parent=self._header_host),
+                                          0, Qt.AlignmentFlag.AlignLeft)
 
         children = list(dialog_spec.get("children") or dialog_spec.get("nodes") or [])
+        self.renderer.setProperty("compactForms", min(width, bounds.width()) < 560)
+        self._notice_lbl.hide()
         self.renderer.render_tree(
             {
                 "ui_schema_version": "1.5",
@@ -1248,7 +1429,22 @@ class ExtensionDeclarativeDialog(SilentDialog):
             },
             preserve_drafts=False,
         )
-        self.adjustSize()
+        # The QScrollArea hint is unrelated to the size of the rendered form.
+        # Size the viewport from the current content and reserve a fixed, reachable footer.
+        body = self._scroll.widget()
+        target_width = min(width, bounds.width())
+        body.ensurePolished()
+        body.layout().invalidate()
+        inner = max(1, target_width - self._scroll.verticalScrollBar().sizeHint().width())
+        # Before first show the scroll child can still cache its empty 44px height.
+        measured = 0
+        for section in (self._header_host, self.renderer):
+            section.layout().invalidate()
+            height = section.heightForWidth(inner)
+            measured += height if height > 0 else section.sizeHint().height()
+        target_height = max(260, measured + self._footer.sizeHint().height() + 8)
+        self.resize(target_width, min(self.maximumHeight(), target_height))
+        self._scroll.verticalScrollBar().setValue(0)
 
     def _on_copy_feedback(self, message: str, level: str = "ok") -> None:
         self._notice_lbl.setText(message)
@@ -1258,34 +1454,37 @@ class ExtensionDeclarativeDialog(SilentDialog):
     def _on_action_triggered(self, action_id: str, payload: dict[str, Any], confirmed: bool = False) -> None:
         if self._action_invoker is None:
             return
-        try:
-            result = self._action_invoker(action_id, payload, confirmed)
-        except Exception as exc:
-            SilentMessageBox.warning(
-                self,
-                tr("ext.host.unavailable_title"),
-                tr("ext.host.action_err", reason=str(exc)),
-            )
+        invoke = partial(self._action_invoker, action_id, dict(payload), confirmed)
+        if self._requests.submit(invoke, self._on_action_reply, action=True):
+            self.renderer.setEnabled(False)
+
+    def _on_action_reply(self, result: dict[str, Any], error: str) -> None:
+        self.renderer.setEnabled(True)
+        if error:
+            self._notice_lbl.setText(tr("ext.host.action_err", reason=error))
+            self._notice_lbl.show()
+            self._scroll.verticalScrollBar().setValue(0)
             return
-        if not isinstance(result, dict):
-            result = {}
         self.last_result = result
-        self.was_mutated = True
-
+        ok = result.get("ok", True) is True
+        self.was_mutated |= bool(result.get("refresh", ok))
+        if ok and result.get("clear_drafts"):
+            self.renderer.clear_submitted_drafts()
+        tone = str(result.get("tone") or ("ok" if ok else "err"))
         copy_text = str(result.get("copy_text") or "")
-        if copy_text:
+        if copy_text and ok:
             copy_text_to_clipboard(copy_text)
-            msg = str(result.get("message") or tr("ext.host.copied"))
+        msg = str(result.get("message") or (tr("ext.host.copied") if copy_text and ok else ""))
+        replacement = result.get("dialog")
+        if isinstance(replacement, dict):
+            self.apply_dialog_spec(replacement)
+        if msg:
             self._notice_lbl.setText(msg)
-            self._notice_lbl.setVisible(True)
-            self.copy_feedback.emit(msg, "ok")
-        elif result.get("message") and not result.get("dialog") and not result.get("close_dialog"):
-            msg = str(result.get("message") or "")
-            self._notice_lbl.setText(msg)
-            self._notice_lbl.setVisible(bool(msg))
-
-        if isinstance(result.get("dialog"), dict):
-            self.apply_dialog_spec(result["dialog"])
+            self._notice_lbl.show()
+            self._scroll.verticalScrollBar().setValue(0)
+            if result.get("close_dialog") or result.get("navigate_page") or copy_text:
+                self.copy_feedback.emit(msg, tone)
+        if isinstance(replacement, dict):
             return
 
         if result.get("navigate_page"):
@@ -1294,5 +1493,157 @@ class ExtensionDeclarativeDialog(SilentDialog):
             self.navigate_requested.emit(target)
             return
 
-        if result.get("close_dialog"):
+        if ok and result.get("close_dialog"):
             self.accept()
+
+
+def invoke_extension_action(
+    requests: ExtensionRequests,
+    manager: Any,
+    spec: Any,
+    action_id: str,
+    payload: dict[str, Any],
+    confirmed: bool,
+    *,
+    context: dict[str, Any],
+    timeout: float,
+    status: Callable[[str, str], None],
+    navigate: Callable[[str], None],
+    refresh: Callable[[], None],
+    reset_form: Callable[[], None] | None = None,
+) -> None:
+    """Only the already-authorized manager dispatch runs off the GUI thread."""
+    locale, mode = i18n.language, theme.manager().resolved
+    ext_id, page_id = spec.extension_id, spec.page_id or spec.id
+
+    def invoke(aid: str, data: dict[str, Any], approved: bool) -> dict[str, Any]:
+        for key in ("workspace_id","root_path"):
+            if key in context and key in data and context[key]!=data[key]:
+                raise ValueError(tr("ext.host.unavailable_desc"))
+        return manager.invoke_ui_action(
+            ext_id, page_id, aid, {**context, **data}, locale=locale,
+            theme_mode=mode, confirmed=approved, timeout_seconds=timeout,
+        )
+
+    def complete(result: dict[str, Any], error: str) -> None:
+        if error:
+            status(tr("ext.host.action_err", reason=error), "err")
+            return
+        if reset_form is not None and result.get("ok", True) and result.get("clear_drafts"):
+            reset_form()
+        if result.get("copy_text"):
+            copy_text_to_clipboard(str(result["copy_text"]))
+        if result.get("message"):
+            status(str(result["message"]), str(result.get("tone") or ("ok" if result.get("ok", True) else "err")))
+        if result.get("navigate_page"):
+            navigate(str(result["navigate_page"]))
+            return
+        if isinstance(result.get("dialog"), dict):
+            dlg = ExtensionDeclarativeDialog(result["dialog"], action_invoker=invoke, parent=requests.owner)
+            requests.dialog = dlg
+            dlg.navigate_requested.connect(navigate)
+            dlg.copy_feedback.connect(status)
+            dlg.exec()
+            if requests.dialog is not dlg:
+                return
+            requests.dialog = None
+        refresh()
+
+    requests.submit(partial(invoke, action_id, dict(payload), confirmed), complete, action=True)
+
+
+class EmbeddedExtensionPane(ExtensionUiRenderer):
+    """Shared visible-only SDK mount for Settings, Tasks and Workspaces."""
+
+    navigate_requested = pyqtSignal(str)
+
+    def __init__(
+        self, manager: Any, spec: Any, *, parent: QWidget, summary: bool = False, timeout: float = 15.0
+    ) -> None:
+        super().__init__(extension_name=spec.extension_name, parent=parent)
+        self._manager = manager
+        self._spec = spec
+        self._summary = summary
+        self._timeout = timeout
+        self._requests = ExtensionRequests(self)
+        self._params: dict[str, Any] | None = None
+        self._tree: dict[str, Any] | None = None
+        self.action_triggered.connect(self._act)
+
+    def shutdown(self) -> None:
+        self._requests.invalidate(close=True)
+
+    def showEvent(self, event: QShowEvent | None) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._tree = None
+        self.refresh()
+
+    def set_source(self, manager: Any, spec: Any) -> None:
+        if manager is not self._manager or spec != self._spec:
+            self._manager, self._spec = manager, spec
+            self._reset_source()
+        self.refresh()
+
+    def set_workspace(self, params: dict[str, Any]) -> None:
+        if self._params != params:
+            self._params = dict(params)
+            self._reset_source()
+        self.refresh()
+
+    def _reset_source(self) -> None:
+        self._requests.invalidate()
+        self._reset_form()
+
+    def _reset_form(self) -> None:
+        # A cleared draft changes the displayed form even if the SDK tree is identical.
+        self._tree = None
+        self.clear_drafts()
+
+    def refresh(self) -> None:
+        if not self.isVisible() or self._requests.busy:
+            return
+        spec, manager, params = self._spec, self._manager, self._params
+        locale, mode = i18n.language, theme.manager().resolved
+        if self._summary:
+            fetch = partial(manager.describe_extension_status, spec.extension_id, locale=locale, theme_mode=mode)
+        else:
+            fetch = partial(
+                manager.render_ui_page, spec.extension_id, spec.page_id or spec.id,
+                locale=locale, theme_mode=mode, params=params, timeout_seconds=6.0,
+            )
+        if self._tree is None:
+            self.render_tree({"children": [{"type": "loading"}]}, preserve_drafts=True)
+        self._requests.submit(fetch, partial(self._rendered, locale, mode))
+
+    def _rendered(self, locale: str, mode: str, tree: dict[str, Any], error: str) -> None:
+        if (locale, mode) != (i18n.language, theme.manager().resolved):
+            self.refresh()
+            return
+        if error:
+            self._tree = None
+            self.render_tree(
+                {"children": [{"type": "error", "title": tr("ext.host.unavailable_title")}]},
+                preserve_drafts=True,
+            )
+            retry = QPushButton(tr("ext.host.refresh"), self)
+            retry.clicked.connect(self.refresh)
+            self._root_layout.insertWidget(1, retry)
+            return
+        if tree == self._tree:
+            return
+        self._tree = tree
+        if self._summary:
+            mode = str(tree.get("mode") or "")
+            text = str(tree.get("summary") or self._spec.description or "")
+            self.clear()
+            self._root_layout.addWidget(_plain_label(f"{text} ({mode})" if mode else text, "ServiceDetail"))
+        else:
+            self.render_tree(tree, extension_name=self._spec.extension_name, preserve_drafts=True)
+
+    def _act(self, action_id: str, payload: dict[str, Any], confirmed: bool) -> None:
+        context = {k: v for k, v in (self._params or {}).items() if k != "language"}
+        invoke_extension_action(
+            self._requests, self._manager, self._spec, action_id, payload, confirmed, context=context,
+            timeout=self._timeout, status=self.copy_feedback.emit,
+            navigate=self.navigate_requested.emit, refresh=self.refresh, reset_form=self._reset_form,
+        )

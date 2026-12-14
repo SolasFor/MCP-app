@@ -11,12 +11,14 @@ from app import APP_NAME
 from app.config import Settings
 from app.core.service_manager import Overall, ServiceManager
 from app.ui import icons, theme
+from app.ui.components.context_menu import menu_icon
 from app.ui.components.toast import SilentNotificationPopup, silent_popup_available
 from app.ui.i18n import i18n, tr
 
 
 class TrayIcon(QSystemTrayIcon):
     show_requested = pyqtSignal()
+    activity_center_requested = pyqtSignal()
     quit_requested = pyqtSignal()
 
     def __init__(
@@ -36,6 +38,7 @@ class TrayIcon(QSystemTrayIcon):
         self.last_notification: tuple[str, str, str] | None = None
 
         menu = QMenu()
+        menu.setAccessibleName(APP_NAME)
         self._menu = menu
 
         self._act_open = menu.addAction(tr("tray.open"))
@@ -43,14 +46,16 @@ class TrayIcon(QSystemTrayIcon):
         bold.setBold(True)
         self._act_open.setFont(bold)
         self._act_open.triggered.connect(lambda: self.show_requested.emit())
+        self._act_center = menu.addAction(tr("tray.activity_center"))
+        self._act_center.triggered.connect(lambda: self.activity_center_requested.emit())
         menu.addSeparator()
 
         self._act_status = menu.addAction("")
         self._act_status.setEnabled(False)
-        self._act_toggle = menu.addAction("")
-        self._act_toggle.triggered.connect(self._on_toggle)
         self._act_copy = menu.addAction(tr("tray.copy"))
         self._act_copy.triggered.connect(self._copy_url)
+        self._act_toggle = menu.addAction("")
+        self._act_toggle.triggered.connect(self._on_toggle)
         menu.addSeparator()
 
         self._act_quit = menu.addAction(tr("tray.quit"))
@@ -62,7 +67,7 @@ class TrayIcon(QSystemTrayIcon):
         manager.public_url_changed.connect(self._on_public_url)
         theme.manager().theme_changed.connect(self._on_theme_changed)
         i18n.language_changed.connect(self._on_language_changed)
-        self._update(manager.overall)
+        self._on_theme_changed()
 
     def show_silent_notification(
         self,
@@ -76,12 +81,14 @@ class TrayIcon(QSystemTrayIcon):
         self.last_notification = (title, message, variant)
         if not silent_popup_available():
             return
+        rect = self.geometry()
+        screen = QGuiApplication.screenAt(rect.center()) if rect.isValid() else None
+        target = screen or QGuiApplication.primaryScreen()
         if self._active_popup is not None:
-            try:
-                self._active_popup.dismiss()
-            except RuntimeError:
-                pass
-            self._active_popup = None
+            self._active_popup.update_notification(
+                title, message, variant=variant, timeout_ms=timeout_ms, screen=target,
+            )
+            return
         popup = SilentNotificationPopup(
             title,
             message,
@@ -90,10 +97,22 @@ class TrayIcon(QSystemTrayIcon):
             on_activate=self.show_requested.emit,
         )
         self._active_popup = popup
+        popup.dismissed.connect(self._popup_dismissed)
+        popup.follow_screen(target)
         popup.show()
+
+    def _popup_dismissed(self) -> None:
+        if self.sender() is self._active_popup:
+            self._active_popup = None
 
     def _on_theme_changed(self, *_args: object) -> None:
         theme.apply_to_widget(self._menu)
+        if self._active_popup is not None:
+            self._active_popup.refresh_theme()
+        self._act_open.setIcon(menu_icon("monitor"))
+        self._act_center.setIcon(menu_icon("activity"))
+        self._act_copy.setIcon(menu_icon("copy"))
+        self._act_quit.setIcon(menu_icon("power"))
         self._update(self.manager.overall)
 
     def _on_language_changed(self, *_args: object) -> None:
@@ -101,6 +120,7 @@ class TrayIcon(QSystemTrayIcon):
 
     def retranslate(self) -> None:
         self._act_open.setText(tr("tray.open"))
+        self._act_center.setText(tr("tray.activity_center"))
         self._act_copy.setText(tr("tray.copy"))
         self._act_quit.setText(tr("tray.quit"))
         self._update(self.manager.overall)
@@ -161,8 +181,11 @@ class TrayIcon(QSystemTrayIcon):
         self.setIcon(icons.status_icon(color, theme.BG))
         url = self.manager.public_url
         self.setToolTip(f"{APP_NAME} — {text}" + (f"\n{url}" if url and state == Overall.RUNNING else ""))
-        self._act_status.setText(f"●  {text}")
+        self._act_status.setText(tr("tray.status", state=text))
+        status_icon = "warning" if state in (Overall.ERROR, Overall.DEGRADED) else "info"
+        self._act_status.setIcon(menu_icon("check_circle" if state == Overall.RUNNING else status_icon))
         active = self.manager.is_active
+        self._act_toggle.setIcon(menu_icon("stop" if active else "play"))
         self._act_toggle.setText(tr("tray.stop" if active else "tray.start"))
         self._act_toggle.setEnabled(active or state != Overall.STOPPING)
         self._act_copy.setEnabled(bool(url))

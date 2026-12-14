@@ -4,11 +4,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from PyQt6.QtCore import QPoint, QRect, QSize, Qt
-from PyQt6.QtGui import QAction, QColor, QGuiApplication, QPainter, QPaintEvent
-from PyQt6.QtWidgets import QMenu, QPushButton, QStyle, QStyleOptionMenuItem, QWidget
+from PyQt6 import sip
+from PyQt6.QtCore import QEvent, QPoint, QRect, QSize, Qt
+from PyQt6.QtGui import QAction, QColor, QGuiApplication, QIcon, QPainter, QPaintEvent
+from PyQt6.QtWidgets import QMenu, QPushButton, QWidget
 
 from app.ui import icons, theme
+from app.ui.i18n import tr
 
 
 @dataclass(frozen=True)
@@ -24,6 +26,22 @@ class MenuActionSpec:
     separator_before: bool = False
     submenu: tuple["MenuActionSpec", ...] | list["MenuActionSpec"] | None = None
     shortcut: str | None = None
+
+
+def menu_icon(name: str, color: str = "") -> QIcon:
+    """Keep native action states legible without letting Fusion recolor the glyphs."""
+    active = theme.manager().tokens
+    normal = color or active.text_muted
+    icon = QIcon(icons.vector_icon(name, normal, 16))
+    for mode, tint in (
+        # QMenu requests Active (not Selected) for highlighted rows.
+        (QIcon.Mode.Active, active.selection_text if active.forced_colors else color or active.text_strong),
+        (QIcon.Mode.Disabled, active.disabled_text),
+    ):
+        glyph = icons.vector_icon(name, tint, 16)
+        for scale in (1.0, 2.0):
+            icon.addPixmap(glyph.pixmap(QSize(16, 16), scale), mode)
+    return icon
 
 
 def clamp_menu_pos(menu: QMenu, global_pos: QPoint) -> QPoint:
@@ -48,40 +66,8 @@ class AppContextMenu(QMenu):
         self.apply_theme()
 
     def apply_theme(self) -> None:
-        menu_font_px = max(11, theme.manager().ui_font_size - 1)
-        self.setStyleSheet(
-            f"""
-            QMenu {{
-                background: {theme.ELEVATED};
-                color: {theme.TEXT_STRONG};
-                border: 1px solid {theme.BORDER_STRONG};
-                border-radius: 8px;
-                padding: 4px;
-            }}
-            QMenu::item {{
-                padding: 6px 20px 6px 10px;
-                border-radius: 5px;
-                font-size: {menu_font_px}px;
-                color: {theme.TEXT_STRONG};
-            }}
-            QMenu::item:selected {{
-                background: {theme.ACTIVE};
-                color: {theme.TEXT_STRONG};
-            }}
-            QMenu::item:disabled {{
-                color: {theme.TEXT_FAINT};
-                background: transparent;
-            }}
-            QMenu::separator {{
-                height: 1px;
-                background: {theme.HAIRLINE};
-                margin: 4px 6px;
-            }}
-            QMenu::icon {{
-                padding-left: 4px;
-            }}
-            """
-        )
+        # Menus use the same cached font/selection/disabled roles as the tray and other Qt popups.
+        theme.apply_to_widget(self)
 
     def add_specs(self, specs: list[MenuActionSpec] | tuple[MenuActionSpec, ...]) -> None:
         self._danger_actions.clear()
@@ -92,8 +78,7 @@ class AppContextMenu(QMenu):
                 sub = AppContextMenu(self)
                 sub.setTitle(spec.label)
                 if spec.icon_name:
-                    color = theme.TEXT_MUTED if spec.enabled else theme.TEXT_FAINT
-                    sub.setIcon(icons.vector_icon(spec.icon_name, color, 14))
+                    sub.setIcon(menu_icon(spec.icon_name))
                 sub.add_specs(spec.submenu)
                 sub_act = self.addMenu(sub)
                 if sub_act is not None:
@@ -105,13 +90,7 @@ class AppContextMenu(QMenu):
             if spec.shortcut:
                 act.setShortcut(spec.shortcut)
             if spec.icon_name:
-                if not spec.enabled:
-                    icon_color = theme.TEXT_FAINT
-                elif spec.danger:
-                    icon_color = theme.ERR
-                else:
-                    icon_color = theme.TEXT_MUTED
-                act.setIcon(icons.vector_icon(spec.icon_name, icon_color, 14))
+                act.setIcon(menu_icon(spec.icon_name, theme.ERR if spec.danger else ""))
             if spec.danger:
                 self._danger_actions.add(act)
             if spec.callback is not None and spec.enabled:
@@ -129,8 +108,20 @@ class AppContextMenu(QMenu):
         menu.add_specs(specs)
         return menu
 
+    def focus_first_safe_action(self) -> None:
+        for action in self.actions():
+            if action.isEnabled() and action.isVisible() and not action.isSeparator() and action not in self._danger_actions:
+                self.setActiveAction(action)
+                break
+
     def exec_clamped(self, global_pos: QPoint) -> QAction | None:
-        return self.exec(clamp_menu_pos(self, global_pos))
+        # Every invocation builds fresh actions bound to that row/snapshot.
+        # Dispose of their callbacks when the nested event loop finishes.
+        try:
+            return self.exec(clamp_menu_pos(self, global_pos))
+        finally:
+            if not sip.isdeleted(self):
+                self.deleteLater()
 
     def popup_clamped(self, global_pos: QPoint) -> None:
         self.popup(clamp_menu_pos(self, global_pos))
@@ -140,69 +131,44 @@ class AppContextMenu(QMenu):
         if not self._danger_actions or event is None:
             return
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        active = self.activeAction()
-        for act in self._danger_actions:
-            if not act.isVisible() or not act.isEnabled():
-                continue
-            rect = self.actionGeometry(act)
-            if not rect.isValid():
-                continue
-            is_selected = act is active
-            bg = QColor(theme.ERR_SOFT_BG if is_selected else theme.ELEVATED)
-            painter.fillRect(rect.adjusted(2, 1, -2, -1), bg)
-            if is_selected:
-                painter.setPen(QColor(theme.ERR_SOFT_BORDER))
-                painter.drawRoundedRect(rect.adjusted(2, 1, -3, -2), 5, 5)
-            opt = QStyleOptionMenuItem()
-            self.initStyleOption(opt, act)
-            icon_rect = rect.adjusted(10, 0, 0, 0)
-            icon_rect.setWidth(14)
-            if not act.icon().isNull():
-                act.icon().paint(painter, icon_rect, Qt.AlignmentFlag.AlignCenter)
-            text_left = 30 if not act.icon().isNull() else 12
-            text_rect = rect.adjusted(text_left, 0, -12, 0)
-            painter.setPen(QColor(theme.ERR))
-            painter.setFont(self.font())
-            painter.drawText(
-                text_rect,
-                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextShowMnemonic,
-                act.text(),
-            )
-            if act.shortcut().toString():
-                sc_rect = rect.adjusted(text_left, 0, -10, 0)
-                painter.setPen(QColor(theme.TEXT_FAINT))
-                painter.drawText(
-                    sc_rect,
-                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
-                    act.shortcut().toString(QStyle.StandardPixmap.SP_CustomBase if False else None),  # type: ignore[arg-type]
-                )
+        # Qt owns the complete item: selected text, disabled contrast, mnemonics, shortcuts and icons.
+        # Mark danger without painting over the user's Windows selection or replacing the label.
+        for action in self._danger_actions:
+            if action.isVisible() and action.isEnabled():
+                rect = self.actionGeometry(action)
+                if rect.isValid() and rect.height() > 8:
+                    active = theme.manager().tokens
+                    color = active.selection_text if active.forced_colors and self.activeAction() is action else active.err
+                    painter.fillRect(QRect(rect.left() + 3, rect.top() + 6, 2, rect.height() - 12), QColor(color))
         painter.end()
 
 
+class OverflowButton(QPushButton):
+    """One centred vector mark, irrespective of the active typeface or page."""
+
+    def __init__(self, role: str, parent: QWidget | None = None, tooltip: str = "") -> None:
+        super().__init__("", parent)
+        self.setObjectName(role)
+        self.setProperty("overflow", True)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.setIconSize(QSize(18, 18))
+        self.setIcon(icons.vector_icon("more", theme.TEXT_MUTED, 18))
+        self.setToolTip(tooltip or tr("common.actions"))
+        self.setAccessibleName(self.toolTip())
+
+    def changeEvent(self, event: QEvent | None) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event is not None and event.type() == QEvent.Type.PaletteChange:
+            self.setIcon(icons.vector_icon("more", theme.TEXT_MUTED, 18))
+
+
 def make_row_menu_button(tooltip: str = "", parent: QWidget | None = None) -> QPushButton:
-    """Compact per-row '⋯' button with standard arrow cursor and centered dot icon."""
-    btn = QPushButton("", parent)
-    btn.setObjectName("RowMenuBtn")
-    btn.setCursor(Qt.CursorShape.ArrowCursor)
-    btn.setIcon(icons.vector_icon("more", theme.TEXT_MUTED, 14))
-    btn.setIconSize(QSize(14, 14))
-    btn.setFixedSize(26, 24)
-    if tooltip:
-        btn.setToolTip(tooltip)
-        btn.setAccessibleName(tooltip)
+    btn = OverflowButton("RowMenuBtn", parent, tooltip)
+    btn.setFixedSize(28, 26)
     return btn
 
 
 def make_toolbar_menu_button(tooltip: str = "", parent: QWidget | None = None) -> QPushButton:
-    """Toolbar overflow '⋯' button using standard arrow cursor."""
-    btn = QPushButton("", parent)
-    btn.setObjectName("Ghost")
-    btn.setCursor(Qt.CursorShape.ArrowCursor)
-    btn.setIcon(icons.vector_icon("more", theme.TEXT_STRONG, 15))
-    btn.setIconSize(QSize(15, 15))
+    btn = OverflowButton("Ghost", parent, tooltip)
     btn.setFixedWidth(30)
-    if tooltip:
-        btn.setToolTip(tooltip)
-        btn.setAccessibleName(tooltip)
     return btn

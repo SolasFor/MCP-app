@@ -325,8 +325,10 @@ class EmptyState(QFrame):
         layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
         self._icon_label = QLabel()
+        self._icon_label.setObjectName("EmptyStateIcon")
+        self._icon_label.setFixedSize(40, 40)
         self._icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(self._icon_label)
+        layout.addWidget(self._icon_label, 0, Qt.AlignmentFlag.AlignHCenter)
 
         self.title_label = QLabel(title)
         self.title_label.setObjectName("SectionTitle")
@@ -352,7 +354,7 @@ class EmptyState(QFrame):
         self.cta_button.setVisible(bool(cta_text))
 
     def apply_theme(self) -> None:
-        self._icon_label.setPixmap(icons.vector_icon(self._icon_name, theme.TEXT_MUTED, 20).pixmap(20, 20))
+        self._icon_label.setPixmap(icons.vector_icon(self._icon_name, theme.ACCENT, 20).pixmap(20, 20))
 
 
 class ErrorBanner(QFrame):

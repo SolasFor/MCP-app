@@ -43,6 +43,7 @@ class ExtensionHostPage(PageScaffold):
     status_message = pyqtSignal(str, str)
     open_manager_requested = pyqtSignal(str)
     navigate_page_requested = pyqtSignal(str)
+    pin_toggled = pyqtSignal(str, bool)
 
     def __init__(
         self,
@@ -62,12 +63,17 @@ class ExtensionHostPage(PageScaffold):
         self._manager = manager
         self._generation = 0
         self._workers: list[_AsyncExtCallWorker] = []
+        self._active_dialog: ExtensionDeclarativeDialog | None = None
         self._shutting_down = False
         self._loaded_once = False
+        self._needs_refresh_on_show = False
         self._busy = False
+        self._action_pending = False
         self._last_tree: dict[str, Any] | None = None
         self._preserve_drafts_on_render = True
         self._dynamic_action_btns: list[QPushButton] = []
+        self._is_pinned = False
+        self._open_params: dict[str, Any] = {}
 
         self.back_btn = QPushButton(f"← {tr('nav.extensions')}", self)
         self.back_btn.setObjectName("Ghost")
@@ -82,10 +88,17 @@ class ExtensionHostPage(PageScaffold):
         )
         self.header_actions.addWidget(self.sdk_badge)
 
+        self.pin_btn = QPushButton(tr("ext.nav.pin"), self)
+        self.pin_btn.setObjectName("Ghost")
+        self.pin_btn.setFixedHeight(30)
+        self.pin_btn.clicked.connect(lambda: self.pin_toggled.emit(self.nav_page_id, not self._is_pinned))
+        self.pin_btn.setVisible(bool(self.page_spec.get("pinnable", True)))
+        self.header_actions.addWidget(self.pin_btn)
+
         self.refresh_btn = QPushButton(tr("ext.host.refresh"), self)
         self.refresh_btn.setObjectName("ManagementAction")
         self.refresh_btn.setFixedHeight(30)
-        self.refresh_btn.clicked.connect(lambda: self.refresh_now(force=True))
+        self.refresh_btn.clicked.connect(lambda: self._request_render(force=True, owner_action=True))
         self.header_actions.addWidget(self.refresh_btn)
 
         self.manage_btn = QPushButton(tr("ext.host.manage"), self)
@@ -143,17 +156,38 @@ class ExtensionHostPage(PageScaffold):
     def showEvent(self, event: QShowEvent | None) -> None:  # noqa: N802
         super().showEvent(event)
         if not self._shutting_down:
-            if not self._loaded_once or self._auto_timer.interval() >= 1000:
+            if not self._loaded_once or self._needs_refresh_on_show or self._auto_timer.interval() >= 1000:
+                self._needs_refresh_on_show = False
                 self.refresh_now(force=False)
             if self._auto_timer.interval() >= 1000 and not self._auto_timer.isActive():
                 self._auto_timer.start()
 
     def hideEvent(self, event: QHideEvent | None) -> None:  # noqa: N802
         self._auto_timer.stop()
+        if (self._last_tree or {}).get("_host_controls") == "open":
+            # Re-entering the page is not consent to re-start or re-query an exclusive worker.
+            self._needs_refresh_on_show = True
+            self._last_tree = None
+            self.renderer.hide()
+            self._clear_dynamic_header_actions()
+        # Visibility alone cannot distinguish a reply from a previous visit.
+        if self._busy:
+            self._generation += 1
+            self._busy = False
+            self._action_pending = False
+            self.renderer.setEnabled(True)
+            self._needs_refresh_on_show = True
+            self.refresh_btn.setEnabled(True)
+        self._reject_active_dialog()
         super().hideEvent(event)
 
+    def _reject_active_dialog(self) -> None:
+        if self._active_dialog is not None:
+            dialog, self._active_dialog = self._active_dialog, None
+            dialog.reject()
+
     def _on_auto_refresh(self) -> None:
-        if not self._shutting_down and self.isVisible() and not self._busy:
+        if not self._shutting_down and self.isVisible() and not self._busy and self._active_dialog is None:
             self.refresh_now(force=False)
 
     def _start_worker(
@@ -179,8 +213,28 @@ class ExtensionHostPage(PageScaffold):
         worker.finished.connect(_cleanup)
         worker.start()
 
+    def set_pinned(self, pinned: bool) -> None:
+        self._is_pinned = bool(pinned)
+        self.pin_btn.setVisible(bool(self.page_spec.get("pinnable", True)))
+        self._sync_pin_button()
+
+    def _sync_pin_button(self) -> None:
+        label = tr("ext.nav.unpin" if self._is_pinned else "ext.nav.pin")
+        icon_name = "pin_off" if self._is_pinned else "pin"
+        self.pin_btn.setText(label)
+        self.pin_btn.setToolTip(label)
+        self.pin_btn.setIcon(icons.vector_icon(icon_name, theme.TEXT_MUTED, 14))
+
+    def set_open_params(self, params: dict[str, Any] | None) -> None:
+        self._open_params = dict(params or {})
+        if self.isVisible() and not self._shutting_down:
+            self.refresh_now(force=True, preserve_drafts=False)
+
     def refresh_now(self, *, force: bool = True, preserve_drafts: bool = True) -> None:
-        if self._shutting_down:
+        self._request_render(force=force, preserve_drafts=preserve_drafts, owner_action=False)
+
+    def _request_render(self, *, force: bool, owner_action: bool, preserve_drafts: bool = True) -> None:
+        if self._shutting_down or self._action_pending or self._active_dialog is not None:
             return
         if self._busy and not force:
             return
@@ -193,8 +247,19 @@ class ExtensionHostPage(PageScaffold):
         mgr = self._manager
         ext_id = self.ext_id
         pid = self.page_id
+        render_params = dict(self._open_params) if self._open_params else None
+        self._open_params.clear()
+        manual = owner_action and (self._last_tree or {}).get("_host_controls") in ("open", "closed")
+        render = mgr._open_agent_controls if manual else mgr.render_ui_page
         self._start_worker(
-            lambda: mgr.render_ui_page(ext_id, pid, locale=locale, theme_mode=theme_mode, timeout_seconds=10.0),
+            lambda: render(
+                ext_id,
+                pid,
+                locale=locale,
+                theme_mode=theme_mode,
+                params=render_params,
+                timeout_seconds=10.0,
+            ),
             self._on_render_ok,
             self._on_render_err,
         )
@@ -209,7 +274,12 @@ class ExtensionHostPage(PageScaffold):
     def _apply_header_tree_chrome(self, tree: dict[str, Any]) -> None:
         compact = bool(tree.get("compact_header"))
         self.back_btn.setVisible(not compact)
-        self.refresh_btn.setVisible(not compact)
+        mode = tree.get("_host_controls")
+        self.refresh_btn.setVisible(not compact or bool(mode))
+        if mode == "closed":
+            self.refresh_btn.setText("Open controls" if i18n.language == LANG_EN else "Открыть управление")
+        else:
+            self.refresh_btn.setText(tr("ext.host.refresh"))
         self.manage_btn.setVisible(not compact)
 
         fallback_title, fallback_desc = self._localized_spec_texts()
@@ -251,12 +321,14 @@ class ExtensionHostPage(PageScaffold):
                     if act.get("tooltip"):
                         btn.setToolTip(str(act.get("tooltip")))
                 btn.setEnabled(not bool(act.get("disabled")))
-                action_id = str(act.get("id") or act.get("action_id") or "")
-                payload = dict(act.get("payload") or {})
-                confirmed = bool(act.get("confirm"))
+                btn.setAccessibleName(label or btn.toolTip())
                 btn.clicked.connect(
-                    lambda _checked=False, aid=action_id, pl=payload, cf=confirmed: self._on_action_triggered(
-                        aid, pl, cf
+                    lambda _checked=False, spec=act: self.renderer._dispatch_action(
+                        str(spec.get("id") or spec.get("action_id") or ""),
+                        str(spec.get("label") or ""),
+                        dict(spec.get("payload") or {}),
+                        dangerous=bool(spec.get("dangerous")),
+                        confirm=spec.get("confirm"),
                     )
                 )
                 self.header_actions.addWidget(btn)
@@ -305,8 +377,11 @@ class ExtensionHostPage(PageScaffold):
             self.unavailable_state.show()
 
     def _on_action_triggered(self, action_id: str, payload: dict[str, Any], confirmed: bool) -> None:
-        if self._shutting_down:
+        if self._shutting_down or self._busy or self._active_dialog is not None:
             return
+        self._action_pending = True
+        self.renderer.setEnabled(False)
+        self.error_banner.hide()
         locale = i18n.language
         theme_mode = theme.manager().resolved
         mgr = self._manager
@@ -327,25 +402,16 @@ class ExtensionHostPage(PageScaffold):
             self._on_action_err,
         )
 
-    def _invoke_dialog_action_sync(
-        self, action_id: str, payload: dict[str, Any], confirmed: bool = True
-    ) -> dict[str, Any]:
-        return self._manager.invoke_ui_action(
-            self.ext_id,
-            self.page_id,
-            action_id,
-            payload,
-            locale=i18n.language,
-            theme_mode=theme.manager().resolved,
-            confirmed=confirmed,
-            timeout_seconds=20.0,
-        )
-
     def _on_action_ok(self, generation: int, result: dict[str, Any]) -> None:
         if self._shutting_down or generation != self._generation:
             return
         self._busy = False
+        self._action_pending = False
+        self.renderer.setEnabled(True)
         self.refresh_btn.setEnabled(True)
+        if not self.isVisible():
+            self._needs_refresh_on_show = True
+            return
         msg = str(result.get("message") or "").strip()
         ok = bool(result.get("ok", True))
         copy_text = str(result.get("copy_text") or "")
@@ -353,9 +419,9 @@ class ExtensionHostPage(PageScaffold):
             copy_text_to_clipboard(copy_text)
             msg = msg or tr("ext.host.copied")
         if msg:
-            self.status_message.emit(msg, "ok" if ok else "err")
-        if result.get("clear_drafts"):
-            self.renderer.clear_drafts()
+            self.status_message.emit(msg, str(result.get("tone") or ("ok" if ok else "err")))
+        if ok and result.get("clear_drafts"):
+            self.renderer.clear_submitted_drafts()
         nav_tab = str(result.get("navigate_tab") or "").strip()
         if nav_tab:
             self.renderer.navigate_tab(nav_tab)
@@ -365,50 +431,79 @@ class ExtensionHostPage(PageScaffold):
             return
         dialog_spec = result.get("dialog")
         if isinstance(dialog_spec, dict):
+            manager, ext_id, page_id = self._manager, self.ext_id, self.page_id
+            locale, mode = i18n.language, theme.manager().resolved
+
+            def invoke(aid: str, payload: dict[str, Any], confirmed: bool) -> dict[str, Any]:
+                return manager.invoke_ui_action(
+                    ext_id, page_id, aid, payload, locale=locale, theme_mode=mode,
+                    confirmed=confirmed, timeout_seconds=20.0,
+                )
+
             dlg = ExtensionDeclarativeDialog(
                 dialog_spec,
-                action_invoker=self._invoke_dialog_action_sync,
+                action_invoker=invoke,
                 parent=self.window() or self,
             )
             dlg.navigate_requested.connect(self.navigate_page_requested.emit)
             dlg.copy_feedback.connect(self.status_message.emit)
+            self._active_dialog = dlg
             dlg.exec()
+            if self._active_dialog is not dlg:
+                return
+            self._active_dialog = None
+            if self._shutting_down or not self.isVisible() or generation != self._generation:
+                return
             if dlg.was_mutated or result.get("refresh", True):
-                self.refresh_now(force=True, preserve_drafts=not bool(result.get("clear_drafts")))
+                self._request_render(force=True, preserve_drafts=True, owner_action=True)
             return
         if result.get("refresh", True):
-            self.refresh_now(force=True, preserve_drafts=not bool(result.get("clear_drafts")))
+            self._request_render(force=True, preserve_drafts=True, owner_action=True)
 
     def _on_action_err(self, generation: int, reason: str) -> None:
         if self._shutting_down or generation != self._generation:
             return
         self._busy = False
+        self._action_pending = False
+        self.renderer.setEnabled(True)
         self.refresh_btn.setEnabled(True)
-        self.status_message.emit(tr("ext.host.action_err", reason=reason), "err")
+        message = tr("ext.host.action_err", reason=reason)
+        self.error_banner.message_label.setText(message)
+        self.error_banner.show()
+        self.status_message.emit(message, "err")
 
     def retranslate(self) -> None:
         title, desc = self._localized_spec_texts()
         self.set_header(title, desc)
         self.back_btn.setText(f"← {tr('nav.extensions')}")
         self.sdk_badge.setText(tr("ext.host.badge_sdk", version=str(self.page_spec.get("api_version") or "1.4")))
+        self.pin_btn.setVisible(bool(self.page_spec.get("pinnable", True)))
+        self._sync_pin_button()
         self.refresh_btn.setText(tr("ext.host.refresh"))
         self.manage_btn.setText(tr("ext.host.manage"))
         self.loading_lbl.setText(tr("ext.host.loading"))
         self.unavailable_state.set_content(tr("ext.host.unavailable_title"), tr("ext.host.unavailable_desc"))
-        if self._loaded_once and self.isVisible() and not self._busy:
-            self.refresh_now(force=False, preserve_drafts=True)
+        if self._loaded_once:
+            if self.isVisible() and not self._busy:
+                self.refresh_now(force=False, preserve_drafts=True)
+            else:
+                self._needs_refresh_on_show = True
 
     def apply_theme(self) -> None:
+        self._sync_pin_button()
         self.error_banner.apply_theme()
         self.unavailable_state.apply_theme()
-        if self._last_tree is not None and self.renderer.isVisible():
+        if self._last_tree is not None:
             self._apply_header_tree_chrome(self._last_tree)
             self.renderer.render_tree(self._last_tree, extension_name=self.ext_name, preserve_drafts=True)
+            if not self.isVisible():
+                self._needs_refresh_on_show = True
 
     def shutdown(self) -> None:
         self._shutting_down = True
         self._generation += 1
         self._auto_timer.stop()
+        self._reject_active_dialog()
         for worker in list(self._workers):
             if worker.isRunning():
                 worker.wait(1500)

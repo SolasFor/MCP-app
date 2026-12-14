@@ -1,5 +1,7 @@
 # MCP App Extension SDK 1.4 – 1.5 Developer Guide
 
+> For **Extension SDK 1.6** (pinnable Extension Navigation, Sidebar page activity indicators, Dynamic Island activity events, and declarative `supported_actions`), see [Extension SDK 1.6 Developer Guide](extension-sdk-1.6.md). SDK `1.0–1.5` extensions remain 100% compatible with MCP App `v1.4.0`.
+
 **Extension SDK 1.4** added native, owner-local **declarative UI** (`ui_pages`, optional opt-in `dashboard_widget`, and typed `owner_settings`), and **SDK 1.5** adds Core integration slots (`contributions`, bounded async `hooks`, owner-approved `service_providers`, `@app.status_provider`, `default_permissions`) plus `ui_schema_version: "1.5"` compact interaction primitives (`compact_header`, `list` with context menus, `output_block` turn history, 2-column cascading `form`, and `ExtensionDeclarativeDialog`) rendered directly by MCP App Core using native PyQt6 widgets and theme tokens — with zero HTML/WebView, zero remote UI execution, and full backward compatibility with SDK `1.0–1.4`.
 
 ---

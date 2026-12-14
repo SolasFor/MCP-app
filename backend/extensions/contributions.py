@@ -5,6 +5,8 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from app import __version__ as _CORE_VERSION
+
 if TYPE_CHECKING:
     from backend.extensions.models import ExtensionManifest, InstalledExtension
 
@@ -21,6 +23,9 @@ ALLOWED_CONTRIBUTION_TYPES = frozenset({
     "log_source",
     "diagnostics_provider",
     "standalone_page",
+    "navigation_page",
+    "island_source",
+    "island_widget",
 })
 
 CONTRIBUTION_TARGETS: dict[str, tuple[str, ...]] = {
@@ -36,7 +41,17 @@ CONTRIBUTION_TARGETS: dict[str, tuple[str, ...]] = {
     "log_source": ("logs.sources",),
     "diagnostics_provider": ("diagnostics.providers",),
     "standalone_page": ("extensions.host_page",),
+    "navigation_page": ("sidebar.extensions", "extensions.host_page"),
+    "island_source": ("global.dynamic_island",),
+    "island_widget": ("global.dynamic_island",),
 }
+
+_EMBEDDED_SLOT_TYPES = frozenset({
+    "workspace_section",
+    "device_section",
+    "task_view",
+    "settings_group",
+})
 
 _CONTRIB_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,47}$")
 _SAFE_PAGE_REF_RE = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
@@ -70,10 +85,12 @@ class ContributionSpec:
     max_core_version: str = ""
     default_enabled: bool = True
     page_id: str = ""
+    widget_id: str = ""
     action_id: str = ""
     extension_id: str = ""
     extension_name: str = ""
     api_version: str = "1.5"
+    pinnable: bool = True
     meta: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -115,19 +132,30 @@ def _validate_core_compat(
 def parse_manifest_contributions(
     manifest: ExtensionManifest,
     *,
-    core_version: str = "1.3.0",
+    core_version: str = _CORE_VERSION,
 ) -> tuple[tuple[ContributionSpec, ...], tuple[dict[str, str], ...]]:
-    """Validate declared contributions + synthesize SDK 1.4 entries; degrade unsupported gracefully."""
-    from backend.extensions.models import ALLOWED_EXTENSION_PERMISSIONS
+    """Validate declared contributions + synthesize SDK 1.4–1.6 entries; degrade unsupported gracefully."""
+    from backend.extensions.models import (
+        ALLOWED_EXTENSION_PERMISSIONS,
+        FORBIDDEN_MANIFEST_KEYS,
+        parse_localized_descriptions,
+        parse_localized_titles,
+        supports_navigation_v16,
+    )
+    from backend.extensions.ui_schema import validate_ui_icon
 
     raw_list = list(getattr(manifest, "contributions", ()) or ())
     valid: list[ContributionSpec] = []
     unsupported: list[dict[str, str]] = []
     seen_ids: set[str] = set()
+    declared_page_ids = {p.id for p in manifest.ui_pages}
 
     for raw in raw_list:
         if not isinstance(raw, dict):
             raise ValueError("Contribution entry must be a JSON object")
+        for bad in FORBIDDEN_MANIFEST_KEYS:
+            if bad in raw:
+                raise ValueError(f"Security policy forbids contribution key {bad!r}")
         cid = str(raw.get("id") or "").strip()
         if not _CONTRIB_ID_RE.match(cid):
             raise ValueError(f"Invalid contribution id: {cid!r}")
@@ -140,6 +168,11 @@ def parse_manifest_contributions(
         title = str(raw.get("title") or "").strip()
         if not title or len(title) > 120:
             raise ValueError(f"Contribution {cid!r} requires title (1..120 chars)")
+
+        if ctype in ("navigation_page", "island_source", "island_widget") and not supports_navigation_v16(
+            manifest.api_version
+        ):
+            raise ValueError(f"Contribution type {ctype!r} requires SDK api_version 1.6+")
 
         raw_perms = raw.get("required_permissions") or []
         if not isinstance(raw_perms, list) or any(not isinstance(p, str) for p in raw_perms):
@@ -173,47 +206,81 @@ def parse_manifest_contributions(
             continue
 
         page_id = str(raw.get("page_id") or "").strip()
+        widget_id = str(raw.get("widget_id") or (cid if ctype == "island_widget" else "")).strip()
         action_id = str(raw.get("action_id") or "").strip()
         if page_id and not _SAFE_PAGE_REF_RE.match(page_id):
             raise ValueError(f"Invalid contribution page_id: {page_id!r}")
+        if ctype in ("standalone_page", "navigation_page"):
+            if not page_id or page_id not in declared_page_ids:
+                raise ValueError(f"Contribution {cid!r} ({ctype}) must reference a declared ui_pages page_id")
+        if ctype == "island_widget":
+            if not widget_id or not _SAFE_PAGE_REF_RE.match(widget_id):
+                raise ValueError(f"Contribution {cid!r} (island_widget) requires a valid widget_id")
+            if page_id and page_id not in declared_page_ids:
+                raise ValueError(f"Contribution {cid!r} (island_widget) references undeclared page_id {page_id!r}")
         if action_id and not _SAFE_PAGE_REF_RE.match(action_id):
             raise ValueError(f"Invalid contribution action_id: {action_id!r}")
+
+        if "pinnable" in raw and not isinstance(raw["pinnable"], bool):
+            raise ValueError(f"Contribution {cid!r} 'pinnable' must be a boolean")
+        pinnable = bool(raw.get("pinnable", True))
 
         default_en = bool(raw.get("default_enabled", ctype != "home_widget"))
         if ctype == "home_widget":
             default_en = False  # Home widgets always remain owner opt-in by default
 
+        icon_clean = validate_ui_icon(raw.get("icon"), default="extensions")
+        titles_map = parse_localized_titles(raw)
+        descs_map = parse_localized_descriptions(raw)
         meta = dict(raw.get("meta") or {}) if isinstance(raw.get("meta"), dict) else {}
+        for bad in FORBIDDEN_MANIFEST_KEYS:
+            if bad in meta:
+                raise ValueError(f"Security policy forbids contribution meta key {bad!r}")
         valid.append(
             ContributionSpec(
                 id=cid,
                 type=ctype,
                 target=target,
                 title=title,
-                title_ru=str(raw.get("title_ru") or "").strip(),
-                title_en=str(raw.get("title_en") or "").strip(),
-                description=str(raw.get("description") or "").strip(),
-                description_ru=str(raw.get("description_ru") or "").strip(),
-                description_en=str(raw.get("description_en") or "").strip(),
-                icon=str(raw.get("icon") or "extensions").strip()[:32],
+                title_ru=titles_map.get("ru", ""),
+                title_en=titles_map.get("en", ""),
+                description=str(raw.get("description") or "").strip()[:300],
+                description_ru=descs_map.get("ru", "")[:300],
+                description_en=descs_map.get("en", "")[:300],
+                icon=icon_clean,
                 order=order,
                 required_permissions=req_perms,
                 min_core_version=min_v,
                 max_core_version=max_v,
                 default_enabled=default_en,
                 page_id=page_id,
+                widget_id=widget_id,
                 action_id=action_id,
                 extension_id=manifest.id,
                 extension_name=manifest.name,
                 api_version=manifest.api_version,
+                pinnable=pinnable,
                 meta=meta,
             )
         )
 
-    # SDK 1.4 backward compatibility: synthesize contributions from ui_pages & dashboard_widget
+    # SDK 1.4/1.5 backward compatibility: synthesize contributions from navigable ui_pages & dashboard_widget
+    explicit_standalone_pages = {
+        c.page_id for c in valid if c.type in ("standalone_page", "navigation_page") and c.page_id
+    }
+    embedded_only_pages = {
+        c.page_id for c in valid if c.type in _EMBEDDED_SLOT_TYPES and c.page_id
+    } - explicit_standalone_pages
     existing_pages = {(c.type, c.page_id or c.id) for c in valid}
     for idx, page in enumerate(manifest.ui_pages):
-        if ("standalone_page", page.id) not in existing_pages and page.id not in seen_ids:
+        is_navigable = bool(page.show_in_navigation and page.id not in embedded_only_pages)
+        if not is_navigable:
+            continue
+        has_page_contrib = (
+            ("standalone_page", page.id) in existing_pages
+            or ("navigation_page", page.id) in existing_pages
+        )
+        if not has_page_contrib and page.id not in seen_ids:
             seen_ids.add(page.id)
             valid.append(
                 ContributionSpec(
@@ -234,6 +301,7 @@ def parse_manifest_contributions(
                     extension_id=manifest.id,
                     extension_name=manifest.name,
                     api_version=manifest.api_version,
+                    pinnable=page.pinnable,
                 )
             )
         cmd_id = f"cmd_{page.id}"[:48]
@@ -258,6 +326,7 @@ def parse_manifest_contributions(
                     extension_id=manifest.id,
                     extension_name=manifest.name,
                     api_version=manifest.api_version,
+                    pinnable=page.pinnable,
                 )
             )
 
@@ -290,7 +359,7 @@ def parse_manifest_contributions(
 class ExtensionContributionRegistry:
     """In-memory active contribution registry with deterministic conflict sorting and clean teardown."""
 
-    def __init__(self, *, core_version: str = "1.3.0") -> None:
+    def __init__(self, *, core_version: str = _CORE_VERSION) -> None:
         self._core_version = core_version
         self._active: list[ContributionSpec] = []
         self._unsupported: dict[str, list[dict[str, str]]] = {}

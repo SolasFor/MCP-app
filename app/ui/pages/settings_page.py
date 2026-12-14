@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable
 
-from PyQt6.QtCore import QRectF, QSize, QSignalBlocker, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QRectF, QSize, QSignalBlocker, Qt, QTimer, QUrl, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QColor, QDesktopServices, QFont, QGuiApplication, QPainter, QResizeEvent
 from PyQt6.QtWidgets import (
     QButtonGroup,
@@ -893,9 +893,7 @@ class SettingsPage(PageScaffold):
         # Age only local observations, never poll a provider from Settings.
         self._facts_timer = QTimer(self)
         self._facts_timer.setInterval(5000)
-        self._facts_timer.timeout.connect(
-            lambda: self._refresh_agent_adapters_summary() if self.island_agents_summary.isVisible() else None
-        )
+        self._facts_timer.timeout.connect(self._on_facts_timer)
         self._facts_timer.start()
 
         hooks_row = QHBoxLayout()
@@ -1008,6 +1006,12 @@ class SettingsPage(PageScaffold):
                 "island_categories": selected_cats,
             }
         )
+
+    @pyqtSlot()
+    def _on_facts_timer(self) -> None:
+        # Another page can process pending Qt events while the window is shutting down.
+        if not self._shutting_down and self.island_agents_summary.isVisible():
+            self._refresh_agent_adapters_summary()
 
     def _refresh_agent_adapters_summary(self) -> None:
         en = i18n.language == LANG_EN
@@ -1493,6 +1497,7 @@ class SettingsPage(PageScaffold):
     def shutdown(self) -> None:
         """Detach UI callbacks and shut down owned update controller safely on exit."""
         self._shutting_down = True
+        self._facts_timer.stop()
         for _, section, _ in self._ext_categories.values():
             section._ext_renderer.shutdown()  # type: ignore[attr-defined]
         uc = self._update_controller

@@ -31,6 +31,7 @@ from starlette.responses import HTMLResponse, JSONResponse, Response
 if __package__:
     from .auth_log_aggregator import AggregatedAuthEvent, AuthRejectionAggregator
     from .transport_config import transport_allowlists, validate_mcp_path, validate_public_url
+    from .browser_cors import NaoliteEndpointCors
     from .oauth_provider import (
         SECURITY_HEADERS,
         LocalConsentOAuthProvider,
@@ -181,6 +182,7 @@ if __package__:
 else:
     from auth_log_aggregator import AggregatedAuthEvent, AuthRejectionAggregator
     from transport_config import transport_allowlists, validate_mcp_path, validate_public_url
+    from browser_cors import NaoliteEndpointCors
     from oauth_provider import (
         SECURITY_HEADERS,
         LocalConsentOAuthProvider,
@@ -4319,6 +4321,10 @@ def build_app():
     # add_middleware ставит наш слой СНАРУЖИ middleware SDK: заголовок из ?token=
     # появляется до того, как SDK проверит авторизацию.
     app.add_middleware(HybridAuthMiddleware)
+    app.add_middleware(
+        NaoliteEndpointCors, public_url=PUBLIC_URL, approved_origins=_allowed_origins,
+        oauth_auth=auth_settings if oauth_provider is not None else None,
+    )
     return app
 
 

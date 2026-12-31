@@ -117,3 +117,16 @@ sections describe historical behavior; [the N07 connection contract](connection-
 is authoritative for current recovery and readiness semantics. Existing default access
 profiles and N06 live revoke remain unchanged. No new public routes are created by
 recovery; physical/live cloud testing remains NOT_RUN without separate owner approval.
+
+## Browser clients: Naolite (optional)
+
+For an explicitly approved Naolite connection, configure the existing `MCP_PUBLIC_URL`
+with your own canonical HTTPS `/mcp` endpoint on port 443, and include
+`https://naolite.com` in `MCP_ALLOWED_ORIGINS`. Do not add a wildcard. Without
+that opt-in the existing MCP behavior is unchanged.
+
+Only the approved browser, at the exact configured Host, gets the transport
+preflight and can read the SDK's bearer challenge. Its OAuth discovery describes
+the SDK's existing public-client PKCE flow (`none`, `S256`). Consent and a valid
+token are still required; this does not grant tool access. Secrets and the
+operator's endpoint belong in local configuration, not in this repository.
